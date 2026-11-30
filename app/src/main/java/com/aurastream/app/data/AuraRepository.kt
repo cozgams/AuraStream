@@ -3,7 +3,14 @@ package com.aurastream.app.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,6 +32,7 @@ data class PersistedVaultState(
     val stopAfterOneEp: Boolean = false,
     val preferHevc: Boolean = true,
     val autoLine: Boolean = true,
+    val wifiTurboMode: Boolean = true,
     val strictSecurity: Boolean = false,
     val proxyMode: String = ProxyMode.SYSTEM.name,
     val customProxyUrl: String = "",
@@ -111,6 +119,51 @@ class AuraRepository internal constructor(
         )
     }
 
+    data class NetworkStatus(
+        val isConnected: Boolean,
+        val isWifi: Boolean
+    )
+
+    fun observeNetworkConnectivity(): Flow<NetworkStatus> = callbackFlow {
+        fun snapshot(): NetworkStatus = NetworkStatus(
+            isConnected = isNetworkAvailable(),
+            isWifi = isOnWifi()
+        )
+        trySend(snapshot())
+        val ctx = context
+        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) {
+            awaitClose { }
+            return@callbackFlow
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                trySend(snapshot())
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                trySend(snapshot())
+            }
+
+            override fun onLost(network: Network) {
+                trySend(snapshot())
+            }
+
+            override fun onUnavailable() {
+                trySend(snapshot())
+            }
+        }
+        val registered = runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        awaitClose {
+            if (registered) {
+                runCatching { cm.unregisterNetworkCallback(callback) }
+            }
+        }
+    }.distinctUntilChanged()
+
     fun isOnWifi(): Boolean {
         val ctx = context ?: return true
         return runCatching {
@@ -138,6 +191,92 @@ class AuraRepository internal constructor(
         }.getOrDefault(true)
     }
 
+    @Suppress("DEPRECATION")
+    fun readWifiLinkMetrics(turboLockHeld: Boolean = WifiTurboController.isPlaybackTurboHeld()): WifiLinkMetrics {
+        val ctx = context ?: return WifiLinkMetrics(
+            isConnected = true,
+            isWifi = false,
+            transportLabel = "Unknown",
+            turboLockHeld = turboLockHeld
+        )
+        return runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching WifiLinkMetrics(turboLockHeld = turboLockHeld)
+            val network = cm.activeNetwork
+                ?: return@runCatching WifiLinkMetrics(
+                    isConnected = false,
+                    isWifi = false,
+                    transportLabel = "Offline",
+                    turboLockHeld = false
+                )
+            val caps = cm.getNetworkCapabilities(network)
+                ?: return@runCatching WifiLinkMetrics(
+                    isConnected = false,
+                    isWifi = false,
+                    transportLabel = "Offline",
+                    turboLockHeld = false
+                )
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            val isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+            val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val transportLabel = when {
+                !hasInternet -> "Offline"
+                isWifi && isVpn -> "Wi-Fi + VPN"
+                isWifi -> "Wi-Fi"
+                isEthernet -> "Ethernet"
+                isCellular && isVpn -> "Mobile Data + VPN"
+                isCellular -> "Mobile Data"
+                isVpn -> "VPN"
+                else -> "Connected"
+            }
+            val downstreamCapMbps = (caps.linkDownstreamBandwidthKbps / 1000).coerceAtLeast(0)
+            var linkSpeedMbps = 0
+            var signalBars = 0
+            var frequencyLabel = ""
+
+            if (isWifi) {
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val info = wm?.connectionInfo
+                if (info != null) {
+                    val speed = info.linkSpeed
+                    if (speed > 0 && speed < 100_000) {
+                        linkSpeedMbps = speed
+                    }
+                    val freq = info.frequency
+                    frequencyLabel = when {
+                        freq in 2400..2500 -> "2.4 GHz"
+                        freq in 4900..5920 -> "5 GHz"
+                        freq in 5925..7125 -> "6 GHz"
+                        else -> ""
+                    }
+                    val rssi = info.rssi
+                    if (rssi > -127 && rssi <= 0) {
+                        signalBars = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                            val maxLvl = wm.maxSignalLevel.coerceAtLeast(1)
+                            val lvl = wm.calculateSignalLevel(rssi).coerceIn(0, maxLvl)
+                            ((lvl * 4f) / maxLvl.toFloat()).toInt().coerceIn(0, 4)
+                        } else {
+                            WifiManager.calculateSignalLevel(rssi, 5).coerceIn(0, 4)
+                        }
+                    }
+                }
+            }
+
+            WifiLinkMetrics(
+                isConnected = hasInternet,
+                isWifi = isWifi,
+                transportLabel = transportLabel,
+                linkSpeedMbps = linkSpeedMbps,
+                downstreamCapMbps = downstreamCapMbps,
+                signalBars = signalBars,
+                frequencyLabel = frequencyLabel,
+                turboLockHeld = turboLockHeld && hasInternet
+            )
+        }.getOrDefault(WifiLinkMetrics(turboLockHeld = turboLockHeld))
+    }
+
     @Synchronized
     fun loadVaultState(): PersistedVaultState {
         val scopedRaw = prefs.getString(scopedKey, null)
@@ -155,6 +294,9 @@ class AuraRepository internal constructor(
                 val parsed = json.decodeFromString<PersistedVaultState>(raw)
                 api.preferHevc = parsed.preferHevc
                 api.strictSecurity = parsed.strictSecurity
+                if (api.wifiTurboMode != parsed.wifiTurboMode) {
+                    api.setWifiTurboEnabled(parsed.wifiTurboMode)
+                }
                 val loadedProxyMode = runCatching { ProxyMode.valueOf(parsed.proxyMode) }.getOrDefault(ProxyMode.SYSTEM)
                 if (api.proxyMode != loadedProxyMode || api.customProxyUrl != parsed.customProxyUrl.trim()) {
                     api.setProxyConfig(loadedProxyMode, parsed.customProxyUrl)
@@ -203,6 +345,9 @@ class AuraRepository internal constructor(
     fun saveVaultState(state: PersistedVaultState) {
         api.preferHevc = state.preferHevc
         api.strictSecurity = state.strictSecurity
+        if (api.wifiTurboMode != state.wifiTurboMode) {
+            api.setWifiTurboEnabled(state.wifiTurboMode)
+        }
         runCatching {
             val encoded = json.encodeToString(state)
             prefs.edit()
@@ -290,6 +435,21 @@ class AuraRepository internal constructor(
             return File(rawPath)
         }
 
+        private fun looksLikeTextErrorPayload(file: File): Boolean {
+            return runCatching {
+                val sample = ByteArray(128)
+                val read = file.inputStream().use { it.read(sample) }
+                if (read <= 0) return true
+                val prefix = String(sample, 0, read, Charsets.UTF_8).trimStart().lowercase()
+                prefix.startsWith("<!doc") ||
+                    prefix.startsWith("<html") ||
+                    prefix.startsWith("<?xml") ||
+                    prefix.startsWith("{") ||
+                    prefix.startsWith("[") ||
+                    prefix.startsWith("error")
+            }.getOrDefault(true)
+        }
+
         fun isOfflineMediaPlayable(videoUrl: String): Boolean {
             if (videoUrl.isBlank()) return false
             if (!videoUrl.startsWith("file://")) return false
@@ -299,7 +459,7 @@ class AuraRepository internal constructor(
                 val parent = file.parentFile ?: return false
                 val text = runCatching { file.readText() }.getOrNull().orEmpty()
                 if (!text.contains("#EXTM3U")) return false
-                val uriAttrRegex = Regex("""URI="([^"]+)"""")
+                val uriAttrRegex = Regex("""URI=["']([^"']+)["']""")
                 fun resolveLocalEntry(ref: String): File? {
                     if (ref.startsWith("http://", ignoreCase = true) || ref.startsWith("https://", ignoreCase = true)) {
                         return null
@@ -323,20 +483,27 @@ class AuraRepository internal constructor(
                         }
                         continue
                     }
-                    if (trimmed.startsWith("#EXT-X-MAP")) {
-                        val uriRef = uriAttrRegex.find(trimmed)?.groupValues?.getOrNull(1) ?: return false
-                        val mapFile = resolveLocalEntry(uriRef) ?: return false
-                        if (!mapFile.exists() || !mapFile.isFile || mapFile.length() <= 0L) return false
+                    if (trimmed.startsWith("#EXT-X-MAP") || trimmed.startsWith("#EXT-X-MEDIA")) {
+                        val uriRef = uriAttrRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                        if (!uriRef.isNullOrBlank()) {
+                            val auxFile = resolveLocalEntry(uriRef) ?: return false
+                            if (!auxFile.exists() || !auxFile.isFile || auxFile.length() <= 0L) return false
+                        } else if (trimmed.startsWith("#EXT-X-MAP")) {
+                            return false
+                        }
                         continue
                     }
                     if (!trimmed.startsWith("#")) {
                         val segFile = resolveLocalEntry(trimmed) ?: return false
                         if (!segFile.exists() || !segFile.isFile || segFile.length() <= 0L) return false
+                        if (segFile.length() < 512L && looksLikeTextErrorPayload(segFile)) return false
                         segmentCount++
                     }
                 }
                 return segmentCount > 0
             }
+            if (file.length() < 1024L) return false
+            if (looksLikeTextErrorPayload(file)) return false
             return true
         }
     }

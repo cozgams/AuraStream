@@ -361,8 +361,13 @@ class AuraPlatformFeatureTests {
             assertEquals(42, vm.getResumePositionSec(8801, 2))
             assertEquals(0, vm.getResumePositionSec(8801, 1))
 
-            // Completing >=95% of Ep 1 triggers autoDeleteWatched removal + file cleanup
+            // Watching >=95% of Ep 1 must keep the active file playable until advancing to the next episode
             vm.onPlaybackProgress(drama, epNum = 1, positionSec = 58, durationSec = 60)
+            assertEquals(2, vm.uiState.value.offlineEpisodes.size)
+            assertTrue(vm.uiState.value.verifiedOfflineKeys.contains(8801 to 1))
+
+            // Advancing away triggers autoDeleteWatched removal + file cleanup for Ep 1 while keeping Ep 2
+            vm.onOfflineEpisodeCompletedAndAdvanced(8801, 1)
             assertEquals(1, vm.uiState.value.offlineEpisodes.size)
             assertFalse(vm.uiState.value.verifiedOfflineKeys.contains(8801 to 1))
             assertTrue(vm.uiState.value.verifiedOfflineKeys.contains(8801 to 2))

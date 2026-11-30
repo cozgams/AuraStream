@@ -175,11 +175,11 @@ class AuraCloudSyncRepository(
                 "autoLine" to state.autoLine,
                 "stopAfterOneEp" to state.stopAfterOneEp,
                 "streamQualityMode" to safeStreamQuality,
-                "likes" to state.likes.take(500).map { it.toLong() },
-                "favs" to state.favs.take(500).map { it.toLong() },
-                "watchLater" to state.watchLater.take(500).map { it.toLong() },
-                "follows" to state.follows.take(500).map { it.toLong() },
-                "searchHist" to state.searchHist.take(20).map { it.take(80) },
+                "likes" to state.likes.asSequence().filter { it > 0 }.take(500).map { it.toLong() }.toList(),
+                "favs" to state.favs.asSequence().filter { it > 0 }.take(500).map { it.toLong() }.toList(),
+                "watchLater" to state.watchLater.asSequence().filter { it > 0 }.take(500).map { it.toLong() }.toList(),
+                "follows" to state.follows.asSequence().filter { it > 0 }.take(500).map { it.toLong() }.toList(),
+                "searchHist" to state.searchHist.asSequence().map { it.trim().take(80) }.filter { it.isNotEmpty() }.take(20).toList(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
 

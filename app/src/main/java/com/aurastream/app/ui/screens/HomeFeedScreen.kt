@@ -7,6 +7,8 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.Settings
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -87,9 +89,9 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -101,7 +103,6 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import com.aurastream.app.data.*
@@ -116,6 +117,7 @@ import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -154,6 +156,8 @@ fun HomeFeedScreen(
     uiState: AuraUiState,
     viewModel: AuraViewModel,
     contextItems: List<VideoCard>? = null,
+    contextEpisodeNumbers: List<Int>? = null,
+    isOfflineOnlyFeed: Boolean = false,
     contextTitle: String? = null,
     initialIndex: Int = 0,
     onBackFromContext: (() -> Unit)? = null,
@@ -278,6 +282,21 @@ fun HomeFeedScreen(
     }
     val sharedExoPlayer = playerBundle?.player
 
+    val activityForBrightness = remember(context) { context.findActivity() }
+    DisposableEffect(activityForBrightness) {
+        val win = activityForBrightness?.window
+        val originalBrightness = win?.attributes?.screenBrightness ?: -1f
+        onDispose {
+            if (win != null) {
+                val lp = win.attributes
+                if (lp.screenBrightness != originalBrightness) {
+                    lp.screenBrightness = originalBrightness
+                    win.attributes = lp
+                }
+            }
+        }
+    }
+
     DisposableEffect(sharedExoPlayer) {
         onDispose {
             runCatching {
@@ -347,14 +366,18 @@ fun HomeFeedScreen(
         }
     }
 
-    val currentVideo = feedItems[pagerState.currentPage.coerceIn(0, feedItems.size - 1)]
-    val currentEp = viewModel.getActiveEpisode(currentVideo.id)
+    val safeCurrentPage = pagerState.currentPage.coerceIn(0, feedItems.size - 1)
+    val currentVideo = feedItems[safeCurrentPage]
+    val currentEp = contextEpisodeNumbers?.getOrNull(safeCurrentPage)
+        ?: viewModel.getActiveEpisode(currentVideo.id)
 
-    LaunchedEffect(currentVideo.id, currentEp, pagerState.currentPage, feedItems.size) {
-        viewModel.ensureVideoDetailLoaded(currentVideo.id, currentEp)
-        val nextVideo = feedItems.getOrNull(pagerState.currentPage + 1)
-        if (nextVideo != null) {
-            viewModel.preloadDramaPlayback(nextVideo)
+    LaunchedEffect(currentVideo.id, currentEp, safeCurrentPage, feedItems.size, isOfflineOnlyFeed) {
+        if (!isOfflineOnlyFeed) {
+            viewModel.ensureVideoDetailLoaded(currentVideo.id, currentEp)
+            val nextVideo = feedItems.getOrNull(safeCurrentPage + 1)
+            if (nextVideo != null) {
+                viewModel.preloadDramaPlayback(nextVideo)
+            }
         }
     }
 
@@ -396,17 +419,30 @@ fun HomeFeedScreen(
     val currentOffline = remember(currentVideo.id, currentEp, uiState.verifiedOfflineKeys) {
         uiState.verifiedOfflineKeys.contains(currentVideo.id to currentEp)
     }
-    val isPagerSettled by remember { derivedStateOf { !pagerState.isScrollInProgress } }
+    val isPagerSettled by remember {
+        derivedStateOf {
+            !pagerState.isScrollInProgress &&
+                kotlin.math.abs(pagerState.currentPageOffsetFraction) < 0.02f
+        }
+    }
 
-    // Pause video decoder during active vertical fling so pager animations stay locked at full refresh rate
-    LaunchedEffect(isPagerSettled, sharedExoPlayer) {
-        if (!isPagerSettled && sharedExoPlayer != null) {
-            runCatching {
-                if (sharedExoPlayer.isPlaying) {
-                    sharedExoPlayer.pause()
+    // Pause video decoder only after actual vertical swipe movement so micro touch jitter never causes play/pause stutter
+    LaunchedEffect(pagerState, sharedExoPlayer) {
+        if (sharedExoPlayer == null) return@LaunchedEffect
+        snapshotFlow {
+            pagerState.isScrollInProgress &&
+                kotlin.math.abs(pagerState.currentPageOffsetFraction) > 0.05f
+        }
+            .distinctUntilChanged()
+            .collect { shouldPause ->
+                if (shouldPause) {
+                    runCatching {
+                        if (sharedExoPlayer.isPlaying) {
+                            sharedExoPlayer.pause()
+                        }
+                    }
                 }
             }
-        }
     }
 
     val chromePillBg = Color(0x6B090D16)
@@ -421,14 +457,35 @@ fun HomeFeedScreen(
     ) {
         VerticalPager(
             state = pagerState,
+            key = { idx -> "${feedItems[idx].id}:${contextEpisodeNumbers?.getOrNull(idx) ?: idx}" },
             beyondViewportPageCount = 0,
             modifier = Modifier.fillMaxSize(),
             userScrollEnabled = !uiState.playbackLocked
         ) { pageIndex ->
             val video = feedItems[pageIndex]
             val isCurrentPage = pagerState.currentPage == pageIndex
-            val epNum = viewModel.getActiveEpisode(video.id)
+            val epNum = contextEpisodeNumbers?.getOrNull(pageIndex) ?: viewModel.getActiveEpisode(video.id)
             val playInfo = uiState.playInfoCache["${video.id}:$epNum"]
+            val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size
+            val canAdvancePager = (contextItems == null && pageIndex + 1 < feedItems.size) || hasNextOfflinePage
+            val advanceHandler = remember(pageIndex, feedItems.size, contextItems == null, isOfflineOnlyFeed, video.id, epNum) {
+                if (canAdvancePager) {
+                    {
+                        val nextPage = pageIndex + 1
+                        if (contextItems == null && nextPage >= (feedItems.size - 3).coerceAtLeast(0)) {
+                            viewModel.loadMoreHomeFeed()
+                        }
+                        if (nextPage < feedItems.size) {
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(nextPage)
+                                if (isOfflineOnlyFeed) {
+                                    viewModel.onOfflineEpisodeCompletedAndAdvanced(video.id, epNum)
+                                }
+                            }
+                        }
+                    }
+                } else null
+            }
 
             DramaPlayerPage(
                 video = video,
@@ -438,25 +495,14 @@ fun HomeFeedScreen(
                 isActivePage = isCurrentPage,
                 isPagerSettled = isPagerSettled,
                 isContextFeed = contextItems != null,
+                isOfflineOnlyFeed = isOfflineOnlyFeed,
                 fitVideoToScreen = fitVideoToScreen,
                 cleanViewMode = cleanViewMode,
                 playerBundle = if (isCurrentPage) playerBundle else null,
                 sharedHeaders = sharedHeaders,
                 uiState = uiState,
                 viewModel = viewModel,
-                onAdvanceToNextSeries = if (contextItems == null) {
-                    {
-                        val nextPage = pageIndex + 1
-                        if (nextPage >= (feedItems.size - 3).coerceAtLeast(0)) {
-                            viewModel.loadMoreHomeFeed()
-                        }
-                        if (nextPage < feedItems.size) {
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(nextPage)
-                            }
-                        }
-                    }
-                } else null,
+                onAdvanceToNextSeries = advanceHandler,
                 onExitCleanView = { cleanViewMode = false },
                 onOpenEpisodes = { activeSheet = ActivePlayerSheet.EPISODES },
                 onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
@@ -647,7 +693,16 @@ fun HomeFeedScreen(
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
                     onSelectEpisode = { ep ->
-                        viewModel.selectEpisode(currentVideo, ep)
+                        val offlineIdx = contextEpisodeNumbers?.indexOf(ep) ?: -1
+                        if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
+                            if (offlineIdx >= 0) {
+                                coroutineScope.launch { pagerState.animateScrollToPage(offlineIdx) }
+                            } else {
+                                viewModel.showToast("Episode $ep is not downloaded for offline viewing")
+                            }
+                        } else {
+                            viewModel.selectEpisode(currentVideo, ep)
+                        }
                         activeSheet = ActivePlayerSheet.NONE
                     },
                     onOpenRelatedVideo = { targetVideo, allRelated ->
@@ -724,6 +779,7 @@ fun HomeFeedScreen(
     }
 }
 
+@AndroidOptIn(UnstableApi::class)
 @Composable
 private fun DramaPlayerPage(
     video: VideoCard,
@@ -733,6 +789,7 @@ private fun DramaPlayerPage(
     isActivePage: Boolean,
     isPagerSettled: Boolean,
     isContextFeed: Boolean,
+    isOfflineOnlyFeed: Boolean,
     fitVideoToScreen: Boolean,
     cleanViewMode: Boolean,
     playerBundle: AuraPlayerBundle?,
@@ -769,16 +826,21 @@ private fun DramaPlayerPage(
     var showDoubleTapHeart by remember { mutableStateOf(false) }
     var descExpanded by remember(video.id) { mutableStateOf(false) }
     var firstFrameRendered by remember(video.id, epNum) { mutableStateOf(false) }
+    var videoAspectRatio by remember(video.id, epNum) { mutableFloatStateOf(9f / 16f) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
 
     // Isolated timeline holder so 500ms playback updates NEVER recompose DramaPlayerPage or AndroidView
     val timelineState = remember(video.id, epNum) {
         val resumeSec = viewModel.getResumePositionSec(video.id, epNum)
+        val knownDur = (playInfo?.duration ?: 0).coerceAtLeast(0)
+        val safeIntro = if (knownDur > uiState.autoSkipIntroSec + 6) uiState.autoSkipIntroSec else 0
+        val clampedResume = if (knownDur > 3) resumeSec.coerceAtMost(knownDur - 3) else resumeSec
         PlaybackTimelineState(
-            initialPosSec = maxOf(resumeSec, uiState.autoSkipIntroSec).coerceAtLeast(0),
-            initialDurationSec = (playInfo?.duration ?: 0).coerceAtLeast(0)
+            initialPosSec = maxOf(clampedResume, safeIntro).coerceAtLeast(0),
+            initialDurationSec = knownDur
         )
     }
+    var appliedIntroSkip by remember(video.id, epNum) { mutableStateOf(false) }
 
     var seekStepFeedback by remember(video.id, epNum) { mutableStateOf<String?>(null) }
     var seekStepSide by remember(video.id, epNum) { mutableIntStateOf(0) } // -1 left, 0 center, +1 right
@@ -801,68 +863,199 @@ private fun DramaPlayerPage(
     }
     val playKey = "${video.id}:$epNum"
     val playError = uiState.playErrorByKey[playKey]
-    val candidateStreams = remember(verifiedOfflineUrl, playInfo?.videoUrl, playInfo?.videoUrlHevc, playInfo?.fallbackVideoUrl, uiState.preferHevc) {
-        val onlinePrimary = if (uiState.preferHevc && !playInfo?.videoUrlHevc.isNullOrBlank()) {
-            playInfo?.videoUrlHevc
+    val candidateStreams = remember(
+        isOfflineOnlyFeed,
+        verifiedOfflineUrl,
+        playInfo?.videoUrl,
+        playInfo?.videoUrlHevc,
+        playInfo?.fallbackVideoUrl,
+        uiState.preferHevc
+    ) {
+        if (isOfflineOnlyFeed) {
+            listOfNotNull(verifiedOfflineUrl)
         } else {
-            playInfo?.videoUrl
+            val onlinePrimary = if (uiState.preferHevc && !playInfo?.videoUrlHevc.isNullOrBlank()) {
+                playInfo?.videoUrlHevc
+            } else {
+                playInfo?.videoUrl
+            }
+            val onlineSecondary = if (onlinePrimary == playInfo?.videoUrlHevc) {
+                playInfo?.videoUrl
+            } else {
+                playInfo?.videoUrlHevc
+            }
+            listOfNotNull(
+                verifiedOfflineUrl,
+                onlinePrimary?.takeIf { it.isNotBlank() },
+                onlineSecondary?.takeIf { it.isNotBlank() },
+                playInfo?.fallbackVideoUrl?.takeIf { it.isNotBlank() }
+            ).distinct()
         }
-        val onlineSecondary = if (onlinePrimary == playInfo?.videoUrlHevc) {
-            playInfo?.videoUrl
-        } else {
-            playInfo?.videoUrlHevc
-        }
-        listOfNotNull(
-            verifiedOfflineUrl,
-            onlinePrimary?.takeIf { it.isNotBlank() },
-            onlineSecondary?.takeIf { it.isNotBlank() },
-            playInfo?.fallbackVideoUrl?.takeIf { it.isNotBlank() }
-        ).distinct()
     }
     var fallbackIndex by remember(video.id, epNum) { mutableIntStateOf(0) }
     var streamExhausted by remember(video.id, epNum) { mutableStateOf(false) }
     var autoRefreshedToken by remember(video.id, epNum) { mutableStateOf(false) }
-    var isBuffering by remember(video.id, epNum) { mutableStateOf(candidateStreams.isEmpty()) }
+    var autoPlayerRetryCount by remember(video.id, epNum) { mutableIntStateOf(0) }
+    var pendingAutoPlayerRetry by remember(video.id, epNum) { mutableStateOf(false) }
+    val offlineEpisodeMissing = isOfflineOnlyFeed && verifiedOfflineUrl.isNullOrBlank()
+    var isBuffering by remember(video.id, epNum) { mutableStateOf(candidateStreams.isEmpty() && !offlineEpisodeMissing) }
     val safeFallbackIndex = fallbackIndex.coerceIn(0, (candidateStreams.size - 1).coerceAtLeast(0))
     val activeStreamUrl = candidateStreams.getOrNull(safeFallbackIndex)
     val isPlayingOfflineFile = activeStreamUrl?.startsWith("file://") == true
 
+    LaunchedEffect(offlineEpisodeMissing) {
+        if (offlineEpisodeMissing) {
+            isBuffering = false
+        }
+    }
+
+    LaunchedEffect(pendingAutoPlayerRetry, video.id, epNum) {
+        if (pendingAutoPlayerRetry) {
+            delay(if (autoPlayerRetryCount <= 1) 900L else 2200L)
+            pendingAutoPlayerRetry = false
+            lastPreparedUrl = null
+            fallbackIndex = 0
+            isBuffering = true
+            isPlaying = true
+            viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
+        }
+    }
+
+    LaunchedEffect(playInfo?.videoUrl, playInfo?.videoUrlHevc, playError, candidateStreams.size) {
+        if (streamExhausted && playError == null && candidateStreams.isNotEmpty() && !isPlayingOfflineFile) {
+            streamExhausted = false
+            autoRefreshedToken = false
+            autoPlayerRetryCount = 0
+            pendingAutoPlayerRetry = false
+            lastPreparedUrl = null
+            fallbackIndex = 0
+            isBuffering = true
+            isPlaying = true
+        }
+    }
+
+    var showBufferingSpinner by remember(video.id, epNum) { mutableStateOf(false) }
+    LaunchedEffect(isBuffering, isPlaying, streamExhausted, isPlayingOfflineFile) {
+        if (isBuffering && isPlaying && !streamExhausted) {
+            delay(if (isPlayingOfflineFile) 280L else 220L)
+            showBufferingSpinner = true
+        } else {
+            showBufferingSpinner = false
+        }
+    }
+
     val exoPlayer = if (isActivePage) playerBundle?.player else null
 
-    DisposableEffect(
-        exoPlayer,
-        candidateStreams,
-        isActivePage,
-        epNum,
-        totalEpisodes,
-        nextOfflineEp,
-        isPlayingOfflineFile,
-        isContextFeed,
-        uiState.stopAfterOneEp,
-        onAdvanceToNextSeries
-    ) {
+    val latestCandidateStreams by rememberUpdatedState(candidateStreams)
+    val latestTotalEpisodes by rememberUpdatedState(totalEpisodes)
+    val latestNextOfflineEp by rememberUpdatedState(nextOfflineEp)
+    val latestIsPlayingOfflineFile by rememberUpdatedState(isPlayingOfflineFile)
+    val latestStopAfterOneEp by rememberUpdatedState(uiState.stopAfterOneEp)
+    val latestIsContextFeed by rememberUpdatedState(isContextFeed)
+    val latestIsOfflineOnlyFeed by rememberUpdatedState(isOfflineOnlyFeed)
+    val latestHasNextFeedVideo by rememberUpdatedState(nextFeedVideo != null)
+    val latestOnAdvanceToNextSeries by rememberUpdatedState(onAdvanceToNextSeries)
+    val latestPlayHeaders by rememberUpdatedState(playInfo?.headers)
+
+    val latestActiveStreamUrl by rememberUpdatedState(activeStreamUrl)
+
+    // Keep Player.Listener registered cleanly across 1Hz timeline ticks so onRenderedFirstFrame() is never dropped
+    DisposableEffect(exoPlayer, isActivePage, video.id, epNum) {
         if (exoPlayer == null || !isActivePage) {
             onDispose { }
         } else {
+            fun isPreparedForActiveStream(): Boolean {
+                val expected = latestActiveStreamUrl
+                if (expected.isNullOrBlank()) return false
+                val curUri = runCatching {
+                    exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+                }.getOrNull()
+                return curUri == expected
+            }
+
+            fun syncReadyFrameAndAspect(size: VideoSize) {
+                if (!isPreparedForActiveStream()) return
+                if (size.width > 0 && size.height > 0) {
+                    val ratio = (size.width.toFloat() * size.pixelWidthHeightRatio) / size.height.toFloat()
+                    if (ratio.isFinite() && ratio > 0.1f) {
+                        videoAspectRatio = ratio
+                    }
+                    if (exoPlayer.playbackState == Player.STATE_READY) {
+                        firstFrameRendered = true
+                        isBuffering = false
+                    }
+                }
+            }
+            if (isPreparedForActiveStream()) {
+                syncReadyFrameAndAspect(exoPlayer.videoSize)
+                if (exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying) {
+                    firstFrameRendered = true
+                    isBuffering = false
+                }
+            }
+
             val listener = object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    syncReadyFrameAndAspect(videoSize)
+                }
+
+                override fun onIsPlayingChanged(playingNow: Boolean) {
+                    if (playingNow && isPreparedForActiveStream() && exoPlayer.playbackState == Player.STATE_READY) {
+                        isBuffering = false
+                        if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) {
+                            firstFrameRendered = true
+                        }
+                    }
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
+                        if (!isPreparedForActiveStream()) return
                         isBuffering = false
+                        syncReadyFrameAndAspect(exoPlayer.videoSize)
                         val dur = runCatching { (exoPlayer.duration.coerceAtLeast(0L) / 1000L).toInt() }.getOrDefault(0)
-                        if (dur > 0) timelineState.durationSec = dur
+                        if (dur > 0) {
+                            timelineState.durationSec = dur
+                            if (!appliedIntroSkip &&
+                                uiState.autoSkipIntroSec > 0 &&
+                                viewModel.getResumePositionSec(video.id, epNum) == 0 &&
+                                dur > uiState.autoSkipIntroSec + 6 &&
+                                exoPlayer.currentPosition < 2_500L
+                            ) {
+                                appliedIntroSkip = true
+                                runCatching {
+                                    exoPlayer.seekTo(uiState.autoSkipIntroSec * 1000L)
+                                    timelineState.positionSec = uiState.autoSkipIntroSec
+                                }
+                            } else {
+                                appliedIntroSkip = true
+                            }
+                        }
                     } else if (playbackState == Player.STATE_ENDED) {
-                        if (uiState.stopAfterOneEp && !isContextFeed) {
+                        if (!isPreparedForActiveStream()) return
+                        if (latestIsOfflineOnlyFeed) {
+                            val advance = latestOnAdvanceToNextSeries
+                            if (latestHasNextFeedVideo && advance != null) {
+                                advance.invoke()
+                            } else {
+                                runCatching {
+                                    exoPlayer.seekTo(0L)
+                                    exoPlayer.playWhenReady = true
+                                }
+                            }
+                        } else if (latestStopAfterOneEp && !latestIsContextFeed && latestHasNextFeedVideo && latestOnAdvanceToNextSeries != null) {
                             // 1-Episode Mode: stop advancing episodes of this drama and move cleanly to the next series
                             isPlaying = false
                             runCatching { exoPlayer.pause() }
-                            onAdvanceToNextSeries?.invoke()
+                            latestOnAdvanceToNextSeries?.invoke()
                         } else {
                             val onlineNow = viewModel.isNetworkAvailable()
+                            val offlineNext = latestNextOfflineEp
                             val targetNextEp = when {
-                                isContextFeed && isPlayingOfflineFile && nextOfflineEp != null -> nextOfflineEp
-                                onlineNow && epNum < totalEpisodes -> epNum + 1
-                                !onlineNow -> nextOfflineEp
+                                latestIsContextFeed && latestIsPlayingOfflineFile && offlineNext != null -> offlineNext
+                                onlineNow && epNum < latestTotalEpisodes -> epNum + 1
+                                !onlineNow -> offlineNext
                                 else -> null
                             }
                             if (targetNextEp != null) {
@@ -878,33 +1071,41 @@ private fun DramaPlayerPage(
                 }
 
                 override fun onRenderedFirstFrame() {
+                    if (!isPreparedForActiveStream()) return
                     firstFrameRendered = true
                     isBuffering = false
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
                     isBuffering = false
-                    val currentFallback = fallbackIndex.coerceIn(0, (candidateStreams.size - 1).coerceAtLeast(0))
+                    val streams = latestCandidateStreams
+                    val currentFallback = fallbackIndex.coerceIn(0, (streams.size - 1).coerceAtLeast(0))
                     val nextIndex = currentFallback + 1
-                    val currentUrl = candidateStreams.getOrNull(currentFallback)
+                    val currentUrl = streams.getOrNull(currentFallback)
                     val currentlyOffline = currentUrl?.startsWith("file://") == true
-                    if (currentlyOffline && viewModel.isNetworkAvailable()) {
+                    if (currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
                         // Offline file failed while online: invalidate broken local verification and fall back cleanly to online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
                         lastPreparedUrl = null
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
-                    } else if (nextIndex < candidateStreams.size) {
+                    } else if (nextIndex < streams.size) {
                         lastPreparedUrl = null
                         fallbackIndex = nextIndex
-                    } else if (!autoRefreshedToken && !currentlyOffline) {
+                    } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
                         autoRefreshedToken = true
+                        autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
                         lastPreparedUrl = null
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
+                    } else if (autoPlayerRetryCount < 2 && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
+                        autoPlayerRetryCount++
+                        isBuffering = true
+                        pendingAutoPlayerRetry = true
                     } else {
+                        pendingAutoPlayerRetry = false
                         streamExhausted = true
                         runCatching {
                             exoPlayer.stop()
@@ -955,21 +1156,42 @@ private fun DramaPlayerPage(
         }
     }
 
+    // Keep repeatMode synced without cancelling/re-preparing active playback when detailCache updates
+    LaunchedEffect(
+        exoPlayer,
+        isActivePage,
+        epNum,
+        totalEpisodes,
+        nextOfflineEp,
+        nextFeedVideo?.id,
+        uiState.stopAfterOneEp,
+        isContextFeed,
+        isOfflineOnlyFeed
+    ) {
+        if (exoPlayer != null && isActivePage) {
+            val stopOneEpActive = uiState.stopAfterOneEp && !isContextFeed && nextFeedVideo != null
+            val hasOfflineFolderNext = isOfflineOnlyFeed && nextFeedVideo != null
+            val hasNextAdvance = stopOneEpActive ||
+                hasOfflineFolderNext ||
+                (!isOfflineOnlyFeed && viewModel.isNetworkAvailable() && epNum < totalEpisodes) ||
+                (!isOfflineOnlyFeed && nextOfflineEp != null)
+            runCatching {
+                exoPlayer.repeatMode = if (hasNextAdvance) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
+            }
+        }
+    }
+
     // Defer ExoPlayer codec setup until VerticalPager settles so swipes stay completely hitch-free
-    LaunchedEffect(activeStreamUrl, playInfo?.headers, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum, totalEpisodes, uiState.stopAfterOneEp) {
+    LaunchedEffect(activeStreamUrl, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum) {
         val activeBundle = playerBundle
         if (exoPlayer != null && activeBundle != null && isActivePage && isPagerSettled && !streamExhausted && !activeStreamUrl.isNullOrBlank()) {
             val nextHeaders = LinkedHashMap<String, String>(8).apply {
                 put("Referer", "${AuraApiClient.currentBase}/")
                 put("Origin", AuraApiClient.currentBase)
                 put("Accept", "*/*")
-                playInfo?.headers?.forEach { (k, v) -> put(k, v) }
+                latestPlayHeaders?.forEach { (k, v) -> put(k, v) }
             }
             sharedHeaders.set(nextHeaders)
-
-            val stopOneEpActive = uiState.stopAfterOneEp && !isContextFeed
-            val hasNextAdvance = stopOneEpActive || (viewModel.isNetworkAvailable() && epNum < totalEpisodes) || nextOfflineEp != null
-            exoPlayer.repeatMode = if (hasNextAdvance) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
 
             if (lastPreparedUrl == activeStreamUrl && exoPlayer.playbackState != Player.STATE_IDLE) {
                 exoPlayer.playWhenReady = isPlaying
@@ -986,21 +1208,24 @@ private fun DramaPlayerPage(
             firstFrameRendered = false
             lastPreparedUrl = activeStreamUrl
             runCatching {
-                val mediaSource = buildAuraMediaSource(activeStreamUrl, activeBundle)
-                exoPlayer.setMediaSource(mediaSource)
-                exoPlayer.prepare()
                 val savedResumeSec = viewModel.getResumePositionSec(video.id, epNum)
-                val initialSeekSec = maxOf(savedResumeSec, uiState.autoSkipIntroSec)
+                val knownDur = (playInfo?.duration ?: timelineState.durationSec).coerceAtLeast(0)
+                val safeIntroSec = if (knownDur > uiState.autoSkipIntroSec + 6) uiState.autoSkipIntroSec else 0
+                val clampedResume = if (knownDur > 3) savedResumeSec.coerceAtMost(knownDur - 3) else savedResumeSec
+                val initialSeekSec = maxOf(clampedResume, safeIntroSec).coerceAtLeast(0)
                 if (initialSeekSec > 0) {
-                    exoPlayer.seekTo(initialSeekSec * 1000L)
+                    appliedIntroSkip = true
                 }
+                val mediaSource = buildAuraMediaSource(activeStreamUrl, activeBundle)
+                exoPlayer.setMediaSource(mediaSource, if (initialSeekSec > 0) initialSeekSec * 1000L else 0L)
+                exoPlayer.prepare()
                 exoPlayer.volume = if (uiState.isMuted) 0f else 1f
                 exoPlayer.playbackParameters = PlaybackParameters(if (isHolding2x) 2.0f else uiState.playbackSpeed)
                 exoPlayer.playWhenReady = isPlaying
             }.onFailure {
                 lastPreparedUrl = null
                 val nextIndex = safeFallbackIndex + 1
-                if (nextIndex < candidateStreams.size) {
+                if (nextIndex < latestCandidateStreams.size) {
                     fallbackIndex = nextIndex
                 } else {
                     streamExhausted = true
@@ -1030,9 +1255,10 @@ private fun DramaPlayerPage(
         nextFeedVideo?.id,
         uiState.nextEpisodePreload,
         uiState.stopAfterOneEp,
-        isContextFeed
+        isContextFeed,
+        isOfflineOnlyFeed
     ) {
-        if (firstFrameRendered && isActivePage && isPagerSettled && uiState.nextEpisodePreload && !isInPreviewOrRobolectric) {
+        if (firstFrameRendered && isActivePage && isPagerSettled && uiState.nextEpisodePreload && !isInPreviewOrRobolectric && !isOfflineOnlyFeed) {
             delay(450L)
             viewModel.prebufferUpcomingPlayback(
                 context = context,
@@ -1048,6 +1274,27 @@ private fun DramaPlayerPage(
     LaunchedEffect(isPlaying, isActivePage, exoPlayer) {
         if (exoPlayer != null && isActivePage) {
             runCatching { exoPlayer.playWhenReady = isPlaying }
+        }
+    }
+
+    // Hold low-latency Wi-Fi radio lock only during active online playback when Wi-Fi Max Speed Mode is enabled
+    val shouldHoldWifiTurbo = isActivePage &&
+        isPlaying &&
+        !isPlayingOfflineFile &&
+        !activeStreamUrl.isNullOrBlank() &&
+        uiState.wifiTurboMode &&
+        !isInPreviewOrRobolectric
+
+    LaunchedEffect(shouldHoldWifiTurbo) {
+        WifiTurboController.setPlaybackTurboActive(context, shouldHoldWifiTurbo)
+        viewModel.refreshWifiLinkMetrics()
+    }
+
+    DisposableEffect(isActivePage) {
+        onDispose {
+            if (isActivePage) {
+                WifiTurboController.setPlaybackTurboActive(context, false)
+            }
         }
     }
 
@@ -1226,7 +1473,7 @@ private fun DramaPlayerPage(
                 }
             }
     ) {
-        // Native Media3 PlayerView (hardware SurfaceView path, touch-transparent so Compose gestures have 0ms lag)
+        // TextureView + AspectRatioFrameLayout eliminates SurfaceView Z-order hole-punch flicker inside VerticalPager
         if (!isInPreviewOrRobolectric && exoPlayer != null && isActivePage) {
             val targetResizeMode = if (fitVideoToScreen) {
                 AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -1235,48 +1482,64 @@ private fun DramaPlayerPage(
             }
             AndroidView(
                 factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
+                    val textureView = TextureView(ctx).apply {
+                        isOpaque = false
                         isClickable = false
                         isFocusable = false
-                        isFocusableInTouchMode = false
-                        setOnTouchListener { _, _ -> false }
-                        setKeepContentOnPlayerReset(false)
-                        setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
-                        subtitleView?.visibility = View.GONE
-                        resizeMode = targetResizeMode
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                        player = exoPlayer
+                    }
+                    AspectRatioFrameLayout(ctx).apply {
+                        isClickable = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        setOnTouchListener { _, _ -> false }
+                        setAspectRatio(videoAspectRatio)
+                        setResizeMode(targetResizeMode)
+                        addView(textureView)
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        tag = textureView
+                        textureView.tag = exoPlayer
+                        exoPlayer.setVideoTextureView(textureView)
                     }
                 },
-                update = { view ->
-                    if (view.player !== exoPlayer) {
-                        view.player = exoPlayer
+                update = { aspectLayout ->
+                    val textureView = aspectLayout.tag as? TextureView
+                    if (textureView != null && textureView.tag !== exoPlayer) {
+                        textureView.tag = exoPlayer
+                        exoPlayer.setVideoTextureView(textureView)
                     }
-                    if (view.resizeMode != targetResizeMode) {
-                        view.resizeMode = targetResizeMode
-                    }
+                    aspectLayout.setAspectRatio(videoAspectRatio)
+                    aspectLayout.setResizeMode(targetResizeMode)
                     val shouldKeepScreenOn = isActivePage && isPlaying
-                    if (view.keepScreenOn != shouldKeepScreenOn) {
-                        view.keepScreenOn = shouldKeepScreenOn
+                    if (aspectLayout.keepScreenOn != shouldKeepScreenOn) {
+                        aspectLayout.keepScreenOn = shouldKeepScreenOn
                     }
                 },
-                onRelease = { view ->
-                    view.player = null
+                onRelease = { aspectLayout ->
+                    val textureView = aspectLayout.tag as? TextureView
+                    if (textureView != null && textureView.tag === exoPlayer) {
+                        runCatching { exoPlayer.clearVideoTextureView(textureView) }
+                        textureView.tag = null
+                    }
+                    aspectLayout.keepScreenOn = false
                 },
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        // Poster backdrop dismissed once first video frame renders to eliminate double GPU overdraw on low-RAM phones
+        // Poster backdrop dismissed once first video frame renders (placeholder overlay suppressed so center spinner never collides)
         if (!firstFrameRendered || !isActivePage) {
             DecryptingCoverImage(
                 coverUrl = video.cover,
                 title = video.title,
                 seedId = video.id,
+                showPlaceholderOverlay = false,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -1316,6 +1579,17 @@ private fun DramaPlayerPage(
 
         // Narrow Left-Edge Brightness Gesture Strip (26.dp edge zone so center VerticalPager swipes stay instant)
         if (!uiState.playbackLocked && activity != null) {
+            val readEffectiveBrightness: () -> Float = {
+                val winAttr = activity.window?.attributes?.screenBrightness ?: -1f
+                if (winAttr >= 0f) {
+                    winAttr.coerceIn(0.05f, 1.0f)
+                } else {
+                    runCatching {
+                        (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
+                            .coerceIn(0.05f, 1.0f)
+                    }.getOrDefault(0.5f)
+                }
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
@@ -1328,7 +1602,7 @@ private fun DramaPlayerPage(
                                 change.consume()
                                 val win = activity.window ?: return@awaitVerticalTouchSlopOrCancellation
                                 val lp = win.attributes
-                                val current = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                                val current = readEffectiveBrightness()
                                 val updated = (current - overSlop / 480f).coerceIn(0.05f, 1.0f)
                                 lp.screenBrightness = updated
                                 win.attributes = lp
@@ -1345,7 +1619,7 @@ private fun DramaPlayerPage(
                                         change.consume()
                                         val win = activity.window ?: break
                                         val lp = win.attributes
-                                        val current = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                                        val current = readEffectiveBrightness()
                                         val updated = (current - dy / 480f).coerceIn(0.05f, 1.0f)
                                         lp.screenBrightness = updated
                                         win.attributes = lp
@@ -1470,8 +1744,8 @@ private fun DramaPlayerPage(
         }
 
         // Center Stream Retry, Sleek Buffering Ring, or Frosted Transport Cluster (when paused)
-        if (streamExhausted || (activeStreamUrl.isNullOrBlank() && !playError.isNullOrBlank())) {
-            val isOfflineNow = !viewModel.isNetworkAvailable()
+        if (streamExhausted || offlineEpisodeMissing || (activeStreamUrl.isNullOrBlank() && !playError.isNullOrBlank())) {
+            val isOfflineNow = offlineEpisodeMissing || !viewModel.isNetworkAvailable()
             val fallbackOfflineEp = nextOfflineEp ?: offlineEpsForVideo.firstOrNull { it != epNum }
             Column(
                 modifier = Modifier
@@ -1480,15 +1754,23 @@ private fun DramaPlayerPage(
                     .clip(RoundedCornerShape(22.dp))
                     .background(overlayPillBg)
                     .border(0.9.dp, overlayPillBorder, RoundedCornerShape(22.dp))
-                    .clickable {
-                        streamExhausted = false
-                        autoRefreshedToken = false
-                        lastPreparedUrl = null
-                        fallbackIndex = 0
-                        isBuffering = true
-                        isPlaying = true
-                        viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
-                    }
+                    .then(
+                        if (!offlineEpisodeMissing) {
+                            Modifier.clickable {
+                                streamExhausted = false
+                                autoRefreshedToken = false
+                                autoPlayerRetryCount = 0
+                                pendingAutoPlayerRetry = false
+                                lastPreparedUrl = null
+                                fallbackIndex = 0
+                                isBuffering = true
+                                isPlaying = true
+                                viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
                     .padding(horizontal = 22.dp, vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -1500,8 +1782,12 @@ private fun DramaPlayerPage(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isOfflineNow) Icons.Default.WifiOff else Icons.Default.Refresh,
-                        contentDescription = "Retry stream",
+                        imageVector = when {
+                            offlineEpisodeMissing -> Icons.Default.FolderOff
+                            isOfflineNow -> Icons.Default.WifiOff
+                            else -> Icons.Default.Refresh
+                        },
+                        contentDescription = if (offlineEpisodeMissing) "Offline episode unavailable" else "Retry stream",
                         tint = auraColors.accent,
                         modifier = Modifier.size(24.dp)
                     )
@@ -1509,6 +1795,7 @@ private fun DramaPlayerPage(
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = when {
+                        offlineEpisodeMissing -> "Episode $epNum removed or unavailable"
                         isPlayingOfflineFile -> "Offline file could not play"
                         isOfflineNow -> "Episode $epNum not downloaded"
                         else -> "Stream unavailable"
@@ -1520,28 +1807,31 @@ private fun DramaPlayerPage(
                 )
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = if (isOfflineNow) {
-                        "Connect to the internet or play another saved episode."
-                    } else {
-                        "Tap to reconnect stream"
+                    text = when {
+                        offlineEpisodeMissing -> "Play another saved episode or return to Download Folder."
+                        isOfflineNow -> "Connect to the internet or play another saved episode."
+                        else -> "Tap to reconnect stream"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = overlaySubFg,
                     textAlign = TextAlign.Center
                 )
-                if (fallbackOfflineEp != null || uiState.offlineEpisodes.isNotEmpty()) {
+                if (fallbackOfflineEp != null || uiState.offlineEpisodes.isNotEmpty() || offlineEpisodeMissing) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (fallbackOfflineEp != null) {
                             Box(
                                 modifier = Modifier
+                                    .heightIn(min = 38.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.accent)
                                     .clickable {
                                         streamExhausted = false
                                         viewModel.selectEpisode(video, fallbackOfflineEp)
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .testTag("player_fallback_offline_ep_button"),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = "Play Ep $fallbackOfflineEp",
@@ -1551,14 +1841,17 @@ private fun DramaPlayerPage(
                                 )
                             }
                         }
-                        if (uiState.offlineEpisodes.isNotEmpty()) {
+                        if (uiState.offlineEpisodes.isNotEmpty() || offlineEpisodeMissing) {
                             Box(
                                 modifier = Modifier
+                                    .heightIn(min = 38.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(Color.White.copy(alpha = 0.14f))
                                     .border(0.75.dp, overlayPillBorder, RoundedCornerShape(50))
                                     .clickable { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .testTag("player_download_folder_button"),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = "Download Folder",
@@ -1571,7 +1864,7 @@ private fun DramaPlayerPage(
                     }
                 }
             }
-        } else if (isBuffering && isPlaying) {
+        } else if (showBufferingSpinner && isBuffering && isPlaying) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -1647,20 +1940,24 @@ private fun DramaPlayerPage(
                     onClick = onOpenComments
                 )
 
+                val isDownloadFailed = !isOfflineSaved && activeEpisodeDownload?.failedReason != null
                 val dlIcon = when {
                     isOfflineSaved -> Icons.Default.DownloadDone
+                    isDownloadFailed -> Icons.Default.Refresh
                     activeEpisodeDownload?.paused == true || (activeEpisodeDownload != null && uiState.isDownloadQueuePaused) -> Icons.Default.PauseCircle
                     activeEpisodeDownload != null -> Icons.Default.Downloading
                     else -> Icons.Default.Download
                 }
                 val dlLabel = when {
                     isOfflineSaved -> "Saved"
+                    isDownloadFailed -> "Retry"
                     activeEpisodeDownload != null && (activeEpisodeDownload.paused || uiState.isDownloadQueuePaused) -> "Paused"
                     activeEpisodeDownload != null -> "${activeEpisodeDownload.progressPercent}%"
                     else -> "Download"
                 }
                 val dlTint = when {
                     isOfflineSaved -> Color(0xFF34D399)
+                    isDownloadFailed -> auraColors.danger
                     activeEpisodeDownload != null && (activeEpisodeDownload.paused || uiState.isDownloadQueuePaused) -> auraColors.warning
                     activeEpisodeDownload != null -> auraColors.accent
                     else -> overlayFg
@@ -1671,7 +1968,13 @@ private fun DramaPlayerPage(
                     tint = dlTint,
                     activeHighlight = isOfflineSaved || activeEpisodeDownload != null,
                     testTag = "rail_download_button",
-                    onClick = onOpenDownload
+                    onClick = {
+                        if (isDownloadFailed) {
+                            viewModel.retryDownload(playKey)
+                        } else {
+                            onOpenDownload()
+                        }
+                    }
                 )
 
                 CleanRailAction(
@@ -1861,10 +2164,14 @@ private fun DramaPlayerPage(
                             }
                         }
 
-                        val nextPillEp = when {
-                            viewModel.isNetworkAvailable() && epNum < totalEpisodes -> epNum + 1
-                            nextOfflineEp != null -> nextOfflineEp
-                            else -> null
+                        val nextPillEp = if (isOfflineOnlyFeed) {
+                            nextOfflineEp
+                        } else {
+                            when {
+                                viewModel.isNetworkAvailable() && epNum < totalEpisodes -> epNum + 1
+                                nextOfflineEp != null -> nextOfflineEp
+                                else -> null
+                            }
                         }
                         if (uiState.stopAfterOneEp && !isContextFeed && onAdvanceToNextSeries != null) {
                             Row(
@@ -1898,7 +2205,13 @@ private fun DramaPlayerPage(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.accent.copy(alpha = 0.88f))
-                                    .clickable { viewModel.selectEpisode(video, nextPillEp) }
+                                    .clickable {
+                                        if (isOfflineOnlyFeed && onAdvanceToNextSeries != null) {
+                                            onAdvanceToNextSeries()
+                                        } else {
+                                            viewModel.selectEpisode(video, nextPillEp)
+                                        }
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                                     .testTag("next_episode_pill")
                             ) {
@@ -2959,7 +3272,7 @@ fun DownloadAndBatchSheet(
             !saved && !queued
         }
     }
-    var selectedEpisodes by remember {
+    var selectedEpisodes by remember(video.id) {
         val safeCur = currentEp.coerceIn(1, total)
         val curSaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == safeCur }
         val curQueued = activeDownloads.containsKey("${video.id}:$safeCur")
@@ -3244,7 +3557,15 @@ private fun MoreControlsSheet(
     }
     var brightnessFraction by remember {
         val current = activity?.window?.attributes?.screenBrightness ?: -1f
-        mutableFloatStateOf(if (current < 0f) 0.55f else current.coerceIn(0.05f, 1f))
+        val initial = if (current >= 0f) {
+            current.coerceIn(0.05f, 1f)
+        } else {
+            runCatching {
+                (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 140) / 255f)
+                    .coerceIn(0.05f, 1f)
+            }.getOrDefault(0.55f)
+        }
+        mutableFloatStateOf(initial)
     }
     val isWatchLater = uiState.watchLater.contains(video.id)
 
@@ -3448,6 +3769,9 @@ private fun MoreControlsSheet(
                         val targetStep = (clamped * maxVolume).toInt().coerceIn(0, maxVolume)
                         runCatching {
                             audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetStep, 0)
+                        }
+                        if (clamped > 0f && uiState.isMuted) {
+                            viewModel.toggleMute()
                         }
                     },
                     valueRange = 0f..1f,
@@ -3702,11 +4026,8 @@ private fun buildLowRamExoPlayer(
             if (!dynamicProps.containsKey("Origin")) {
                 dynamicProps["Origin"] = AuraApiClient.currentBase
             }
-            DefaultHttpDataSource.Factory()
+            AuraOkHttpDataSource.Factory { AuraApiClient.mediaStreamingHttpClient() }
                 .setUserAgent("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(8_000)
-                .setReadTimeoutMs(15_000)
                 .setDefaultRequestProperties(dynamicProps)
                 .createDataSource()
         }

@@ -39,6 +39,7 @@ class DownloadForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lastWakeLockAcquireMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -47,6 +48,9 @@ class DownloadForegroundService : Service() {
             ACTION_CMD_PAUSE -> {
                 _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
                 releaseLocks()
+                if (!isServiceRunning && lastActiveCount == 0) {
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_CMD_RESUME -> {
@@ -55,31 +59,109 @@ class DownloadForegroundService : Service() {
             }
             ACTION_CMD_CANCEL -> {
                 _commands.tryEmit(DownloadNotificationCommand.CANCEL_ALL)
+                shouldStopAfterForeground = false
+                if (pendingForegroundStart && !isServiceRunning) {
+                    ensureChannel(this)
+                    val dummy = buildNotification(
+                        context = this,
+                        title = "Stopping downloads",
+                        progress = 0,
+                        activeCount = 1,
+                        speedText = "",
+                        paused = true,
+                        waitingReason = "",
+                        failed = false
+                    )
+                    promoteForegroundCompat(dummy)
+                }
+                pendingForegroundStart = false
                 isServiceRunning = false
                 releaseLocks()
                 stopForegroundCompat()
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                shouldStopAfterForeground = false
+                if (lastActiveCount > 0) {
+                    val activeNotif = lastNotification ?: buildNotification(
+                        context = this,
+                        title = lastItemTitle.ifBlank { "AuraStream Downloads" },
+                        progress = 0,
+                        activeCount = lastActiveCount.coerceAtLeast(1),
+                        speedText = "",
+                        paused = lastPausedState == true,
+                        waitingReason = lastWaitingState,
+                        failed = lastFailedState
+                    )
+                    if (!isServiceRunning) {
+                        ensureChannel(this)
+                        val promoted = promoteForegroundCompat(activeNotif)
+                        pendingForegroundStart = false
+                        isServiceRunning = promoted
+                    } else {
+                        pendingForegroundStart = false
+                    }
+                    return START_NOT_STICKY
+                }
+                if (pendingForegroundStart && !isServiceRunning) {
+                    ensureChannel(this)
+                    val dummy = buildNotification(
+                        context = this,
+                        title = "Stopping downloads",
+                        progress = 0,
+                        activeCount = 1,
+                        speedText = "",
+                        paused = true,
+                        waitingReason = "",
+                        failed = false
+                    )
+                    promoteForegroundCompat(dummy)
+                }
+                pendingForegroundStart = false
                 isServiceRunning = false
                 releaseLocks()
                 stopForegroundCompat()
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_UPDATE, null -> {
+                if (shouldStopAfterForeground && lastActiveCount == 0) {
+                    shouldStopAfterForeground = false
+                    ensureChannel(this)
+                    val dummy = buildNotification(
+                        context = this,
+                        title = "Stopping downloads",
+                        progress = 0,
+                        activeCount = 1,
+                        speedText = "",
+                        paused = true,
+                        waitingReason = "",
+                        failed = false
+                    )
+                    promoteForegroundCompat(dummy)
+                    pendingForegroundStart = false
+                    isServiceRunning = false
+                    releaseLocks()
+                    stopForegroundCompat()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                shouldStopAfterForeground = false
                 val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "AuraStream Downloads" }
                 val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0)?.coerceIn(0, 100) ?: 0
                 val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 1)?.coerceAtLeast(1) ?: 1
                 val speedText = intent?.getStringExtra(EXTRA_SPEED_TEXT).orEmpty()
                 val paused = intent?.getBooleanExtra(EXTRA_PAUSED, false) ?: false
                 val waitingReason = intent?.getStringExtra(EXTRA_WAITING_REASON).orEmpty()
+                val failed = intent?.getBooleanExtra(EXTRA_FAILED, false) ?: false
+                val holdLocks = intent?.getBooleanExtra(EXTRA_HOLD_LOCKS, !paused && !failed && !isNetworkWaitReason(waitingReason))
+                    ?: (!paused && !failed && !isNetworkWaitReason(waitingReason))
 
-                if (paused) {
-                    releaseLocks()
-                } else {
+                if (holdLocks) {
                     acquireLocks()
+                } else {
+                    releaseLocks()
                 }
 
                 ensureChannel(this)
@@ -90,28 +172,45 @@ class DownloadForegroundService : Service() {
                     activeCount = activeCount,
                     speedText = speedText,
                     paused = paused,
-                    waitingReason = waitingReason
+                    waitingReason = waitingReason,
+                    failed = failed
                 )
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification)
-                    }
-                    isServiceRunning = true
-                }.onFailure {
-                    isServiceRunning = false
-                }
+                val promoted = promoteForegroundCompat(notification)
+                pendingForegroundStart = false
+                isServiceRunning = promoted
             }
         }
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
+        pendingForegroundStart = false
+        shouldStopAfterForeground = false
+        isServiceRunning = false
+        releaseLocks()
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
+    private fun promoteForegroundCompat(notification: Notification): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     override fun onDestroy() {
+        pendingForegroundStart = false
+        shouldStopAfterForeground = false
         isServiceRunning = false
         releaseLocks()
         stopForegroundCompat()
@@ -119,6 +218,7 @@ class DownloadForegroundService : Service() {
     }
 
     private fun acquireLocks() {
+        val now = System.currentTimeMillis()
         runCatching {
             val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm != null) {
@@ -128,8 +228,9 @@ class DownloadForegroundService : Service() {
                 ).apply {
                     setReferenceCounted(false)
                 }.also { wakeLock = it }
-                if (!wl.isHeld) {
-                    wl.acquire(30L * 60L * 1000L)
+                if (!wl.isHeld || (now - lastWakeLockAcquireMs) >= WAKELOCK_RENEWAL_INTERVAL_MS) {
+                    wl.acquire(WAKELOCK_TIMEOUT_MS)
+                    lastWakeLockAcquireMs = now
                 }
             }
         }
@@ -153,6 +254,7 @@ class DownloadForegroundService : Service() {
     }
 
     private fun releaseLocks() {
+        lastWakeLockAcquireMs = 0L
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
@@ -175,6 +277,8 @@ class DownloadForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "aurastream_offline_downloads"
         private const val NOTIFICATION_ID = 4201
+        private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val WAKELOCK_RENEWAL_INTERVAL_MS = 8L * 60L * 1000L
         private const val ACTION_UPDATE = "com.aurastream.app.action.DOWNLOAD_UPDATE"
         private const val ACTION_STOP = "com.aurastream.app.action.DOWNLOAD_STOP"
         private const val ACTION_CMD_PAUSE = "com.aurastream.app.action.DOWNLOAD_CMD_PAUSE"
@@ -186,6 +290,8 @@ class DownloadForegroundService : Service() {
         private const val EXTRA_SPEED_TEXT = "extra_speed_text"
         private const val EXTRA_PAUSED = "extra_paused"
         private const val EXTRA_WAITING_REASON = "extra_waiting_reason"
+        private const val EXTRA_FAILED = "extra_failed"
+        private const val EXTRA_HOLD_LOCKS = "extra_hold_locks"
 
         private val _commands = MutableSharedFlow<DownloadNotificationCommand>(extraBufferCapacity = 8)
         val commands: SharedFlow<DownloadNotificationCommand> = _commands.asSharedFlow()
@@ -194,16 +300,47 @@ class DownloadForegroundService : Service() {
         private var isServiceRunning: Boolean = false
 
         @Volatile
+        private var pendingForegroundStart: Boolean = false
+
+        @Volatile
+        private var shouldStopAfterForeground: Boolean = false
+
+        @Volatile
         private var lastUpdateSentMs: Long = 0L
+
+        @Volatile
+        private var lastLockRefreshSyncMs: Long = 0L
 
         @Volatile
         private var lastPausedState: Boolean? = null
 
         @Volatile
+        private var lastFailedState: Boolean = false
+
+        @Volatile
         private var lastWaitingState: String = ""
 
         @Volatile
+        private var lastHoldLocksState: Boolean? = null
+
+        @Volatile
         private var lastActiveCount: Int = 0
+
+        @Volatile
+        private var lastItemKey: String = ""
+
+        @Volatile
+        private var lastItemTitle: String = ""
+
+        @Volatile
+        private var lastNotification: Notification? = null
+
+        private fun isNetworkWaitReason(reason: String?): Boolean {
+            if (reason.isNullOrBlank()) return false
+            return reason.startsWith("Waiting for internet", ignoreCase = true) ||
+                reason.startsWith("Waiting for Wi-Fi", ignoreCase = true) ||
+                reason.startsWith("Waiting for network", ignoreCase = true)
+        }
 
         private fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -241,7 +378,8 @@ class DownloadForegroundService : Service() {
             activeCount: Int,
             speedText: String,
             paused: Boolean,
-            waitingReason: String
+            waitingReason: String,
+            failed: Boolean
         ): Notification {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -257,6 +395,10 @@ class DownloadForegroundService : Service() {
                 when {
                     paused -> {
                         append("Paused · $progress%")
+                    }
+                    failed -> {
+                        append(waitingReason.ifBlank { "Failed · Tap Retry" })
+                        if (progress > 0) append(" · $progress%")
                     }
                     waitingReason.isNotBlank() -> {
                         append(waitingReason)
@@ -275,14 +417,18 @@ class DownloadForegroundService : Service() {
                 }
             }
 
-            val toggleAction = if (paused) {
-                NotificationCompat.Action.Builder(
+            val toggleAction = when {
+                failed -> NotificationCompat.Action.Builder(
+                    0,
+                    "Retry",
+                    actionPendingIntent(context, ACTION_CMD_RESUME, 101)
+                ).build()
+                paused -> NotificationCompat.Action.Builder(
                     0,
                     "Resume",
                     actionPendingIntent(context, ACTION_CMD_RESUME, 101)
                 ).build()
-            } else {
-                NotificationCompat.Action.Builder(
+                else -> NotificationCompat.Action.Builder(
                     0,
                     "Pause",
                     actionPendingIntent(context, ACTION_CMD_PAUSE, 102)
@@ -298,11 +444,12 @@ class DownloadForegroundService : Service() {
                 .setSmallIcon(R.drawable.ic_stat_aurastream)
                 .setContentTitle(title)
                 .setContentText(statusLine)
-                .setOngoing(!paused)
+                .setOngoing(!paused && !failed)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-                .setProgress(100, progress, progress <= 0 && !paused && waitingReason.isBlank())
+                .setProgress(100, progress, progress <= 0 && !paused && !failed && waitingReason.isBlank())
                 .setContentIntent(contentIntent)
                 .addAction(toggleAction)
                 .addAction(cancelAction)
@@ -312,39 +459,71 @@ class DownloadForegroundService : Service() {
         fun sync(context: Context, activeDownloads: Map<String, ActiveDownload>) {
             runCatching {
                 val appCtx = context.applicationContext
-                val displayItem = activeDownloads.values.firstOrNull { !it.paused }
-                    ?: activeDownloads.values.firstOrNull()
+                val values = activeDownloads.values
+                val displayItem = values.firstOrNull { !it.paused && it.failedReason == null && !isNetworkWaitReason(it.waitingReason) }
+                    ?: values.firstOrNull { !it.paused && it.failedReason == null }
+                    ?: values.firstOrNull { it.failedReason != null }
+                    ?: values.firstOrNull()
                 if (displayItem == null) {
                     lastUpdateSentMs = 0L
+                    lastLockRefreshSyncMs = 0L
                     lastPausedState = null
+                    lastFailedState = false
                     lastWaitingState = ""
+                    lastHoldLocksState = null
                     lastActiveCount = 0
-                    if (isServiceRunning) {
+                    lastItemKey = ""
+                    lastItemTitle = ""
+                    lastNotification = null
+                    if (isServiceRunning || pendingForegroundStart) {
+                        if (pendingForegroundStart && !isServiceRunning) {
+                            shouldStopAfterForeground = true
+                        }
                         isServiceRunning = false
                         val stopIntent = Intent(appCtx, DownloadForegroundService::class.java).apply {
                             action = ACTION_STOP
                         }
-                        appCtx.stopService(stopIntent)
+                        runCatching { appCtx.startService(stopIntent) }
+                            .onFailure { appCtx.stopService(stopIntent) }
                     }
                     val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                     mgr?.cancel(NOTIFICATION_ID)
                     return
                 }
 
+                shouldStopAfterForeground = false
                 val now = System.currentTimeMillis()
                 val waitingText = displayItem.waitingReason.orEmpty()
+                val isFailed = displayItem.failedReason != null
+                val holdLocksNow = values.any { item ->
+                    !item.paused && item.failedReason == null && !isNetworkWaitReason(item.waitingReason)
+                }
+                val needsWakeLockRefresh = holdLocksNow && (now - lastLockRefreshSyncMs >= WAKELOCK_RENEWAL_INTERVAL_MS)
                 val stateChanged = displayItem.paused != lastPausedState ||
+                    isFailed != lastFailedState ||
                     waitingText != lastWaitingState ||
-                    activeDownloads.size != lastActiveCount
-                if (isServiceRunning && !stateChanged && now - lastUpdateSentMs < 850L && displayItem.progressPercent in 1..99) {
+                    holdLocksNow != lastHoldLocksState ||
+                    activeDownloads.size != lastActiveCount ||
+                    displayItem.key != lastItemKey ||
+                    displayItem.title != lastItemTitle
+                if ((isServiceRunning || pendingForegroundStart) &&
+                    !stateChanged &&
+                    !needsWakeLockRefresh &&
+                    now - lastUpdateSentMs < 850L &&
+                    displayItem.progressPercent in 1..99
+                ) {
                     return
                 }
                 lastUpdateSentMs = now
                 lastPausedState = displayItem.paused
+                lastFailedState = isFailed
                 lastWaitingState = waitingText
+                lastHoldLocksState = holdLocksNow
                 lastActiveCount = activeDownloads.size
+                lastItemKey = displayItem.key
+                lastItemTitle = displayItem.title
 
-                val speedText = if (!displayItem.paused && waitingText.isBlank() && displayItem.speedBytesPerSec > 0L) {
+                val speedText = if (!displayItem.paused && !isFailed && waitingText.isBlank() && displayItem.speedBytesPerSec > 0L) {
                     "${AuraApiClient.formatBytes(displayItem.speedBytesPerSec)}/s"
                 } else ""
 
@@ -356,15 +535,18 @@ class DownloadForegroundService : Service() {
                     activeCount = activeDownloads.size.coerceAtLeast(1),
                     speedText = speedText,
                     paused = displayItem.paused,
-                    waitingReason = waitingText
+                    waitingReason = waitingText,
+                    failed = isFailed
                 )
+                lastNotification = notification
 
                 if (isServiceRunning) {
                     // Update foreground notification directly without redundant service restarts
                     val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                     mgr?.notify(NOTIFICATION_ID, notification)
-                    if (stateChanged) {
-                        // Also notify service so WakeLock/WifiLock state toggles immediately on pause/resume
+                    if (stateChanged || needsWakeLockRefresh) {
+                        if (holdLocksNow) lastLockRefreshSyncMs = now
+                        // Also notify service so WakeLock/WifiLock state toggles or renews cleanly
                         val syncLockIntent = Intent(appCtx, DownloadForegroundService::class.java).apply {
                             action = ACTION_UPDATE
                             putExtra(EXTRA_TITLE, displayItem.title)
@@ -373,10 +555,14 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_SPEED_TEXT, speedText)
                             putExtra(EXTRA_PAUSED, displayItem.paused)
                             putExtra(EXTRA_WAITING_REASON, waitingText)
+                            putExtra(EXTRA_FAILED, isFailed)
+                            putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                         }
                         runCatching { appCtx.startService(syncLockIntent) }
                     }
-                } else {
+                } else if (!pendingForegroundStart) {
+                    pendingForegroundStart = true
+                    if (holdLocksNow) lastLockRefreshSyncMs = now
                     val intent = Intent(appCtx, DownloadForegroundService::class.java).apply {
                         action = ACTION_UPDATE
                         putExtra(EXTRA_TITLE, displayItem.title)
@@ -385,18 +571,25 @@ class DownloadForegroundService : Service() {
                         putExtra(EXTRA_SPEED_TEXT, speedText)
                         putExtra(EXTRA_PAUSED, displayItem.paused)
                         putExtra(EXTRA_WAITING_REASON, waitingText)
+                        putExtra(EXTRA_FAILED, isFailed)
+                        putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                     }
                     val started = runCatching {
                         ContextCompat.startForegroundService(appCtx, intent)
                     }
                     if (started.isSuccess) {
-                        isServiceRunning = true
+                        val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        mgr?.notify(NOTIFICATION_ID, notification)
                     } else {
                         // Fallback if Android 12+ prevents background FGS start: still show notification progress
+                        pendingForegroundStart = false
                         isServiceRunning = false
                         val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                         mgr?.notify(NOTIFICATION_ID, notification)
                     }
+                } else {
+                    val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    mgr?.notify(NOTIFICATION_ID, notification)
                 }
             }
         }

@@ -77,14 +77,7 @@ object AppUpdater {
         isLenient = true
     }
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-    }
+    private fun client(timeoutSeconds: Long = 35L): OkHttpClient = AuraApiClient.buildHttpClient(timeoutSeconds)
 
     internal data class SelectedApkAsset(
         val name: String,
@@ -246,7 +239,7 @@ object AppUpdater {
                 .get()
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            client().newCall(request).execute().use { response ->
                 when (response.code) {
                     200 -> {
                         val body = response.body?.string().orEmpty()
@@ -281,27 +274,45 @@ object AppUpdater {
         val updatesDir = updateCacheDir(context)
         val finalFile = targetApkFile(context, update)
 
-        if (verifyApkFile(finalFile)) {
+        val cachedSizeMatches = update.sizeBytes <= 0L || finalFile.length() == update.sizeBytes
+        if (cachedSizeMatches && verifyApkFile(finalFile)) {
             val len = finalFile.length()
             onProgress(len, len, 100)
             return@withContext Result.success(finalFile)
         }
+        if (finalFile.exists()) {
+            finalFile.delete()
+        }
 
-        // Clean stale APKs from older update attempts to save phone storage
+        val tempFile = File(updatesDir, "${finalFile.name}.part")
+        val tempMetaFile = File(updatesDir, "${finalFile.name}.part.meta")
+        val expectedPartSig = "${update.downloadUrl}|${update.sizeBytes}"
+        val canResumeExistingPart = tempFile.exists() &&
+            tempFile.length() > 0L &&
+            runCatching { tempMetaFile.readText() == expectedPartSig }.getOrDefault(false) &&
+            (update.sizeBytes <= 0L || tempFile.length() < update.sizeBytes)
+
+        // Clean stale APKs/partials from older update attempts to save phone storage
         runCatching {
             updatesDir.listFiles()?.forEach { child ->
-                if (child.isFile && child.name != finalFile.name) {
+                if (!child.isFile) return@forEach
+                val keepForResume = canResumeExistingPart &&
+                    (child.name == tempFile.name || child.name == tempMetaFile.name)
+                if (child.name != finalFile.name && !keepForResume) {
                     child.delete()
                 }
             }
         }
-
-        val tempFile = File(updatesDir, "${finalFile.name}.part")
-        if (tempFile.exists()) tempFile.delete()
+        if (!canResumeExistingPart) {
+            if (tempFile.exists()) tempFile.delete()
+            if (tempMetaFile.exists()) tempMetaFile.delete()
+        }
+        runCatching { tempMetaFile.writeText(expectedPartSig) }
 
         val maxAttempts = 3
         var lastError: Throwable? = null
         var rangeResetUsed = false
+        val downloadClient = client(60L)
 
         for (attempt in 0 until maxAttempts) {
             currentCoroutineContext().ensureActive()
@@ -314,7 +325,7 @@ object AppUpdater {
             if (existingBytes > 0L) {
                 reqBuilder.header("Range", "bytes=$existingBytes-")
             }
-            val call = httpClient.newCall(reqBuilder.build())
+            val call = downloadClient.newCall(reqBuilder.build())
             try {
                 var retryImmediately = false
                 call.execute().use { response ->
@@ -370,6 +381,7 @@ object AppUpdater {
                     }
                     if (!verifyApkFile(tempFile)) {
                         tempFile.delete()
+                        tempMetaFile.delete()
                         throw IllegalStateException("Downloaded APK failed integrity check")
                     }
                     if (finalFile.exists()) finalFile.delete()
@@ -377,6 +389,7 @@ object AppUpdater {
                         tempFile.copyTo(finalFile, overwrite = true)
                         tempFile.delete()
                     }
+                    tempMetaFile.delete()
                     val finalSize = finalFile.length()
                     onProgress(finalSize, finalSize, 100)
                     return@withContext Result.success(finalFile)
@@ -385,6 +398,7 @@ object AppUpdater {
             } catch (ce: CancellationException) {
                 call.cancel()
                 tempFile.delete()
+                tempMetaFile.delete()
                 throw ce
             } catch (t: Throwable) {
                 call.cancel()
@@ -394,7 +408,10 @@ object AppUpdater {
                 }
             }
         }
-        tempFile.delete()
+        if (tempFile.exists() && tempFile.length() == 0L) {
+            tempFile.delete()
+            tempMetaFile.delete()
+        }
         Result.failure(lastError ?: IllegalStateException("APK download failed"))
     }
 
@@ -406,7 +423,17 @@ object AppUpdater {
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:${context.packageName}")
                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(settingsIntent)
+                val openedUnknown = runCatching {
+                    context.startActivity(settingsIntent)
+                    true
+                }.getOrElse {
+                    val detailsIntent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${context.packageName}")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(detailsIntent); true }.getOrDefault(false)
+                }
+                if (!openedUnknown) return InstallLaunchResult.FAILED
                 return InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
             }
             val apkUri = FileProvider.getUriForFile(

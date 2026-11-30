@@ -30,6 +30,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -82,6 +83,7 @@ fun SettingsScreen(
     }
     LaunchedEffect(context, uiState.offlineEpisodes.size) {
         viewModel.refreshCacheBreakdown(context)
+        viewModel.refreshWifiLinkMetrics()
     }
 
     DisposableEffect(lifecycleOwner, context) {
@@ -95,7 +97,9 @@ fun SettingsScreen(
                 } else {
                     true
                 }
+                viewModel.refreshInstallPermissionState(context)
                 viewModel.refreshCacheBreakdown(context)
+                viewModel.refreshWifiLinkMetrics()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -279,6 +283,117 @@ fun SettingsScreen(
                 }
             }
 
+            // Section 2.5: Network & Wi-Fi Speed
+            item {
+                val metrics = uiState.wifiMetrics
+                val activeBaseHost = remember(uiState.baseLineUrl) {
+                    runCatching { Uri.parse(uiState.baseLineUrl).host ?: uiState.baseLineUrl }
+                        .getOrDefault(uiState.baseLineUrl)
+                }
+                val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
+                    uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
+                }
+                val linkBadgeText = remember(metrics) {
+                    buildString {
+                        append(metrics.transportLabel)
+                        if (metrics.frequencyLabel.isNotBlank()) {
+                            append(" · ")
+                            append(metrics.frequencyLabel)
+                        }
+                        if (metrics.linkSpeedMbps > 0) {
+                            append(" · ")
+                            append("${metrics.linkSpeedMbps} Mbps link")
+                        } else if (metrics.downstreamCapMbps > 0) {
+                            append(" · ")
+                            append("~${metrics.downstreamCapMbps} Mbps cap")
+                        }
+                    }
+                }
+                val signalQualityLabel = remember(metrics) {
+                    when {
+                        !metrics.isConnected -> "Offline"
+                        !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo Pool Active" else "Standard"
+                        metrics.signalBars >= 4 -> "Excellent signal"
+                        metrics.signalBars == 3 -> "Strong signal"
+                        metrics.signalBars == 2 -> "Fair signal"
+                        metrics.signalBars == 1 -> "Weak signal"
+                        else -> "Signal active"
+                    }
+                }
+                SettingsGroupCard(icon = Icons.Default.Wifi, header = "NETWORK & WI-FI SPEED") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("settings_wifi_status_row")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Live Network Link",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = when {
+                                    metrics.turboLockHeld -> "Low-Latency Active"
+                                    uiState.wifiTurboMode -> "Turbo Ready"
+                                    else -> "Power Saving"
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "$linkBadgeText · $signalQualityLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = auraColors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = "Saturates available Wi-Fi with HTTP/2 multiplexing, low-latency radio lock, and multi-stream downloads. Router/ISP speed caps remain external.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.textMuted
+                        )
+                    }
+                    GroupDivider()
+                    SettingsSwitchRow(
+                        title = "Wi-Fi Max Speed Mode",
+                        subtitle = "Low-latency Wi-Fi lock, shared HTTP/2 pool, 4-part downloads & deeper pre-buffer",
+                        checked = uiState.wifiTurboMode,
+                        testTag = "settings_wifi_turbo_switch",
+                        onCheckedChange = { viewModel.setWifiTurboMode(it) }
+                    )
+                    GroupDivider()
+                    SettingsSwitchRow(
+                        title = "Auto-Select Fastest Mirror",
+                        subtitle = "Automatically fail over to the lowest-latency streaming server",
+                        checked = uiState.autoLine,
+                        testTag = "settings_auto_line_switch",
+                        onCheckedChange = { viewModel.setAutoLine(it) }
+                    )
+                    GroupDivider()
+                    SettingsDisclosureRow(
+                        title = "Switch to Fastest Mirror",
+                        value = when {
+                            uiState.isProbingLines -> "Testing mirrors..."
+                            fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
+                            else -> activeBaseHost
+                        },
+                        testTag = "settings_fastest_mirror_button",
+                        onClick = { viewModel.switchToFastestMirror() }
+                    )
+                }
+            }
+
             // Section 3: Storage & Cache Manager
             item {
                 val breakdown = uiState.cacheBreakdown
@@ -302,18 +417,20 @@ fun SettingsScreen(
                         value = if (notificationsGranted) "Allowed" else "Off",
                         testTag = "settings_notification_perm_button",
                         onClick = {
-                            runCatching {
-                                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                    }
-                                } else {
-                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                    }
-                                }
-                                context.startActivity(intent)
+                            val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                                if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
+                            val primaryIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            } else {
+                                detailsIntent
+                            }
+                            runCatching { context.startActivity(primaryIntent) }
+                                .onFailure { runCatching { context.startActivity(detailsIntent) } }
                         }
                     )
                     GroupDivider()
@@ -764,13 +881,23 @@ private fun SettingsDisclosureRow(
             text = title,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = auraColors.textPrimary
+            color = auraColors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Spacer(modifier = Modifier.width(10.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.widthIn(max = 200.dp)
+        ) {
             Text(
                 text = value,
                 style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted
+                color = auraColors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             Spacer(modifier = Modifier.width(4.dp))
             Icon(

@@ -12,14 +12,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -53,7 +56,9 @@ sealed interface SubScreen {
         val title: String,
         val items: List<VideoCard>,
         val initialIndex: Int = 0,
-        val initialEpisode: Int = 1
+        val initialEpisode: Int = 1,
+        val fixedEpisodeNumbers: List<Int>? = null,
+        val offlineOnly: Boolean = false
     ) : SubScreen
 }
 
@@ -123,6 +128,8 @@ data class AuraUiState(
     val stopAfterOneEp: Boolean = false,
     val preferHevc: Boolean = true,
     val autoLine: Boolean = true,
+    val wifiTurboMode: Boolean = true,
+    val wifiMetrics: WifiLinkMetrics = WifiLinkMetrics(),
     val strictSecurity: Boolean = false,
     val proxyMode: ProxyMode = ProxyMode.SYSTEM,
     val customProxyUrl: String = "",
@@ -186,6 +193,7 @@ class AuraViewModel(
     private val pausedDownloadKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pendingQualityByKey: MutableMap<String, DownloadQuality> = ConcurrentHashMap()
     private val autoQueuedNextKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     private var lastProgressSyncMs = 0L
     private var sleepTimerJob: Job? = null
     private var toastJob: Job? = null
@@ -199,6 +207,7 @@ class AuraViewModel(
     private var appUpdateCheckJob: Job? = null
     private var appUpdateDownloadJob: Job? = null
     private var prebufferJob: Job? = null
+    private var networkObserverJob: Job? = null
     private var userExplicitlyChangedThemeInSession: Boolean = false
 
     init {
@@ -216,6 +225,12 @@ class AuraViewModel(
             AuthMode.EMAIL -> "Email Account · Signed In on Device"
             AuthMode.GUEST -> "Guest Mode · Local Only"
         }
+        val savedDesc = vault.userProfile?.desc?.trim().orEmpty()
+        val initialBio = if (savedDesc.isNotBlank() && !savedDesc.equals(accountEmail.orEmpty().trim(), ignoreCase = true)) {
+            savedDesc
+        } else {
+            ""
+        }
         val initialProfile = UserProfile(
             id = ((currentUserId.ifBlank { accountEmail ?: authMode.name }).hashCode() and 0x7FFFFFFF),
             username = accountEmail?.substringBefore("@") ?: vault.userProfile?.username ?: authMode.name.lowercase(),
@@ -226,21 +241,24 @@ class AuraViewModel(
                 AuthMode.GUEST -> "#4E5568"
             },
             sign = resolvedSign,
-            desc = accountEmail.orEmpty(),
+            desc = initialBio,
             userType = authMode.name.lowercase()
         )
         api.autoLineFailover = vault.autoLine
+        if (api.wifiTurboMode != vault.wifiTurboMode) {
+            api.setWifiTurboEnabled(vault.wifiTurboMode)
+        }
 
         val validOffline = vault.offlineEpisodes.distinctBy { it.videoId to it.epNum }
         val completedKeys = validOffline.map { "${it.videoId}:${it.epNum}" }.toSet()
         val restoredActive = LinkedHashMap<String, ActiveDownload>()
+        val autoResumeItems = mutableListOf<ActiveDownload>()
         val mediaRoot = repository.offlineMediaDir()
         vault.pendingDownloads.forEach { task ->
             val taskKey = "${task.videoId}:${task.epNum}"
             if (!completedKeys.contains(taskKey) && !restoredActive.containsKey(taskKey)) {
                 val quality = runCatching { DownloadQuality.valueOf(task.qualityName) }.getOrDefault(DownloadQuality.AUTO)
                 pendingQualityByKey[taskKey] = quality
-                pausedDownloadKeys.add(taskKey)
                 val partialBytes = repository.measureDirectoryBytes(File(mediaRoot, "${task.videoId}_ep${task.epNum}"))
                 val estTotal = if (partialBytes > 0L) {
                     maxOf(partialBytes + 1024L * 1024L, AuraRepository.DEFAULT_HEVC_EPISODE_BYTES)
@@ -252,7 +270,12 @@ class AuraViewModel(
                 } else {
                     0
                 }
-                restoredActive[taskKey] = ActiveDownload(
+                val isFailedTask = !task.failedReason.isNullOrBlank()
+                val isUserPausedTask = !isFailedTask && task.userPaused
+                if (isUserPausedTask) {
+                    pausedDownloadKeys.add(taskKey)
+                }
+                val restoredItem = ActiveDownload(
                     key = taskKey,
                     videoId = task.videoId,
                     epNum = task.epNum,
@@ -262,9 +285,18 @@ class AuraViewModel(
                     speedBytesPerSec = 0L,
                     totalBytes = estTotal,
                     downloadedBytes = partialBytes,
-                    paused = true,
-                    waitingReason = "Paused · Tap to resume"
+                    paused = isUserPausedTask,
+                    waitingReason = when {
+                        isFailedTask -> "Failed · Tap Retry"
+                        isUserPausedTask -> "Paused · Tap to resume"
+                        else -> "Resuming..."
+                    },
+                    failedReason = task.failedReason
                 )
+                restoredActive[taskKey] = restoredItem
+                if (!isUserPausedTask && !isFailedTask) {
+                    autoResumeItems.add(restoredItem)
+                }
             }
         }
 
@@ -279,7 +311,7 @@ class AuraViewModel(
                 offlineEpisodes = validOffline,
                 verifiedOfflineKeys = validOffline.map { ep -> ep.videoId to ep.epNum }.toSet(),
                 activeDownloads = restoredActive,
-                isDownloadQueuePaused = restoredActive.isNotEmpty(),
+                isDownloadQueuePaused = restoredActive.isNotEmpty() && restoredActive.values.all { d -> d.paused },
                 themePreference = runCatching { ThemePreference.valueOf(vault.themePreference) }.getOrDefault(ThemePreference.LIGHT),
                 accentColor = runCatching { AccentColor.valueOf(vault.accentColor) }.getOrDefault(AccentColor.BLUE),
                 muteOnStartup = vault.muteOnStartup,
@@ -288,6 +320,8 @@ class AuraViewModel(
                 stopAfterOneEp = vault.stopAfterOneEp,
                 preferHevc = vault.preferHevc,
                 autoLine = vault.autoLine,
+                wifiTurboMode = vault.wifiTurboMode,
+                wifiMetrics = repository.readWifiLinkMetrics(),
                 strictSecurity = vault.strictSecurity,
                 proxyMode = runCatching { ProxyMode.valueOf(vault.proxyMode) }.getOrDefault(ProxyMode.SYSTEM),
                 customProxyUrl = vault.customProxyUrl,
@@ -312,6 +346,8 @@ class AuraViewModel(
             repository.syncDownloadNotification(_uiState.value.activeDownloads)
         }
         observeNotificationCommands()
+        observeNetworkChanges()
+        autoResumeItems.forEach { startJobForPendingItem(it) }
 
         // Sweep orphaned partial/corrupted episode directories AND verify offline playability off the main thread
         val initialActiveKeys = completedKeys + restoredActive.keys
@@ -354,6 +390,35 @@ class AuraViewModel(
         bootstrapUpstreamData()
     }
 
+    private fun observeNetworkChanges() {
+        networkObserverJob?.cancel()
+        networkObserverJob = viewModelScope.launch {
+            var previous: AuraRepository.NetworkStatus? = null
+            repository.observeNetworkConnectivity().collect { current ->
+                networkWakeFlow.tryEmit(Unit)
+                _uiState.update { it.copy(wifiMetrics = repository.readWifiLinkMetrics()) }
+                val prev = previous
+                previous = current
+                if (prev != null) {
+                    val internetReturned = !prev.isConnected && current.isConnected
+                    val wifiReturnedForWifiOnly = !prev.isWifi && current.isWifi && _uiState.value.wifiOnlyDownload
+                    if (internetReturned || wifiReturnedForWifiOnly) {
+                        autoRetryFailedDownloadsOnNetworkRestore()
+                    }
+                    if (internetReturned) {
+                        val snap = _uiState.value
+                        if (snap.playErrorByKey.isNotEmpty()) {
+                            _uiState.update { it.copy(playErrorByKey = emptyMap()) }
+                        }
+                        if ((snap.homeCatalog.isEmpty() || snap.feedError != null) && !snap.isLoadingFeed) {
+                            refreshHomeFeed()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun observeNotificationCommands() {
         viewModelScope.launch {
             DownloadForegroundService.commands.collect { command ->
@@ -364,9 +429,7 @@ class AuraViewModel(
                         }
                     }
                     DownloadNotificationCommand.RESUME_ALL -> {
-                        if (_uiState.value.activeDownloads.isNotEmpty() &&
-                            (_uiState.value.isDownloadQueuePaused || _uiState.value.activeDownloads.values.any { it.paused })
-                        ) {
+                        if (_uiState.value.activeDownloads.isNotEmpty()) {
                             resumeQueueFromNotification()
                         }
                     }
@@ -465,13 +528,24 @@ class AuraViewModel(
                         api.preferHevc = remote.preferHevc
                         api.autoLineFailover = remote.autoLine
                         val syncedBaseUrl = remote.baseLineUrl.trim().trimEnd('/')
-                        if (syncedBaseUrl.startsWith("https://", ignoreCase = true) && api.currentBase != syncedBaseUrl) {
+                        val allowSyncedBase = syncedBaseUrl.startsWith("https://", ignoreCase = true) ||
+                            (!api.strictSecurity && syncedBaseUrl.startsWith("http://", ignoreCase = true))
+                        if (allowSyncedBase && api.currentBase != syncedBaseUrl) {
                             api.baseLineUrl = syncedBaseUrl
                         }
                         _uiState.update { cur ->
+                            val existingBio = cur.userProfile?.desc?.trim().orEmpty()
+                            val cleanBio = if (existingBio.isNotBlank() &&
+                                !existingBio.equals(cur.accountEmail.orEmpty().trim(), ignoreCase = true) &&
+                                !existingBio.equals(remote.email.trim(), ignoreCase = true)
+                            ) {
+                                existingBio
+                            } else {
+                                ""
+                            }
                             val updatedProfile = cur.userProfile?.copy(
                                 nickname = remote.displayName.ifBlank { cur.userProfile.nickname },
-                                desc = remote.email.ifBlank { cur.accountEmail.orEmpty() }
+                                desc = cleanBio
                             )
                             cur.copy(
                                 likes = mergedLikes,
@@ -486,7 +560,7 @@ class AuraViewModel(
                                     .getOrDefault(cur.downloadQuality),
                                 streamQualityMode = runCatching { StreamQualityMode.valueOf(remote.streamQualityMode) }
                                     .getOrDefault(cur.streamQualityMode),
-                                baseLineUrl = syncedBaseUrl.ifBlank { cur.baseLineUrl },
+                                baseLineUrl = api.currentBase,
                                 autoSkipIntroSec = remote.autoSkipIntroSec.toInt().coerceIn(0, 90),
                                 audioSyncOffsetMs = remote.audioSyncOffsetMs.toInt().coerceIn(-500, 500),
                                 muteOnStartup = remote.muteOnStartup,
@@ -563,6 +637,11 @@ class AuraViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        localSaveJob?.cancel()
+        localSaveJob = null
+        runCatching { repository.saveVaultState(buildPersistedState()) }
+        runCatching { repository.syncDownloadNotification(emptyMap()) }
+        runCatching { WifiTurboController.release() }
         stopCloudSync()
         downloadJobs.values.forEach { it.cancel() }
         downloadJobs.clear()
@@ -574,6 +653,7 @@ class AuraViewModel(
         appUpdateCheckJob?.cancel()
         appUpdateDownloadJob?.cancel()
         prebufferJob?.cancel()
+        networkObserverJob?.cancel()
     }
 
     private fun buildPersistedState(): PersistedVaultState {
@@ -581,13 +661,17 @@ class AuraViewModel(
         val pendingList = s.activeDownloads.values.map { item ->
             val cleanTitle = item.title.substringBefore(" - EP").ifBlank { item.title }
             val qName = (pendingQualityByKey[item.key] ?: s.downloadQuality).name
+            val isUserPaused = item.failedReason == null &&
+                (item.paused || s.isDownloadQueuePaused || pausedDownloadKeys.contains(item.key))
             PendingDownloadTask(
                 videoId = item.videoId,
                 epNum = item.epNum,
                 title = cleanTitle,
                 cover = item.cover,
                 qualityName = qName,
-                paused = item.paused || s.isDownloadQueuePaused || pausedDownloadKeys.contains(item.key)
+                paused = isUserPaused,
+                userPaused = isUserPaused,
+                failedReason = item.failedReason
             )
         }
         return PersistedVaultState(
@@ -605,6 +689,7 @@ class AuraViewModel(
             stopAfterOneEp = s.stopAfterOneEp,
             preferHevc = s.preferHevc,
             autoLine = s.autoLine,
+            wifiTurboMode = s.wifiTurboMode,
             strictSecurity = s.strictSecurity,
             proxyMode = s.proxyMode.name,
             customProxyUrl = s.customProxyUrl,
@@ -824,6 +909,51 @@ class AuraViewModel(
         ensureVideoDetailLoaded(card.id, safeEp)
     }
 
+    /**
+     * Opens a downloaded drama inside the vertical player strictly scoped to that series'
+     * verified offline episodes (Ep N -> Ep N+1 on vertical scroll, never mixing unrelated or
+     * non-downloaded dramas into the swipe queue).
+     */
+    fun openOfflineFolderFeed(video: VideoCard, episodes: List<OfflineEpisode>, startEpNum: Int) {
+        indexVideos(listOf(video))
+        val validEps = episodes
+            .filter { ep ->
+                ep.videoId == video.id &&
+                    AuraRepository.isOfflineMediaPlayable(ep.videoUrl)
+            }
+            .distinctBy { it.epNum }
+            .sortedBy { it.epNum }
+
+        if (validEps.isEmpty()) {
+            showToast("Downloaded files could not be verified on device. Please re-download.")
+            return
+        }
+
+        val epNumbers = validEps.map { it.epNum }
+        val startIndex = epNumbers.indexOf(startEpNum)
+            .takeIf { it >= 0 }
+            ?: epNumbers.indexOfFirst { it >= startEpNum }.takeIf { it >= 0 }
+            ?: 0
+        val resolvedStartEp = epNumbers[startIndex]
+        val feedItems = List(validEps.size) { video }
+        val verifiedKeys = validEps.map { it.videoId to it.epNum }.toSet()
+
+        _uiState.update { state ->
+            state.copy(
+                activeEpisodeByVideo = state.activeEpisodeByVideo + (video.id to resolvedStartEp),
+                verifiedOfflineKeys = state.verifiedOfflineKeys + verifiedKeys,
+                subScreenStack = state.subScreenStack + SubScreen.ContextFeed(
+                    title = video.title,
+                    items = feedItems,
+                    initialIndex = startIndex,
+                    initialEpisode = resolvedStartEp,
+                    fixedEpisodeNumbers = epNumbers,
+                    offlineOnly = true
+                )
+            )
+        }
+    }
+
     fun setCurrentHomeIndex(index: Int) {
         val safe = index.coerceAtLeast(0)
         if (_uiState.value.currentHomeIndex != safe) {
@@ -859,7 +989,11 @@ class AuraViewModel(
                     feedError = null
                 )
             }
-            val rawItems = fetchHomePageItems(filter, page = 1)
+            var rawItems = fetchHomePageItems(filter, page = 1)
+            if (rawItems.isEmpty() && api.lastNetworkError != null && repository.isNetworkAvailable()) {
+                delay(650)
+                rawItems = fetchHomePageItems(filter, page = 1)
+            }
             if (_uiState.value.homeFilter != filter) return@launch
             indexVideos(rawItems)
             val snap = _uiState.value
@@ -1300,7 +1434,11 @@ class AuraViewModel(
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
             }
             viewModelScope.launch {
-                val playInfo = api.fetchPlayInfo(videoId, epNum, forceRefresh = forceRefreshPlay)
+                var playInfo = api.fetchPlayInfo(videoId, epNum, forceRefresh = forceRefreshPlay)
+                if (playInfo == null && api.lastNetworkError != null && repository.isNetworkAvailable()) {
+                    delay(600)
+                    playInfo = api.fetchPlayInfo(videoId, epNum, forceRefresh = true)
+                }
                 _uiState.update { state ->
                     if (playInfo != null) {
                         state.copy(
@@ -1588,11 +1726,13 @@ class AuraViewModel(
                 maybeAutoQueue(epNum + 2)
             }
         }
+    }
 
-        if (state.autoDeleteWatched && ratio >= 0.95f) {
-            if (state.offlineEpisodes.any { it.videoId == video.id && it.epNum == epNum }) {
-                deleteOfflineEpisode(video.id, epNum, silent = true)
-            }
+    fun onOfflineEpisodeCompletedAndAdvanced(videoId: Int, completedEpNum: Int) {
+        val state = _uiState.value
+        if (!state.autoDeleteWatched) return
+        if (state.offlineEpisodes.any { it.videoId == videoId && it.epNum == completedEpNum }) {
+            deleteOfflineEpisode(videoId, completedEpNum, silent = true)
         }
     }
 
@@ -2499,7 +2639,12 @@ class AuraViewModel(
                 saveLocalOnly()
             }
         }
-        if (_uiState.value.activeDownloads.containsKey(key)) {
+        val existingQueueItem = _uiState.value.activeDownloads[key]
+        if (existingQueueItem != null) {
+            if (existingQueueItem.failedReason != null) {
+                retryDownload(key, silent = silentQueue)
+                return
+            }
             val isPausedOrIdle = _uiState.value.isDownloadQueuePaused ||
                 pausedDownloadKeys.contains(key) ||
                 !downloadJobs.containsKey(key)
@@ -2512,18 +2657,14 @@ class AuraViewModel(
             if (!silentQueue) showToast("Episode $epNum is already downloading")
             return
         }
-        if (!repository.isNetworkAvailable()) {
-            if (!silentQueue) showToast("Offline · Connect to the internet to download Episode $epNum")
-            return
-        }
-        if (_uiState.value.wifiOnlyDownload && !repository.isOnWifi()) {
-            if (!silentQueue) showToast("Wi-Fi Only Downloads enabled · Connect to Wi-Fi or disable in Settings")
-            return
-        }
         if (!repository.hasEnoughStorageForDownload()) {
             val freeText = api.formatBytes(repository.availableStorageBytes())
             if (!silentQueue) showToast("Low phone storage ($freeText free) · Free space to download")
             return
+        }
+        val initialWaitReason = downloadNetworkWaitReason()
+        if (!silentQueue && initialWaitReason != null) {
+            showToast("Queued EP $epNum · $initialWaitReason")
         }
         val chosenQuality = qualityOverride ?: _uiState.value.downloadQuality
         pendingQualityByKey[key] = chosenQuality
@@ -2564,7 +2705,10 @@ class AuraViewModel(
                         totalBytes = prev?.totalBytes ?: 0L,
                         downloadedBytes = prev?.downloadedBytes ?: 0L,
                         paused = itemPausedNow,
-                        waitingReason = null
+                        waitingReason = if (itemPausedNow) null else initialWaitReason,
+                        retryCount = 0,
+                        maxRetries = MAX_AUTO_DOWNLOAD_RETRIES,
+                        failedReason = null
                     )
                     )
             )
@@ -2587,11 +2731,95 @@ class AuraViewModel(
         }
     }
 
+    private class CorruptOfflineDownloadException(message: String) : IllegalStateException(message)
+
     private fun resolveAlternateDownloadStreamUrls(playInfo: PlayInfo?, excludeUrls: Set<String>): List<String> {
         if (playInfo == null) return emptyList()
         return listOf(playInfo.videoUrl, playInfo.fallbackVideoUrl, playInfo.videoUrlHevc)
             .filter { it.startsWith("http", ignoreCase = true) && !excludeUrls.contains(it) }
             .distinct()
+    }
+
+    private fun canUseDownloadNetwork(): Boolean {
+        return repository.isNetworkAvailable() && (!_uiState.value.wifiOnlyDownload || repository.isOnWifi())
+    }
+
+    private fun downloadNetworkWaitReason(): String? {
+        return when {
+            !repository.isNetworkAvailable() -> "Waiting for internet"
+            _uiState.value.wifiOnlyDownload && !repository.isOnWifi() -> "Waiting for Wi-Fi"
+            else -> null
+        }
+    }
+
+    private fun updateActiveDownloadItem(key: String, transform: (ActiveDownload) -> ActiveDownload) {
+        _uiState.update { state ->
+            val cur = state.activeDownloads[key] ?: return@update state
+            state.copy(
+                activeDownloads = state.activeDownloads + (key to transform(cur))
+            )
+        }
+    }
+
+    private suspend fun awaitDownloadNetworkOrPause(key: String) {
+        while (!canUseDownloadNetwork()) {
+            if (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)) {
+                return
+            }
+            if (!_uiState.value.activeDownloads.containsKey(key)) {
+                return
+            }
+            withTimeoutOrNull(1000L) {
+                networkWakeFlow.firstOrNull()
+            }
+        }
+    }
+
+    private suspend fun awaitBackoffOrSignal(key: String, totalWaitMs: Long) {
+        var remaining = totalWaitMs
+        while (remaining > 0L) {
+            if (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)) {
+                return
+            }
+            if (!_uiState.value.activeDownloads.containsKey(key)) {
+                return
+            }
+            if (!canUseDownloadNetwork()) {
+                return
+            }
+            val step = minOf(remaining, 250L)
+            val wokeEarly = withTimeoutOrNull(step) {
+                networkWakeFlow.firstOrNull()
+            } != null
+            if (wokeEarly && canUseDownloadNetwork()) {
+                return
+            }
+            remaining -= step
+        }
+    }
+
+    private fun markDownloadFailed(
+        key: String,
+        partialBytes: Long,
+        reason: String,
+        silentQueue: Boolean
+    ) {
+        downloadJobs.remove(key)
+        pausedDownloadKeys.remove(key)
+        updateActiveDownloadItem(key) { cur ->
+            cur.copy(
+                paused = false,
+                speedBytesPerSec = 0L,
+                downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
+                failedReason = reason,
+                waitingReason = "Failed · Tap Retry"
+            )
+        }
+        repository.syncDownloadNotification(_uiState.value.activeDownloads)
+        saveLocalOnly()
+        if (!silentQueue) {
+            showToast("Download failed after retries: $reason")
+        }
     }
 
     private fun launchDownloadJob(
@@ -2605,15 +2833,40 @@ class AuraViewModel(
         downloadJobs[key]?.cancel()
 
         val job = viewModelScope.launch {
+            var autoRetryAttempt = 0
             try {
                 while (true) {
                     while (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)) {
                         delay(250)
                     }
+                    if (!canUseDownloadNetwork()) {
+                        val waitMsg = downloadNetworkWaitReason() ?: "Waiting for internet"
+                        updateActiveDownloadItem(key) { cur ->
+                            cur.copy(
+                                paused = false,
+                                failedReason = null,
+                                speedBytesPerSec = 0L,
+                                waitingReason = waitMsg
+                            )
+                        }
+                        repository.syncDownloadNotification(_uiState.value.activeDownloads)
+                        awaitDownloadNetworkOrPause(key)
+                        continue
+                    }
+                    if (!repository.hasEnoughStorageForDownload()) {
+                        val freeText = api.formatBytes(repository.availableStorageBytes())
+                        val partial = repository.measureDirectoryBytes(File(repository.offlineMediaDir(), "${video.id}_ep$epNum"))
+                        markDownloadFailed(key, partial, "Low phone storage ($freeText free)", silentQueue)
+                        return@launch
+                    }
                     try {
+                        var completedEpisode = false
                         downloadSemaphore.withPermit {
                             if (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)) {
                                 throw AuraApiClient.DownloadSlotYieldedException()
+                            }
+                            if (!canUseDownloadNetwork()) {
+                                return@withPermit
                             }
                             _uiState.update { state ->
                                 val cur = state.activeDownloads[key] ?: return@update state
@@ -2622,7 +2875,9 @@ class AuraViewModel(
                                         key to cur.copy(
                                             progressPercent = cur.progressPercent.coerceAtLeast(1),
                                             paused = false,
-                                            waitingReason = null
+                                            failedReason = null,
+                                            retryCount = autoRetryAttempt,
+                                            waitingReason = if (autoRetryAttempt > 0) "Retrying ($autoRetryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES)..." else null
                                         )
                                         )
                                 )
@@ -2630,22 +2885,20 @@ class AuraViewModel(
                             repository.syncDownloadNotification(_uiState.value.activeDownloads)
 
                             val cachedPlayInfo = _uiState.value.playInfoCache[key]
-                            var playInfo = cachedPlayInfo ?: api.fetchPlayInfo(video.id, epNum)
+                            var playInfo = if (autoRetryAttempt == 0 && cachedPlayInfo != null) {
+                                cachedPlayInfo
+                            } else {
+                                api.fetchPlayInfo(video.id, epNum, forceRefresh = autoRetryAttempt > 0)
+                            }
                             var streamUrl = resolveDownloadStreamUrl(playInfo, chosenQuality)
-                            if (streamUrl.isBlank() && cachedPlayInfo != null) {
-                                playInfo = api.fetchPlayInfo(video.id, epNum)
+                            if (streamUrl.isBlank() && cachedPlayInfo != null && autoRetryAttempt == 0) {
+                                playInfo = api.fetchPlayInfo(video.id, epNum, forceRefresh = true)
                                 streamUrl = resolveDownloadStreamUrl(playInfo, chosenQuality)
                             }
                             if (streamUrl.isBlank()) {
-                                // Clear stale state and remove empty entry
-                                _uiState.update { it.copy(activeDownloads = it.activeDownloads - key) }
-                                repository.syncDownloadNotification(_uiState.value.activeDownloads)
-                                downloadJobs.remove(key)
-                                pausedDownloadKeys.remove(key)
-                                pendingQualityByKey.remove(key)
-                                saveLocalOnly()
-                                if (!silentQueue) showToast("Unable to resolve real stream URL for EP $epNum")
-                                return@withPermit
+                                throw IllegalStateException(
+                                    api.lastNetworkError ?: "Unable to resolve stream URL for EP $epNum"
+                                )
                             }
 
                             val targetDir = File(repository.offlineMediaDir(), "${video.id}_ep${epNum}")
@@ -2665,27 +2918,14 @@ class AuraViewModel(
                                             otherKey != key && !pausedDownloadKeys.contains(otherKey)
                                         }
                                     },
-                                    canUseNetwork = {
-                                        repository.isNetworkAvailable() &&
-                                            (!_uiState.value.wifiOnlyDownload || repository.isOnWifi())
-                                    },
-                                    networkWaitReason = {
-                                        when {
-                                            !repository.isNetworkAvailable() -> "Waiting for internet"
-                                            _uiState.value.wifiOnlyDownload && !repository.isOnWifi() -> "Waiting for Wi-Fi"
-                                            else -> null
-                                        }
-                                    },
+                                    canUseNetwork = { canUseDownloadNetwork() },
+                                    networkWaitReason = { downloadNetworkWaitReason() },
+                                    waitSignal = networkWakeFlow,
                                     onWaitingChanged = { reason ->
-                                        _uiState.update { state ->
-                                            val cur = state.activeDownloads[key] ?: return@update state
-                                            state.copy(
-                                                activeDownloads = state.activeDownloads + (
-                                                    key to cur.copy(
-                                                        waitingReason = reason,
-                                                        speedBytesPerSec = if (reason != null) 0L else cur.speedBytesPerSec
-                                                    )
-                                                    )
+                                        updateActiveDownloadItem(key) { cur ->
+                                            cur.copy(
+                                                waitingReason = reason,
+                                                speedBytesPerSec = if (reason != null) 0L else cur.speedBytesPerSec
                                             )
                                         }
                                         repository.syncDownloadNotification(_uiState.value.activeDownloads)
@@ -2701,6 +2941,9 @@ class AuraViewModel(
                                         lastEmittedPaused = isPausedNow
                                         _uiState.update { state ->
                                             val prev = state.activeDownloads[key]
+                                            val preservedWait = prev?.waitingReason?.takeUnless { w ->
+                                                w.startsWith("Retrying", ignoreCase = true) || w == "Resuming..."
+                                            }
                                             state.copy(
                                                 activeDownloads = state.activeDownloads + (
                                                     key to ActiveDownload(
@@ -2714,7 +2957,10 @@ class AuraViewModel(
                                                         totalBytes = estTotal,
                                                         downloadedBytes = downloaded,
                                                         paused = isPausedNow,
-                                                        waitingReason = if (isPausedNow) null else prev?.waitingReason
+                                                        waitingReason = if (isPausedNow) null else preservedWait,
+                                                        retryCount = autoRetryAttempt,
+                                                        maxRetries = MAX_AUTO_DOWNLOAD_RETRIES,
+                                                        failedReason = null
                                                     )
                                                     )
                                             )
@@ -2732,11 +2978,13 @@ class AuraViewModel(
                                 }
                                 val msg = primaryErr.message.orEmpty()
                                 val shouldRefreshUrl = cachedPlayInfo != null ||
+                                    autoRetryAttempt > 0 ||
                                     msg.contains("HTTP 403") ||
                                     msg.contains("HTTP 410") ||
                                     msg.contains("HTTP 401") ||
                                     msg.contains("HTTP 404") ||
                                     msg.contains("HTTP 400") ||
+                                    msg.contains("Upstream returned", ignoreCase = true) ||
                                     msg.contains("valid HLS playlist", ignoreCase = true) ||
                                     msg.contains("Empty body", ignoreCase = true)
                                 val triedUrls = linkedSetOf(streamUrl)
@@ -2744,7 +2992,7 @@ class AuraViewModel(
                                 var recovered: Pair<File, Long>? = null
 
                                 if (shouldRefreshUrl) {
-                                    val refreshedInfo = api.fetchPlayInfo(video.id, epNum)
+                                    val refreshedInfo = api.fetchPlayInfo(video.id, epNum, forceRefresh = true)
                                     if (refreshedInfo != null) {
                                         playInfo = refreshedInfo
                                         _uiState.update { st ->
@@ -2783,7 +3031,8 @@ class AuraViewModel(
 
                             val localUrl = "file://${savedFile.absolutePath}"
                             if (!AuraRepository.isOfflineMediaPlayable(localUrl)) {
-                                error("Downloaded file failed local playback verification")
+                                runCatching { targetDir.deleteRecursively() }
+                                throw CorruptOfflineDownloadException("Downloaded file failed local playback verification")
                             }
 
                             val completed = OfflineEpisode(
@@ -2812,56 +3061,79 @@ class AuraViewModel(
                             repository.syncDownloadNotification(_uiState.value.activeDownloads)
                             saveLocalOnly()
                             showToast("Downloaded ${video.title} EP $epNum (${api.formatBytes(totalBytes)})")
+                            completedEpisode = true
                         }
-                        break
+                        if (completedEpisode) break
                     } catch (_: AuraApiClient.DownloadSlotYieldedException) {
-                        _uiState.update { state ->
-                            val cur = state.activeDownloads[key] ?: return@update state
-                            state.copy(
-                                activeDownloads = state.activeDownloads + (
-                                    key to cur.copy(paused = true, speedBytesPerSec = 0L, waitingReason = null)
-                                    )
-                            )
+                        updateActiveDownloadItem(key) { cur ->
+                            cur.copy(paused = true, speedBytesPerSec = 0L, waitingReason = null)
                         }
                         repository.syncDownloadNotification(_uiState.value.activeDownloads)
                         saveLocalOnly()
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        val targetDir = File(repository.offlineMediaDir(), "${video.id}_ep${epNum}")
+                        val isCorrupt = e is CorruptOfflineDownloadException
+                        if (isCorrupt) {
+                            runCatching { targetDir.deleteRecursively() }
+                        }
+                        val partialBytes = if (isCorrupt) 0L else repository.measureDirectoryBytes(targetDir)
+                        val errMsg = e.message.orEmpty()
+                        val isStorageErr = errMsg.contains("Low phone storage", ignoreCase = true)
+                        val isPermanentMiss = errMsg.contains("HTTP 404", ignoreCase = true) ||
+                            errMsg.contains("HTTP 410", ignoreCase = true) ||
+                            errMsg.contains("Upstream returned error", ignoreCase = true)
+                        val allowedRetries = if (isCorrupt || isPermanentMiss) 1 else MAX_AUTO_DOWNLOAD_RETRIES
+
+                        if (!isStorageErr && autoRetryAttempt < allowedRetries) {
+                            autoRetryAttempt++
+                            if (!canUseDownloadNetwork()) {
+                                val waitMsg = downloadNetworkWaitReason() ?: "Waiting for internet"
+                                updateActiveDownloadItem(key) { cur ->
+                                    cur.copy(
+                                        paused = false,
+                                        failedReason = null,
+                                        retryCount = autoRetryAttempt,
+                                        downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
+                                        speedBytesPerSec = 0L,
+                                        waitingReason = waitMsg
+                                    )
+                                }
+                                repository.syncDownloadNotification(_uiState.value.activeDownloads)
+                                saveLocalOnly()
+                                awaitDownloadNetworkOrPause(key)
+                            } else {
+                                val backoffSec = when (autoRetryAttempt) {
+                                    1 -> 2
+                                    2 -> 4
+                                    3 -> 8
+                                    4 -> 15
+                                    else -> 25
+                                }
+                                updateActiveDownloadItem(key) { cur ->
+                                    cur.copy(
+                                        paused = false,
+                                        failedReason = null,
+                                        retryCount = autoRetryAttempt,
+                                        downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
+                                        speedBytesPerSec = 0L,
+                                        waitingReason = "Retrying ($autoRetryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES) in ${backoffSec}s..."
+                                    )
+                                }
+                                repository.syncDownloadNotification(_uiState.value.activeDownloads)
+                                saveLocalOnly()
+                                awaitBackoffOrSignal(key, backoffSec * 1000L)
+                            }
+                        } else {
+                            val reason = e.message?.take(80)?.ifBlank { null } ?: "Stream unavailable"
+                            markDownloadFailed(key, partialBytes, reason, silentQueue)
+                            return@launch
+                        }
                     }
                 }
             } catch (e: CancellationException) {
-                // Keep partial segments intact unless explicit cancelActiveDownload / cancelAllActiveDownloads removed the item
                 repository.syncDownloadNotification(_uiState.value.activeDownloads)
                 throw e
-            } catch (e: Exception) {
-                val targetDir = File(repository.offlineMediaDir(), "${video.id}_ep${epNum}")
-                val partialBytes = repository.measureDirectoryBytes(targetDir)
-                downloadJobs.remove(key)
-                if (partialBytes > 0L) {
-                    // Preserve partial segments/bytes on disk so user can resume reliably without restarting from 0
-                    pausedDownloadKeys.add(key)
-                    _uiState.update { state ->
-                        val cur = state.activeDownloads[key] ?: return@update state
-                        state.copy(
-                            activeDownloads = state.activeDownloads + (
-                                key to cur.copy(
-                                    paused = true,
-                                    speedBytesPerSec = 0L,
-                                    downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
-                                    waitingReason = "Paused · Tap to resume"
-                                )
-                                )
-                        )
-                    }
-                    repository.syncDownloadNotification(_uiState.value.activeDownloads)
-                    saveLocalOnly()
-                    if (!silentQueue) showToast("Download paused · Tap Resume when connection stabilizes")
-                } else {
-                    pausedDownloadKeys.remove(key)
-                    pendingQualityByKey.remove(key)
-                    _uiState.update { it.copy(activeDownloads = it.activeDownloads - key) }
-                    repository.syncDownloadNotification(_uiState.value.activeDownloads)
-                    saveLocalOnly()
-                    if (!silentQueue) showToast("Download failed: ${e.message ?: "Stream unavailable"}")
-                }
             }
         }
         downloadJobs[key] = job
@@ -2870,8 +3142,11 @@ class AuraViewModel(
     private fun startJobForPendingItem(item: ActiveDownload) {
         if (downloadJobs.containsKey(item.key)) return
         val cleanTitle = item.title.substringBefore(" - EP").ifBlank { item.title }
-        val video = _uiState.value.knownVideos[item.videoId]
-            ?: _uiState.value.homeCatalog.firstOrNull { it.id == item.videoId }
+        val snap = _uiState.value
+        val video = snap.knownVideos[item.videoId]
+            ?: snap.homeCatalog.firstOrNull { it.id == item.videoId }
+            ?: snap.shortDramas.firstOrNull { it.id == item.videoId }
+            ?: snap.animeDramas.firstOrNull { it.id == item.videoId }
             ?: VideoCard(
                 id = item.videoId,
                 title = cleanTitle,
@@ -2879,19 +3154,57 @@ class AuraViewModel(
                 episodeCount = maxOf(item.epNum, 1),
                 totalEpisodes = maxOf(item.epNum, 1)
             )
-        val quality = pendingQualityByKey[item.key] ?: _uiState.value.downloadQuality
+        val quality = pendingQualityByKey[item.key] ?: snap.downloadQuality
         launchDownloadJob(video = video, epNum = item.epNum, chosenQuality = quality, silentQueue = true)
     }
 
+    fun retryDownload(key: String, silent: Boolean = false) {
+        val item = _uiState.value.activeDownloads[key] ?: return
+        if (!canUseDownloadNetwork()) {
+            val waitMsg = downloadNetworkWaitReason() ?: "Waiting for internet"
+            if (!silent) showToast("Queued EP ${item.epNum} · $waitMsg")
+        }
+        pausedDownloadKeys.remove(key)
+        updateActiveDownloadItem(key) { cur ->
+            cur.copy(
+                paused = false,
+                failedReason = null,
+                retryCount = 0,
+                speedBytesPerSec = 0L,
+                waitingReason = downloadNetworkWaitReason() ?: "Retrying..."
+            )
+        }
+        _uiState.update { it.copy(isDownloadQueuePaused = false) }
+        repository.syncDownloadNotification(_uiState.value.activeDownloads)
+        saveLocalOnly()
+        downloadJobs.remove(key)?.cancel()
+        startJobForPendingItem(_uiState.value.activeDownloads[key] ?: item)
+    }
+
+    fun retryAllFailedDownloads(silent: Boolean = false) {
+        val failedKeys = _uiState.value.activeDownloads.values
+            .filter { it.failedReason != null && !pausedDownloadKeys.contains(it.key) }
+            .map { it.key }
+        if (failedKeys.isEmpty()) return
+        failedKeys.forEach { retryDownload(it, silent = true) }
+        if (!silent) {
+            showToast("Retrying ${failedKeys.size} failed download${if (failedKeys.size > 1) "s" else ""}")
+        }
+    }
+
+    private fun autoRetryFailedDownloadsOnNetworkRestore() {
+        val failedOrIdleKeys = _uiState.value.activeDownloads.values
+            .filter { item ->
+                !pausedDownloadKeys.contains(item.key) &&
+                    !_uiState.value.isDownloadQueuePaused &&
+                    (item.failedReason != null || (!item.paused && !downloadJobs.containsKey(item.key)))
+            }
+            .map { it.key }
+        if (failedOrIdleKeys.isEmpty()) return
+        failedOrIdleKeys.forEach { retryDownload(it, silent = true) }
+    }
+
     fun batchDownloadEpisodes(video: VideoCard, episodes: List<Int>, qualityOverride: DownloadQuality? = null) {
-        if (!repository.isNetworkAvailable()) {
-            showToast("Offline · Connect to the internet to queue downloads")
-            return
-        }
-        if (_uiState.value.wifiOnlyDownload && !repository.isOnWifi()) {
-            showToast("Wi-Fi Only Downloads enabled · Connect to Wi-Fi or disable in Settings")
-            return
-        }
         if (!repository.hasEnoughStorageForDownload()) {
             val freeText = api.formatBytes(repository.availableStorageBytes())
             showToast("Low phone storage ($freeText free) · Clear space before downloading")
@@ -2900,7 +3213,9 @@ class AuraViewModel(
         val pending = episodes.distinct().sorted().filter { ep ->
             val key = "${video.id}:$ep"
             val existing = _uiState.value.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == ep }
-            val alreadyRunning = _uiState.value.activeDownloads.containsKey(key) &&
+            val activeItem = _uiState.value.activeDownloads[key]
+            val alreadyRunning = activeItem != null &&
+                activeItem.failedReason == null &&
                 downloadJobs.containsKey(key) &&
                 !pausedDownloadKeys.contains(key) &&
                 !_uiState.value.isDownloadQueuePaused
@@ -2928,6 +3243,7 @@ class AuraViewModel(
             showToast("Not enough free phone storage ($freeText free) for queued episodes")
             return
         }
+        val initialWaitReason = downloadNetworkWaitReason()
         val batchKeys = toQueue.map { "${video.id}:$it" }.toSet()
         if (_uiState.value.isDownloadQueuePaused) {
             _uiState.value.activeDownloads.keys
@@ -2946,7 +3262,7 @@ class AuraViewModel(
             val updatedActive = LinkedHashMap<String, ActiveDownload>(state.activeDownloads.size + toQueue.size)
             state.activeDownloads.forEach { (k, item) ->
                 updatedActive[k] = when {
-                    batchKeys.contains(k) -> item.copy(paused = false, waitingReason = null)
+                    batchKeys.contains(k) -> item.copy(paused = false, failedReason = null, waitingReason = initialWaitReason)
                     pausedDownloadKeys.contains(k) -> item.copy(paused = true, speedBytesPerSec = 0L)
                     else -> item
                 }
@@ -2965,7 +3281,10 @@ class AuraViewModel(
                     totalBytes = prev?.totalBytes ?: 0L,
                     downloadedBytes = prev?.downloadedBytes ?: 0L,
                     paused = false,
-                    waitingReason = null
+                    waitingReason = initialWaitReason,
+                    retryCount = 0,
+                    maxRetries = MAX_AUTO_DOWNLOAD_RETRIES,
+                    failedReason = null
                 )
             }
             state.copy(
@@ -2984,7 +3303,9 @@ class AuraViewModel(
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
 
-        if (toQueue.size < pending.size) {
+        if (initialWaitReason != null) {
+            showToast("Queued ${toQueue.size} episodes · $initialWaitReason")
+        } else if (toQueue.size < pending.size) {
             showToast("Phone storage fits ${toQueue.size} of ${pending.size} selected · Queued ${toQueue.size}")
         } else {
             showToast("Queued ${toQueue.size} episodes for offline download")
@@ -3004,11 +3325,17 @@ class AuraViewModel(
             state.copy(
                 isDownloadQueuePaused = false,
                 activeDownloads = state.activeDownloads.mapValues { (_, item) ->
-                    item.copy(paused = false, waitingReason = null)
+                    item.copy(
+                        paused = false,
+                        failedReason = null,
+                        retryCount = 0,
+                        waitingReason = downloadNetworkWaitReason()
+                    )
                 }
             )
         }
         toStart.forEach { startJobForPendingItem(it) }
+        networkWakeFlow.tryEmit(Unit)
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
     }
@@ -3028,19 +3355,26 @@ class AuraViewModel(
                     val paused = nextPaused || pausedDownloadKeys.contains(k)
                     item.copy(
                         paused = paused,
+                        failedReason = if (!paused) null else item.failedReason,
                         speedBytesPerSec = if (paused) 0L else item.speedBytesPerSec,
-                        waitingReason = if (paused) null else item.waitingReason
+                        waitingReason = if (paused) null else downloadNetworkWaitReason() ?: item.waitingReason?.takeUnless { it.startsWith("Failed") }
                     )
                 }
             )
         }
         toStart.forEach { startJobForPendingItem(it) }
+        networkWakeFlow.tryEmit(Unit)
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
         showToast(if (nextPaused) "Download queue paused" else "Download queue resumed")
     }
 
     fun togglePauseDownload(key: String) {
+        val existingItem = _uiState.value.activeDownloads[key] ?: return
+        if (existingItem.failedReason != null) {
+            retryDownload(key)
+            return
+        }
         val wasGloballyPaused = _uiState.value.isDownloadQueuePaused
         val currentlyPaused = pausedDownloadKeys.contains(key) || wasGloballyPaused || !downloadJobs.containsKey(key)
         if (currentlyPaused) {
@@ -3059,7 +3393,7 @@ class AuraViewModel(
                         item.copy(
                             paused = itemPaused,
                             speedBytesPerSec = if (itemPaused) 0L else item.speedBytesPerSec,
-                            waitingReason = if (k == key) null else item.waitingReason
+                            waitingReason = if (k == key) downloadNetworkWaitReason() else item.waitingReason
                         )
                     }
                 )
@@ -3068,6 +3402,7 @@ class AuraViewModel(
             if (itemToStart != null && !downloadJobs.containsKey(key)) {
                 startJobForPendingItem(itemToStart)
             }
+            networkWakeFlow.tryEmit(Unit)
             repository.syncDownloadNotification(_uiState.value.activeDownloads)
             saveLocalOnly()
             showToast("Resumed download")
@@ -3092,6 +3427,7 @@ class AuraViewModel(
         downloadJobs.remove(key)?.cancel()
         pausedDownloadKeys.remove(key)
         pendingQualityByKey.remove(key)
+        autoQueuedNextKeys.remove(key)
         _uiState.update { state ->
             state.copy(activeDownloads = state.activeDownloads - key)
         }
@@ -3118,6 +3454,7 @@ class AuraViewModel(
         downloadJobs.clear()
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
+        activeItems.forEach { autoQueuedNextKeys.remove(it.key) }
         _uiState.update { state ->
             state.copy(
                 activeDownloads = emptyMap(),
@@ -3140,6 +3477,7 @@ class AuraViewModel(
     }
 
     fun deleteOfflineEpisode(videoId: Int, epNum: Int, silent: Boolean = false) {
+        autoQueuedNextKeys.remove("$videoId:$epNum")
         val targetDir = File(repository.offlineMediaDir(), "${videoId}_ep${epNum}")
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { targetDir.deleteRecursively() }
@@ -3172,6 +3510,9 @@ class AuraViewModel(
             _uiState.value.offlineEpisodes.filter { it.videoId == videoId }.map { it.epNum } +
                 _uiState.value.activeDownloads.values.filter { it.videoId == videoId }.map { it.epNum }
             ).distinct()
+        toDeleteEps.forEach { epNum ->
+            autoQueuedNextKeys.remove("$videoId:$epNum")
+        }
         val baseDir = repository.offlineMediaDir()
         viewModelScope.launch(Dispatchers.IO) {
             toDeleteEps.forEach { epNum ->
@@ -3195,6 +3536,7 @@ class AuraViewModel(
         downloadJobs.clear()
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
+        autoQueuedNextKeys.clear()
         val baseDir = repository.offlineMediaDir()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { baseDir.listFiles()?.forEach { it.deleteRecursively() } }
@@ -3246,9 +3588,36 @@ class AuraViewModel(
         persistVault()
     }
 
+    fun setWifiTurboMode(enabled: Boolean) {
+        api.setWifiTurboEnabled(enabled)
+        if (!enabled) {
+            WifiTurboController.release()
+        }
+        _uiState.update {
+            it.copy(
+                wifiTurboMode = enabled,
+                wifiMetrics = repository.readWifiLinkMetrics()
+            )
+        }
+        saveLocalOnly()
+        showToast(
+            if (enabled) "Wi-Fi Max Speed Mode enabled (HTTP/2 + multi-connection)"
+            else "Wi-Fi Max Speed Mode disabled (standard power-saving)"
+        )
+    }
+
+    fun refreshWifiLinkMetrics() {
+        _uiState.update { it.copy(wifiMetrics = repository.readWifiLinkMetrics()) }
+    }
+
     fun setStrictSecurity(enabled: Boolean) {
-        api.strictSecurity = enabled
-        _uiState.update { it.copy(strictSecurity = enabled) }
+        api.setStrictSecurityEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                strictSecurity = enabled,
+                baseLineUrl = api.currentBase
+            )
+        }
         saveLocalOnly()
     }
 
@@ -3273,6 +3642,10 @@ class AuraViewModel(
     fun setWifiOnlyDownload(enabled: Boolean) {
         _uiState.update { it.copy(wifiOnlyDownload = enabled) }
         saveLocalOnly()
+        networkWakeFlow.tryEmit(Unit)
+        if (!enabled) {
+            autoRetryFailedDownloadsOnNetworkRestore()
+        }
     }
 
     fun setAutoDownloadNext(enabled: Boolean) {
@@ -3300,16 +3673,27 @@ class AuraViewModel(
     }
 
     fun updateDisplayName(nickname: String) {
-        val clean = nickname.trim().take(60)
-        if (clean.isEmpty()) return
+        updateUserProfile(nickname = nickname, bio = _uiState.value.userProfile?.desc.orEmpty())
+    }
+
+    fun updateUserProfile(nickname: String, bio: String) {
+        val cleanName = nickname.trim().take(60)
+        val cleanBio = bio.trim().take(80)
         _uiState.update { state ->
+            val current = state.userProfile ?: UserProfile(0, "viewer", cleanName.ifBlank { "AuraStream Viewer" })
+            val finalName = cleanName.ifBlank { current.nickname }
             state.copy(
-                userProfile = (state.userProfile ?: UserProfile(0, "viewer", clean)).copy(nickname = clean)
+                userProfile = current.copy(
+                    nickname = finalName,
+                    desc = cleanBio
+                )
             )
         }
-        onLocalDisplayNameUpdated?.invoke(clean)
+        if (cleanName.isNotEmpty()) {
+            onLocalDisplayNameUpdated?.invoke(cleanName)
+        }
         persistVault()
-        showToast("Profile display name updated")
+        showToast("Profile updated")
     }
 
     fun checkAppAndMirrorStatus() {
@@ -3477,6 +3861,22 @@ class AuraViewModel(
                     )
                 }
                 throw ce
+            }
+        }
+    }
+
+    fun refreshInstallPermissionState(context: Context) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            _uiState.value.appUpdateState.needsInstallPermission &&
+            context.packageManager.canRequestPackageInstalls()
+        ) {
+            _uiState.update { cur ->
+                cur.copy(
+                    appUpdateState = cur.appUpdateState.copy(
+                        needsInstallPermission = false,
+                        errorMessage = null
+                    )
+                )
             }
         }
     }
@@ -3699,6 +4099,37 @@ class AuraViewModel(
         }
     }
 
+    fun switchToFastestMirror() {
+        if (_uiState.value.isProbingLines) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingLines = true) }
+            val results = api.probeAllLines()
+            val fastest = results.filter { it.ok }.minByOrNull { it.ms }
+            if (fastest != null) {
+                api.baseLineUrl = fastest.url
+                _uiState.update {
+                    it.copy(
+                        lineProbes = results,
+                        baseLineUrl = fastest.url,
+                        isProbingLines = false,
+                        wifiMetrics = repository.readWifiLinkMetrics()
+                    )
+                }
+                saveLocalOnly()
+                showToast("Switched to fastest mirror (${fastest.name}, ${fastest.ms} ms)")
+            } else {
+                _uiState.update {
+                    it.copy(
+                        lineProbes = results,
+                        isProbingLines = false,
+                        wifiMetrics = repository.readWifiLinkMetrics()
+                    )
+                }
+                showToast("Could not reach any mirror right now")
+            }
+        }
+    }
+
     fun selectBaseLine(url: String, silent: Boolean = false) {
         val cleaned = url.trim().trimEnd('/')
         if (cleaned.isEmpty()) return
@@ -3728,6 +4159,7 @@ class AuraViewModel(
 
     companion object {
         private const val TAG = "AuraViewModel"
+        private const val MAX_AUTO_DOWNLOAD_RETRIES = 5
         const val COMMUNITY_POST_VIDEO_ID_OFFSET = 900_000_000
 
         private val SERIES_KEY_STRIP_REGEX = Regex("""[^\p{L}\p{N}]+""")

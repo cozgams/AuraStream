@@ -436,16 +436,20 @@ fun AuraStreamApp(
                             )
                         }
                         is SubScreen.ContextFeed -> {
-                            HomeFeedScreen(
-                                uiState = uiState,
-                                viewModel = viewModel,
-                                contextItems = sub.items,
-                                contextTitle = sub.title,
-                                initialIndex = sub.initialIndex,
-                                onBackFromContext = { viewModel.popSubScreen() },
-                                onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                onCleanViewChanged = { clean -> isCleanViewMode = clean }
-                            )
+                            key(sub.title, sub.initialIndex, sub.offlineOnly, sub.fixedEpisodeNumbers, sub.items.firstOrNull()?.id) {
+                                HomeFeedScreen(
+                                    uiState = uiState,
+                                    viewModel = viewModel,
+                                    contextItems = sub.items,
+                                    contextEpisodeNumbers = sub.fixedEpisodeNumbers,
+                                    isOfflineOnlyFeed = sub.offlineOnly,
+                                    contextTitle = sub.title,
+                                    initialIndex = sub.initialIndex,
+                                    onBackFromContext = { viewModel.popSubScreen() },
+                                    onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
+                                    onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                                )
+                            }
                         }
                         null -> {
                             when (uiState.activeTab) {

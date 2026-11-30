@@ -10,7 +10,6 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -45,6 +44,7 @@ object EpisodePrebufferManager {
     private const val STANDARD_CACHE_BYTES = 150L * 1024L * 1024L
     private const val LOW_RAM_MP4_PREBUFFER_BYTES = 1024L * 1024L // 1.0 MB
     private const val STANDARD_MP4_PREBUFFER_BYTES = 1_536L * 1024L // 1.5 MB
+    private const val TURBO_MP4_PREBUFFER_BYTES = 2_560L * 1024L // 2.5 MB under Wi-Fi Turbo Mode
     private const val MAX_SINGLE_HLS_SEGMENT_BYTES = 3L * 1024L * 1024L // 3.0 MB cap per segment
     private const val MAX_PLAYLIST_BYTES = 512 * 1024 // 512 KB playlist safety limit
     private const val MAX_TRACKED_URLS = 18
@@ -143,11 +143,16 @@ object EpisodePrebufferManager {
         val cache = getOrCreateCache(context) ?: return@withContext false
         val cacheDataSource = buildPrebufferCacheDataSource(cache, headers)
 
+        val turboActive = AuraApiClient.wifiTurboMode && !isLowRam
         try {
             if (isHlsUrl(cleanUrl)) {
                 val primaryPlaylistText = fetchAndCachePlaylist(cacheDataSource, cleanUrl)
                     ?: return@withContext false
-                val maxSegments = if (isLowRam) 1 else 2
+                val maxSegments = when {
+                    isLowRam -> 1
+                    turboActive -> 3
+                    else -> 2
+                }
                 var plan = parseHlsPrebufferPlan(cleanUrl, primaryPlaylistText, maxSegments = maxSegments, preferLowerBandwidth = isLowRam)
                 val variantUrl = plan.variantPlaylistUrl
                 if (!variantUrl.isNullOrBlank()) {
@@ -172,7 +177,11 @@ object EpisodePrebufferManager {
                 }
                 false
             } else {
-                val targetBytes = if (isLowRam) LOW_RAM_MP4_PREBUFFER_BYTES else STANDARD_MP4_PREBUFFER_BYTES
+                val targetBytes = when {
+                    isLowRam -> LOW_RAM_MP4_PREBUFFER_BYTES
+                    turboActive -> TURBO_MP4_PREBUFFER_BYTES
+                    else -> STANDARD_MP4_PREBUFFER_BYTES
+                }
                 val cached = cacheRangeIntoSimpleCache(
                     cacheDataSource = cacheDataSource,
                     url = cleanUrl,
@@ -263,11 +272,8 @@ object EpisodePrebufferManager {
             put("Accept", "*/*")
             putAll(headers)
         }
-        val upstreamFactory = DefaultHttpDataSource.Factory()
+        val upstreamFactory = AuraOkHttpDataSource.Factory { AuraApiClient.mediaStreamingHttpClient() }
             .setUserAgent(DEFAULT_USER_AGENT)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(6_000)
-            .setReadTimeoutMs(10_000)
             .setDefaultRequestProperties(props)
         return CacheDataSource.Factory()
             .setCache(cache)

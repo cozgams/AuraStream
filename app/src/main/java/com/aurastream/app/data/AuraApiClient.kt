@@ -8,9 +8,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -45,6 +48,7 @@ import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
@@ -107,6 +111,9 @@ object AuraApiClient {
     var autoLineFailover: Boolean = true
 
     @Volatile
+    var wifiTurboMode: Boolean = true
+
+    @Volatile
     var lastNetworkError: String? = null
         private set
 
@@ -118,6 +125,7 @@ object AuraApiClient {
 
     private val memoryCache = ConcurrentHashMap<String, Pair<Long, Any>>()
     private val dxSessions = ConcurrentHashMap<String, Dx150Session>()
+    private val dxHandshakeLocks = ConcurrentHashMap<String, Any>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
     private val playbackJsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -193,18 +201,29 @@ object AuraApiClient {
 
     @Volatile
     private var sharedBaseClient: OkHttpClient = createBaseHttpClient()
+    @Volatile
+    private var sharedStreamingClient: OkHttpClient? = null
     private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
 
     private fun createBaseHttpClient(): OkHttpClient {
+        val turbo = wifiTurboMode
         val builder = OkHttpClient.Builder()
             .dispatcher(Dispatcher().apply {
-                maxRequests = 16
-                maxRequestsPerHost = 6
+                maxRequests = if (turbo) 64 else 24
+                maxRequestsPerHost = if (turbo) 16 else 8
             })
-            .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectionPool(
+                ConnectionPool(
+                    if (turbo) 16 else 8,
+                    if (turbo) 60L else 45L,
+                    TimeUnit.SECONDS
+                )
+            )
+            .connectTimeout(if (turbo) 10L else 12L, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
 
@@ -225,6 +244,18 @@ object AuraApiClient {
                 .readTimeout(timeoutSec, TimeUnit.SECONDS)
                 .writeTimeout(timeoutSec, TimeUnit.SECONDS)
                 .build()
+        }
+    }
+
+    fun mediaStreamingHttpClient(): OkHttpClient {
+        sharedStreamingClient?.let { return it }
+        return synchronized(this) {
+            sharedStreamingClient ?: sharedBaseClient.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(12, TimeUnit.SECONDS)
+                .build()
+                .also { sharedStreamingClient = it }
         }
     }
 
@@ -266,10 +297,30 @@ object AuraApiClient {
         hostCooldownUntilMs.clear()
     }
 
+    fun setStrictSecurityEnabled(enabled: Boolean) {
+        strictSecurity = enabled
+        if (enabled && currentBase.startsWith("http://", ignoreCase = true)) {
+            currentBase = DEFAULT_BASE
+            isCustomLine = false
+            memoryCache.clear()
+            dxSessions.clear()
+            hostCooldownUntilMs.clear()
+        }
+    }
+
+    fun setWifiTurboEnabled(enabled: Boolean) {
+        if (wifiTurboMode == enabled) return
+        wifiTurboMode = enabled
+        sharedBaseClient = createBaseHttpClient()
+        sharedStreamingClient = null
+        timeoutClients.clear()
+    }
+
     fun setProxyConfig(mode: ProxyMode, url: String) {
         proxyMode = mode
         customProxyUrl = url.trim()
         sharedBaseClient = createBaseHttpClient()
+        sharedStreamingClient = null
         timeoutClients.clear()
         memoryCache.clear()
         dxSessions.clear()
@@ -486,69 +537,76 @@ object AuraApiClient {
         if (existing != null && existing.expiresAtMs > System.currentTimeMillis() + 15_000L) {
             return existing
         }
-        return try {
-            val kpg = KeyPairGenerator.getInstance("EC")
-            kpg.initialize(ECGenParameterSpec("secp256r1"))
-            val kp = kpg.generateKeyPair()
-            val ecPub = kp.public as ECPublicKey
-            val clientPubB64 = base64UrlEncode(ecPublicKeyToUncompressedBytes(ecPub))
-
-            val helloBody = JSONObject().apply {
-                put("v", 1)
-                put("type", "hello")
-                put("client_pub", clientPubB64)
+        val baseLock = dxHandshakeLocks.computeIfAbsent(base) { Any() }
+        synchronized(baseLock) {
+            val rechecked = dxSessions[base]
+            if (rechecked != null && rechecked.expiresAtMs > System.currentTimeMillis() + 15_000L) {
+                return rechecked
             }
-            val req = Request.Builder()
-                .url("$base/api/playback/request")
-                .header("Accept", "application/json")
-                .header("Origin", base)
-                .header("Referer", "$base/")
-                .header("User-Agent", USER_AGENT)
-                .post(helloBody.toString().toRequestBody("application/json".toMediaType()))
-                .build()
+            return try {
+                val kpg = KeyPairGenerator.getInstance("EC")
+                kpg.initialize(ECGenParameterSpec("secp256r1"))
+                val kp = kpg.generateKeyPair()
+                val ecPub = kp.public as ECPublicKey
+                val clientPubB64 = base64UrlEncode(ecPublicKeyToUncompressedBytes(ecPub))
 
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val raw = resp.body?.string()?.trim().orEmpty()
-                if (!raw.startsWith("{")) return null
-                val root = JSONObject(raw)
-                val obj = root.optJSONObject("data") ?: root
-                val serverPubStr = obj.optString("server_pub", "")
-                val saltStr = obj.optString("salt", "")
-                val kid = obj.optString("kid", "")
-                val sid = obj.optString("sid", "")
-                if (serverPubStr.isBlank() || kid.isBlank() || sid.isBlank()) return null
+                val helloBody = JSONObject().apply {
+                    put("v", 1)
+                    put("type", "hello")
+                    put("client_pub", clientPubB64)
+                }
+                val req = Request.Builder()
+                    .url("$base/api/playback/request")
+                    .header("Accept", "application/json")
+                    .header("Origin", base)
+                    .header("Referer", "$base/")
+                    .header("User-Agent", USER_AGENT)
+                    .post(helloBody.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
 
-                val serverPubKey = decodeUncompressedEcPublicKey(base64UrlDecode(serverPubStr), ecPub.params)
-                val ka = KeyAgreement.getInstance("ECDH")
-                ka.init(kp.private)
-                ka.doPhase(serverPubKey, true)
-                val sharedSecret = ka.generateSecret()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return null
+                    val raw = resp.body?.string()?.trim().orEmpty()
+                    if (!raw.startsWith("{")) return null
+                    val root = JSONObject(raw)
+                    val obj = root.optJSONObject("data") ?: root
+                    val serverPubStr = obj.optString("server_pub", "")
+                    val saltStr = obj.optString("salt", "")
+                    val kid = obj.optString("kid", "")
+                    val sid = obj.optString("sid", "")
+                    if (serverPubStr.isBlank() || kid.isBlank() || sid.isBlank()) return null
 
-                val saltBytes = if (saltStr.isNotBlank()) {
-                    runCatching { base64UrlDecode(saltStr) }.getOrElse { saltStr.toByteArray(Charsets.UTF_8) }
-                } else ByteArray(32)
-                val scope = obj.optString("scope", "playback")
-                val site = obj.optString("site", runCatching { URI(base).host ?: "huangguoai.com" }.getOrDefault("huangguoai.com"))
+                    val serverPubKey = decodeUncompressedEcPublicKey(base64UrlDecode(serverPubStr), ecPub.params)
+                    val ka = KeyAgreement.getInstance("ECDH")
+                    ka.init(kp.private)
+                    ka.doPhase(serverPubKey, true)
+                    val sharedSecret = ka.generateSecret()
 
-                val reqInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nreq".toByteArray(Charsets.UTF_8)
-                val resInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nres".toByteArray(Charsets.UTF_8)
-                val reqKey = hkdfSha256(sharedSecret, saltBytes, reqInfo, 32)
-                val resKey = hkdfSha256(sharedSecret, saltBytes, resInfo, 32)
-                val expiresAtSec = obj.optLong("expires_at", (System.currentTimeMillis() / 1000L) + 300L)
-                val expiresMs = if (expiresAtSec > 10_000_000_000L) expiresAtSec else expiresAtSec * 1000L
+                    val saltBytes = if (saltStr.isNotBlank()) {
+                        runCatching { base64UrlDecode(saltStr) }.getOrElse { saltStr.toByteArray(Charsets.UTF_8) }
+                    } else ByteArray(32)
+                    val scope = obj.optString("scope", "playback")
+                    val site = obj.optString("site", runCatching { URI(base).host ?: "huangguoai.com" }.getOrDefault("huangguoai.com"))
 
-                Dx150Session(
-                    baseUrl = base,
-                    kid = kid,
-                    sid = sid,
-                    reqKey = reqKey,
-                    resKey = resKey,
-                    expiresAtMs = expiresMs
-                ).also { dxSessions[base] = it }
+                    val reqInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nreq".toByteArray(Charsets.UTF_8)
+                    val resInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nres".toByteArray(Charsets.UTF_8)
+                    val reqKey = hkdfSha256(sharedSecret, saltBytes, reqInfo, 32)
+                    val resKey = hkdfSha256(sharedSecret, saltBytes, resInfo, 32)
+                    val expiresAtSec = obj.optLong("expires_at", (System.currentTimeMillis() / 1000L) + 300L)
+                    val expiresMs = if (expiresAtSec > 10_000_000_000L) expiresAtSec else expiresAtSec * 1000L
+
+                    Dx150Session(
+                        baseUrl = base,
+                        kid = kid,
+                        sid = sid,
+                        reqKey = reqKey,
+                        resKey = resKey,
+                        expiresAtMs = expiresMs
+                    ).also { dxSessions[base] = it }
+                }
+            } catch (_: Exception) {
+                null
             }
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -600,26 +658,41 @@ object AuraApiClient {
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403 || resp.code >= 500) {
+                        dxSessions.remove(base)
+                    }
+                    return null
+                }
                 val raw = resp.body?.string()?.trim().orEmpty()
-                if (!raw.startsWith("{")) return null
+                if (!raw.startsWith("{")) {
+                    dxSessions.remove(base)
+                    return null
+                }
                 val respObj = JSONObject(raw)
                 val ctStr = respObj.optString("ciphertext", "")
                 if (ctStr.isBlank()) {
-                    return parseEnvelopeData(raw)
+                    val parsed = parseEnvelopeData(raw)
+                    if (parsed == null) dxSessions.remove(base)
+                    return parsed
                 }
                 val ivField = respObj.optString("iv", "")
                 val ctBytes = base64UrlDecode(ctStr)
                 val (resIv, resCipher) = if (ivField.isNotBlank()) {
                     base64UrlDecode(ivField) to ctBytes
                 } else {
-                    if (ctBytes.size <= 12) return null
+                    if (ctBytes.size <= 12) {
+                        dxSessions.remove(base)
+                        return null
+                    }
                     ctBytes.copyOfRange(0, 12) to ctBytes.copyOfRange(12, ctBytes.size)
                 }
                 val dec = Cipher.getInstance("AES/GCM/NoPadding")
                 dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(session.resKey, "AES"), GCMParameterSpec(128, resIv))
                 val plain = String(dec.doFinal(resCipher), Charsets.UTF_8)
-                parseEnvelopeData(plain)
+                val parsed = parseEnvelopeData(plain)
+                if (parsed == null) dxSessions.remove(base)
+                parsed
             }
         } catch (_: Exception) {
             dxSessions.remove(base)
@@ -1567,6 +1640,7 @@ object AuraApiClient {
         shouldYieldSlot: () -> Boolean = { false },
         canUseNetwork: () -> Boolean = { true },
         networkWaitReason: () -> String? = { if (canUseNetwork()) null else "Waiting for Wi-Fi" },
+        waitSignal: Flow<Unit>? = null,
         onWaitingChanged: (String?) -> Unit = {},
         onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
     ): Pair<File, Long> = withContext(Dispatchers.IO) {
@@ -1608,10 +1682,11 @@ object AuraApiClient {
             return runCatching {
                 val uri = URI(rawUrl.trim())
                 val ephemeralParams = setOf(
-                    "sign", "sig", "token", "auth", "expires", "expire", "exp",
-                    "t", "timestamp", "nonce", "hdnts", "policy", "signature",
-                    "key-pair-id", "x-amz-signature", "x-amz-credential",
-                    "x-amz-date", "x-amz-expires", "oss-signature", "accesskeyid"
+                    "sign", "sig", "token", "auth", "auth_key", "expires", "expire", "exp",
+                    "t", "timestamp", "nonce", "hdnts", "policy", "signature", "sign_time",
+                    "key-pair-id", "x-amz-signature", "x-amz-credential", "cdn_sign",
+                    "x-amz-date", "x-amz-expires", "oss-signature", "accesskeyid",
+                    "st", "e", "wssecret", "wstime", "txsecret", "txtime"
                 )
                 val stableQuery = uri.rawQuery
                     ?.split("&")
@@ -1638,7 +1713,8 @@ object AuraApiClient {
             dir.listFiles()?.forEach { f ->
                 val name = f.name
                 if (name == "index.m3u8" || name == "index.m3u8.tmp" || name == ".hls_source_sig" ||
-                    name.startsWith("seg_") || name.startsWith("key_") || name.startsWith("init_")
+                    name.startsWith("seg_") || name.startsWith("key_") || name.startsWith("init_") ||
+                    name.startsWith("media_") || name.endsWith(".part")
                 ) {
                     f.delete()
                 }
@@ -1646,8 +1722,11 @@ object AuraApiClient {
         }
 
         fun clearMp4Artifacts(dir: File) {
-            listOf("episode.mp4", "episode.mp4.tmp", ".mp4_source_sig").forEach { name ->
+            listOf("episode.mp4", "episode.mp4.tmp", ".mp4_source_sig", ".mp4_parts_meta").forEach { name ->
                 File(dir, name).delete()
+            }
+            dir.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".part") || f.name.startsWith("mp4part_")) f.delete()
             }
         }
 
@@ -1670,12 +1749,50 @@ object AuraApiClient {
                     lastWaitingReason = desiredReason
                     onWaitingChanged(desiredReason)
                 }
-                delay(300)
+                if (waitSignal != null) {
+                    withTimeoutOrNull(450L) {
+                        waitSignal.firstOrNull()
+                    }
+                } else {
+                    delay(300L)
+                }
             }
             if (lastWaitingReason != null) {
                 onWaitingChanged(null)
             }
             currentCoroutineContext().ensureActive()
+        }
+
+        fun isNonRetryableHttpCode(code: Int): Boolean {
+            return code in 400..499 && code != 408 && code != 429 && code != 416
+        }
+
+        suspend fun backoffOrAwaitNetwork(attempt: Int) {
+            if (isPaused() || !canUseNetwork()) {
+                waitIfPaused()
+            } else {
+                delay(450L * (attempt + 1))
+            }
+        }
+
+        fun isRejectedTextErrorContentType(rawContentType: String?): Boolean {
+            val ct = rawContentType.orEmpty().lowercase()
+            return ct.contains("text/html") ||
+                ct.contains("application/xhtml") ||
+                ct.contains("application/json") ||
+                ct.contains("text/xml") ||
+                ct.contains("application/xml")
+        }
+
+        fun isRejectedErrorBytesPrefix(buf: ByteArray, len: Int): Boolean {
+            if (len <= 0) return false
+            val prefix = String(buf, 0, minOf(len, 64), Charsets.UTF_8).trimStart().lowercase()
+            return prefix.startsWith("<!doc") ||
+                prefix.startsWith("<html") ||
+                prefix.startsWith("<?xml") ||
+                prefix.startsWith("{") ||
+                prefix.startsWith("[") ||
+                prefix.startsWith("error")
         }
 
         suspend fun fetchBytesWithRetry(url: String, label: String): ByteArray {
@@ -1686,12 +1803,23 @@ object AuraApiClient {
                 try {
                     client.newCall(buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)).execute().use { resp ->
                         if (resp.isSuccessful) {
+                            val ct = resp.header("Content-Type")
+                            if (isRejectedTextErrorContentType(ct)) {
+                                throw IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
+                            }
                             val bytes = resp.body?.bytes()
-                            if (bytes != null && bytes.isNotEmpty()) return bytes
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                if (isRejectedErrorBytesPrefix(bytes, bytes.size)) {
+                                    throw IllegalStateException("Upstream returned error payload while downloading $label")
+                                }
+                                return bytes
+                            }
                             lastErr = IllegalStateException("Empty body while downloading $label")
                         } else {
                             if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
                                 includeOriginHeaders = false
+                            } else if (isNonRetryableHttpCode(resp.code)) {
+                                throw IllegalStateException("HTTP ${resp.code} while downloading $label")
                             }
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
                         }
@@ -1699,8 +1827,14 @@ object AuraApiClient {
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                     lastErr = e
+                    val msg = e.message.orEmpty()
+                    if (msg.startsWith("Unexpected ") || msg.startsWith("Upstream returned") ||
+                        (msg.startsWith("HTTP 4") && !msg.contains("HTTP 408") && !msg.contains("HTTP 429") && !includeOriginHeaders)
+                    ) {
+                        throw e
+                    }
                 }
-                if (attempt < 2) delay(400L * (attempt + 1))
+                if (attempt < 2) backoffOrAwaitNetwork(attempt)
             }
             throw lastErr ?: IllegalStateException("Failed downloading $label")
         }
@@ -1709,15 +1843,21 @@ object AuraApiClient {
             url: String,
             destFile: File,
             label: String,
-            byteRange: Pair<Long, Long>? = null
+            byteRange: Pair<Long, Long>? = null,
+            checkErrorPrefix: Boolean = true
         ): Pair<Long, Boolean> {
+            val expectedRangeLen = byteRange?.let { (it.second - it.first + 1L).coerceAtLeast(1L) }
             if (destFile.exists() && destFile.isFile && destFile.length() > 0L) {
-                return destFile.length() to false
+                val rangeMatches = expectedRangeLen == null || destFile.length() == expectedRangeLen
+                if (rangeMatches) {
+                    return destFile.length() to false
+                }
+                destFile.delete()
             }
             val partFile = File(destFile.parentFile ?: targetDir, "${destFile.name}.part")
             var lastErr: Exception? = null
             var includeOriginHeaders = true
-            val ioBuf = ByteArray(32 * 1024)
+            val ioBuf = ByteArray(if (wifiTurboMode) 64 * 1024 else 32 * 1024)
             repeat(3) { attempt ->
                 waitIfPaused()
                 try {
@@ -1733,9 +1873,21 @@ object AuraApiClient {
                     }
                     client.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful || (byteRange != null && resp.code == 206)) {
+                            val ct = resp.header("Content-Type")
+                            if (isRejectedTextErrorContentType(ct)) {
+                                lastErr = IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
+                                return@use
+                            }
                             val body = resp.body
                             if (body != null) {
+                                val contentLen = body.contentLength()
+                                val expectedBytes = when {
+                                    expectedRangeLen != null -> expectedRangeLen
+                                    contentLen > 0L -> contentLen
+                                    else -> -1L
+                                }
                                 var written = 0L
+                                var checkedPrefix = !checkErrorPrefix
                                 val maxRangeBytes = if (byteRange != null && resp.code == 200) {
                                     // Server ignored Range header and sent the full object: slice [first..second] manually
                                     val skipCount = byteRange.first.coerceAtLeast(0L)
@@ -1744,7 +1896,7 @@ object AuraApiClient {
                                 } else {
                                     null
                                 }
-                                BufferedOutputStream(FileOutputStream(partFile), 64 * 1024).use { bos ->
+                                BufferedOutputStream(FileOutputStream(partFile), if (wifiTurboMode) 128 * 1024 else 64 * 1024).use { bos ->
                                     body.byteStream().use { ins ->
                                         if (maxRangeBytes != null) {
                                             var toSkip = maxRangeBytes.first
@@ -1759,6 +1911,12 @@ object AuraApiClient {
                                                 waitIfPaused()
                                                 val r = ins.read(ioBuf, 0, minOf(ioBuf.size.toLong(), remaining).toInt())
                                                 if (r == -1) break
+                                                if (!checkedPrefix) {
+                                                    checkedPrefix = true
+                                                    if (isRejectedErrorBytesPrefix(ioBuf, r)) {
+                                                        throw IllegalStateException("Upstream returned error payload while downloading $label")
+                                                    }
+                                                }
                                                 bos.write(ioBuf, 0, r)
                                                 written += r
                                                 remaining -= r
@@ -1768,12 +1926,22 @@ object AuraApiClient {
                                                 waitIfPaused()
                                                 val r = ins.read(ioBuf)
                                                 if (r == -1) break
+                                                if (!checkedPrefix) {
+                                                    checkedPrefix = true
+                                                    if (isRejectedErrorBytesPrefix(ioBuf, r)) {
+                                                        throw IllegalStateException("Upstream returned error payload while downloading $label")
+                                                    }
+                                                }
                                                 bos.write(ioBuf, 0, r)
                                                 written += r
                                             }
                                         }
                                     }
                                     bos.flush()
+                                }
+                                if (expectedBytes > 0L && written < expectedBytes) {
+                                    partFile.delete()
+                                    throw java.io.IOException("Truncated $label ($written / $expectedBytes bytes)")
                                 }
                                 if (written > 0L) {
                                     if (destFile.exists()) destFile.delete()
@@ -1791,6 +1959,8 @@ object AuraApiClient {
                         } else {
                             if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
                                 includeOriginHeaders = false
+                            } else if (isNonRetryableHttpCode(resp.code)) {
+                                throw IllegalStateException("HTTP ${resp.code} while downloading $label")
                             }
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
                         }
@@ -1799,8 +1969,14 @@ object AuraApiClient {
                     partFile.delete()
                     if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                     lastErr = e
+                    val msg = e.message.orEmpty()
+                    if (msg.startsWith("Unexpected ") || msg.startsWith("Upstream returned") ||
+                        (msg.startsWith("HTTP 4") && !msg.contains("HTTP 408") && !msg.contains("HTTP 429") && !includeOriginHeaders)
+                    ) {
+                        throw e
+                    }
                 }
-                if (attempt < 2) delay(400L * (attempt + 1))
+                if (attempt < 2) backoffOrAwaitNetwork(attempt)
             }
             throw lastErr ?: IllegalStateException("Failed downloading $label")
         }
@@ -1845,19 +2021,238 @@ object AuraApiClient {
             val mp4SigFile = File(targetDir, ".mp4_source_sig")
             val currentMp4Sig = normalizeSourceSig(streamUrl)
 
-            if (finalFile.exists() && finalFile.length() > 0L) {
-                if (!mp4SigFile.exists() || mp4SigFile.readText() == currentMp4Sig) {
+            if (finalFile.exists() && finalFile.length() >= 1024L) {
+                val sigMatches = !mp4SigFile.exists() || mp4SigFile.readText() == currentMp4Sig
+                if (sigMatches && AuraRepository.isOfflineMediaPlayable("file://${finalFile.absolutePath}")) {
                     val existingFinal = finalFile.length()
                     onProgress(existingFinal, existingFinal, 100, existingFinal)
                     return@withContext finalFile to existingFinal
                 }
                 finalFile.delete()
             }
+            val partsMetaFile = File(targetDir, ".mp4_parts_meta")
             if (tempFile.exists() && mp4SigFile.exists() && mp4SigFile.readText() != currentMp4Sig) {
                 tempFile.delete()
             }
+            if (partsMetaFile.exists()) {
+                val metaSig = runCatching { partsMetaFile.readText().substringBefore('|') }.getOrDefault("")
+                if (metaSig != currentMp4Sig) {
+                    targetDir.listFiles()?.forEach { f ->
+                        if (f.name.startsWith("mp4part_")) f.delete()
+                    }
+                    partsMetaFile.delete()
+                }
+            }
             clearHlsArtifacts(targetDir)
             runCatching { mp4SigFile.writeText(currentMp4Sig) }
+
+            // Multi-connection HTTP Range parallel download when Wi-Fi Turbo Mode is enabled & CDN supports 206
+            if (wifiTurboMode && !tempFile.exists()) {
+                val minParallelSize = 4L * 1024L * 1024L
+                val existingPartsMeta = runCatching { partsMetaFile.readText() }.getOrNull()
+                var parallelTotal = -1L
+                var parallelNumParts = 0
+                val probeOriginHeaders = AtomicBoolean(true)
+
+                if (!existingPartsMeta.isNullOrBlank()) {
+                    val segs = existingPartsMeta.split("|")
+                    if (segs.size == 3 && segs[0] == currentMp4Sig) {
+                        parallelTotal = segs[1].toLongOrNull() ?: -1L
+                        parallelNumParts = segs[2].toIntOrNull() ?: 0
+                    }
+                }
+
+                if (parallelTotal < minParallelSize || parallelNumParts !in 2..4) {
+                    repeat(2) { probeTry ->
+                        try {
+                            client.newCall(
+                                buildMediaReq(
+                                    streamUrl,
+                                    rangeStart = 0L,
+                                    rangeEnd = 15L,
+                                    includeOriginHeaders = probeOriginHeaders.get()
+                                )
+                            ).execute().use { resp ->
+                                if ((resp.code == 403 || resp.code == 400) && probeOriginHeaders.compareAndSet(true, false)) {
+                                    return@use
+                                }
+                                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                                if (resp.code == 206 &&
+                                    !ct.contains("mpegurl") &&
+                                    !ct.contains("m3u8") &&
+                                    !isRejectedTextErrorContentType(ct)
+                                ) {
+                                    val probeBytes = resp.body?.bytes() ?: ByteArray(0)
+                                    val probeHead = String(probeBytes, 0, minOf(probeBytes.size, 16), Charsets.UTF_8).trimStart()
+                                    val looksLikeHlsOrError = probeHead.startsWith("#EXTM3U") ||
+                                        isRejectedErrorBytesPrefix(probeBytes, probeBytes.size)
+                                    val contentRange = resp.header("Content-Range").orEmpty()
+                                    val totalFromHeader = contentRange.substringAfterLast('/', "").trim().toLongOrNull() ?: -1L
+                                    if (!looksLikeHlsOrError && totalFromHeader >= minParallelSize) {
+                                        parallelTotal = totalFromHeader
+                                        parallelNumParts = if (DeviceMemoryProfile.current().isLowRamDevice) 2 else 4
+                                        runCatching { partsMetaFile.writeText("$currentMp4Sig|$parallelTotal|$parallelNumParts") }
+                                    }
+                                }
+                            }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (ye: DownloadSlotYieldedException) {
+                            throw ye
+                        } catch (_: Exception) {
+                            // Fall through cleanly to single-stream loop if probe fails
+                        }
+                        if (parallelTotal >= minParallelSize || probeTry > 0) return@repeat
+                    }
+                }
+
+                if (parallelTotal >= minParallelSize && parallelNumParts in 2..4) {
+                    data class Mp4PartRange(val index: Int, val start: Long, val end: Long, val file: File)
+                    val chunkSize = parallelTotal / parallelNumParts
+                    val ranges = (0 until parallelNumParts).map { idx ->
+                        val start = idx * chunkSize
+                        val end = if (idx == parallelNumParts - 1) parallelTotal - 1L else ((idx + 1) * chunkSize - 1L)
+                        Mp4PartRange(idx, start, end, File(targetDir, "mp4part_$idx.part"))
+                    }
+                    val totalDownloadedParts = AtomicLong(
+                        ranges.sumOf { r ->
+                            val expected = r.end - r.start + 1L
+                            if (r.file.exists() && r.file.length() in 1L..expected) r.file.length() else 0L
+                        }
+                    )
+                    val newlyDownloadedParts = AtomicLong(0L)
+                    val partProgressEmitMs = AtomicLong(0L)
+
+                    val parallelSucceeded = try {
+                        coroutineScope {
+                            ranges.map { part ->
+                                async(Dispatchers.IO) {
+                                    val expectedPartLen = part.end - part.start + 1L
+                                    if (part.file.exists() && part.file.length() > expectedPartLen) {
+                                        val removed = part.file.length()
+                                        part.file.delete()
+                                        totalDownloadedParts.addAndGet(-removed)
+                                    }
+                                    var partDone = if (part.file.exists()) part.file.length() else 0L
+                                    if (partDone == expectedPartLen) return@async
+
+                                    val ioBuf = ByteArray(64 * 1024)
+                                    var partSuccess = false
+                                    var lastPartErr: Exception? = null
+                                    for (attempt in 0 until 3) {
+                                        waitIfPaused()
+                                        partDone = if (part.file.exists()) part.file.length() else 0L
+                                        if (partDone >= expectedPartLen) {
+                                            partSuccess = true
+                                            break
+                                        }
+                                        val rangeFrom = part.start + partDone
+                                        try {
+                                            client.newCall(
+                                                buildMediaReq(
+                                                    streamUrl,
+                                                    rangeStart = rangeFrom,
+                                                    rangeEnd = part.end,
+                                                    includeOriginHeaders = probeOriginHeaders.get()
+                                                )
+                                            ).execute().use { resp ->
+                                                if ((resp.code == 403 || resp.code == 400) && probeOriginHeaders.compareAndSet(true, false)) {
+                                                    lastPartErr = IllegalStateException("HTTP ${resp.code} on part ${part.index}")
+                                                    return@use
+                                                }
+                                                if (resp.code != 206) {
+                                                    throw IllegalStateException("CDN rejected parallel range (HTTP ${resp.code})")
+                                                }
+                                                val body = resp.body ?: throw IllegalStateException("Empty body on part ${part.index}")
+                                                val isAppend = partDone > 0L
+                                                BufferedOutputStream(FileOutputStream(part.file, isAppend), 128 * 1024).use { bos ->
+                                                    body.byteStream().use { ins ->
+                                                        while (true) {
+                                                            waitIfPaused()
+                                                            val r = ins.read(ioBuf)
+                                                            if (r == -1) break
+                                                            bos.write(ioBuf, 0, r)
+                                                            partDone += r
+                                                            val agg = totalDownloadedParts.addAndGet(r.toLong())
+                                                            val fresh = newlyDownloadedParts.addAndGet(r.toLong())
+                                                            val now = System.currentTimeMillis()
+                                                            val prevEmit = partProgressEmitMs.get()
+                                                            if (now - prevEmit >= 200L && partProgressEmitMs.compareAndSet(prevEmit, now)) {
+                                                                val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
+                                                                val speed = (fresh / elapsedSec).toLong()
+                                                                val pct = ((agg * 100L) / parallelTotal).toInt().coerceIn(1, 99)
+                                                                onProgress(agg, parallelTotal, pct, speed)
+                                                            }
+                                                        }
+                                                    }
+                                                    bos.flush()
+                                                }
+                                                if (partDone == expectedPartLen) {
+                                                    partSuccess = true
+                                                } else {
+                                                    throw java.io.IOException("Truncated part ${part.index} ($partDone / $expectedPartLen)")
+                                                }
+                                            }
+                                            if (partSuccess) break
+                                        } catch (e: Exception) {
+                                            if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
+                                            lastPartErr = e
+                                            if (attempt < 2) backoffOrAwaitNetwork(attempt)
+                                        }
+                                    }
+                                    if (!partSuccess) {
+                                        throw lastPartErr ?: IllegalStateException("Part ${part.index} failed")
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        true
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
+                        // Clean up partial chunks and fall back cleanly to single-stream download
+                        ranges.forEach { it.file.delete() }
+                        partsMetaFile.delete()
+                        false
+                    }
+
+                    if (parallelSucceeded && ranges.all { it.file.exists() && it.file.length() == (it.end - it.start + 1L) }) {
+                        // Validate chunk 0 doesn't contain HTML/JSON error before assembling
+                        val headSample = ByteArray(48)
+                        val headRead = runCatching { ranges[0].file.inputStream().use { it.read(headSample) } }.getOrDefault(0)
+                        if (!isRejectedErrorBytesPrefix(headSample, headRead)) {
+                            val mergeBuf = ByteArray(128 * 1024)
+                            BufferedOutputStream(FileOutputStream(tempFile, false), 128 * 1024).use { out ->
+                                for (part in ranges) {
+                                    part.file.inputStream().use { ins ->
+                                        while (true) {
+                                            val r = ins.read(mergeBuf)
+                                            if (r == -1) break
+                                            out.write(mergeBuf, 0, r)
+                                        }
+                                    }
+                                }
+                                out.flush()
+                            }
+                            ranges.forEach { it.file.delete() }
+                            partsMetaFile.delete()
+                            if (tempFile.exists() && tempFile.length() == parallelTotal) {
+                                if (finalFile.exists()) finalFile.delete()
+                                if (!tempFile.renameTo(finalFile)) {
+                                    tempFile.copyTo(finalFile, overwrite = true)
+                                    tempFile.delete()
+                                }
+                                val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
+                                val finalSpeed = (newlyDownloadedParts.get() / elapsedSec).toLong()
+                                onProgress(parallelTotal, parallelTotal, 100, finalSpeed)
+                                return@withContext finalFile to parallelTotal
+                            }
+                        } else {
+                            ranges.forEach { it.file.delete() }
+                            partsMetaFile.delete()
+                        }
+                    }
+                }
+            }
 
             var sniffedAsHls = false
             val initialExistingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
@@ -1905,6 +2300,8 @@ object AuraApiClient {
                             sniffedAsHls = true
                             initialPlaylistText = body.string()
                             mp4Completed = true
+                        } else if (isRejectedTextErrorContentType(contentType)) {
+                            throw IllegalStateException("Upstream returned error ($contentType) instead of video stream")
                         } else {
                             val isAppend = (resp.code == 206 && existingTempBytes > 0L)
                             if (!isAppend && existingTempBytes > 0L) {
@@ -1925,9 +2322,9 @@ object AuraApiClient {
                                         waitIfPaused()
                                         val read = ins.read(buf)
                                         if (read == -1) break
-                                        if (!checkedPrefix && read >= 7) {
+                                        if (!checkedPrefix) {
                                             checkedPrefix = true
-                                            val prefix = String(buf, 0, minOf(read, 32), Charsets.UTF_8).trimStart()
+                                            val prefix = String(buf, 0, minOf(read, 48), Charsets.UTF_8).trimStart()
                                             if (prefix.startsWith("#EXTM3U")) {
                                                 sniffedAsHls = true
                                                 val rest = ins.readBytes()
@@ -1936,6 +2333,9 @@ object AuraApiClient {
                                                 System.arraycopy(rest, 0, combined, read, rest.size)
                                                 initialPlaylistText = String(combined, Charsets.UTF_8)
                                                 break
+                                            }
+                                            if (isRejectedErrorBytesPrefix(buf, read)) {
+                                                throw IllegalStateException("Upstream returned HTML/JSON error instead of playable video")
                                             }
                                         }
                                         fos.write(buf, 0, read)
@@ -1967,15 +2367,17 @@ object AuraApiClient {
                     if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                     lastMp4Err = e
                     val msg = e.message.orEmpty()
-                    val isPermanentClientErr = msg.startsWith("HTTP 4") &&
-                        !msg.contains("HTTP 408") &&
-                        !msg.contains("HTTP 429") &&
-                        !msg.contains("HTTP 416")
-                    if (isPermanentClientErr && !includeOriginHeaders) {
+                    val isPermanentClientErr = msg.startsWith("Upstream returned") ||
+                        (msg.startsWith("HTTP 4") &&
+                            !msg.contains("HTTP 408") &&
+                            !msg.contains("HTTP 429") &&
+                            !msg.contains("HTTP 416") &&
+                            !includeOriginHeaders)
+                    if (isPermanentClientErr) {
                         throw e
                     }
                     if (attempt < maxMp4Attempts - 1) {
-                        delay(400L * (attempt + 1))
+                        backoffOrAwaitNetwork(attempt)
                     }
                 }
             }
@@ -1989,9 +2391,9 @@ object AuraApiClient {
                 mp4SigFile.delete()
                 isHls = true
             } else {
-                if (downloaded <= 0L || !tempFile.exists()) {
+                if (downloaded < 1024L || !tempFile.exists()) {
                     tempFile.delete()
-                    error("Downloaded video file was empty")
+                    error("Downloaded video file was empty or corrupted")
                 }
                 if (finalFile.exists()) finalFile.delete()
                 if (!tempFile.renameTo(finalFile)) {
@@ -2028,7 +2430,8 @@ object AuraApiClient {
         val hlsSigFile = File(targetDir, ".hls_source_sig")
         val hasExistingHlsFiles = targetDir.listFiles()?.any {
             val n = it.name
-            n == "index.m3u8" || n.startsWith("seg_") || n.startsWith("key_") || n.startsWith("init_")
+            n == "index.m3u8" || n.startsWith("seg_") || n.startsWith("key_") ||
+                n.startsWith("init_") || n.startsWith("media_") || n.endsWith(".part")
         } == true
         if ((hlsSigFile.exists() && hlsSigFile.readText() != hlsSig) || (!hlsSigFile.exists() && hasExistingHlsFiles)) {
             clearHlsArtifacts(targetDir)
@@ -2041,10 +2444,11 @@ object AuraApiClient {
         var keyCount = 0
         var mapCount = 0
         var segCount = 0
-        val uriAttrRegex = Regex("""URI="([^"]+)"""")
-        val byteRangeAttrRegex = Regex(""",?\s*BYTERANGE="([^"]+)"""")
+        val uriAttrRegex = Regex("""URI=["']([^"']+)["']""")
+        val byteRangeAttrRegex = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""")
         val lastByteRangeEndByUrl = HashMap<String, Long>()
         var pendingByteRangeRaw: String? = null
+        var audioMediaCount = 0
 
         fun parseByteRangeSpec(spec: String, resourceUrl: String): Pair<Long, Long>? {
             val parts = spec.trim().split("@")
@@ -2086,7 +2490,7 @@ object AuraApiClient {
                 if (match != null) {
                     val keyUrl = resolveRelative(mediaPlaylistUrl, match.groupValues[1])
                     val keyFile = File(targetDir, "key_${keyCount++}.key")
-                    val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount")
+                    val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount", checkErrorPrefix = false)
                     totalDownloaded.addAndGet(bytes)
                     if (fresh) newlyDownloaded.addAndGet(bytes)
                     rewrittenLines.add(trimmed.replace(match.value, """URI="${keyFile.name}""""))
@@ -2108,6 +2512,18 @@ object AuraApiClient {
                         .replace(match.value, """URI="${mapFile.name}"""")
                         .replace(byteRangeAttrRegex, "")
                     rewrittenLines.add(cleanedMapLine)
+                    continue
+                }
+            }
+            if (trimmed.startsWith("#EXT-X-MEDIA") && trimmed.contains("URI=")) {
+                val match = uriAttrRegex.find(trimmed)
+                if (match != null) {
+                    val mediaUrl = resolveRelative(mediaPlaylistUrl, match.groupValues[1])
+                    val mediaFile = File(targetDir, "media_${audioMediaCount++}.bin")
+                    val (bytes, fresh) = streamToFileWithRetry(mediaUrl, mediaFile, "aux media $audioMediaCount")
+                    totalDownloaded.addAndGet(bytes)
+                    if (fresh) newlyDownloaded.addAndGet(bytes)
+                    rewrittenLines.add(trimmed.replace(match.value, """URI="${mediaFile.name}""""))
                     continue
                 }
             }
@@ -2148,7 +2564,13 @@ object AuraApiClient {
         }
 
         if (segJobs.size >= 4) {
-            val workerPermits = if (DeviceMemoryProfile.current().isLowRamDevice) 2 else 3
+            val isLowRam = DeviceMemoryProfile.current().isLowRamDevice
+            val workerPermits = when {
+                isLowRam && wifiTurboMode -> 3
+                isLowRam -> 2
+                wifiTurboMode -> 6
+                else -> 3
+            }
             val sem = Semaphore(workerPermits)
             coroutineScope {
                 segJobs.map { job ->

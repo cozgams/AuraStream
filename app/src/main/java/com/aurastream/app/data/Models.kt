@@ -219,7 +219,10 @@ data class ActiveDownload(
     val totalBytes: Long,
     val downloadedBytes: Long,
     val paused: Boolean = false,
-    val waitingReason: String? = null
+    val waitingReason: String? = null,
+    val retryCount: Int = 0,
+    val maxRetries: Int = 5,
+    val failedReason: String? = null
 )
 
 @Serializable
@@ -229,7 +232,9 @@ data class PendingDownloadTask(
     val title: String,
     val cover: String,
     val qualityName: String = DownloadQuality.HEVC.name,
-    val paused: Boolean = false
+    val paused: Boolean = false,
+    val userPaused: Boolean = paused,
+    val failedReason: String? = null
 )
 
 @Serializable
@@ -327,3 +332,15 @@ data class NetDiagReport(
     val strictSecurity: Boolean,
     val rawText: String
 )
+
+data class WifiLinkMetrics(
+    val isConnected: Boolean = true,
+    val isWifi: Boolean = false,
+    val transportLabel: String = "Checking network...",
+    val linkSpeedMbps: Int = 0,
+    val downstreamCapMbps: Int = 0,
+    val signalBars: Int = 0,
+    val frequencyLabel: String = "",
+    val turboLockHeld: Boolean = false
+)
+

@@ -138,6 +138,22 @@ class AuraComposeUiCujTests {
             composeRule.waitForIdle()
             assertTrue("1-Episode Home Mode switch should toggle on", viewModel.uiState.value.stopAfterOneEp)
 
+            // Verify Network & Wi-Fi Speed controls render and Wi-Fi Max Speed Mode toggles cleanly
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_status_row"))
+            composeRule.onNodeWithTag("settings_wifi_status_row").assertIsDisplayed()
+            assertTrue(viewModel.uiState.value.wifiTurboMode)
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_turbo_switch"))
+            composeRule.onNodeWithTag("settings_wifi_turbo_switch")
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+            assertFalse("Wi-Fi Max Speed Mode switch should toggle off", viewModel.uiState.value.wifiTurboMode)
+            composeRule.onNodeWithTag("settings_wifi_turbo_switch").performClick()
+            composeRule.waitForIdle()
+            assertTrue("Wi-Fi Max Speed Mode switch should toggle back on", viewModel.uiState.value.wifiTurboMode)
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_fastest_mirror_button"))
+            composeRule.onNodeWithTag("settings_fastest_mirror_button").assertIsDisplayed()
+
             // Verify all Cache Manager controls render and Clean All purges stale updates without touching offline_media
             composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_video_prebuffer_button"))
             composeRule.onNodeWithTag("clear_video_prebuffer_button").assertIsDisplayed()

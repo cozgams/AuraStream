@@ -1,5 +1,6 @@
 package com.aurastream.app.ui.screens
 
+import android.content.Context
 import android.content.Intent
 import android.os.Environment
 import android.os.StatFs
@@ -58,9 +59,10 @@ private data class DeviceStorageStats(
     val usedBytes: Long
 )
 
-private fun readRealDeviceStorage(): DeviceStorageStats? {
+private fun readRealDeviceStorage(context: Context): DeviceStorageStats? {
     return runCatching {
-        val stat = StatFs(Environment.getDataDirectory().path)
+        val targetPath = context.filesDir?.path ?: Environment.getDataDirectory().path
+        val stat = StatFs(targetPath)
         val total = stat.totalBytes.coerceAtLeast(1L)
         val free = stat.availableBytes.coerceIn(0L, total)
         DeviceStorageStats(totalBytes = total, freeBytes = free, usedBytes = (total - free).coerceAtLeast(0L))
@@ -75,7 +77,7 @@ private fun isGenericFolderTitle(title: String): Boolean {
         trimmed.equals("Untitled", ignoreCase = true)
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun DownloadsStudioScreen(
     initialTab: Int = 0,
@@ -121,9 +123,10 @@ fun DownloadsStudioScreen(
         onDispose { onSheetVisibilityChanged(false) }
     }
 
+    val storageContext = androidx.compose.ui.platform.LocalContext.current
     var storageStats by remember { mutableStateOf<DeviceStorageStats?>(null) }
-    LaunchedEffect(uiState.offlineEpisodes.size, uiState.activeDownloads.size) {
-        storageStats = withContext(Dispatchers.IO) { readRealDeviceStorage() }
+    LaunchedEffect(storageContext, uiState.offlineEpisodes.size, uiState.activeDownloads.size) {
+        storageStats = withContext(Dispatchers.IO) { readRealDeviceStorage(storageContext) }
     }
     val appBytes = remember(uiState.offlineEpisodes) {
         uiState.offlineEpisodes.sumOf { it.sizeBytes.coerceAtLeast(0L) }
@@ -274,7 +277,8 @@ fun DownloadsStudioScreen(
             Spacer(modifier = Modifier.width(8.dp))
             IconButton(
                 onClick = {
-                    val target = uiState.homeCatalog.firstOrNull()
+                    val target = uiState.homeCatalog.getOrNull(uiState.currentHomeIndex)
+                        ?: uiState.homeCatalog.firstOrNull()
                         ?: uiState.knownVideos.values.firstOrNull()
                         ?: offlineFeedCards.firstOrNull()
                     if (target != null) {
@@ -385,11 +389,12 @@ fun DownloadsStudioScreen(
             )
         }
 
+        val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         if (selectedTab == 0) {
             // DOWNLOADED FOLDERS TAB
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 114.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = navBottomPadding + 92.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 if (activeQueueCount > 0) {
@@ -651,17 +656,7 @@ fun DownloadsStudioScreen(
                         var showFolderMenu by remember(videoId) { mutableStateOf(false) }
 
                         val openSeriesAtEpisode: (Int) -> Unit = { targetEp ->
-                            val onlineFeed = if (uiState.homeCatalog.any { it.id == matchingCard.id }) {
-                                uiState.homeCatalog
-                            } else {
-                                listOf(matchingCard) + uiState.homeCatalog
-                            }
-                            val feed = if (!viewModel.isNetworkAvailable() || uiState.homeCatalog.isEmpty()) {
-                                offlineFeedCards.ifEmpty { listOf(matchingCard) }
-                            } else {
-                                onlineFeed
-                            }
-                            viewModel.openDramaInFeed(matchingCard, feed, targetEp)
+                            viewModel.openOfflineFolderFeed(matchingCard, sortedEps, targetEp)
                         }
 
                         Column(
@@ -965,7 +960,7 @@ fun DownloadsStudioScreen(
             // QUEUE TAB
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 114.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = navBottomPadding + 92.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
@@ -978,23 +973,44 @@ fun DownloadsStudioScreen(
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        val activeCount = activeList.count { it.progressPercent > 0 && !it.paused }
-                        val pausedCount = activeList.count { it.paused }
-                        val queuedCount = activeList.count { it.progressPercent == 0 && !it.paused }
+                        val failedCount = activeList.count { it.failedReason != null }
+                        val pausedCount = activeList.count { it.paused && it.failedReason == null }
+                        val retryingCount = activeList.count {
+                            it.failedReason == null && !it.paused &&
+                                (it.waitingReason?.startsWith("Retrying", ignoreCase = true) == true ||
+                                    it.waitingReason?.startsWith("Waiting", ignoreCase = true) == true ||
+                                    it.waitingReason?.startsWith("Resuming", ignoreCase = true) == true)
+                        }
+                        val activeCount = activeList.count {
+                            it.failedReason == null && !it.paused && it.progressPercent > 0 && it.waitingReason == null
+                        }
+                        val queuedCount = activeList.count {
+                            it.failedReason == null && !it.paused && it.progressPercent == 0 && it.waitingReason == null
+                        }
+                        val summaryParts = buildList {
+                            add("$activeCount ACTIVE")
+                            if (retryingCount > 0) add("$retryingCount RETRYING")
+                            if (pausedCount > 0) add("$pausedCount PAUSED")
+                            if (failedCount > 0) add("$failedCount FAILED")
+                            if (queuedCount > 0 || (activeCount == 0 && retryingCount == 0 && pausedCount == 0 && failedCount == 0)) {
+                                add("$queuedCount QUEUED")
+                            }
+                        }
+                        val dotColor = when {
+                            failedCount > 0 && activeCount == 0 && retryingCount == 0 -> auraColors.danger
+                            uiState.isDownloadQueuePaused || retryingCount > 0 -> auraColors.warning
+                            else -> auraColors.accent
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (uiState.isDownloadQueuePaused) auraColors.warning else auraColors.accent)
+                                    .background(dotColor)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (pausedCount > 0) {
-                                    "$activeCount ACTIVE · $pausedCount PAUSED · $queuedCount QUEUED"
-                                } else {
-                                    "$activeCount ACTIVE · $queuedCount QUEUED"
-                                },
+                                text = summaryParts.joinToString(" · "),
                                 fontFamily = JetBrainsMono,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1002,11 +1018,15 @@ fun DownloadsStudioScreen(
                             )
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.accentSoft)
                                     .clickable { viewModel.togglePauseAllDownloads() }
@@ -1026,10 +1046,37 @@ fun DownloadsStudioScreen(
                                     color = auraColors.accent
                                 )
                             }
+                            if (failedCount > 0) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(auraColors.warning.copy(alpha = 0.14f))
+                                        .clickable { viewModel.retryAllFailedDownloads() }
+                                        .padding(horizontal = 15.dp, vertical = 9.dp)
+                                        .testTag("retry_failed_downloads_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = auraColors.warning,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = "Retry Failed",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.warning
+                                    )
+                                }
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.danger.copy(alpha = 0.12f))
                                     .clickable { viewModel.cancelAllActiveDownloads() }
@@ -1078,6 +1125,7 @@ fun DownloadsStudioScreen(
                             item = item,
                             isPaused = item.paused || uiState.isDownloadQueuePaused,
                             onTogglePause = { viewModel.togglePauseDownload(item.key) },
+                            onRetry = { viewModel.retryDownload(item.key) },
                             onCancel = { viewModel.cancelActiveDownload(item.key) }
                         )
                     }
@@ -1624,10 +1672,13 @@ private fun QueueItemCard(
     item: ActiveDownload,
     isPaused: Boolean,
     onTogglePause: () -> Unit,
+    onRetry: () -> Unit,
     onCancel: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val isActive = item.progressPercent > 0 && !isPaused
+    val isFailed = item.failedReason != null
+    val waiting = item.waitingReason?.takeIf { it.isNotBlank() }
+    val isActive = !isFailed && !isPaused && waiting == null && item.progressPercent > 0
     val cleanTitle = item.title.substringBefore(" - EP").ifBlank { item.title }
     val etaSeconds = if (item.speedBytesPerSec > 0L) {
         ((item.totalBytes - item.downloadedBytes).coerceAtLeast(0L) / item.speedBytesPerSec).toInt()
@@ -1640,7 +1691,9 @@ private fun QueueItemCard(
             .clip(RoundedCornerShape(20.dp))
             .background(auraColors.surface1)
             .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(20.dp))
-            .clickable(enabled = isPaused, onClick = onTogglePause)
+            .clickable(enabled = isPaused || isFailed) {
+                if (isFailed) onRetry() else onTogglePause()
+            }
             .padding(14.dp)
     ) {
         Row(
@@ -1690,9 +1743,9 @@ private fun QueueItemCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(3.dp))
-                val waiting = item.waitingReason?.takeIf { it.isNotBlank() }
                 Text(
                     text = when {
+                        isFailed -> waiting ?: item.failedReason ?: "Failed · Tap Retry"
                         isPaused -> waiting ?: "Paused · ${item.progressPercent}%"
                         waiting != null -> "$waiting · ${item.progressPercent}%"
                         isActive -> "${item.progressPercent}% · ${formatBytes(item.speedBytesPerSec)}/s"
@@ -1701,7 +1754,13 @@ private fun QueueItemCard(
                     fontFamily = JetBrainsMono,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (isActive && waiting == null) auraColors.accent else auraColors.warning
+                    color = when {
+                        isFailed -> auraColors.danger
+                        isActive -> auraColors.accent
+                        else -> auraColors.warning
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(3.dp))
                 Row(
@@ -1731,16 +1790,25 @@ private fun QueueItemCard(
             Spacer(modifier = Modifier.width(8.dp))
 
             IconButton(
-                onClick = onTogglePause,
+                onClick = if (isFailed) onRetry else onTogglePause,
                 modifier = Modifier
                     .size(48.dp)
                     .clip(CircleShape)
-                    .background(auraColors.surface2)
+                    .background(if (isFailed) auraColors.danger.copy(alpha = 0.14f) else auraColors.surface2)
+                    .testTag(if (isFailed) "queue_retry_${item.key}" else "queue_pause_resume_${item.key}")
             ) {
                 Icon(
-                    imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                    contentDescription = if (isPaused) "Resume" else "Pause",
-                    tint = auraColors.textPrimary,
+                    imageVector = when {
+                        isFailed -> Icons.Default.Refresh
+                        isPaused -> Icons.Default.PlayArrow
+                        else -> Icons.Default.Pause
+                    },
+                    contentDescription = when {
+                        isFailed -> "Retry download"
+                        isPaused -> "Resume download"
+                        else -> "Pause download"
+                    },
+                    tint = if (isFailed) auraColors.danger else auraColors.textPrimary,
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -1751,10 +1819,11 @@ private fun QueueItemCard(
                     .size(48.dp)
                     .clip(CircleShape)
                     .background(auraColors.surface2)
+                    .testTag("queue_cancel_${item.key}")
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
-                    contentDescription = "Cancel",
+                    contentDescription = "Cancel download",
                     tint = auraColors.danger,
                     modifier = Modifier.size(18.dp)
                 )
@@ -1769,7 +1838,11 @@ private fun QueueItemCard(
                 .fillMaxWidth()
                 .height(4.dp)
                 .clip(RoundedCornerShape(50)),
-            color = if (isPaused) auraColors.warning else auraColors.accent,
+            color = when {
+                isFailed -> auraColors.danger
+                isPaused || waiting != null -> auraColors.warning
+                else -> auraColors.accent
+            },
             trackColor = auraColors.surface2
         )
     }

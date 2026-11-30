@@ -66,11 +66,21 @@ fun ProfileScreen(
     var showLoginDialog by remember { mutableStateOf(false) }
     var isLinkingGoogle by remember { mutableStateOf(false) }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(showLoginDialog) {
         onSheetVisibilityChanged(showLoginDialog)
     }
-    DisposableEffect(Unit) {
-        onDispose { onSheetVisibilityChanged(false) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshInstallPermissionState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onSheetVisibilityChanged(false)
+        }
     }
 
     val favoriteCount = uiState.favs.size
@@ -134,13 +144,14 @@ fun ProfileScreen(
         listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
     )
 
+    val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(backgroundBrush)
             .statusBarsPadding()
             .testTag("profile_screen_root"),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 114.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 98.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // Editorial Top Bar
@@ -224,19 +235,34 @@ fun ProfileScreen(
                 AuthMode.EMAIL -> auraColors.accent
                 AuthMode.GUEST -> auraColors.textMuted
             }
+            val rawBio = profile?.desc?.trim().orEmpty()
+            val customBio = rawBio.takeIf {
+                it.isNotBlank() && !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true)
+            }
+            val syncRecency = remember(uiState.lastCloudSyncAtMs) {
+                val at = uiState.lastCloudSyncAtMs
+                if (at <= 0L) "" else {
+                    val deltaSec = ((System.currentTimeMillis() - at) / 1000L).coerceAtLeast(0L)
+                    when {
+                        deltaSec < 60L -> " · Synced just now"
+                        deltaSec < 3600L -> " · Synced ${deltaSec / 60L}m ago"
+                        else -> " · Synced ${deltaSec / 3600L}h ago"
+                    }
+                }
+            }
             val statusLabel = when (uiState.authMode) {
                 AuthMode.GOOGLE -> when {
                     uiState.cloudSyncError != null -> "Sync paused · Tap to manage"
-                    uiState.cloudSynced -> "Cloud Sync Active"
+                    uiState.cloudSynced -> "Cloud Sync Active$syncRecency"
                     else -> "Connecting Cloud Sync..."
                 }
                 AuthMode.EMAIL -> "Local Email Account"
                 AuthMode.GUEST -> "Local Guest Session"
             }
-            val subtitleText = when (uiState.authMode) {
+            val subtitleText = customBio ?: when (uiState.authMode) {
                 AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google"
                 AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
-                AuthMode.GUEST -> "Tap to edit name or switch account"
+                AuthMode.GUEST -> "Tap to edit profile or connect Google Sync"
             }
 
             val heroSurfaceBrush = if (auraColors.isDark) {
@@ -1168,63 +1194,183 @@ fun ProfileScreen(
             }
         }
 
-        // Mandatory AAA Footer Branding
+        // Mandatory AAA Footer Branding (balanced 2-line layout above bottom dock)
         item {
-            Text(
-                text = "AuraStream v${BuildConfig.VERSION_NAME} · This App Created by AAA. All rights reserved.",
-                style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted,
-                textAlign = TextAlign.Center,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 12.dp)
-            )
+                    .padding(top = 12.dp, bottom = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "AuraStream v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = auraColors.textMuted,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "This App Created by AAA. All rights reserved.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textMuted,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 
     // Unified Account Management Dialog (Google Cloud, Email Account, Guest Mode)
     if (showLoginDialog) {
-        var nickname by remember { mutableStateOf(uiState.userProfile?.nickname.orEmpty()) }
+        val currentName = uiState.userProfile?.nickname.orEmpty()
+        val initialBioText = uiState.userProfile?.desc?.trim()
+            ?.takeIf { !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true) }
+            .orEmpty()
+        var nickname by remember(showLoginDialog) { mutableStateOf(currentName) }
+        var bioText by remember(showLoginDialog) { mutableStateOf(initialBioText) }
         var isSigningOut by remember { mutableStateOf(false) }
+
+        val dialogDisplayName = nickname.trim().ifBlank {
+            currentName.ifBlank { uiState.authMode.label }
+        }
+        val dialogAvatarGradient = when (uiState.authMode) {
+            AuthMode.GOOGLE -> listOf(auraColors.accent, Color(0xFF3E6FE0))
+            AuthMode.EMAIL -> listOf(Color(0xFF1F9D6B), Color(0xFF146C4B))
+            AuthMode.GUEST -> listOf(Color(0xFF4B556B), Color(0xFF2F3646))
+        }
+        val syncSummaryText = when (uiState.authMode) {
+            AuthMode.GOOGLE -> when {
+                uiState.cloudSyncError != null -> "Sync issue: ${uiState.cloudSyncError}"
+                uiState.cloudSynced && uiState.lastCloudSyncAtMs > 0L -> {
+                    val deltaSec = ((System.currentTimeMillis() - uiState.lastCloudSyncAtMs) / 1000L).coerceAtLeast(0L)
+                    val ago = when {
+                        deltaSec < 60L -> "just now"
+                        deltaSec < 3600L -> "${deltaSec / 60L}m ago"
+                        else -> "${deltaSec / 3600L}h ago"
+                    }
+                    "Firebase Firestore synced ($ago)"
+                }
+                uiState.cloudSynced -> "Favorites, Watch Later, History & Settings synced to Firebase"
+                else -> "Connecting to Firebase Firestore cloud sync..."
+            }
+            AuthMode.EMAIL -> "Saved locally on device. Connect Google anytime for multi-device cloud backup."
+            AuthMode.GUEST -> "Guest data stays on this device. Connect Google for cloud sync anytime."
+        }
 
         AlertDialog(
             onDismissRequest = { if (!isSigningOut && !isLinkingGoogle) showLoginDialog = false },
             title = {
-                Text(
-                    when (uiState.authMode) {
-                        AuthMode.GOOGLE -> "Google Cloud Account"
-                        AuthMode.EMAIL -> "Email Account"
-                        AuthMode.GUEST -> "Guest Session"
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Brush.linearGradient(dialogAvatarGradient)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (uiState.authMode == AuthMode.GUEST) {
+                            Icon(
+                                imageVector = Icons.Default.PersonOutline,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        } else {
+                            Text(
+                                text = dialogDisplayName.take(1).uppercase(),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White
+                            )
+                        }
                     }
-                )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when (uiState.authMode) {
+                                AuthMode.GOOGLE -> "Google Cloud Account"
+                                AuthMode.EMAIL -> "Email Account"
+                                AuthMode.GUEST -> "Guest Session"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = when (uiState.authMode) {
+                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google"
+                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local Email Account"
+                                AuthMode.GUEST -> "Offline & Local Vault"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = auraColors.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Compact Account & Library Snapshot Strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(auraColors.surface2)
+                            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = watchedCount.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = auraColors.textPrimary
+                            )
+                            Text("Watched", style = MaterialTheme.typography.labelSmall, color = auraColors.textMuted)
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = favoriteCount.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = Color(0xFFF5A623)
+                            )
+                            Text("Favs", style = MaterialTheme.typography.labelSmall, color = auraColors.textMuted)
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = watchLaterCount.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = auraColors.accent
+                            )
+                            Text("Later", style = MaterialTheme.typography.labelSmall, color = auraColors.textMuted)
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = if (totalOfflineBytes > 0L) "${downloadsCount} (${formatBytes(totalOfflineBytes)})" else downloadsCount.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = auraColors.success
+                            )
+                            Text("Offline", style = MaterialTheme.typography.labelSmall, color = auraColors.textMuted)
+                        }
+                    }
+
                     Text(
-                        text = when (uiState.authMode) {
-                            AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google"
-                            AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local Email Account"
-                            AuthMode.GUEST -> "Local Guest Session"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = auraColors.accent
-                    )
-                    Text(
-                        text = when (uiState.authMode) {
-                            AuthMode.GOOGLE -> if (uiState.cloudSyncError != null) {
-                                "Cloud sync status: ${uiState.cloudSyncError}"
-                            } else if (uiState.cloudSynced) {
-                                "Your favorites, watch later queue, watch history, and settings are privately synced to Firebase Firestore."
-                            } else {
-                                "Connecting to Firebase Firestore cloud sync..."
-                            }
-                            AuthMode.EMAIL -> "Your email account is saved locally on this device. Connect Google anytime to sync across devices."
-                            AuthMode.GUEST -> "Guest data stays on this device. Connect Google for cloud backup or switch to an email account anytime."
-                        },
+                        text = syncSummaryText,
                         style = MaterialTheme.typography.bodySmall,
                         color = auraColors.textSecondary
                     )
+
                     OutlinedTextField(
                         value = nickname,
                         onValueChange = { nickname = it.take(60) },
@@ -1234,6 +1380,18 @@ fun ProfileScreen(
                             .fillMaxWidth()
                             .testTag("login_nickname_input")
                     )
+
+                    OutlinedTextField(
+                        value = bioText,
+                        onValueChange = { bioText = it.take(80) },
+                        label = { Text("Profile Tagline (Optional)") },
+                        placeholder = { Text("Favorite drama genre or note") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login_bio_input")
+                    )
+
                     if (uiState.authMode == AuthMode.GOOGLE) {
                         OutlinedButton(
                             enabled = !isSigningOut && !uiState.isSyncingCloud,
@@ -1286,7 +1444,7 @@ fun ProfileScreen(
                 Button(
                     enabled = !isSigningOut && !isLinkingGoogle,
                     onClick = {
-                        viewModel.updateDisplayName(nickname)
+                        viewModel.updateUserProfile(nickname, bioText)
                         showLoginDialog = false
                     },
                     modifier = Modifier.testTag("confirm_login_button")
@@ -1699,7 +1857,7 @@ fun ProfileCollectionDetailScreen(
                             )
                         }
                     } else {
-                        items(favoriteCards.chunked(2)) { rowCards ->
+                        items(favoriteCards.chunked(2), key = { row -> row.first().id }) { rowCards ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1730,7 +1888,7 @@ fun ProfileCollectionDetailScreen(
                             )
                         }
                     } else {
-                        items(watchLaterCards.chunked(2)) { rowCards ->
+                        items(watchLaterCards.chunked(2), key = { row -> row.first().id }) { rowCards ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)

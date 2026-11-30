@@ -3,9 +3,12 @@ package com.aurastream.app.data
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import okhttp3.Request
 import java.io.File
 import java.net.URI
@@ -38,9 +41,10 @@ object AesImageDecryptor {
     @Volatile
     private var maxDiskCacheBytes: Long = 24L * 1024L * 1024L
 
+    private val fetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cacheLock = Any()
     private var bitmapCache: LruCache<String, Bitmap> = createLruCache(12 * 1024 * 1024)
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val failedUrlUntilMs = ConcurrentHashMap<String, Long>()
 
     @Volatile
@@ -50,7 +54,7 @@ object AesImageDecryptor {
     private var sharedCoverClient: okhttp3.OkHttpClient? = null
 
     private fun getSharedCoverClient(): okhttp3.OkHttpClient {
-        val signature = "${AuraApiClient.proxyMode.name}|${AuraApiClient.customProxyUrl}"
+        val signature = "${AuraApiClient.proxyMode.name}|${AuraApiClient.customProxyUrl}|${AuraApiClient.wifiTurboMode}"
         val existing = sharedCoverClient
         if (existing != null && cachedProxySignature == signature) return existing
         return synchronized(this) {
@@ -208,24 +212,20 @@ object AesImageDecryptor {
 
         val targetDim = requestedMaxDimPx.coerceIn(120, maxDecodeDimensionPx)
         val existingDeferred = inFlight[resolved]
-        if (existingDeferred != null) {
+        if (existingDeferred != null && !existingDeferred.isCancelled) {
             return existingDeferred.await()
         }
 
-        val deferred = CompletableDeferred<Bitmap?>()
-        val raced = inFlight.putIfAbsent(resolved, deferred)
-        if (raced != null) {
-            return raced.await()
-        }
-
-        return try {
-            val result = withContext(Dispatchers.IO) {
+        // Run shared decode/download on a supervised scope so scrolling one card off-screen
+        // never cancels cover loading for other visible cards awaiting the same URL.
+        val candidate = fetchScope.async(start = CoroutineStart.LAZY) {
+            try {
                 // 1. Fast local disk cache hit
                 readDiskCache(resolved)?.let { diskBytes ->
                     val decoded = decodeScaledBitmap(diskBytes, targetDim)
                     if (decoded != null) {
                         putInMemoryCache(resolved, decoded)
-                        return@withContext decoded
+                        return@async decoded
                     }
                 }
 
@@ -233,14 +233,14 @@ object AesImageDecryptor {
                 val now = System.currentTimeMillis()
                 val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
                 if (blockedUntil > now) {
-                    return@withContext null
+                    return@async null
                 }
 
                 // 2. Network download with smart referer & mirror host failover
                 val rawBytes = downloadWithFallback(resolved, refererBase)
                 if (rawBytes == null) {
                     failedUrlUntilMs[resolved] = now + 45_000L
-                    return@withContext null
+                    return@async null
                 }
                 val plain = decryptCoverBytes(rawBytes)
                 val bitmap = decodeScaledBitmap(plain, targetDim)
@@ -255,15 +255,21 @@ object AesImageDecryptor {
                     failedUrlUntilMs[resolved] = now + 45_000L
                 }
                 bitmap
+            } catch (_: Exception) {
+                null
             }
-            deferred.complete(result)
-            result
-        } catch (_: Exception) {
-            deferred.complete(null)
-            null
-        } finally {
-            inFlight.remove(resolved, deferred)
         }
+
+        val activeDeferred = inFlight.putIfAbsent(resolved, candidate) ?: candidate
+        if (activeDeferred === candidate) {
+            candidate.invokeOnCompletion {
+                inFlight.remove(resolved, candidate)
+            }
+            candidate.start()
+        } else {
+            candidate.cancel()
+        }
+        return activeDeferred.await()
     }
 
     private fun putInMemoryCache(key: String, bitmap: Bitmap) {

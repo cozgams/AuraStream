@@ -70,7 +70,8 @@ fun DecryptingCoverImage(
     title: String,
     modifier: Modifier = Modifier,
     seedId: Int = title.hashCode(),
-    maxDecodeDimensionPx: Int = 480
+    maxDecodeDimensionPx: Int = 480,
+    showPlaceholderOverlay: Boolean = true
 ) {
     val resolvedUrl = remember(coverUrl, AuraApiClient.currentBase) {
         AuraApiClient.resolveMediaUrl(coverUrl)
@@ -107,7 +108,7 @@ fun DecryptingCoverImage(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-        } else {
+        } else if (showPlaceholderOverlay) {
             // Lightweight static cinema placeholder (avoids running N concurrent infinite animations during fast scrolling)
             Column(
                 modifier = Modifier

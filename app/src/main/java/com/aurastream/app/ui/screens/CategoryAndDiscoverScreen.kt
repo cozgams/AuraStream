@@ -1039,7 +1039,7 @@ fun ChannelDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 val rows = filtered.chunked(2)
-                items(rows) { rowCards ->
+                items(rows, key = { row -> row.first().id }) { rowCards ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1211,7 +1211,7 @@ fun TopicDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 val rows = topicList.chunked(2)
-                items(rows) { rowCards ->
+                items(rows, key = { row -> row.first().id }) { rowCards ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1377,7 +1377,7 @@ fun TagDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 val rows = matches.chunked(2)
-                items(rows) { rowCards ->
+                items(rows, key = { row -> row.first().id }) { rowCards ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -2158,7 +2158,7 @@ fun CreatorProfileScreen(
                     }
                 } else {
                     val rows = creatorDramas.chunked(2)
-                    items(rows) { rowCards ->
+                    items(rows, key = { row -> row.first().id }) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
