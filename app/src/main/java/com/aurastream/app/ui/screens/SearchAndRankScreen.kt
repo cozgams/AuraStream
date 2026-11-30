@@ -308,7 +308,29 @@ fun SearchScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        val hotItems = uiState.hotSearches.take(6)
+                        val hotItems = remember(
+                            uiState.hotSearches,
+                            uiState.rankingItems,
+                            uiState.homeCatalog
+                        ) {
+                            when {
+                                uiState.hotSearches.isNotEmpty() -> uiState.hotSearches.take(6)
+                                uiState.rankingItems.isNotEmpty() -> uiState.rankingItems.take(6).map { r ->
+                                    com.aurastream.app.data.HotSearchVideo(
+                                        videoId = r.videoId,
+                                        title = r.title,
+                                        plays = if (r.playCount > 0) "${r.playCount}" else ""
+                                    )
+                                }
+                                else -> uiState.homeCatalog.take(6).map { c ->
+                                    com.aurastream.app.data.HotSearchVideo(
+                                        videoId = c.id,
+                                        title = c.title,
+                                        plays = if (c.hot > 0) "${c.hot}" else ""
+                                    )
+                                }
+                            }
+                        }
                         if (hotItems.isEmpty()) {
                             Row(
                                 modifier = Modifier
@@ -520,7 +542,25 @@ fun SearchScreen(
                         val flatTags = remember(uiState.tagGroups) {
                             uiState.tagGroups.flatMap { it.tags }
                         }
-                        if (uiState.searchKeywords.isEmpty()) {
+                        val displayKeywords = remember(
+                            uiState.searchKeywords,
+                            flatTags,
+                            uiState.homeCatalog,
+                            uiState.shortDramas,
+                            uiState.animeDramas
+                        ) {
+                            when {
+                                uiState.searchKeywords.isNotEmpty() -> uiState.searchKeywords
+                                flatTags.isNotEmpty() -> flatTags.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+                                else -> (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas)
+                                    .flatMap { it.tags }
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                    .distinctBy { it.lowercase() }
+                                    .take(12)
+                            }
+                        }
+                        if (displayKeywords.isEmpty()) {
                             Text(
                                 text = "Popular genres will appear here once catalog tags finish loading.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -531,7 +571,7 @@ fun SearchScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                uiState.searchKeywords.forEach { kw ->
+                                displayKeywords.forEach { kw ->
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(50))

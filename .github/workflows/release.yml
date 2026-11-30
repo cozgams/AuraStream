@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag override (e.g. v0.1.72)"
+        description: "Optional release tag override (e.g. v0.1.73)"
         required: false
         default: ""
         type: string
@@ -91,7 +91,12 @@ jobs:
                     "package_name": "com.aurastream.app"
                   }
                 },
-                "oauth_client": [],
+                "oauth_client": [
+                  {
+                    "client_id": "000000000000-ci.apps.googleusercontent.com",
+                    "client_type": 3
+                  }
+                ],
                 "api_key": [
                   {
                     "current_key": "placeholder_api_key_for_ci_build_000000"
@@ -99,7 +104,12 @@ jobs:
                 ],
                 "services": {
                   "appinvite_service": {
-                    "other_platform_oauth_client": []
+                    "other_platform_oauth_client": [
+                      {
+                        "client_id": "000000000000-ci.apps.googleusercontent.com",
+                        "client_type": 3
+                      }
+                    ]
                   }
                 }
               }
@@ -117,7 +127,7 @@ jobs:
           set -euo pipefail
           APP_VER="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ -z "$APP_VER" ]; then
-            APP_VER="0.1.72"
+            APP_VER="0.1.73"
           fi
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"

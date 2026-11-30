@@ -753,7 +753,7 @@ object AuraApiClient {
         if (payload == null) return null
         if (payload is JSONArray) return payload
         if (payload is JSONObject) {
-            for (key in listOf("items", "list", "videos", "records", "rows", "ranks", "topics", "tags", "posts", "comments", "hot")) {
+            for (key in listOf("items", "list", "videos", "records", "rows", "ranks", "topics", "tags", "categories", "groups", "posts", "comments", "hot")) {
                 val arr = payload.optJSONArray(key)
                 if (arr != null) return arr
             }
@@ -1365,24 +1365,46 @@ object AuraApiClient {
     }
 
     suspend fun fetchHotSearches(): List<HotSearchVideo> {
-        val remote = requestUpstream("GET", "/api/search/hot")
-            ?: requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
-        val arr = extractArray(remote) ?: return emptyList()
+        val rankRemote = requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
+        val rankArr = extractArray(rankRemote)
         val out = mutableListOf<HotSearchVideo>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val vid = item.optInt("video_id", item.optInt("id", 0))
-            val rawTitle = item.cleanStr("title", "keyword", "name")
-            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
-            if (title.isBlank()) continue
-            val plays = item.optInt("play_count", item.optInt("hot", item.optInt("views", 0)))
-            out.add(
-                HotSearchVideo(
-                    videoId = vid,
-                    title = title,
-                    plays = if (plays > 0) formatCount(plays) else ""
+        if (rankArr != null) {
+            for (i in 0 until rankArr.length()) {
+                val item = rankArr.optJSONObject(i) ?: continue
+                val vid = item.optInt("video_id", item.optInt("id", 0))
+                val rawTitle = item.cleanStr("title", "keyword", "word", "name")
+                val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                if (title.isBlank()) continue
+                val plays = item.optInt("play_count", item.optInt("hot", item.optInt("heat", item.optInt("views", 0))))
+                out.add(
+                    HotSearchVideo(
+                        videoId = vid,
+                        title = title,
+                        plays = if (plays > 0) formatCount(plays) else ""
+                    )
                 )
-            )
+            }
+        }
+        if (out.isEmpty()) {
+            val remote = requestUpstream("GET", "/api/search/hot")
+            val arr = extractArray(remote) ?: return emptyList()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val vid = item.optInt("video_id", item.optInt("id", 0))
+                val rawTitle = item.cleanStr("title", "keyword", "word", "name")
+                val title = DramaTranslator.formatDramaTag(rawTitle).ifBlank {
+                    DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                }
+                if (title.isBlank()) continue
+                val plays = item.optInt("play_count", item.optInt("hot", item.optInt("heat", item.optInt("views", 0))))
+                out.add(
+                    HotSearchVideo(
+                        videoId = vid,
+                        title = title,
+                        plays = if (plays > 0) formatCount(plays) else ""
+                    )
+                )
+            }
         }
         return out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase()}" }
     }
@@ -2147,7 +2169,7 @@ object AuraApiClient {
             val advice = "Active Line: $base | Proxy: ${proxyMode.label} | Strict Security: ${if (strictSecurity) "ON" else "OFF"}"
             val rawReport = buildString {
                 appendLine("=== AuraStream Network Diagnostic Report ===")
-                appendLine("Version: 0.1.72 (Android Native Client)")
+                appendLine("Version: 0.1.73 (Android Native Client)")
                 appendLine("Verdict: $verdict")
                 appendLine("Summary: $summary")
                 appendLine("Active Line: $base (custom=$isCustomLine)")

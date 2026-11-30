@@ -241,48 +241,6 @@ fun SettingsScreen(
                         checked = uiState.wifiOnlyDownload,
                         onCheckedChange = { viewModel.setWifiOnlyDownload(it) }
                     )
-                    GroupDivider()
-                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        Text(
-                            text = "Download Quality",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textPrimary
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(auraColors.surface2)
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            listOf(
-                                DownloadQuality.AUTO to "Auto",
-                                DownloadQuality.HEVC to "HEVC",
-                                DownloadQuality.STANDARD to "H.264"
-                            ).forEach { (q, label) ->
-                                val selected = uiState.downloadQuality == q
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (selected) auraColors.accent else Color.Transparent)
-                                        .clickable { viewModel.setDownloadQuality(q) }
-                                        .padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color.White else auraColors.textSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -380,7 +338,7 @@ fun SettingsScreen(
                 SettingsGroupCard(icon = Icons.Default.Info, header = "ABOUT") {
                     SettingsDisclosureRow(
                         title = "About AuraStream",
-                        value = "v0.1.72 · AAA",
+                        value = "v0.1.73 · AAA",
                         testTag = "about_app_button",
                         onClick = { showAboutDialog = true }
                     )
@@ -420,7 +378,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "AuraStream v0.1.72 · Created by AAA",
+                        text = "AuraStream v0.1.73 · Created by AAA",
                         style = MaterialTheme.typography.titleSmall,
                         color = auraColors.accent
                     )

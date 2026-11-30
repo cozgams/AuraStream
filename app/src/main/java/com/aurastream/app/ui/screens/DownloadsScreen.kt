@@ -1268,7 +1268,7 @@ fun DownloadsStudioScreen(
                                             }
                                         }
                                         Text(
-                                            text = "${formatBytes(ep.sizeBytes)} · ${ep.quality.ifBlank { "HD" }}",
+                                            text = "${formatBytes(ep.sizeBytes)} · Auto HD",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = auraColors.textMuted
                                         )
@@ -1356,7 +1356,7 @@ fun DownloadsStudioScreen(
                 Text(
                     "Your download folder is using ${formatBytes(appBytes)} across ${uiState.offlineEpisodes.size} downloaded episodes. " +
                         if (storageStats != null) {
-                            "Phone free space is ${formatBytes(freeBytes)}, with room for ~$capacityHevc HEVC (~$capacityStd H.264) more episodes (${if (uiState.wifiOnlyDownload) "Wi-Fi only" else "All networks"}). "
+                            "Phone free space is ${formatBytes(freeBytes)}, with room for ~$capacityHevc more episodes (${if (uiState.wifiOnlyDownload) "Wi-Fi only" else "All networks"}). "
                         } else {
                             ""
                         } +

@@ -1613,7 +1613,7 @@ private fun DramaPlayerPage(
                     isOfflineSaved -> "Saved"
                     activeEpisodeDownload != null && (activeEpisodeDownload.paused || uiState.isDownloadQueuePaused) -> "Paused"
                     activeEpisodeDownload != null -> "${activeEpisodeDownload.progressPercent}%"
-                    else -> "Save"
+                    else -> "Download"
                 }
                 val dlTint = when {
                     isOfflineSaved -> Color(0xFF34D399)
@@ -2649,7 +2649,7 @@ fun DownloadAndBatchSheet(
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
-    var selectedQuality by remember { mutableStateOf(defaultQuality) }
+    val selectedQuality = DownloadQuality.AUTO
     val total = maxOf(video.episodeCount, totalEpisodesOverride, currentEp, 1)
     val initialRange = remember(total) { (1..total).toList() }
 
@@ -2664,7 +2664,13 @@ fun DownloadAndBatchSheet(
         val safeCur = currentEp.coerceIn(1, total)
         val curSaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == safeCur }
         val curQueued = activeDownloads.containsKey("${video.id}:$safeCur")
-        mutableStateOf(if (!curSaved && !curQueued) setOf(safeCur) else emptySet())
+        mutableStateOf(
+            when {
+                !curSaved && !curQueued -> setOf(safeCur)
+                downloadableEpisodes.isNotEmpty() -> setOf(downloadableEpisodes.first())
+                else -> emptySet()
+            }
+        )
     }
     val validSelected = remember(selectedEpisodes, downloadableEpisodes) {
         selectedEpisodes.filter { it in downloadableEpisodes }.toSet()
@@ -2679,17 +2685,20 @@ fun DownloadAndBatchSheet(
             }.getOrDefault(4L * 1024L * 1024L * 1024L)
         }
     }
-    val effectiveCapacityQuality = remember(selectedQuality) {
-        if (selectedQuality == DownloadQuality.STANDARD) DownloadQuality.STANDARD else DownloadQuality.HEVC
-    }
-    val capacityCount = remember(freeBytes, effectiveCapacityQuality, offlineEpisodes) {
-        AuraRepository.calculateDownloadableEpisodeCount(freeBytes, effectiveCapacityQuality, offlineEpisodes)
+    val capacityCount = remember(freeBytes, offlineEpisodes) {
+        AuraRepository.calculateDownloadableEpisodeCount(freeBytes, DownloadQuality.AUTO, offlineEpisodes)
     }
     val isLowStorage = capacityCount <= 0
     val exceedsCapacity = validSelected.size > capacityCount && capacityCount >= 0
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val safeCurrentEp = currentEp.coerceIn(1, total)
+    val currentSaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == safeCurrentEp }
+    val currentQueued = activeDownloads.containsKey("${video.id}:$safeCurrentEp")
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
@@ -2698,70 +2707,46 @@ fun DownloadAndBatchSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 28.dp)
+                .padding(bottom = 24.dp)
         ) {
-            Text(
-                text = "Download Episodes",
-                style = MaterialTheme.typography.titleLarge,
-                color = auraColors.textPrimary
-            )
-            Text(
-                text = video.title,
-                style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf(DownloadQuality.AUTO, DownloadQuality.HEVC, DownloadQuality.STANDARD).forEach { quality ->
-                    val isSelected = selectedQuality == quality
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isSelected) auraColors.accentSoft else auraColors.surface2)
-                            .border(
-                                1.dp,
-                                if (isSelected) auraColors.accent else auraColors.borderSubtle,
-                                RoundedCornerShape(10.dp)
-                            )
-                            .clickable { selectedQuality = quality }
-                            .padding(horizontal = 8.dp, vertical = 10.dp)
-                    ) {
-                        Column {
-                            Text(
-                                text = when (quality) {
-                                    DownloadQuality.AUTO -> "Auto"
-                                    DownloadQuality.HEVC -> "HEVC"
-                                    DownloadQuality.STANDARD -> "H.264"
-                                },
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isSelected) auraColors.accent else auraColors.textPrimary
-                            )
-                            Text(
-                                text = when (quality) {
-                                    DownloadQuality.AUTO -> "Smart match"
-                                    DownloadQuality.HEVC -> "Smaller H.265"
-                                    DownloadQuality.STANDARD -> "Compatible"
-                                },
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.sp,
-                                maxLines = 1,
-                                color = auraColors.textMuted
-                            )
-                        }
-                    }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Download Episodes",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = auraColors.textPrimary
+                    )
+                    Text(
+                        text = video.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = auraColors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Button(
+                    onClick = { onDownloadBatch(validSelected.sorted(), selectedQuality) },
+                    enabled = validSelected.isNotEmpty() && !isLowStorage,
+                    modifier = Modifier.testTag("top_batch_download_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Download (${validSelected.size})")
                 }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Real Phone Storage Capacity Strip
+            // Real Phone Storage Capacity Strip (Auto HD)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2783,7 +2768,7 @@ fun DownloadAndBatchSheet(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "Phone free: ${formatBytes(freeBytes)} · Fits ~$capacityCount ${if (selectedQuality == DownloadQuality.HEVC) "HEVC" else "H.264"} eps",
+                    text = "Phone free: ${formatBytes(freeBytes)} · Fits ~$capacityCount episodes",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = if (isLowStorage) auraColors.danger else auraColors.textPrimary
@@ -2792,8 +2777,8 @@ fun DownloadAndBatchSheet(
                     text = when {
                         isLowStorage -> "Storage critically low (<50 MB reserve) · Free space to download"
                         exceedsCapacity -> "Selection (${validSelected.size}) exceeds free space · Up to $capacityCount eps will queue"
-                        validSelected.isNotEmpty() -> "${validSelected.size} selected fits within free phone storage"
-                        else -> "${downloadableEpisodes.size} remaining episodes ready to queue"
+                        validSelected.isNotEmpty() -> "Auto quality active · ${validSelected.size} selected fits within free phone storage"
+                        else -> "Auto quality active · ${downloadableEpisodes.size} remaining episodes ready to download"
                     },
                     fontFamily = JetBrainsMono,
                     fontSize = 10.sp,
@@ -2801,7 +2786,7 @@ fun DownloadAndBatchSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2838,7 +2823,7 @@ fun DownloadAndBatchSheet(
                 columns = GridCells.Fixed(6),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 220.dp),
+                    .heightIn(max = 190.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -2849,7 +2834,7 @@ fun DownloadAndBatchSheet(
 
                     Box(
                         modifier = Modifier
-                            .height(40.dp)
+                            .height(38.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(
                                 when {
@@ -2889,11 +2874,7 @@ fun DownloadAndBatchSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            val safeCurrentEp = currentEp.coerceIn(1, total)
-            val currentSaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == safeCurrentEp }
-            val currentQueued = activeDownloads.containsKey("${video.id}:$safeCurrentEp")
+            Spacer(modifier = Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2913,7 +2894,7 @@ fun DownloadAndBatchSheet(
                         when {
                             currentSaved -> "Ep $safeCurrentEp Saved"
                             currentQueued -> "Ep $safeCurrentEp Queued"
-                            else -> "Current (Ep $safeCurrentEp)"
+                            else -> "Download Ep $safeCurrentEp"
                         }
                     )
                 }
@@ -2924,6 +2905,12 @@ fun DownloadAndBatchSheet(
                         .weight(1f)
                         .testTag("confirm_batch_download_button")
                 ) {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text("Download (${validSelected.size})")
                 }
             }

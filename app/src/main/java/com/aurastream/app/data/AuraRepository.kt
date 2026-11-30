@@ -27,7 +27,7 @@ data class PersistedVaultState(
     val strictSecurity: Boolean = false,
     val proxyMode: String = ProxyMode.SYSTEM.name,
     val customProxyUrl: String = "",
-    val downloadQuality: String = DownloadQuality.HEVC.name,
+    val downloadQuality: String = DownloadQuality.AUTO.name,
     val streamQualityMode: String = StreamQualityMode.AUTO.name,
     val wifiOnlyDownload: Boolean = false,
     val autoDownloadNext: Boolean = false,

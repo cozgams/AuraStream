@@ -100,8 +100,14 @@ private suspend fun exchangeGoogleIdToken(idToken: String) {
     Firebase.auth.signInWithCredential(credential).await()
 }
 
+private fun resolveWebClientId(context: Context): String {
+    val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+    return if (resId != 0) context.getString(resId) else ""
+}
+
 private suspend fun attemptAutoSignIn(context: Context): String? {
-    val webClientId = context.getString(R.string.default_web_client_id)
+    val webClientId = resolveWebClientId(context)
+    if (webClientId.isBlank()) return null
     val credentialManager = CredentialManager.create(context)
     val googleIdOption = GetGoogleIdOption.Builder()
         .setServerClientId(webClientId)
@@ -135,7 +141,10 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
 }
 
 internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
-    val webClientId = context.getString(R.string.default_web_client_id)
+    val webClientId = resolveWebClientId(context)
+    if (webClientId.isBlank()) {
+        return "Google Sign-In is not configured on this build. Please use Email Sign-In or Guest Mode below."
+    }
     val credentialManager = CredentialManager.create(context)
     val signInOption = GetSignInWithGoogleOption.Builder(webClientId)
         .build()

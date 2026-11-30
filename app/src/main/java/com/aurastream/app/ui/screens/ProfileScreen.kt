@@ -1027,7 +1027,7 @@ fun ProfileScreen(
         // Mandatory AAA Footer Branding
         item {
             Text(
-                text = "AuraStream v0.1.72 · This App Created by AAA. All rights reserved.",
+                text = "AuraStream v0.1.73 · This App Created by AAA. All rights reserved.",
                 style = MaterialTheme.typography.bodySmall,
                 color = auraColors.textMuted,
                 textAlign = TextAlign.Center,

@@ -120,7 +120,7 @@ data class AuraUiState(
     val strictSecurity: Boolean = false,
     val proxyMode: ProxyMode = ProxyMode.SYSTEM,
     val customProxyUrl: String = "",
-    val downloadQuality: DownloadQuality = DownloadQuality.HEVC,
+    val downloadQuality: DownloadQuality = DownloadQuality.AUTO,
     val streamQualityMode: StreamQualityMode = StreamQualityMode.AUTO,
     val isRefreshingCatalog: Boolean = false,
     val wifiOnlyDownload: Boolean = false,
@@ -218,7 +218,7 @@ class AuraViewModel(
         vault.pendingDownloads.forEach { task ->
             val taskKey = "${task.videoId}:${task.epNum}"
             if (!completedKeys.contains(taskKey) && !restoredActive.containsKey(taskKey)) {
-                val quality = runCatching { DownloadQuality.valueOf(task.qualityName) }.getOrDefault(DownloadQuality.HEVC)
+                val quality = runCatching { DownloadQuality.valueOf(task.qualityName) }.getOrDefault(DownloadQuality.AUTO)
                 pendingQualityByKey[taskKey] = quality
                 pausedDownloadKeys.add(taskKey)
                 val partialBytes = repository.measureDirectoryBytes(File(mediaRoot, "${task.videoId}_ep${task.epNum}"))
@@ -270,7 +270,7 @@ class AuraViewModel(
                 strictSecurity = vault.strictSecurity,
                 proxyMode = runCatching { ProxyMode.valueOf(vault.proxyMode) }.getOrDefault(ProxyMode.SYSTEM),
                 customProxyUrl = vault.customProxyUrl,
-                downloadQuality = runCatching { DownloadQuality.valueOf(vault.downloadQuality) }.getOrDefault(DownloadQuality.HEVC),
+                downloadQuality = runCatching { DownloadQuality.valueOf(vault.downloadQuality) }.getOrDefault(DownloadQuality.AUTO),
                 streamQualityMode = runCatching { StreamQualityMode.valueOf(vault.streamQualityMode) }.getOrDefault(StreamQualityMode.AUTO),
                 wifiOnlyDownload = vault.wifiOnlyDownload,
                 autoDownloadNext = vault.autoDownloadNext,
@@ -895,11 +895,18 @@ class AuraViewModel(
             val topicsJob = async { api.fetchTopics() }
             val ranksJob = async { api.fetchRankings(_uiState.value.rankingType) }
             val hotJob = async { api.fetchHotSearches() }
+            val tagsJob = async { api.fetchTagGroups() }
             val shortList = shortJob.await()
             val animeList = animeJob.await()
             val topics = topicsJob.await()
             val ranks = ranksJob.await()
             val hot = hotJob.await()
+            val tagGroups = tagsJob.await()
+            val keywords = tagGroups.flatMap { it.tags }
+                .map { it.name.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .take(12)
             indexVideos(shortList)
             indexVideos(animeList)
             _uiState.update { state ->
@@ -909,6 +916,8 @@ class AuraViewModel(
                     topics = topics.ifEmpty { state.topics },
                     rankingItems = ranks.ifEmpty { state.rankingItems },
                     hotSearches = hot.ifEmpty { state.hotSearches },
+                    tagGroups = tagGroups.ifEmpty { state.tagGroups },
+                    searchKeywords = keywords.ifEmpty { state.searchKeywords },
                     channelVideos = state.channelVideos +
                         (if (shortList.isNotEmpty()) mapOf("ai-duanju" to shortList) else emptyMap()) +
                         (if (animeList.isNotEmpty()) mapOf("ai-manju" to animeList) else emptyMap()),
@@ -921,9 +930,23 @@ class AuraViewModel(
 
     fun refreshTrendingSearches() {
         viewModelScope.launch {
-            val hot = api.fetchHotSearches()
-            _uiState.update { it.copy(hotSearches = hot) }
-            showToast(if (hot.isNotEmpty()) "Trending searches refreshed" else "Unable to refresh trending searches")
+            val hotJob = async { api.fetchHotSearches() }
+            val tagsJob = async { api.fetchTagGroups() }
+            val hot = hotJob.await()
+            val tagGroups = tagsJob.await()
+            val keywords = tagGroups.flatMap { it.tags }
+                .map { it.name.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .take(12)
+            _uiState.update { state ->
+                state.copy(
+                    hotSearches = hot.ifEmpty { state.hotSearches },
+                    tagGroups = tagGroups.ifEmpty { state.tagGroups },
+                    searchKeywords = keywords.ifEmpty { state.searchKeywords }
+                )
+            }
+            showToast(if (hot.isNotEmpty() || keywords.isNotEmpty()) "Trending searches refreshed" else "Unable to refresh trending searches")
         }
     }
 
@@ -2179,7 +2202,7 @@ class AuraViewModel(
         silentQueue: Boolean
     ) {
         val key = "${video.id}:$epNum"
-        val qualityLabel = if (chosenQuality == DownloadQuality.HEVC) "HEVC HD" else "Standard HD"
+        val qualityLabel = "Auto HD"
         downloadJobs[key]?.cancel()
 
         val job = viewModelScope.launch {
@@ -2852,7 +2875,7 @@ class AuraViewModel(
             val results = api.probeAllLines()
             val onlineCount = results.count { it.ok }
             _uiState.update { it.copy(lineProbes = results) }
-            showToast("AuraStream v0.1.72 · $modeTag · $onlineCount/${results.size} mirrors online")
+            showToast("AuraStream v0.1.73 · $modeTag · $onlineCount/${results.size} mirrors online")
         }
     }
 
