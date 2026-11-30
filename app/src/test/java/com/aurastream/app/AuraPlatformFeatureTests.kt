@@ -312,7 +312,10 @@ class AuraPlatformFeatureTests {
                 accountDisplayName = "Tester"
             )
             vmStore.put("test_vm", vm)
-            delay(150)
+            for (attempt in 0 until 20) {
+                if (!orphanDir.exists()) break
+                delay(50)
+            }
 
             // Startup pruned missing ep3 and kept verified ep1 + ep2
             assertEquals(2, vm.uiState.value.offlineEpisodes.size)
@@ -366,6 +369,10 @@ class AuraPlatformFeatureTests {
 
             // Delete remaining series removes disk files & verified keys
             vm.deleteOfflineSeries(8801)
+            for (attempt in 0 until 20) {
+                if (!ep2File.exists()) break
+                delay(50)
+            }
             assertTrue(vm.uiState.value.offlineEpisodes.isEmpty())
             assertTrue(vm.uiState.value.verifiedOfflineKeys.isEmpty())
             assertFalse(ep2File.exists())
