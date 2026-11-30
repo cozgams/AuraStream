@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
 import com.aurastream.app.data.*
 import com.aurastream.app.ui.AuraUiState
@@ -54,6 +55,17 @@ fun SettingsScreen(
     val context = LocalContext.current
 
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var openDialogAfterManualCheck by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.appUpdateState.isChecking, uiState.appUpdateState.availableUpdate) {
+        if (openDialogAfterManualCheck && !uiState.appUpdateState.isChecking) {
+            openDialogAfterManualCheck = false
+            if (uiState.appUpdateState.availableUpdate != null) {
+                showUpdateDialog = true
+            }
+        }
+    }
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var notificationsGranted by remember(context) {
@@ -333,12 +345,36 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 4: About
+            // Section 4: About & Updates
             item {
+                val updateState = uiState.appUpdateState
+                val availableUpdate = updateState.availableUpdate
+                val updateValueLabel = when {
+                    updateState.isDownloading -> "Downloading ${updateState.downloadProgressPercent}%"
+                    updateState.isChecking -> "Checking..."
+                    availableUpdate != null && !updateState.downloadedApkPath.isNullOrBlank() -> "v${availableUpdate.versionName} ready"
+                    availableUpdate != null -> "v${availableUpdate.versionName} available"
+                    updateState.isUpToDate -> "Up to date · v${BuildConfig.VERSION_NAME}"
+                    else -> "v${BuildConfig.VERSION_NAME}"
+                }
                 SettingsGroupCard(icon = Icons.Default.Info, header = "ABOUT") {
                     SettingsDisclosureRow(
+                        title = "App Updates",
+                        value = updateValueLabel,
+                        testTag = "check_updates_button",
+                        onClick = {
+                            if (availableUpdate != null) {
+                                showUpdateDialog = true
+                            } else {
+                                openDialogAfterManualCheck = true
+                                viewModel.checkForAppUpdate(manual = true)
+                            }
+                        }
+                    )
+                    GroupDivider()
+                    SettingsDisclosureRow(
                         title = "About AuraStream",
-                        value = "v0.1.73 · AAA",
+                        value = "v${BuildConfig.VERSION_NAME} · AAA",
                         testTag = "about_app_button",
                         onClick = { showAboutDialog = true }
                     )
@@ -378,7 +414,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "AuraStream v0.1.73 · Created by AAA",
+                        text = "AuraStream v${BuildConfig.VERSION_NAME} · Created by AAA",
                         style = MaterialTheme.typography.titleSmall,
                         color = auraColors.accent
                     )
@@ -390,6 +426,106 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(onClick = { showAboutDialog = false }) { Text("OK") }
+            }
+        )
+    }
+
+    val dialogUpdate = uiState.appUpdateState.availableUpdate
+    if (showUpdateDialog && dialogUpdate != null) {
+        val updateState = uiState.appUpdateState
+        val isReadyToInstall = !updateState.downloadedApkPath.isNullOrBlank() && !updateState.isDownloading
+        AlertDialog(
+            onDismissRequest = { if (!updateState.isDownloading) showUpdateDialog = false },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("AuraStream v${dialogUpdate.versionName}")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = buildString {
+                            append("Current: v${BuildConfig.VERSION_NAME}")
+                            if (dialogUpdate.sizeBytes > 0L) {
+                                append(" · Size: ${formatBytes(dialogUpdate.sizeBytes)}")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = auraColors.textMuted
+                    )
+                    Text(
+                        text = dialogUpdate.releaseNotes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = auraColors.textPrimary
+                    )
+                    if (updateState.isDownloading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(
+                                progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50)),
+                                color = auraColors.accent,
+                                trackColor = auraColors.surface3
+                            )
+                            Text(
+                                text = "Downloading ${updateState.downloadProgressPercent}% (${formatBytes(updateState.downloadedBytes)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                    } else if (updateState.needsInstallPermission) {
+                        Text(
+                            text = "Enable 'Install unknown apps' for AuraStream, then tap Install Update.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.accent
+                        )
+                    } else if (!updateState.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = updateState.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (updateState.isDownloading) {
+                    OutlinedButton(
+                        onClick = { viewModel.cancelAppUpdateDownload() },
+                        modifier = Modifier.testTag("settings_update_cancel_button")
+                    ) {
+                        Text("Cancel")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            if (isReadyToInstall) {
+                                viewModel.retryInstallDownloadedApk(context)
+                            } else {
+                                viewModel.downloadAndInstallAppUpdate(context)
+                            }
+                        },
+                        modifier = Modifier.testTag("settings_update_install_button")
+                    ) {
+                        Text(if (isReadyToInstall) "Install Update" else "Download & Install")
+                    }
+                }
+            },
+            dismissButton = {
+                if (!updateState.isDownloading) {
+                    TextButton(onClick = { showUpdateDialog = false }) {
+                        Text("Later")
+                    }
+                }
             }
         )
     }

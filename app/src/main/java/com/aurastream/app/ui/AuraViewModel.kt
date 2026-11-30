@@ -1,8 +1,10 @@
 package com.aurastream.app.ui
 
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.aurastream.app.BuildConfig
 import com.aurastream.app.data.*
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -83,6 +85,8 @@ data class AuraUiState(
     val playInfoCache: Map<String, PlayInfo> = emptyMap(),
     val playErrorByKey: Map<String, String> = emptyMap(),
     val commentsByVideo: Map<Int, List<CommentItem>> = emptyMap(),
+    val relatedByVideo: Map<Int, List<VideoCard>> = emptyMap(),
+    val loadingRelatedVideoIds: Set<Int> = emptySet(),
     val hotSearches: List<HotSearchVideo> = emptyList(),
     val searchKeywords: List<String> = emptyList(),
     val searchQuery: String = "",
@@ -146,6 +150,7 @@ data class AuraUiState(
     val ramCacheFreedMb: Float = 0f,
     val isDownloadQueuePaused: Boolean = false,
     val manualDownloadRequestCount: Int = 0,
+    val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
 )
 
@@ -179,6 +184,8 @@ class AuraViewModel(
     private var searchJob: Job? = null
     private var homeFeedJob: Job? = null
     private var homeLoadMoreJob: Job? = null
+    private var appUpdateCheckJob: Job? = null
+    private var appUpdateDownloadJob: Job? = null
     private var userExplicitlyChangedThemeInSession: Boolean = false
 
     init {
@@ -292,7 +299,7 @@ class AuraViewModel(
         }
         observeNotificationCommands()
 
-        // Sweep orphaned partial/corrupted episode directories that are no longer tracked
+        // Sweep orphaned partial/corrupted episode directories AND verify offline playability off the main thread
         val activeKeys = completedKeys + restoredActive.keys
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
@@ -305,6 +312,20 @@ class AuraViewModel(
                             child.deleteRecursively()
                         }
                     }
+                }
+            }
+            if (validOffline.isNotEmpty()) {
+                val verified = validOffline
+                    .filter { ep -> AuraRepository.isOfflineMediaPlayable(ep.videoUrl) }
+                    .map { ep -> ep.videoId to ep.epNum }
+                    .toSet()
+                _uiState.update { state ->
+                    // Preserve any episodes newly completed since startup while pruning broken ones
+                    val newlyAdded = state.offlineEpisodes
+                        .filter { ep -> validOffline.none { it.videoId == ep.videoId && it.epNum == ep.epNum } }
+                        .map { ep -> ep.videoId to ep.epNum }
+                        .toSet()
+                    state.copy(verifiedOfflineKeys = verified + newlyAdded)
                 }
             }
         }
@@ -348,6 +369,10 @@ class AuraViewModel(
             launch { api.discoverMirrors() }
             delay(700)
             loadDiscoveryMetadata()
+            delay(2000)
+            if (repository.isNetworkAvailable()) {
+                checkForAppUpdate(manual = false)
+            }
         }
     }
 
@@ -1117,12 +1142,18 @@ class AuraViewModel(
         return snap.offlineEpisodes
             .filter {
                 it.videoId == videoId &&
-                    (snap.verifiedOfflineKeys.contains(it.videoId to it.epNum) ||
-                        AuraRepository.isOfflineMediaPlayable(it.videoUrl))
+                    snap.verifiedOfflineKeys.contains(it.videoId to it.epNum)
             }
             .map { it.epNum }
             .distinct()
             .sorted()
+    }
+
+    fun invalidateOfflineEpisodeVerification(videoId: Int, epNum: Int) {
+        val key = videoId to epNum
+        _uiState.update { state ->
+            state.copy(verifiedOfflineKeys = state.verifiedOfflineKeys - key)
+        }
     }
 
     fun nextOfflineEpisode(videoId: Int, afterEpNum: Int): Int? {
@@ -1139,11 +1170,7 @@ class AuraViewModel(
                 AesImageDecryptor.loadBitmap(video.cover)
             }
         }
-        val offlineMatch = state.offlineEpisodes.firstOrNull {
-            it.videoId == video.id && it.epNum == epNum
-        }
-        val hasVerifiedOffline = state.verifiedOfflineKeys.contains(video.id to epNum) ||
-            (offlineMatch != null && AuraRepository.isOfflineMediaPlayable(offlineMatch.videoUrl))
+        val hasVerifiedOffline = state.verifiedOfflineKeys.contains(video.id to epNum)
         if (hasVerifiedOffline || state.playInfoCache[playKey] != null) return
 
         viewModelScope.launch {
@@ -1165,10 +1192,7 @@ class AuraViewModel(
     fun ensureVideoDetailLoaded(videoId: Int, epNum: Int = getActiveEpisode(videoId), forceRefreshPlay: Boolean = false) {
         val playKey = "$videoId:$epNum"
         val snapshot = _uiState.value
-        val offlineMatch = snapshot.offlineEpisodes.firstOrNull {
-            it.videoId == videoId && it.epNum == epNum
-        }
-        val hasVerifiedOffline = offlineMatch != null && AuraRepository.isOfflineMediaPlayable(offlineMatch.videoUrl)
+        val hasVerifiedOffline = snapshot.verifiedOfflineKeys.contains(videoId to epNum)
         val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
 
         // 1. Playback stream resolution runs independently and emits immediately (never waits on detail or comments)
@@ -1324,6 +1348,47 @@ class AuraViewModel(
         }
     }
 
+    fun loadRelatedAndSeasons(video: VideoCard, forceRefresh: Boolean = false) {
+        val snap = _uiState.value
+        if (!forceRefresh && (snap.relatedByVideo.containsKey(video.id) || snap.loadingRelatedVideoIds.contains(video.id))) {
+            return
+        }
+        val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
+        _uiState.update { it.copy(loadingRelatedVideoIds = it.loadingRelatedVideoIds + video.id) }
+        viewModelScope.launch {
+            try {
+                val remoteRelated = api.fetchRelatedVideos(video.id, video.title)
+                if (remoteRelated.isNotEmpty()) {
+                    indexVideos(remoteRelated)
+                }
+                val baseTitle = extractSeasonBaseTitle(video.title)?.lowercase()
+                val localSiblingSeasons = if (!baseTitle.isNullOrBlank()) {
+                    _uiState.value.knownVideos.values.filter { candidate ->
+                        candidate.id != video.id &&
+                            (candidate.title.lowercase().contains(baseTitle) ||
+                                extractSeasonBaseTitle(candidate.title)?.lowercase() == baseTitle)
+                    }
+                } else {
+                    emptyList()
+                }
+                val merged = (localSiblingSeasons + remoteRelated)
+                    .filter { it.id != video.id }
+                    .distinctBy { it.id }
+                    .take(24)
+                _uiState.update { state ->
+                    state.copy(
+                        relatedByVideo = boundedMapPut(state.relatedByVideo, video.id, merged, maxEntries),
+                        loadingRelatedVideoIds = state.loadingRelatedVideoIds - video.id
+                    )
+                }
+            } catch (_: Throwable) {
+                _uiState.update { state ->
+                    state.copy(loadingRelatedVideoIds = state.loadingRelatedVideoIds - video.id)
+                }
+            }
+        }
+    }
+
     private fun <K, V> boundedMapPut(source: Map<K, V>, key: K, value: V, maxSize: Int): Map<K, V> {
         val next = LinkedHashMap<K, V>(source.size + 1)
         source.forEach { (k, v) -> if (k != key) next[k] = v }
@@ -1377,8 +1442,7 @@ class AuraViewModel(
         val playKey = "${video.id}:$epNum"
         val snapshot = _uiState.value
         if (snapshot.playInfoCache[playKey] != null) return
-        val offline = snapshot.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == epNum }
-        if (offline != null && AuraRepository.isOfflineMediaPlayable(offline.videoUrl)) return
+        if (snapshot.verifiedOfflineKeys.contains(video.id to epNum)) return
         val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
         viewModelScope.launch {
             val playInfo = api.fetchPlayInfo(video.id, epNum) ?: return@launch
@@ -1394,7 +1458,8 @@ class AuraViewModel(
     fun onPlaybackProgress(video: VideoCard, epNum: Int, positionSec: Int, durationSec: Int) {
         if (durationSec <= 0 || positionSec < 0) return
         val now = System.currentTimeMillis()
-        if (now - lastProgressSyncMs >= 15_000L || positionSec >= durationSec - 3) {
+        val nearEnd = positionSec >= durationSec - 3
+        if (now - lastProgressSyncMs >= 15_000L || (nearEnd && now - lastProgressSyncMs >= 3_500L)) {
             lastProgressSyncMs = now
             recordWatchProgress(video, epNum, positionSec, durationSec)
         }
@@ -2875,7 +2940,236 @@ class AuraViewModel(
             val results = api.probeAllLines()
             val onlineCount = results.count { it.ok }
             _uiState.update { it.copy(lineProbes = results) }
-            showToast("AuraStream v0.1.73 · $modeTag · $onlineCount/${results.size} mirrors online")
+            showToast("AuraStream v${BuildConfig.VERSION_NAME} · $modeTag · $onlineCount/${results.size} mirrors online")
+        }
+    }
+
+    // In-App GitHub Release APK Auto-Updater
+    fun checkForAppUpdate(manual: Boolean = true) {
+        if (_uiState.value.appUpdateState.isChecking || _uiState.value.appUpdateState.isDownloading) {
+            return
+        }
+        if (!repository.isNetworkAvailable()) {
+            if (manual) {
+                _uiState.update {
+                    it.copy(
+                        appUpdateState = it.appUpdateState.copy(
+                            isChecking = false,
+                            errorMessage = "No internet connection"
+                        )
+                    )
+                }
+                showToast("Connect to the internet to check for updates")
+            }
+            return
+        }
+        appUpdateCheckJob?.cancel()
+        appUpdateCheckJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdateState = it.appUpdateState.copy(
+                        isChecking = true,
+                        errorMessage = null,
+                        isUpToDate = false
+                    )
+                )
+            }
+            val result = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
+            result.onSuccess { update ->
+                _uiState.update { state ->
+                    val prev = state.appUpdateState
+                    val sameVersion = prev.availableUpdate?.versionName == update?.versionName
+                    state.copy(
+                        appUpdateState = prev.copy(
+                            isChecking = false,
+                            availableUpdate = update,
+                            isUpToDate = update == null,
+                            dismissedBanner = if (manual) false else (sameVersion && prev.dismissedBanner),
+                            downloadedApkPath = if (sameVersion) prev.downloadedApkPath else null,
+                            needsInstallPermission = if (sameVersion) prev.needsInstallPermission else false,
+                            errorMessage = null,
+                            lastCheckedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                if (manual) {
+                    if (update != null) {
+                        showToast("Update v${update.versionName} is available")
+                    } else {
+                        showToast("AuraStream v${BuildConfig.VERSION_NAME} is up to date")
+                    }
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not check for updates"
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdateState = state.appUpdateState.copy(
+                            isChecking = false,
+                            errorMessage = if (manual) msg else null,
+                            lastCheckedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                if (manual) {
+                    showToast(msg)
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallAppUpdate(context: Context) {
+        val state = _uiState.value.appUpdateState
+        val update = state.availableUpdate ?: return
+        if (state.isDownloading) return
+
+        // If already downloaded & valid on disk, launch installer immediately
+        val cachedPath = state.downloadedApkPath
+        if (!cachedPath.isNullOrBlank()) {
+            val cachedFile = File(cachedPath)
+            if (AppUpdater.verifyApkFile(cachedFile)) {
+                launchVerifiedUpdateInstaller(context, cachedFile)
+                return
+            }
+        }
+
+        val appCtx = context.applicationContext
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = viewModelScope.launch {
+            _uiState.update { cur ->
+                cur.copy(
+                    appUpdateState = cur.appUpdateState.copy(
+                        isDownloading = true,
+                        downloadProgressPercent = 0,
+                        downloadedBytes = 0L,
+                        totalBytes = update.sizeBytes,
+                        errorMessage = null,
+                        needsInstallPermission = false,
+                        dismissedBanner = false
+                    )
+                )
+            }
+            try {
+                val downloadResult = AppUpdater.downloadApk(appCtx, update) { downloaded, total, pct ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                isDownloading = true,
+                                downloadedBytes = downloaded,
+                                totalBytes = total,
+                                downloadProgressPercent = pct
+                            )
+                        )
+                    }
+                }
+                downloadResult.onSuccess { apkFile ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                isDownloading = false,
+                                downloadProgressPercent = 100,
+                                downloadedBytes = apkFile.length(),
+                                totalBytes = apkFile.length(),
+                                downloadedApkPath = apkFile.absolutePath,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    launchVerifiedUpdateInstaller(appCtx, apkFile)
+                }.onFailure { err ->
+                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Update download failed"
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                isDownloading = false,
+                                errorMessage = msg
+                            )
+                        )
+                    }
+                    showToast(msg)
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdateState = cur.appUpdateState.copy(
+                            isDownloading = false,
+                            downloadProgressPercent = 0,
+                            errorMessage = null
+                        )
+                    )
+                }
+                throw ce
+            }
+        }
+    }
+
+    fun retryInstallDownloadedApk(context: Context) {
+        val path = _uiState.value.appUpdateState.downloadedApkPath ?: return
+        val file = File(path)
+        if (AppUpdater.verifyApkFile(file)) {
+            launchVerifiedUpdateInstaller(context.applicationContext, file)
+        } else {
+            _uiState.update { cur ->
+                cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+            }
+            downloadAndInstallAppUpdate(context)
+        }
+    }
+
+    private fun launchVerifiedUpdateInstaller(context: Context, apkFile: File) {
+        when (AppUpdater.launchApkInstaller(context, apkFile)) {
+            InstallLaunchResult.LAUNCHED -> {
+                _uiState.update { cur ->
+                    cur.copy(appUpdateState = cur.appUpdateState.copy(needsInstallPermission = false, errorMessage = null))
+                }
+            }
+            InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                _uiState.update { cur ->
+                    cur.copy(appUpdateState = cur.appUpdateState.copy(needsInstallPermission = true))
+                }
+                showToast("Allow 'Install unknown apps' for AuraStream, then tap Install Update")
+            }
+            InstallLaunchResult.FILE_INVALID -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdateState = cur.appUpdateState.copy(
+                            downloadedApkPath = null,
+                            errorMessage = "Downloaded package was invalid. Tap to retry."
+                        )
+                    )
+                }
+                showToast("Downloaded APK could not be verified. Please retry.")
+            }
+            InstallLaunchResult.FAILED -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdateState = cur.appUpdateState.copy(
+                            errorMessage = "Could not open Android package installer"
+                        )
+                    )
+                }
+                showToast("Unable to open installer on this device")
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        _uiState.update { cur ->
+            cur.copy(
+                appUpdateState = cur.appUpdateState.copy(
+                    isDownloading = false,
+                    downloadProgressPercent = 0,
+                    errorMessage = null
+                )
+            )
+        }
+        showToast("Update download cancelled")
+    }
+
+    fun dismissAppUpdateBanner() {
+        _uiState.update { cur ->
+            cur.copy(appUpdateState = cur.appUpdateState.copy(dismissedBanner = true))
         }
     }
 

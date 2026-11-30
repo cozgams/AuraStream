@@ -297,7 +297,8 @@ class AuraStreamRobolectricTest {
                 assertEquals((keyBytes.size + initBytes.size + seg1Bytes.size + seg2Bytes.size).toLong(), totalBytes)
 
                 val rewritten = indexFile.readText()
-                assertTrue("Rewritten playlist must reference local file:// key", rewritten.contains("""URI="file://"""))
+                assertTrue("Rewritten playlist must reference local key file", rewritten.contains("""URI="key_0.key"""") || rewritten.contains("""URI="file://"""))
+                assertFalse("Rewritten playlist must not contain remote URLs", rewritten.contains("http://") || rewritten.contains("https://"))
                 assertTrue("Rewritten playlist must reference local init segment", rewritten.contains("init_0.mp4"))
                 assertTrue("Rewritten playlist must reference local m4s segments", rewritten.contains("seg_0.m4s"))
                 assertTrue(rewritten.contains("seg_1.m4s"))
@@ -324,9 +325,9 @@ class AuraStreamRobolectricTest {
         assertTrue(lowRam2Gb.isLowRamDevice)
         assertEquals(8 * 1024 * 1024, lowRam2Gb.coverCacheBytes)
         assertEquals(480, lowRam2Gb.coverMaxDimensionPx)
-        assertEquals(8 * 1024 * 1024, lowRam2Gb.playerTargetBufferBytes)
+        assertEquals(12 * 1024 * 1024, lowRam2Gb.playerTargetBufferBytes)
         assertEquals(1, lowRam2Gb.maxConcurrentDownloads)
-        assertTrue(lowRam2Gb.playerMaxBufferMs <= 10_000)
+        assertTrue(lowRam2Gb.playerMaxBufferMs <= 16_000)
 
         val lowRamFlagged = DeviceMemoryProfile.buildBudget(isLowRamFlag = true, totalRamMb = 4096L)
         assertTrue(lowRamFlagged.isLowRamDevice)

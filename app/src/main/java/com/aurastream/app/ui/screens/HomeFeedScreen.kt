@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.media.AudioManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.view.View
@@ -92,12 +93,17 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import com.aurastream.app.data.*
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
@@ -264,10 +270,11 @@ fun HomeFeedScreen(
     val isInPreviewOrRobolectric = LocalInspectionMode.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val sharedHeaders = remember { ConcurrentHashMap<String, String>() }
-    val sharedExoPlayer = remember(context, isInPreviewOrRobolectric) {
+    val sharedHeaders = remember { AtomicReference<Map<String, String>>(emptyMap()) }
+    val playerBundle = remember(context, isInPreviewOrRobolectric) {
         if (isInPreviewOrRobolectric) null else buildLowRamExoPlayer(context, sharedHeaders)
     }
+    val sharedExoPlayer = playerBundle?.player
 
     DisposableEffect(sharedExoPlayer) {
         onDispose {
@@ -384,18 +391,22 @@ fun HomeFeedScreen(
         currentVideo.totalEpisodes,
         1
     )
-    val currentOffline = remember(currentVideo.id, currentEp, uiState.offlineEpisodes, uiState.verifiedOfflineKeys) {
-        val epKey = currentVideo.id to currentEp
-        if (uiState.verifiedOfflineKeys.isNotEmpty()) {
-            uiState.verifiedOfflineKeys.contains(epKey)
-        } else {
-            uiState.offlineEpisodes.any {
-                it.videoId == currentVideo.id && it.epNum == currentEp &&
-                    AuraRepository.isOfflineMediaPlayable(it.videoUrl)
+    val currentOffline = remember(currentVideo.id, currentEp, uiState.verifiedOfflineKeys) {
+        uiState.verifiedOfflineKeys.contains(currentVideo.id to currentEp)
+    }
+    val isPagerSettled by remember { derivedStateOf { !pagerState.isScrollInProgress } }
+
+    // Pause video decoder during active vertical fling so pager animations stay locked at full refresh rate
+    LaunchedEffect(isPagerSettled, sharedExoPlayer) {
+        if (!isPagerSettled && sharedExoPlayer != null) {
+            runCatching {
+                if (sharedExoPlayer.isPlaying) {
+                    sharedExoPlayer.pause()
+                }
             }
         }
     }
-    val isPagerSettled by remember { derivedStateOf { !pagerState.isScrollInProgress } }
+
     val chromePillBg = Color(0x6B090D16)
     val chromePillBorder = Color.White.copy(alpha = 0.18f)
     val chromePillFg = Color.White
@@ -423,9 +434,10 @@ fun HomeFeedScreen(
                 playInfo = playInfo,
                 isActivePage = isCurrentPage,
                 isPagerSettled = isPagerSettled,
+                isContextFeed = contextItems != null,
                 fitVideoToScreen = fitVideoToScreen,
                 cleanViewMode = cleanViewMode,
-                sharedExoPlayer = if (isCurrentPage) sharedExoPlayer else null,
+                playerBundle = if (isCurrentPage) playerBundle else null,
                 sharedHeaders = sharedHeaders,
                 uiState = uiState,
                 viewModel = viewModel,
@@ -675,14 +687,35 @@ fun HomeFeedScreen(
         // Bottom Sheets with safe navigation bar clearance (v0.1.12)
         when (activeSheet) {
             ActivePlayerSheet.EPISODES -> {
+                LaunchedEffect(currentVideo.id) {
+                    viewModel.loadRelatedAndSeasons(currentVideo)
+                }
                 EpisodesBottomSheet(
                     video = currentVideo,
                     currentEp = currentEp,
+                    totalEpisodesOverride = currentTotalEps,
                     detail = uiState.detailCache[currentVideo.id],
                     offlineEpisodes = uiState.offlineEpisodes,
+                    relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
+                    isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
                     onSelectEpisode = { ep ->
                         viewModel.selectEpisode(currentVideo, ep)
                         activeSheet = ActivePlayerSheet.NONE
+                    },
+                    onOpenRelatedVideo = { targetVideo, allRelated ->
+                        activeSheet = ActivePlayerSheet.NONE
+                        val playlist = (listOf(targetVideo) + allRelated.filter { it.id != targetVideo.id }).distinctBy { it.id }
+                        viewModel.pushSubScreen(
+                            SubScreen.ContextFeed(
+                                title = targetVideo.title,
+                                items = playlist,
+                                initialIndex = 0,
+                                initialEpisode = viewModel.getActiveEpisode(targetVideo.id)
+                            )
+                        )
+                    },
+                    onRetryRelated = {
+                        viewModel.loadRelatedAndSeasons(currentVideo, forceRefresh = true)
                     },
                     onOpenBatchDownload = {
                         activeSheet = ActivePlayerSheet.DOWNLOAD
@@ -745,10 +778,11 @@ private fun DramaPlayerPage(
     playInfo: PlayInfo?,
     isActivePage: Boolean,
     isPagerSettled: Boolean,
+    isContextFeed: Boolean,
     fitVideoToScreen: Boolean,
     cleanViewMode: Boolean,
-    sharedExoPlayer: ExoPlayer?,
-    sharedHeaders: ConcurrentHashMap<String, String>,
+    playerBundle: AuraPlayerBundle?,
+    sharedHeaders: AtomicReference<Map<String, String>>,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
     onExitCleanView: () -> Unit,
@@ -808,12 +842,7 @@ private fun DramaPlayerPage(
     }
     val verifiedOfflineUrl = remember(offlineMatch?.videoUrl, uiState.verifiedOfflineKeys, video.id, epNum) {
         val raw = offlineMatch?.videoUrl.orEmpty()
-        when {
-            raw.isBlank() -> null
-            uiState.verifiedOfflineKeys.contains(video.id to epNum) -> raw
-            uiState.verifiedOfflineKeys.isEmpty() && AuraRepository.isOfflineMediaPlayable(raw) -> raw
-            else -> null
-        }
+        if (raw.isNotBlank() && uiState.verifiedOfflineKeys.contains(video.id to epNum)) raw else null
     }
     val playKey = "${video.id}:$epNum"
     val playError = uiState.playErrorByKey[playKey]
@@ -843,9 +872,9 @@ private fun DramaPlayerPage(
     val activeStreamUrl = candidateStreams.getOrNull(safeFallbackIndex)
     val isPlayingOfflineFile = activeStreamUrl?.startsWith("file://") == true
 
-    val exoPlayer = if (isActivePage) sharedExoPlayer else null
+    val exoPlayer = if (isActivePage) playerBundle?.player else null
 
-    DisposableEffect(exoPlayer, candidateStreams, isActivePage, epNum, totalEpisodes, nextOfflineEp) {
+    DisposableEffect(exoPlayer, candidateStreams, isActivePage, epNum, totalEpisodes, nextOfflineEp, isPlayingOfflineFile, isContextFeed) {
         if (exoPlayer == null || !isActivePage) {
             onDispose { }
         } else {
@@ -859,6 +888,7 @@ private fun DramaPlayerPage(
                     } else if (playbackState == Player.STATE_ENDED) {
                         val onlineNow = viewModel.isNetworkAvailable()
                         val targetNextEp = when {
+                            isContextFeed && isPlayingOfflineFile && nextOfflineEp != null -> nextOfflineEp
                             onlineNow && epNum < totalEpisodes -> epNum + 1
                             !onlineNow -> nextOfflineEp
                             else -> null
@@ -885,7 +915,14 @@ private fun DramaPlayerPage(
                     val nextIndex = currentFallback + 1
                     val currentUrl = candidateStreams.getOrNull(currentFallback)
                     val currentlyOffline = currentUrl?.startsWith("file://") == true
-                    if (nextIndex < candidateStreams.size) {
+                    if (currentlyOffline && viewModel.isNetworkAvailable()) {
+                        // Offline file failed while online: invalidate broken local verification and fall back cleanly to online stream
+                        viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
+                        lastPreparedUrl = null
+                        fallbackIndex = 0
+                        isBuffering = true
+                        viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
+                    } else if (nextIndex < candidateStreams.size) {
                         lastPreparedUrl = null
                         fallbackIndex = nextIndex
                     } else if (!autoRefreshedToken && !currentlyOffline) {
@@ -946,13 +983,16 @@ private fun DramaPlayerPage(
     }
 
     // Defer ExoPlayer codec setup until VerticalPager settles so swipes stay completely hitch-free
-    LaunchedEffect(activeStreamUrl, playInfo?.headers, isActivePage, isPagerSettled, streamExhausted, exoPlayer, epNum, totalEpisodes) {
-        if (exoPlayer != null && isActivePage && isPagerSettled && !streamExhausted && !activeStreamUrl.isNullOrBlank()) {
-            sharedHeaders.clear()
-            sharedHeaders["Referer"] = "${AuraApiClient.currentBase}/"
-            sharedHeaders["Origin"] = AuraApiClient.currentBase
-            sharedHeaders["Accept"] = "*/*"
-            playInfo?.headers?.forEach { (k, v) -> sharedHeaders[k] = v }
+    LaunchedEffect(activeStreamUrl, playInfo?.headers, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum, totalEpisodes) {
+        val activeBundle = playerBundle
+        if (exoPlayer != null && activeBundle != null && isActivePage && isPagerSettled && !streamExhausted && !activeStreamUrl.isNullOrBlank()) {
+            val nextHeaders = LinkedHashMap<String, String>(8).apply {
+                put("Referer", "${AuraApiClient.currentBase}/")
+                put("Origin", AuraApiClient.currentBase)
+                put("Accept", "*/*")
+                playInfo?.headers?.forEach { (k, v) -> put(k, v) }
+            }
+            sharedHeaders.set(nextHeaders)
 
             val hasNextAdvance = (viewModel.isNetworkAvailable() && epNum < totalEpisodes) || nextOfflineEp != null
             exoPlayer.repeatMode = if (hasNextAdvance) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
@@ -962,15 +1002,18 @@ private fun DramaPlayerPage(
                 return@LaunchedEffect
             }
 
-            // Tiny settle debounce so fast multi-page flings skip intermediate codec setup
-            delay(60)
+            // Skip debounce for instant local offline playback; brief debounce for network flings
+            val isLocalFile = activeStreamUrl.startsWith("file://")
+            if (!isLocalFile) {
+                delay(45)
+            }
 
-            isBuffering = true
+            isBuffering = !isLocalFile
             firstFrameRendered = false
             lastPreparedUrl = activeStreamUrl
             runCatching {
-                val mediaItem = buildAuraMediaItem(activeStreamUrl)
-                exoPlayer.setMediaItem(mediaItem)
+                val mediaSource = buildAuraMediaSource(activeStreamUrl, activeBundle)
+                exoPlayer.setMediaSource(mediaSource)
                 exoPlayer.prepare()
                 val savedResumeSec = viewModel.getResumePositionSec(video.id, epNum)
                 val initialSeekSec = maxOf(savedResumeSec, uiState.autoSkipIntroSec)
@@ -1198,7 +1241,8 @@ private fun DramaPlayerPage(
                         isFocusable = false
                         isFocusableInTouchMode = false
                         setOnTouchListener { _, _ -> false }
-                        setKeepContentOnPlayerReset(true)
+                        setKeepContentOnPlayerReset(false)
+                        setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
                         subtitleView?.visibility = View.GONE
                         resizeMode = targetResizeMode
                         layoutParams = FrameLayout.LayoutParams(
@@ -1822,7 +1866,7 @@ private fun DramaPlayerPage(
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = "Details · Ep. $epNum / $totalEpisodes",
+                                text = "Episodes · $epNum / $totalEpisodes",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2296,27 +2340,68 @@ private fun CleanRailAction(
 private fun EpisodesBottomSheet(
     video: VideoCard,
     currentEp: Int,
+    totalEpisodesOverride: Int = 0,
     detail: Detail?,
     offlineEpisodes: List<OfflineEpisode>,
+    relatedVideos: List<VideoCard> = emptyList(),
+    isLoadingRelated: Boolean = false,
     onSelectEpisode: (Int) -> Unit,
+    onOpenRelatedVideo: (VideoCard, List<VideoCard>) -> Unit = { _, _ -> },
+    onRetryRelated: () -> Unit = {},
     onOpenBatchDownload: () -> Unit,
     onOpenCreator: ((Author) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val total = (detail?.episodeCount ?: video.episodeCount).coerceAtLeast(1)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val total = maxOf(
+        detail?.episodeCount ?: 0,
+        detail?.totalEpisodes ?: 0,
+        detail?.episodes?.size ?: 0,
+        video.episodeCount,
+        video.totalEpisodes,
+        totalEpisodesOverride,
+        currentEp,
+        1
+    )
     val chunkSize = 30
     val chunkCount = ((total - 1) / chunkSize) + 1
-    var selectedChunk by remember(currentEp) {
+    var selectedChunk by remember(video.id, currentEp, chunkCount) {
         mutableIntStateOf(((currentEp - 1) / chunkSize).coerceIn(0, chunkCount - 1))
     }
+    var activeTab by remember(video.id) { mutableIntStateOf(0) } // 0 = Episodes, 1 = Seasons & More
     val sheetCreator = remember(video.author, detail?.author) {
         val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
         base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
     }
+    val epDurationByNum = remember(detail?.episodes) {
+        detail?.episodes?.associate { it.epNum to it.duration }.orEmpty()
+    }
+    val downloadedEpSet = remember(offlineEpisodes, video.id) {
+        offlineEpisodes.filter { it.videoId == video.id }.map { it.epNum }.toSet()
+    }
+    val baseSeriesTitle = remember(video.title) {
+        extractSeasonBaseTitle(video.title)?.lowercase()
+    }
+    val siblingSeasons = remember(relatedVideos, baseSeriesTitle, video.id) {
+        if (baseSeriesTitle.isNullOrBlank()) {
+            emptyList()
+        } else {
+            relatedVideos.filter { candidate ->
+                candidate.id != video.id &&
+                    (candidate.title.lowercase().contains(baseSeriesTitle) ||
+                        extractSeasonBaseTitle(candidate.title)?.lowercase() == baseSeriesTitle)
+            }
+        }
+    }
+    val siblingIds = remember(siblingSeasons) { siblingSeasons.map { it.id }.toSet() }
+    val otherRelated = remember(relatedVideos, siblingIds) {
+        relatedVideos.filterNot { siblingIds.contains(it.id) }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
@@ -2332,13 +2417,11 @@ private fun EpisodesBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val offlineSeriesCount = remember(offlineEpisodes, video.id) {
-                    offlineEpisodes.count { it.videoId == video.id }
-                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = video.title,
                         style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
                         color = auraColors.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -2346,8 +2429,8 @@ private fun EpisodesBottomSheet(
                     Text(
                         text = buildString {
                             append(if (video.isFinished) "Completed · All $total Episodes" else "Updating · $total Episodes")
-                            if (offlineSeriesCount > 0) {
-                                append(" · $offlineSeriesCount offline")
+                            if (downloadedEpSet.isNotEmpty()) {
+                                append(" · ${downloadedEpSet.size} offline")
                             }
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -2368,6 +2451,7 @@ private fun EpisodesBottomSheet(
                         )
                     }
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 FilledTonalButton(
                     onClick = onOpenBatchDownload,
                     modifier = Modifier.testTag("episodes_sheet_batch_download")
@@ -2378,95 +2462,332 @@ private fun EpisodesBottomSheet(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Batch Download")
+                    Text("Download")
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            // Clean 2-Tab Switcher: Episodes | Seasons & Related
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(auraColors.surface2)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                for (chunk in 0 until chunkCount) {
-                    val startEp = chunk * chunkSize + 1
-                    val endEp = ((chunk + 1) * chunkSize).coerceAtMost(total)
-                    val selected = selectedChunk == chunk
-                    FilterChip(
-                        selected = selected,
-                        onClick = { selectedChunk = chunk },
-                        label = {
-                            Text(
-                                text = "$startEp-$endEp",
-                                fontFamily = JetBrainsMono,
-                                fontSize = 11.sp
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = auraColors.surface2,
-                            labelColor = auraColors.textSecondary,
-                            selectedContainerColor = auraColors.accent,
-                            selectedLabelColor = auraColors.onAccent
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = auraColors.borderSubtle,
-                            selectedBorderColor = auraColors.accent
+                val tabs = listOf(
+                    "Episodes ($total)",
+                    if (siblingSeasons.isNotEmpty()) "Seasons & Related (${relatedVideos.size})"
+                    else if (relatedVideos.isNotEmpty()) "Related (${relatedVideos.size})"
+                    else "Seasons & Related"
+                )
+                tabs.forEachIndexed { idx, label ->
+                    val selected = activeTab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) auraColors.accent else Color.Transparent)
+                            .clickable { activeTab = idx }
+                            .padding(vertical = 8.dp)
+                            .testTag(if (idx == 0) "episodes_tab_episodes" else "episodes_tab_related"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else auraColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                    )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            val startEp = selectedChunk * chunkSize + 1
-            val endEp = ((selectedChunk + 1) * chunkSize).coerceAtMost(total)
-            val episodesInChunk = (startEp..endEp).toList()
-
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(5),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 320.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(episodesInChunk) { ep ->
-                    val isCurrent = ep == currentEp
-                    val isDownloaded = offlineEpisodes.any { it.videoId == video.id && it.epNum == ep }
-                    Box(
+            if (activeTab == 0) {
+                // Inline quick season pills when sibling seasons exist
+                if (siblingSeasons.isNotEmpty()) {
+                    Row(
                         modifier = Modifier
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isCurrent) auraColors.accent else auraColors.surface2)
-                            .border(
-                                width = 1.dp,
-                                color = if (isDownloaded) auraColors.success else auraColors.borderSubtle,
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable { onSelectEpisode(ep) }
-                            .testTag("ep_cell_$ep"),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = ep.toString(),
-                            fontFamily = JetBrainsMono,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = if (isCurrent) Color.White else auraColors.textPrimary
-                        )
-                        if (isDownloaded) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(auraColors.accentSoft)
+                                .border(1.dp, auraColors.accent, RoundedCornerShape(50))
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = video.title,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        siblingSeasons.forEach { seasonVideo ->
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(4.dp)
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isCurrent) Color.White else auraColors.success)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(auraColors.surface2)
+                                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                                    .clickable { onOpenRelatedVideo(seasonVideo, relatedVideos) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("season_chip_${seasonVideo.id}")
+                            ) {
+                                Text(
+                                    text = "${seasonVideo.title} (${seasonVideo.episodeCount} EP)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (chunkCount > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (chunk in 0 until chunkCount) {
+                            val startEp = chunk * chunkSize + 1
+                            val endEp = ((chunk + 1) * chunkSize).coerceAtMost(total)
+                            val selected = selectedChunk == chunk
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectedChunk = chunk },
+                                label = {
+                                    Text(
+                                        text = "$startEp-$endEp",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = auraColors.surface2,
+                                    labelColor = auraColors.textSecondary,
+                                    selectedContainerColor = auraColors.accent,
+                                    selectedLabelColor = auraColors.onAccent
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = auraColors.borderSubtle,
+                                    selectedBorderColor = auraColors.accent
+                                )
                             )
+                        }
+                    }
+                }
+
+                val startEp = selectedChunk * chunkSize + 1
+                val endEp = ((selectedChunk + 1) * chunkSize).coerceAtMost(total)
+                val episodesInChunk = (startEp..endEp).toList()
+
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(5),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 340.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(episodesInChunk) { ep ->
+                        val isCurrent = ep == currentEp
+                        val isDownloaded = downloadedEpSet.contains(ep)
+                        val durSec = epDurationByNum[ep] ?: 0
+                        Box(
+                            modifier = Modifier
+                                .height(if (durSec > 0) 50.dp else 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isCurrent) auraColors.accent else auraColors.surface2)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isDownloaded) auraColors.success else auraColors.borderSubtle,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onSelectEpisode(ep) }
+                                .testTag("ep_cell_$ep"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = ep.toString(),
+                                    fontFamily = JetBrainsMono,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = if (isCurrent) Color.White else auraColors.textPrimary
+                                )
+                                if (durSec > 0) {
+                                    Text(
+                                        text = formatDurationSec(durSec),
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 9.sp,
+                                        color = if (isCurrent) Color.White.copy(alpha = 0.85f) else auraColors.textMuted
+                                    )
+                                }
+                            }
+                            if (isDownloaded) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isCurrent) Color.White else auraColors.success)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Tab 2: Other Seasons & Related Series
+                if (isLoadingRelated && relatedVideos.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = auraColors.accent, modifier = Modifier.size(28.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "Loading seasons and related series...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                    }
+                } else if (relatedVideos.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(auraColors.surface2)
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "No other seasons or related videos loaded yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
+                            )
+                            OutlinedButton(
+                                onClick = onRetryRelated,
+                                modifier = Modifier.testTag("episodes_retry_related_button")
+                            ) {
+                                Text("Refresh")
+                            }
+                        }
+                    }
+                } else {
+                    val orderedRelated = remember(siblingSeasons, otherRelated) {
+                        siblingSeasons + otherRelated
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (siblingSeasons.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "OTHER SEASONS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp,
+                                    color = auraColors.accent
+                                )
+                            }
+                        }
+                        items(orderedRelated, key = { it.id }) { item ->
+                            val isSeasonMatch = siblingIds.contains(item.id)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(auraColors.surface2)
+                                    .border(
+                                        width = if (isSeasonMatch) 1.dp else 0.6.dp,
+                                        color = if (isSeasonMatch) auraColors.accent.copy(alpha = 0.55f) else auraColors.borderSubtle,
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { onOpenRelatedVideo(item, orderedRelated) }
+                                    .padding(10.dp)
+                                    .testTag("related_series_${item.id}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DecryptingCoverImage(
+                                    coverUrl = item.cover,
+                                    title = item.title,
+                                    seedId = item.id,
+                                    modifier = Modifier
+                                        .width(56.dp)
+                                        .height(74.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            if (isSeasonMatch) append("Related Season · ")
+                                            append("${item.episodeCount} Episodes")
+                                            if (item.score > 0.0) {
+                                                append(" · ")
+                                                append(String.format(java.util.Locale.US, "%.1f", item.score))
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isSeasonMatch) auraColors.accent else auraColors.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (item.tags.isNotEmpty()) {
+                                        Text(
+                                            text = item.tags.take(3).joinToString(" · "),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = auraColors.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.PlayCircleOutline,
+                                    contentDescription = "Play ${item.title}",
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3243,6 +3564,29 @@ private fun formatCount(count: Int): String {
     }
 }
 
+@AndroidOptIn(UnstableApi::class)
+private class AuraPlayerBundle(
+    val player: ExoPlayer,
+    val hlsFactory: HlsMediaSource.Factory,
+    val progressiveFactory: ProgressiveMediaSource.Factory,
+    val defaultFactory: DefaultMediaSourceFactory
+)
+
+@AndroidOptIn(UnstableApi::class)
+private fun buildAuraMediaSource(streamUrl: String, bundle: AuraPlayerBundle): MediaSource {
+    val mediaItem = buildAuraMediaItem(streamUrl)
+    val mime = mediaItem.localConfiguration?.mimeType
+    val lower = streamUrl.lowercase()
+    return when {
+        mime == MimeTypes.APPLICATION_M3U8 || lower.contains(".m3u8") || lower.contains("/hls/") || lower.contains("format=hls") ->
+            bundle.hlsFactory.createMediaSource(mediaItem)
+        mime == MimeTypes.VIDEO_MP4 || lower.endsWith(".mp4") || lower.contains(".mp4?") ->
+            bundle.progressiveFactory.createMediaSource(mediaItem)
+        else ->
+            bundle.defaultFactory.createMediaSource(mediaItem)
+    }
+}
+
 private fun buildAuraMediaItem(streamUrl: String): MediaItem {
     val builder = MediaItem.Builder()
     if (streamUrl.startsWith("file://")) {
@@ -3268,8 +3612,8 @@ private fun buildAuraMediaItem(streamUrl: String): MediaItem {
 @AndroidOptIn(UnstableApi::class)
 private fun buildLowRamExoPlayer(
     context: android.content.Context,
-    sharedHeaders: ConcurrentHashMap<String, String>
-): ExoPlayer? {
+    sharedHeaders: AtomicReference<Map<String, String>>
+): AuraPlayerBundle? {
     return runCatching {
         val budget = DeviceMemoryProfile.detect(context)
 
@@ -3288,12 +3632,19 @@ private fun buildLowRamExoPlayer(
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setEnableDecoderFallback(true)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    forceEnableMediaCodecAsynchronousQueueing()
+                }
+            }
 
         val trackSelector = DefaultTrackSelector(context).apply {
             val paramsBuilder = buildUponParameters()
                 .setTunnelingEnabled(false)
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
+                .setAllowMultipleAdaptiveSelections(true)
+                .setForceHighestSupportedBitrate(false)
             if (budget.isLowRamDevice) {
                 paramsBuilder.setMaxVideoSize(1280, 1920)
                     .setMaxVideoFrameRate(30)
@@ -3302,7 +3653,9 @@ private fun buildLowRamExoPlayer(
         }
 
         val httpFactory = androidx.media3.datasource.DataSource.Factory {
-            val dynamicProps = HashMap<String, String>(sharedHeaders)
+            val snapshot = sharedHeaders.get()
+            val dynamicProps = HashMap<String, String>(snapshot.size + 2)
+            dynamicProps.putAll(snapshot)
             if (!dynamicProps.containsKey("Referer")) {
                 dynamicProps["Referer"] = "${AuraApiClient.currentBase}/"
             }
@@ -3312,23 +3665,31 @@ private fun buildLowRamExoPlayer(
             DefaultHttpDataSource.Factory()
                 .setUserAgent("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(12_000)
-                .setReadTimeoutMs(20_000)
+                .setConnectTimeoutMs(8_000)
+                .setReadTimeoutMs(15_000)
                 .setDefaultRequestProperties(dynamicProps)
                 .createDataSource()
         }
 
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val retryPolicy = DefaultLoadErrorHandlingPolicy(3)
+        val hlsFactory = HlsMediaSource.Factory(dataSourceFactory)
+            .setAllowChunklessPreparation(true)
+            .setLoadErrorHandlingPolicy(retryPolicy)
+        val progressiveFactory = ProgressiveMediaSource.Factory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(retryPolicy)
+        val defaultFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(retryPolicy)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        ExoPlayer.Builder(context, renderersFactory)
+        val player = ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setMediaSourceFactory(defaultFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -3336,7 +3697,16 @@ private fun buildLowRamExoPlayer(
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
                 videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
             }
+
+        AuraPlayerBundle(
+            player = player,
+            hlsFactory = hlsFactory,
+            progressiveFactory = progressiveFactory,
+            defaultFactory = defaultFactory
+        )
     }.getOrNull()
 }
 

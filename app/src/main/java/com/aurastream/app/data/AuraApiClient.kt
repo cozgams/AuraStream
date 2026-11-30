@@ -971,6 +971,36 @@ object AuraApiClient {
         return detail
     }
 
+    suspend fun fetchRelatedVideos(videoId: Int, seriesTitle: String = ""): List<VideoCard> {
+        val cacheKey = "related:$videoId"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<VideoCard>
+        }
+        val remote = requestUpstream("GET", "/api/videos/$videoId/related")
+        val relatedItems = parseVideoCards(remote).filter { it.id != videoId }
+
+        val baseTitle = extractSeasonBaseTitle(seriesTitle)
+        val seasonMatches = if (!baseTitle.isNullOrBlank() && baseTitle.length >= 2) {
+            val searched = runCatching { searchVideos(baseTitle) }.getOrDefault(emptyList())
+            val normalizedBase = baseTitle.lowercase()
+            searched.filter { candidate ->
+                candidate.id != videoId &&
+                    (candidate.title.lowercase().contains(normalizedBase) ||
+                        extractSeasonBaseTitle(candidate.title)?.lowercase() == normalizedBase)
+            }
+        } else {
+            emptyList()
+        }
+
+        val combined = (seasonMatches + relatedItems).distinctBy { it.id }.take(24)
+        if (combined.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 5 * 60 * 1000L) to combined
+        }
+        return combined
+    }
+
     private fun parseSubtitlesJson(obj: JsonObject): List<SubtitleCue> {
         val arr = (obj["subtitles"] as? JsonArray) ?: (obj["captions"] as? JsonArray) ?: return emptyList()
         val out = mutableListOf<SubtitleCue>()
@@ -1954,8 +1984,7 @@ object AuraApiClient {
                     val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount")
                     totalDownloaded.addAndGet(bytes)
                     if (fresh) newlyDownloaded.addAndGet(bytes)
-                    val localKeyUri = "file://${keyFile.absolutePath}"
-                    rewrittenLines.add(trimmed.replace(match.value, """URI="$localKeyUri""""))
+                    rewrittenLines.add(trimmed.replace(match.value, """URI="${keyFile.name}""""))
                     continue
                 }
             }
@@ -1970,9 +1999,8 @@ object AuraApiClient {
                     val (bytes, fresh) = streamToFileWithRetry(mapUrl, mapFile, "init segment $mapCount", mapRange)
                     totalDownloaded.addAndGet(bytes)
                     if (fresh) newlyDownloaded.addAndGet(bytes)
-                    val localMapUri = "file://${mapFile.absolutePath}"
                     val cleanedMapLine = trimmed
-                        .replace(match.value, """URI="$localMapUri"""")
+                        .replace(match.value, """URI="${mapFile.name}"""")
                         .replace(byteRangeAttrRegex, "")
                     rewrittenLines.add(cleanedMapLine)
                     continue
@@ -1990,7 +2018,7 @@ object AuraApiClient {
                 val segIdx = segCount++
                 val segFile = File(targetDir, "seg_${segIdx}.$segExt")
                 segJobs.add(HlsSegJob(segIdx, segUrl, segFile, segRange))
-                rewrittenLines.add("file://${segFile.absolutePath}")
+                rewrittenLines.add(segFile.name)
             } else {
                 rewrittenLines.add(rawLine)
             }
@@ -2169,7 +2197,7 @@ object AuraApiClient {
             val advice = "Active Line: $base | Proxy: ${proxyMode.label} | Strict Security: ${if (strictSecurity) "ON" else "OFF"}"
             val rawReport = buildString {
                 appendLine("=== AuraStream Network Diagnostic Report ===")
-                appendLine("Version: 0.1.73 (Android Native Client)")
+                appendLine("Version: ${com.aurastream.app.BuildConfig.VERSION_NAME} (Android Native Client)")
                 appendLine("Verdict: $verdict")
                 appendLine("Summary: $summary")
                 appendLine("Active Line: $base (custom=$isCustomLine)")
@@ -2226,3 +2254,16 @@ object AuraApiClient {
         }
     }
 }
+
+private val SEASON_SUFFIX_REGEX = Regex(
+    """(?i)\s*[:：\-–—·]?\s*(?:season\s*\d+|s\d+\b|part\s*\d+|vol\.?\s*\d+|第[一二三四五六七八九十百0-9]+[季部篇])\s*$"""
+)
+
+fun extractSeasonBaseTitle(title: String): String? {
+    val trimmed = title.trim()
+    if (trimmed.isEmpty()) return null
+    val match = SEASON_SUFFIX_REGEX.find(trimmed) ?: return null
+    val base = trimmed.substring(0, match.range.first).trim().trimEnd(':', '：', '-', '–', '—', '·')
+    return base.takeIf { it.length >= 2 }
+}
+

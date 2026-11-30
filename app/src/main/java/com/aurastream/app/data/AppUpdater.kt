@@ -1,0 +1,395 @@
+package com.aurastream.app.data
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.aurastream.app.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.util.concurrent.TimeUnit
+
+/**
+ * In-App One-Tap GitHub Release APK Auto-Updater.
+ * Uses the public GitHub Releases API (no token required).
+ * This App Created by AAA. All rights reserved.
+ */
+data class AppUpdateInfo(
+    val versionName: String,
+    val tagName: String,
+    val title: String,
+    val releaseNotes: String,
+    val downloadUrl: String,
+    val assetName: String,
+    val sizeBytes: Long,
+    val publishedAt: String,
+    val htmlUrl: String
+)
+
+data class AppUpdateState(
+    val isChecking: Boolean = false,
+    val availableUpdate: AppUpdateInfo? = null,
+    val isUpToDate: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgressPercent: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadedApkPath: String? = null,
+    val needsInstallPermission: Boolean = false,
+    val dismissedBanner: Boolean = false,
+    val errorMessage: String? = null,
+    val lastCheckedAtMs: Long = 0L
+)
+
+enum class InstallLaunchResult {
+    LAUNCHED,
+    NEEDS_UNKNOWN_SOURCES_PERMISSION,
+    FILE_INVALID,
+    FAILED
+}
+
+object AppUpdater {
+    const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/cozgams/AuraStream/releases/latest"
+    const val GITHUB_RELEASES_PAGE = "https://github.com/cozgams/AuraStream/releases/latest"
+    const val DEFAULT_MIN_APK_BYTES = 1024L * 1024L // 1 MB minimum sanity threshold for real APKs
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    internal data class SelectedApkAsset(
+        val name: String,
+        val downloadUrl: String,
+        val sizeBytes: Long
+    )
+
+    fun normalizeVersion(raw: String): String {
+        val trimmed = raw.trim().removePrefix("v").removePrefix("V")
+        return trimmed
+            .substringBefore('-')
+            .substringBefore('+')
+            .trim()
+    }
+
+    /**
+     * Compares semantic versions numerically (e.g. "v0.1.100" > "0.1.74" > "0.1.73").
+     * Returns true strictly when [remoteVersionOrTag] is newer than [currentVersion].
+     */
+    fun isNewerVersion(remoteVersionOrTag: String, currentVersion: String): Boolean {
+        val remoteParts = parseNumericSegments(normalizeVersion(remoteVersionOrTag)) ?: return false
+        val currentParts = parseNumericSegments(normalizeVersion(currentVersion)) ?: return false
+        val maxLen = maxOf(remoteParts.size, currentParts.size)
+        for (i in 0 until maxLen) {
+            val r = remoteParts.getOrElse(i) { 0 }
+            val c = currentParts.getOrElse(i) { 0 }
+            if (r != c) return r > c
+        }
+        return false
+    }
+
+    private fun parseNumericSegments(normalized: String): List<Int>? {
+        if (normalized.isBlank()) return null
+        val tokens = normalized.split('.')
+        val nums = ArrayList<Int>(tokens.size)
+        for (token in tokens) {
+            val value = token.trim().toIntOrNull() ?: return null
+            if (value < 0) return null
+            nums.add(value)
+        }
+        return nums.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun selectBestApkAsset(assets: JsonArray): SelectedApkAsset? {
+        var bestAsset: SelectedApkAsset? = null
+        var bestScore = Int.MIN_VALUE
+
+        for (element in assets) {
+            val obj = element as? JsonObject ?: continue
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val url = obj["browser_download_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
+            if (!name.endsWith(".apk", ignoreCase = true) || !url.startsWith("https://", ignoreCase = true)) {
+                continue
+            }
+            val lower = name.lowercase()
+            val isDebug = lower.contains("debug")
+            val score = when {
+                !isDebug && (lower.contains("release") || lower.contains("universal")) -> 100
+                !isDebug && lower.startsWith("aurastream_v") -> 95
+                !isDebug && lower.contains("latest") -> 90
+                !isDebug -> 80
+                else -> 10
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestAsset = SelectedApkAsset(name = name, downloadUrl = url, sizeBytes = size)
+            }
+        }
+        return bestAsset
+    }
+
+    fun sanitizeReleaseNotes(rawNotes: String): String {
+        if (rawNotes.isBlank()) return "Performance improvements, smoother video playback, and stability fixes."
+        val noEmoji = buildString(rawNotes.length) {
+            for (ch in rawNotes) {
+                val code = ch.code
+                if (!ch.isSurrogate() && code !in 0x2600..0x27BF && code != 0xFE0F && code != 0x200D) {
+                    append(ch)
+                }
+            }
+        }
+        val cleaned = noEmoji
+            .replace("\r\n", "\n")
+            .lines()
+            .map { line ->
+                line.trim()
+                    .removePrefix("### ")
+                    .removePrefix("## ")
+                    .removePrefix("# ")
+                    .replace("**", "")
+                    .trim()
+            }
+            .filter { it.isNotBlank() }
+            .take(8)
+            .joinToString("\n")
+        return cleaned.ifBlank { "Performance improvements, smoother video playback, and stability fixes." }
+    }
+
+    fun parseLatestReleaseJson(jsonText: String, currentVersion: String): AppUpdateInfo? {
+        val root = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return null
+        if (root["draft"]?.jsonPrimitive?.booleanOrNull == true) return null
+        if (root["prerelease"]?.jsonPrimitive?.booleanOrNull == true) return null
+
+        val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (tagName.isBlank()) return null
+        if (!isNewerVersion(tagName, currentVersion)) return null
+
+        val assets = root["assets"]?.jsonArray ?: return null
+        val selected = selectBestApkAsset(assets) ?: return null
+
+        val normalizedVersion = normalizeVersion(tagName)
+        val title = root["name"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() } ?: "AuraStream v$normalizedVersion"
+        val body = root["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val publishedAt = root["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+            ?: GITHUB_RELEASES_PAGE
+
+        return AppUpdateInfo(
+            versionName = normalizedVersion,
+            tagName = tagName,
+            title = title,
+            releaseNotes = sanitizeReleaseNotes(body),
+            downloadUrl = selected.downloadUrl,
+            assetName = selected.name,
+            sizeBytes = selected.sizeBytes,
+            publishedAt = publishedAt,
+            htmlUrl = htmlUrl
+        )
+    }
+
+    /**
+     * Validates that a downloaded APK exists, meets size threshold, and starts with valid ZIP/APK PK header.
+     */
+    fun verifyApkFile(file: File, minSizeBytes: Long = DEFAULT_MIN_APK_BYTES): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < minSizeBytes) return false
+        return runCatching {
+            val header = ByteArray(4)
+            RandomAccessFile(file, "r").use { raf ->
+                if (raf.read(header) < 4) return false
+            }
+            header[0] == 0x50.toByte() &&
+                header[1] == 0x4B.toByte() &&
+                header[2] == 0x03.toByte() &&
+                header[3] == 0x04.toByte()
+        }.getOrDefault(false)
+    }
+
+    suspend fun checkForUpdate(
+        currentVersion: String = BuildConfig.VERSION_NAME
+    ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = Request.Builder()
+                .url(GITHUB_LATEST_RELEASE_API)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "AuraStream-Android/$currentVersion")
+                .get()
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                when (response.code) {
+                    200 -> {
+                        val body = response.body?.string().orEmpty()
+                        parseLatestReleaseJson(body, currentVersion)
+                    }
+                    404 -> null
+                    403 -> error("GitHub API rate limit reached. Try again in a moment.")
+                    else -> error("Update server returned HTTP ${response.code}")
+                }
+            }
+        }
+    }
+
+    fun updateCacheDir(context: Context): File {
+        val dir = File(context.cacheDir, "updates")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun targetApkFile(context: Context, update: AppUpdateInfo): File {
+        val safeName = update.assetName
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank { "AuraStream_v${update.versionName}.apk" }
+        return File(updateCacheDir(context), safeName)
+    }
+
+    suspend fun downloadApk(
+        context: Context,
+        update: AppUpdateInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val updatesDir = updateCacheDir(context)
+        val finalFile = targetApkFile(context, update)
+
+        if (verifyApkFile(finalFile)) {
+            val len = finalFile.length()
+            onProgress(len, len, 100)
+            return@withContext Result.success(finalFile)
+        }
+
+        // Clean stale APKs from older update attempts to save phone storage
+        runCatching {
+            updatesDir.listFiles()?.forEach { child ->
+                if (child.isFile && child.name != finalFile.name) {
+                    child.delete()
+                }
+            }
+        }
+
+        val tempFile = File(updatesDir, "${finalFile.name}.part")
+        if (tempFile.exists()) tempFile.delete()
+
+        val request = Request.Builder()
+            .url(update.downloadUrl)
+            .header("Accept", "application/octet-stream")
+            .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+            .get()
+            .build()
+
+        val call = httpClient.newCall(request)
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Download failed (HTTP ${response.code})"))
+                }
+                val body = response.body ?: return@withContext Result.failure(IllegalStateException("Empty APK response"))
+                val totalBytes = body.contentLength().takeIf { it > 0L } ?: update.sizeBytes
+                var downloaded = 0L
+                var lastEmitMs = 0L
+
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read > 0) {
+                                output.write(buffer, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 150L) {
+                                    lastEmitMs = now
+                                    val pct = if (totalBytes > 0L) {
+                                        ((downloaded * 100L) / totalBytes).toInt().coerceIn(1, 99)
+                                    } else {
+                                        0
+                                    }
+                                    onProgress(downloaded, totalBytes, pct)
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (!verifyApkFile(tempFile)) {
+                    tempFile.delete()
+                    return@withContext Result.failure(IllegalStateException("Downloaded APK failed integrity check"))
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tempFile.renameTo(finalFile)) {
+                    tempFile.copyTo(finalFile, overwrite = true)
+                    tempFile.delete()
+                }
+                val finalSize = finalFile.length()
+                onProgress(finalSize, finalSize, 100)
+                Result.success(finalFile)
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            tempFile.delete()
+            throw ce
+        } catch (t: Throwable) {
+            call.cancel()
+            tempFile.delete()
+            Result.failure(t)
+        }
+    }
+
+    fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
+        if (!verifyApkFile(apkFile)) return InstallLaunchResult.FILE_INVALID
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(settingsIntent)
+                return InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
+            }
+            val apkUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(installIntent)
+            InstallLaunchResult.LAUNCHED
+        }.getOrDefault(InstallLaunchResult.FAILED)
+    }
+}

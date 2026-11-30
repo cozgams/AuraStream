@@ -1,0 +1,216 @@
+package com.aurastream.app
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.aurastream.app.data.AppUpdater
+import com.aurastream.app.data.AuraRepository
+import com.aurastream.app.data.DeviceMemoryProfile
+import com.aurastream.app.data.OfflineEpisode
+import com.aurastream.app.data.PersistedVaultState
+import com.aurastream.app.data.VideoCard
+import com.aurastream.app.data.extractSeasonBaseTitle
+import com.aurastream.app.ui.AuraViewModel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileOutputStream
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AppUpdaterAndPlaybackTests {
+
+    @Test
+    fun versionComparisonHandlesSemverAndMultiDigitPatches() {
+        assertTrue(AppUpdater.isNewerVersion("v0.1.75", "0.1.74"))
+        assertTrue(AppUpdater.isNewerVersion("0.1.100", "0.1.74"))
+        assertTrue(AppUpdater.isNewerVersion("v0.2.0", "0.1.99"))
+        assertTrue(AppUpdater.isNewerVersion("1.0.0", "0.9.99"))
+
+        assertFalse(AppUpdater.isNewerVersion("v0.1.74", "0.1.74"))
+        assertFalse(AppUpdater.isNewerVersion("0.1.73", "0.1.74"))
+        assertFalse(AppUpdater.isNewerVersion("v0.1.73-rc1", "0.1.74"))
+        assertFalse(AppUpdater.isNewerVersion("invalid-tag", "0.1.74"))
+        assertFalse(AppUpdater.isNewerVersion("", "0.1.74"))
+    }
+
+    @Test
+    fun parseLatestReleasePrefersReleaseApkOverDebugApkAndSanitizesNotes() {
+        val sampleJson = """
+            {
+              "tag_name": "v0.1.75",
+              "name": "AuraStream v0.1.75",
+              "draft": false,
+              "prerelease": false,
+              "published_at": "2026-11-30T10:00:00Z",
+              "html_url": "https://github.com/cozgams/AuraStream/releases/tag/v0.1.75",
+              "body": "### What's New\n- **Zero-lag** HLS playback\n- Faster offline switching",
+              "assets": [
+                {
+                  "name": "AuraStream-v0.1.75-debug.apk",
+                  "size": 25000000,
+                  "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.75/AuraStream-v0.1.75-debug.apk"
+                },
+                {
+                  "name": "AuraStream-v0.1.75-release.apk",
+                  "size": 24000000,
+                  "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.75/AuraStream-v0.1.75-release.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AppUpdater.parseLatestReleaseJson(sampleJson, currentVersion = "0.1.74")
+        assertNotNull(parsed)
+        assertEquals("0.1.75", parsed!!.versionName)
+        assertEquals("AuraStream-v0.1.75-release.apk", parsed.assetName)
+        assertEquals(24000000L, parsed.sizeBytes)
+        assertTrue(parsed.releaseNotes.contains("Zero-lag HLS playback"))
+        assertFalse(parsed.releaseNotes.contains("**"))
+
+        // Already on 0.1.75 -> returns null
+        assertNull(AppUpdater.parseLatestReleaseJson(sampleJson, currentVersion = "0.1.75"))
+    }
+
+    @Test
+    fun parseLatestReleaseSkipsDraftAndPrerelease() {
+        val draftJson = """
+            {
+              "tag_name": "v0.2.0",
+              "draft": true,
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "AuraStream_v0.2.0.apk",
+                  "size": 20000000,
+                  "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.2.0/AuraStream_v0.2.0.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val preJson = draftJson.replace("\"draft\": true", "\"draft\": false")
+            .replace("\"prerelease\": false", "\"prerelease\": true")
+
+        assertNull(AppUpdater.parseLatestReleaseJson(draftJson, "0.1.74"))
+        assertNull(AppUpdater.parseLatestReleaseJson(preJson, "0.1.74"))
+    }
+
+    @Test
+    fun verifyApkFileValidatesPkZipHeaderAndSize() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dir = File(ctx.cacheDir, "apk_verify_test").apply { mkdirs() }
+        val validApk = File(dir, "valid.apk")
+        val corruptApk = File(dir, "corrupt.apk")
+        val tinyApk = File(dir, "tiny.apk")
+
+        FileOutputStream(validApk).use { out ->
+            out.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+            out.write(ByteArray(2048))
+        }
+        FileOutputStream(corruptApk).use { out ->
+            out.write("<html>not an apk</html>".toByteArray())
+            out.write(ByteArray(2048))
+        }
+        FileOutputStream(tinyApk).use { out ->
+            out.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+        }
+
+        assertTrue(AppUpdater.verifyApkFile(validApk, minSizeBytes = 1024L))
+        assertFalse(AppUpdater.verifyApkFile(corruptApk, minSizeBytes = 1024L))
+        assertFalse(AppUpdater.verifyApkFile(tinyApk, minSizeBytes = 1024L))
+        assertFalse(AppUpdater.verifyApkFile(File(dir, "missing.apk"), minSizeBytes = 1024L))
+
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun offlineHlsValidationSupportsRelativeAndFileUrisAndRejectsBrokenSegments() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val relDir = File(ctx.cacheDir, "hls_rel_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val keyFile = File(relDir, "key_0.key").apply { writeBytes(ByteArray(16) { 1 }) }
+        val initFile = File(relDir, "init_0.m4s").apply { writeBytes(ByteArray(64) { 2 }) }
+        val seg0 = File(relDir, "seg_0.ts").apply { writeBytes(ByteArray(256) { 3 }) }
+        val relPlaylist = File(relDir, "index.m3u8").apply {
+            writeText(
+                """
+                #EXTM3U
+                #EXT-X-PLAYLIST-TYPE:VOD
+                #EXT-X-KEY:METHOD=AES-128,URI="${keyFile.name}"
+                #EXT-X-MAP:URI="${initFile.name}"
+                #EXTINF:4.0,
+                ${seg0.name}
+                #EXT-X-ENDLIST
+                """.trimIndent()
+            )
+        }
+        assertTrue(AuraRepository.isOfflineMediaPlayable("file://${relPlaylist.absolutePath}"))
+
+        // Deleting a referenced segment must invalidate offline playability
+        seg0.delete()
+        assertFalse(AuraRepository.isOfflineMediaPlayable("file://${relPlaylist.absolutePath}"))
+
+        relDir.deleteRecursively()
+    }
+
+    @Test
+    fun seasonBaseTitleExtractorHandlesEnglishAndChineseSeasonSuffixes() {
+        assertEquals("Awakening of Mystic Eyes", extractSeasonBaseTitle("Awakening of Mystic Eyes: Season 1"))
+        assertEquals("Awakening of Mystic Eyes", extractSeasonBaseTitle("Awakening of Mystic Eyes Season 2"))
+        assertEquals("Time Watch", extractSeasonBaseTitle("Time Watch Part 2"))
+        assertEquals("神瞳觉醒", extractSeasonBaseTitle("神瞳觉醒 第一季"))
+        assertEquals("儿媳觉醒", extractSeasonBaseTitle("儿媳觉醒 第二季"))
+        assertNull(extractSeasonBaseTitle("Standalone Drama Title"))
+    }
+
+    @Test
+    fun memoryBudgetProvidesSmoothBuffersAndResumeClampsNearEnd() {
+        val lowRam = DeviceMemoryProfile.buildBudget(isLowRamFlag = true, totalRamMb = 2048L)
+        val standard = DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 6144L)
+        assertTrue(lowRam.playerMinBufferMs >= 4_000)
+        assertTrue(standard.playerMinBufferMs >= 6_000)
+        assertTrue(standard.playerMaxBufferMs >= 20_000)
+        assertTrue(standard.playerBufferForPlaybackMs <= 600)
+
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx)
+        repo.saveVaultState(
+            PersistedVaultState(
+                offlineEpisodes = listOf(
+                    OfflineEpisode(
+                        videoId = 777,
+                        epNum = 1,
+                        title = "Test Drama",
+                        epTitle = "Episode 1",
+                        cover = "",
+                        videoUrl = "file:///tmp/nonexistent.mp4",
+                        sizeBytes = 1024L,
+                        downloadedAt = 1L
+                    )
+                )
+            )
+        )
+        val vm = AuraViewModel(repo)
+        val card = VideoCard(id = 777, title = "Test Drama", cover = "", episodeCount = 5)
+
+        // Mid-episode resume preserved
+        vm.recordWatchProgress(card, epNum = 1, positionSec = 25, durationSec = 90)
+        assertEquals(25, vm.getResumePositionSec(777, 1))
+
+        // Near-end resume resets to 0 to prevent instant STATE_ENDED stall loop
+        vm.recordWatchProgress(card, epNum = 1, positionSec = 88, durationSec = 90)
+        assertEquals(0, vm.getResumePositionSec(777, 1))
+
+        // Invalidating offline verification cleanly drops key for online fallback
+        vm.invalidateOfflineEpisodeVerification(777, 1)
+        assertFalse(vm.uiState.value.verifiedOfflineKeys.contains(777 to 1))
+    }
+}

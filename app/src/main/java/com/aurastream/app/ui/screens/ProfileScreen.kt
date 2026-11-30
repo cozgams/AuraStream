@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.VideoCard
@@ -444,6 +445,149 @@ fun ProfileScreen(
                                 .weight(1f)
                                 .testTag("vault_tab_downloads")
                         )
+                    }
+                }
+
+                // In-App One-Tap APK Update Banner (only displayed when a newer GitHub Release exists)
+                val updateState = uiState.appUpdateState
+                val availableUpdate = updateState.availableUpdate
+                if (availableUpdate != null && (!updateState.dismissedBanner || updateState.isDownloading)) {
+                    val isReadyToInstall = !updateState.downloadedApkPath.isNullOrBlank() && !updateState.isDownloading
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(auraColors.surface1)
+                            .border(1.dp, auraColors.accent.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+                            .padding(14.dp)
+                            .testTag("profile_update_banner"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(auraColors.accentSoft),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SystemUpdate,
+                                    contentDescription = "Update available",
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Update Available · v${availableUpdate.versionName}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val subtitle = when {
+                                    updateState.isDownloading -> {
+                                        val downloadedLabel = formatBytes(updateState.downloadedBytes)
+                                        val totalLabel = if (updateState.totalBytes > 0L) formatBytes(updateState.totalBytes) else ""
+                                        if (totalLabel.isNotBlank()) "Downloading $downloadedLabel / $totalLabel (${updateState.downloadProgressPercent}%)"
+                                        else "Downloading update (${updateState.downloadProgressPercent}%)"
+                                    }
+                                    updateState.needsInstallPermission -> "Permission enabled? Tap Install Update to finish"
+                                    isReadyToInstall -> "APK verified and ready to install"
+                                    availableUpdate.sizeBytes > 0L -> "${formatBytes(availableUpdate.sizeBytes)} · Tap to install latest release"
+                                    else -> "New version ready for one-tap install"
+                                }
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = auraColors.textMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!updateState.isDownloading) {
+                                IconButton(
+                                    onClick = { viewModel.dismissAppUpdateBanner() },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("profile_update_dismiss_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss update banner",
+                                        tint = auraColors.textMuted,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (updateState.isDownloading) {
+                            LinearProgressIndicator(
+                                progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(50)),
+                                color = auraColors.accent,
+                                trackColor = auraColors.surface3
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (updateState.isDownloading) {
+                                OutlinedButton(
+                                    onClick = { viewModel.cancelAppUpdateDownload() },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 42.dp)
+                                        .testTag("profile_update_cancel_button")
+                                ) {
+                                    Text("Cancel Download", fontWeight = FontWeight.SemiBold)
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        if (isReadyToInstall) {
+                                            viewModel.retryInstallDownloadedApk(context)
+                                        } else {
+                                            viewModel.downloadAndInstallAppUpdate(context)
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = auraColors.accent,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
+                                        .testTag("profile_update_download_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isReadyToInstall) Icons.Default.InstallMobile else Icons.Default.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isReadyToInstall) "Install Update" else "Download & Install",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1027,7 +1171,7 @@ fun ProfileScreen(
         // Mandatory AAA Footer Branding
         item {
             Text(
-                text = "AuraStream v0.1.73 · This App Created by AAA. All rights reserved.",
+                text = "AuraStream v${BuildConfig.VERSION_NAME} · This App Created by AAA. All rights reserved.",
                 style = MaterialTheme.typography.bodySmall,
                 color = auraColors.textMuted,
                 textAlign = TextAlign.Center,
