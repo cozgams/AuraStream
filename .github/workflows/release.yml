@@ -57,11 +57,14 @@ jobs:
           GOOGLE_SERVICES_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           set -euo pipefail
-          if [ -n "${KEYSTORE_SECRET_B64:-}" ]; then
-            echo "$KEYSTORE_SECRET_B64" | base64 -d > debug.keystore
-          elif [ -f "debug.keystore.base64" ]; then
+          if [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
-          elif [ ! -f "debug.keystore" ]; then
+          elif [ -n "${KEYSTORE_SECRET_B64:-}" ]; then
+            echo "$KEYSTORE_SECRET_B64" | base64 -d > debug.keystore
+          fi
+
+          if [ ! -f "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1; then
+            rm -f debug.keystore
             keytool -genkey -v \
               -keystore debug.keystore \
               -storepass android \
