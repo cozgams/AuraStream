@@ -262,20 +262,34 @@ class LocalAccountStore internal constructor(
     }
 
     private fun loadEmailAccounts(): Map<String, StoredEmailAccount> {
-        val raw = prefs.getString(KEY_EMAIL_ACCOUNTS, null) ?: return emptyMap()
+        val primary = prefs.getString(KEY_EMAIL_ACCOUNTS, null)
+        if (!primary.isNullOrBlank()) {
+            val parsed = runCatching {
+                json.decodeFromString<Map<String, StoredEmailAccount>>(primary)
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        val backup = prefs.getString(KEY_EMAIL_ACCOUNTS_BACKUP, null) ?: return emptyMap()
         return runCatching {
-            json.decodeFromString<Map<String, StoredEmailAccount>>(raw)
+            val parsed = json.decodeFromString<Map<String, StoredEmailAccount>>(backup)
+            prefs.edit().putString(KEY_EMAIL_ACCOUNTS, backup).apply()
+            parsed
         }.getOrDefault(emptyMap())
     }
 
     private fun persistEmailAccounts(accounts: Map<String, StoredEmailAccount>) {
-        prefs.edit().putString(KEY_EMAIL_ACCOUNTS, json.encodeToString(accounts)).apply()
+        val encoded = json.encodeToString(accounts)
+        prefs.edit()
+            .putString(KEY_EMAIL_ACCOUNTS, encoded)
+            .putString(KEY_EMAIL_ACCOUNTS_BACKUP, encoded)
+            .apply()
     }
 
     companion object {
         private const val PREFS_NAME = "aurastream_accounts_v1"
         private const val KEY_ACTIVE_SESSION = "active_local_session"
         private const val KEY_EMAIL_ACCOUNTS = "email_accounts_map"
+        private const val KEY_EMAIL_ACCOUNTS_BACKUP = "email_accounts_map_backup"
         private const val KEY_GUEST_NAME = "guest_display_name"
         const val GUEST_ACCOUNT_KEY = "guest_local"
         const val MIN_PASSWORD_LENGTH = 8

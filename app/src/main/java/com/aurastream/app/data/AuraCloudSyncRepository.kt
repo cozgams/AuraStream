@@ -11,7 +11,9 @@ import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.PersistentCacheSettings
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.ServerTimestamp
 import com.google.firebase.firestore.snapshots
@@ -29,13 +31,15 @@ data class CloudUserVault(
     val email: String = "",
     val themePreference: String = ThemePreference.LIGHT.name,
     val accentColor: String = AccentColor.BLUE.name,
-    val downloadQuality: String = DownloadQuality.HEVC.name,
+    val downloadQuality: String = DownloadQuality.AUTO.name,
     val baseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
     val autoSkipIntroSec: Long = 0L,
     val audioSyncOffsetMs: Long = 0L,
     val muteOnStartup: Boolean = false,
     val preferHevc: Boolean = true,
     val autoLine: Boolean = true,
+    val stopAfterOneEp: Boolean = false,
+    val streamQualityMode: String = StreamQualityMode.AUTO.name,
     val likes: List<Long> = emptyList(),
     val favs: List<Long> = emptyList(),
     val watchLater: List<Long> = emptyList(),
@@ -67,8 +71,10 @@ class AuraCloudSyncRepository(
     private val auth: FirebaseAuth = Firebase.auth
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+        configureBoundedCache(
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
         )
     )
 
@@ -149,7 +155,9 @@ class AuraCloudSyncRepository(
             val safeAccent = runCatching { AccentColor.valueOf(state.accentColor).name }
                 .getOrDefault(AccentColor.BLUE.name)
             val safeQuality = runCatching { DownloadQuality.valueOf(state.downloadQuality).name }
-                .getOrDefault(DownloadQuality.HEVC.name)
+                .getOrDefault(DownloadQuality.AUTO.name)
+            val safeStreamQuality = runCatching { StreamQualityMode.valueOf(state.streamQualityMode).name }
+                .getOrDefault(StreamQualityMode.AUTO.name)
             val safeBaseLine = state.customBaseLineUrl.trim().take(300)
                 .ifBlank { AuraApiClient.DEFAULT_BASE_URL }
 
@@ -165,6 +173,8 @@ class AuraCloudSyncRepository(
                 "muteOnStartup" to state.muteOnStartup,
                 "preferHevc" to state.preferHevc,
                 "autoLine" to state.autoLine,
+                "stopAfterOneEp" to state.stopAfterOneEp,
+                "streamQualityMode" to safeStreamQuality,
                 "likes" to state.likes.take(500).map { it.toLong() },
                 "favs" to state.favs.take(500).map { it.toLong() },
                 "watchLater" to state.watchLater.take(500).map { it.toLong() },
@@ -244,9 +254,12 @@ class AuraCloudSyncRepository(
                 .get()
                 .await()
             if (!docs.isEmpty) {
-                val batch = db.batch()
-                docs.documents.forEach { batch.delete(it.reference) }
-                batch.commit().await()
+                // Firestore WriteBatch supports max 500 ops; chunk at 400 for safety
+                for (chunk in docs.documents.chunked(400)) {
+                    val batch = db.batch()
+                    chunk.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -284,15 +297,37 @@ class AuraCloudSyncRepository(
         return try {
             requireSignedInUid(userId)
             val validEntries = entries.filter { it.id >= 1 }.distinctBy { it.id }.take(40)
+            var firstFailure: Throwable? = null
             for (entry in validEntries) {
-                upsertWatchHistory(userId, entry)
+                val res = upsertWatchHistory(userId, entry)
+                if (res.isFailure && firstFailure == null) {
+                    firstFailure = res.exceptionOrNull()
+                }
             }
-            Result.success(Unit)
+            if (firstFailure != null) Result.failure(firstFailure) else Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
             Result.failure(e)
+        }
+    }
+
+    companion object {
+        const val FIRESTORE_DISK_CACHE_BYTES: Long = 20L * 1024L * 1024L // 20 MB bounded offline cache
+
+        fun configureBoundedCache(db: FirebaseFirestore): FirebaseFirestore {
+            runCatching {
+                val settings = FirebaseFirestoreSettings.Builder()
+                    .setLocalCacheSettings(
+                        PersistentCacheSettings.newBuilder()
+                            .setSizeBytes(FIRESTORE_DISK_CACHE_BYTES)
+                            .build()
+                    )
+                    .build()
+                db.firestoreSettings = settings
+            }
+            return db
         }
     }
 }

@@ -55,6 +55,12 @@ fun SearchScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     var searchTab by remember { mutableStateOf("dramas") }
 
+    LaunchedEffect(Unit) {
+        if (uiState.hotSearches.isEmpty() && uiState.tagGroups.isEmpty() && !uiState.isRefreshingCatalog) {
+            viewModel.refreshTrendingSearches(silent = true)
+        }
+    }
+
     val bgBrush = Brush.verticalGradient(
         listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
     )

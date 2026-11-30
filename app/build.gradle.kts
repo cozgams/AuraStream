@@ -13,8 +13,8 @@ android {
         applicationId = "com.aurastream.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 175
-        versionName = "0.1.75"
+        versionCode = 176
+        versionName = "0.1.76"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -85,6 +85,8 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.datasource)
+    implementation(libs.androidx.media3.database)
     implementation(libs.androidx.media3.ui)
 
     implementation(platform(libs.firebase.bom))

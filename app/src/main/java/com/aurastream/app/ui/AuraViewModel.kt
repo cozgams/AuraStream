@@ -150,10 +150,20 @@ data class AuraUiState(
     val netDiagReport: NetDiagReport? = null,
     val isRunningDiag: Boolean = false,
     val ramCacheFreedMb: Float = 0f,
+    val cacheBreakdown: CacheBreakdown = CacheBreakdown(),
     val isDownloadQueuePaused: Boolean = false,
     val manualDownloadRequestCount: Int = 0,
     val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
+)
+
+data class CacheBreakdown(
+    val videoPrebufferBytes: Long = 0L,
+    val videoPrebufferCapBytes: Long = 150L * 1024L * 1024L,
+    val coverImageBytes: Long = 0L,
+    val apiCacheEntries: Int = 0,
+    val offlineDownloadsBytes: Long = 0L,
+    val freeStorageBytes: Long = 0L
 )
 
 class AuraViewModel(
@@ -171,7 +181,7 @@ class AuraViewModel(
     private val _uiState = MutableStateFlow(AuraUiState())
     val uiState: StateFlow<AuraUiState> = _uiState.asStateFlow()
 
-    private val downloadJobs = mutableMapOf<String, Job>()
+    private val downloadJobs: MutableMap<String, Job> = ConcurrentHashMap()
     private val downloadSemaphore = Semaphore(permits = DeviceMemoryProfile.current().maxConcurrentDownloads)
     private val pausedDownloadKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pendingQualityByKey: MutableMap<String, DownloadQuality> = ConcurrentHashMap()
@@ -188,6 +198,7 @@ class AuraViewModel(
     private var homeLoadMoreJob: Job? = null
     private var appUpdateCheckJob: Job? = null
     private var appUpdateDownloadJob: Job? = null
+    private var prebufferJob: Job? = null
     private var userExplicitlyChangedThemeInSession: Boolean = false
 
     init {
@@ -218,7 +229,7 @@ class AuraViewModel(
             desc = accountEmail.orEmpty(),
             userType = authMode.name.lowercase()
         )
-        api.autoLineFailover = true
+        api.autoLineFailover = vault.autoLine
 
         val validOffline = vault.offlineEpisodes.distinctBy { it.videoId to it.epNum }
         val completedKeys = validOffline.map { "${it.videoId}:${it.epNum}" }.toSet()
@@ -276,7 +287,7 @@ class AuraViewModel(
                 swipeEp = vault.swipeEp,
                 stopAfterOneEp = vault.stopAfterOneEp,
                 preferHevc = vault.preferHevc,
-                autoLine = true,
+                autoLine = vault.autoLine,
                 strictSecurity = vault.strictSecurity,
                 proxyMode = runCatching { ProxyMode.valueOf(vault.proxyMode) }.getOrDefault(ProxyMode.SYSTEM),
                 customProxyUrl = vault.customProxyUrl,
@@ -286,7 +297,7 @@ class AuraViewModel(
                 autoDownloadNext = vault.autoDownloadNext,
                 autoDeleteWatched = vault.autoDeleteWatched,
                 fullEpisodePreCache = vault.fullEpisodePreCache,
-                nextEpisodePreload = true,
+                nextEpisodePreload = vault.nextEpisodePreload,
                 autoSkipIntroSec = vault.autoSkipIntroSec,
                 audioSyncOffsetMs = vault.audioSyncOffsetMs,
                 subtitleSettings = vault.subtitleSettings,
@@ -447,6 +458,12 @@ class AuraViewModel(
                             )
                         initialVaultMerged = true
 
+                        api.preferHevc = remote.preferHevc
+                        api.autoLineFailover = remote.autoLine
+                        val syncedBaseUrl = remote.baseLineUrl.trim().trimEnd('/')
+                        if (syncedBaseUrl.startsWith("https://", ignoreCase = true) && api.currentBase != syncedBaseUrl) {
+                            api.baseLineUrl = syncedBaseUrl
+                        }
                         _uiState.update { cur ->
                             val updatedProfile = cur.userProfile?.copy(
                                 nickname = remote.displayName.ifBlank { cur.userProfile.nickname },
@@ -463,12 +480,15 @@ class AuraViewModel(
                                     .getOrDefault(cur.accentColor),
                                 downloadQuality = runCatching { DownloadQuality.valueOf(remote.downloadQuality) }
                                     .getOrDefault(cur.downloadQuality),
-                                baseLineUrl = remote.baseLineUrl.ifBlank { cur.baseLineUrl },
+                                streamQualityMode = runCatching { StreamQualityMode.valueOf(remote.streamQualityMode) }
+                                    .getOrDefault(cur.streamQualityMode),
+                                baseLineUrl = syncedBaseUrl.ifBlank { cur.baseLineUrl },
                                 autoSkipIntroSec = remote.autoSkipIntroSec.toInt().coerceIn(0, 90),
                                 audioSyncOffsetMs = remote.audioSyncOffsetMs.toInt().coerceIn(-500, 500),
                                 muteOnStartup = remote.muteOnStartup,
                                 preferHevc = remote.preferHevc,
                                 autoLine = remote.autoLine,
+                                stopAfterOneEp = remote.stopAfterOneEp,
                                 userProfile = updatedProfile,
                                 cloudSynced = true,
                                 lastCloudSyncAtMs = System.currentTimeMillis(),
@@ -547,6 +567,9 @@ class AuraViewModel(
         searchJob?.cancel()
         homeFeedJob?.cancel()
         homeLoadMoreJob?.cancel()
+        appUpdateCheckJob?.cancel()
+        appUpdateDownloadJob?.cancel()
+        prebufferJob?.cancel()
     }
 
     private fun buildPersistedState(): PersistedVaultState {
@@ -774,6 +797,7 @@ class AuraViewModel(
     }
 
     fun openDramaInFeed(card: VideoCard, listContext: List<VideoCard> = listOf(card), epNum: Int = 1) {
+        val safeEp = epNum.coerceAtLeast(1)
         indexVideos(listContext + card)
         val dedupedContext = listContext.distinctBy { it.id }
         val targetList = if (dedupedContext.any { it.id == card.id }) {
@@ -784,16 +808,16 @@ class AuraViewModel(
         val index = targetList.indexOfFirst { it.id == card.id }.coerceAtLeast(0)
         _uiState.update { state ->
             state.copy(
-                activeEpisodeByVideo = state.activeEpisodeByVideo + (card.id to epNum),
+                activeEpisodeByVideo = state.activeEpisodeByVideo + (card.id to safeEp),
                 subScreenStack = state.subScreenStack + SubScreen.ContextFeed(
                     title = card.title,
                     items = targetList,
                     initialIndex = index,
-                    initialEpisode = epNum
+                    initialEpisode = safeEp
                 )
             )
         }
-        ensureVideoDetailLoaded(card.id, epNum)
+        ensureVideoDetailLoaded(card.id, safeEp)
     }
 
     fun setCurrentHomeIndex(index: Int) {
@@ -919,6 +943,7 @@ class AuraViewModel(
     }
 
     fun refreshDiscoveryCatalog() {
+        if (_uiState.value.isRefreshingCatalog) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshingCatalog = true) }
             val shortJob = async { api.fetchCategory("ai-duanju", "latest") }
@@ -959,7 +984,7 @@ class AuraViewModel(
         }
     }
 
-    fun refreshTrendingSearches() {
+    fun refreshTrendingSearches(silent: Boolean = false) {
         viewModelScope.launch {
             val hotJob = async { api.fetchHotSearches() }
             val tagsJob = async { api.fetchTagGroups() }
@@ -977,7 +1002,9 @@ class AuraViewModel(
                     searchKeywords = keywords.ifEmpty { state.searchKeywords }
                 )
             }
-            showToast(if (hot.isNotEmpty() || keywords.isNotEmpty()) "Trending searches refreshed" else "Unable to refresh trending searches")
+            if (!silent) {
+                showToast(if (hot.isNotEmpty() || keywords.isNotEmpty()) "Trending searches refreshed" else "Unable to refresh trending searches")
+            }
         }
     }
 
@@ -1192,6 +1219,66 @@ class AuraViewModel(
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * Silently pre-buffers the opening seconds of the upcoming episode (or next Home drama in 1-EP mode)
+     * into the bounded Media3 SimpleCache after the active video has rendered its first frame.
+     */
+    fun prebufferUpcomingPlayback(
+        context: Context,
+        currentVideo: VideoCard,
+        currentEp: Int,
+        totalEpisodes: Int,
+        nextFeedVideo: VideoCard?,
+        isContextFeed: Boolean
+    ) {
+        val state = _uiState.value
+        if (!state.nextEpisodePreload || !repository.isNetworkAvailable()) return
+
+        val (targetVideoId, targetEp) = when {
+            state.stopAfterOneEp && !isContextFeed && nextFeedVideo != null ->
+                nextFeedVideo.id to getActiveEpisode(nextFeedVideo.id)
+            currentEp < totalEpisodes ->
+                currentVideo.id to (currentEp + 1)
+            nextFeedVideo != null ->
+                nextFeedVideo.id to getActiveEpisode(nextFeedVideo.id)
+            else -> return
+        }
+        if (targetVideoId <= 0 || targetEp <= 0) return
+        if (state.verifiedOfflineKeys.contains(targetVideoId to targetEp)) return
+
+        val appCtx = context.applicationContext
+        val preferHevc = state.preferHevc
+        val playKey = "$targetVideoId:$targetEp"
+
+        prebufferJob?.cancel()
+        prebufferJob = viewModelScope.launch(Dispatchers.IO) {
+            val cachedPlay = _uiState.value.playInfoCache[playKey]
+            val playInfo = cachedPlay ?: api.fetchPlayInfo(targetVideoId, targetEp, forceRefresh = false)
+                ?: return@launch
+            if (cachedPlay == null) {
+                val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
+                _uiState.update { cur ->
+                    if (cur.playInfoCache[playKey] != null) cur
+                    else cur.copy(
+                        playInfoCache = boundedMapPut(cur.playInfoCache, playKey, playInfo, maxEntries),
+                        playErrorByKey = cur.playErrorByKey - playKey
+                    )
+                }
+            }
+            val streamUrl = if (preferHevc && playInfo.videoUrlHevc.isNotBlank()) {
+                playInfo.videoUrlHevc
+            } else {
+                playInfo.videoUrl.ifBlank { playInfo.videoUrlHevc }
+            }
+            if (streamUrl.isBlank() || streamUrl.startsWith("file://")) return@launch
+            EpisodePrebufferManager.prebufferEpisode(
+                context = appCtx,
+                streamUrl = streamUrl,
+                headers = playInfo.headers
+            )
         }
     }
 
@@ -2257,6 +2344,13 @@ class AuraViewModel(
         val directPlay = runCatching { api.fetchPlayInfo(resolved.id, 1) }.getOrNull()
         if (directPlay != null && (directPlay.videoUrl.isNotBlank() || directPlay.videoUrlHevc.isNotBlank())) {
             val card = buildCommunityVideoCard(resolved, resolved.id)
+            val updated = resolved.copy(videoId = resolved.id)
+            _uiState.update { state ->
+                state.copy(
+                    postDetailCache = state.postDetailCache + (post.id to updated),
+                    knownVideos = state.knownVideos + (resolved.id to card)
+                )
+            }
             return card to directPlay
         }
         val matched = runCatching { api.searchVideos(resolved.title).firstOrNull() }.getOrNull()
@@ -2351,6 +2445,10 @@ class AuraViewModel(
         }
 
         // Resolve asynchronously from post detail / linked video
+        if (!repository.isNetworkAvailable()) {
+            showToast("Offline · Connect to the internet to download this thread video")
+            return
+        }
         showToast("Resolving thread video for download...")
         viewModelScope.launch {
             val target = resolveCommunityPostTarget(resolved)
@@ -3141,6 +3239,10 @@ class AuraViewModel(
     }
 
     fun setNextEpisodePreload(enabled: Boolean) {
+        if (!enabled) {
+            prebufferJob?.cancel()
+            prebufferJob = null
+        }
         _uiState.update { it.copy(nextEpisodePreload = enabled) }
         saveLocalOnly()
     }
@@ -3398,18 +3500,114 @@ class AuraViewModel(
         }
     }
 
-    fun runRamBoosterAndCachePurge() {
-        val imageBytes = AesImageDecryptor.cacheSizeBytes()
-        AesImageDecryptor.clearCache()
-        api.clearApiCache()
-        val freedMb = (imageBytes.toFloat() / (1024f * 1024f))
+    private fun computeAndPublishCacheBreakdown(appCtx: Context) {
+        val videoBytes = EpisodePrebufferManager.cacheSizeBytes(appCtx)
+        val videoCapBytes = EpisodePrebufferManager.maxCacheBytes(appCtx)
+        val coverBytes = AesImageDecryptor.cacheSizeBytes()
+        val apiEntries = api.apiCacheEntryCount() + _uiState.value.playInfoCache.size
+        val offlineBytes = repository.offlineDownloadsTotalBytes()
+        val freeBytes = repository.availableStorageBytes()
         _uiState.update { state ->
             state.copy(
-                playInfoCache = emptyMap(),
-                ramCacheFreedMb = freedMb
+                cacheBreakdown = CacheBreakdown(
+                    videoPrebufferBytes = videoBytes,
+                    videoPrebufferCapBytes = videoCapBytes,
+                    coverImageBytes = coverBytes,
+                    apiCacheEntries = apiEntries,
+                    offlineDownloadsBytes = offlineBytes,
+                    freeStorageBytes = freeBytes
+                )
             )
         }
-        showToast(String.format(java.util.Locale.US, "Cleared %.1f MB of cached images and buffers", freedMb))
+    }
+
+    fun refreshCacheBreakdown(context: Context) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            computeAndPublishCacheBreakdown(appCtx)
+        }
+    }
+
+    fun clearVideoPrebufferCache(context: Context) {
+        val appCtx = context.applicationContext
+        prebufferJob?.cancel()
+        prebufferJob = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val freedBytes = EpisodePrebufferManager.clearCache(appCtx)
+            val freedMb = freedBytes.toFloat() / (1024f * 1024f)
+            _uiState.update { it.copy(ramCacheFreedMb = freedMb) }
+            computeAndPublishCacheBreakdown(appCtx)
+            showToast(String.format(java.util.Locale.US, "Cleared %.1f MB of video pre-buffer cache", freedMb))
+        }
+    }
+
+    fun clearCoverImageCache(context: Context) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            val before = AesImageDecryptor.cacheSizeBytes()
+            AesImageDecryptor.clearCache()
+            val freedMb = before.toFloat() / (1024f * 1024f)
+            _uiState.update { it.copy(ramCacheFreedMb = freedMb) }
+            computeAndPublishCacheBreakdown(appCtx)
+            showToast(String.format(java.util.Locale.US, "Cleared %.1f MB of cover image cache", freedMb))
+        }
+    }
+
+    fun clearApiMetadataCache(context: Context) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleared = api.clearApiCache() + _uiState.value.playInfoCache.size
+            _uiState.update { it.copy(playInfoCache = emptyMap()) }
+            computeAndPublishCacheBreakdown(appCtx)
+            showToast("Cleared $cleared cached API entries")
+        }
+    }
+
+    fun runRamBoosterAndCachePurge(context: Context? = null) {
+        prebufferJob?.cancel()
+        prebufferJob = null
+        val appCtx = context?.applicationContext
+        val isDownloadingUpdate = _uiState.value.appUpdateState.isDownloading
+        viewModelScope.launch(Dispatchers.IO) {
+            val videoBytes = if (appCtx != null) EpisodePrebufferManager.clearCache(appCtx) else 0L
+            val imageBytes = AesImageDecryptor.cacheSizeBytes()
+            AesImageDecryptor.clearCache()
+            api.clearApiCache()
+            val updateApkBytes = if (appCtx != null && !isDownloadingUpdate) {
+                listOf(File(appCtx.cacheDir, "updates"), File(appCtx.cacheDir, "app_updates")).sumOf { dir ->
+                    runCatching {
+                        if (dir.exists()) {
+                            val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                            dir.deleteRecursively()
+                            size
+                        } else 0L
+                    }.getOrDefault(0L)
+                }
+            } else 0L
+            val totalFreedBytes = videoBytes + imageBytes + updateApkBytes
+            val freedMb = totalFreedBytes.toFloat() / (1024f * 1024f)
+            _uiState.update { state ->
+                state.copy(
+                    playInfoCache = emptyMap(),
+                    ramCacheFreedMb = freedMb,
+                    appUpdateState = if (!isDownloadingUpdate && updateApkBytes > 0L) {
+                        state.appUpdateState.copy(downloadedApkPath = null)
+                    } else {
+                        state.appUpdateState
+                    }
+                )
+            }
+            if (appCtx != null) {
+                computeAndPublishCacheBreakdown(appCtx)
+            }
+            showToast(
+                String.format(
+                    java.util.Locale.US,
+                    "Cleared %.1f MB of temp cache (offline downloads protected)",
+                    freedMb
+                )
+            )
+        }
     }
 
     fun autoRecoverAndRefreshFeed() {

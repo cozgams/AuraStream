@@ -27,6 +27,10 @@ service cloud.firestore {
       return v in ['HEVC', 'STANDARD', 'AUTO'];
     }
 
+    function isValidStreamQuality(v) {
+      return v in ['AUTO', 'HIGH', 'DATA_SAVER'];
+    }
+
     function isValidUserVault(data, userId) {
       return data.keys().hasOnly([
         'userId',
@@ -41,6 +45,8 @@ service cloud.firestore {
         'muteOnStartup',
         'preferHevc',
         'autoLine',
+        'stopAfterOneEp',
+        'streamQualityMode',
         'likes',
         'favs',
         'watchLater',
@@ -81,6 +87,8 @@ service cloud.firestore {
       && data.muteOnStartup is bool
       && data.preferHevc is bool
       && data.autoLine is bool
+      && (!('stopAfterOneEp' in data) || data.stopAfterOneEp is bool)
+      && (!('streamQualityMode' in data) || (data.streamQualityMode is string && isValidStreamQuality(data.streamQualityMode)))
       && data.likes is list && data.likes.size() <= 500
       && data.favs is list && data.favs.size() <= 500
       && data.watchLater is list && data.watchLater.size() <= 500
@@ -152,6 +160,8 @@ service cloud.firestore {
           'muteOnStartup',
           'preferHevc',
           'autoLine',
+          'stopAfterOneEp',
+          'streamQualityMode',
           'likes',
           'favs',
           'watchLater',

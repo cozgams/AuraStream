@@ -856,15 +856,16 @@ fun DownloadsStudioScreen(
                                             items = sortedEps,
                                             key = { "${it.videoId}_${it.epNum}" }
                                         ) { epItem ->
-                                            val isResumeEp = seriesHistory?.ep == epItem.epNum
-                                            val isWatchedEp = seriesHistory != null && (
-                                                epItem.epNum < seriesHistory.ep ||
-                                                    (isResumeEp && seriesHistory.dur > 0 && seriesHistory.t * 10 >= seriesHistory.dur * 9)
+                                            val hist = seriesHistory
+                                            val isResumeEp = hist?.ep == epItem.epNum
+                                            val isWatchedEp = hist != null && (
+                                                epItem.epNum < hist.ep ||
+                                                    (isResumeEp && hist.dur > 0 && hist.t * 10 >= hist.dur * 9)
                                                 )
                                             val progressFraction = when {
                                                 isWatchedEp -> 1f
-                                                isResumeEp && (seriesHistory?.dur ?: 0) > 0 ->
-                                                    (seriesHistory!!.t.toFloat() / seriesHistory.dur.toFloat()).coerceIn(0.08f, 0.95f)
+                                                hist != null && epItem.epNum == hist.ep && hist.dur > 0 ->
+                                                    (hist.t.toFloat() / hist.dur.toFloat()).coerceIn(0.08f, 0.95f)
                                                 isResumeEp -> 0.35f
                                                 else -> 0f
                                             }
@@ -1348,6 +1349,7 @@ fun DownloadsStudioScreen(
     }
 
     if (showManageDialog) {
+        val dialogContext = androidx.compose.ui.platform.LocalContext.current
         val freeBytes = storageStats?.freeBytes ?: 0L
         AlertDialog(
             onDismissRequest = { showManageDialog = false },
@@ -1366,7 +1368,7 @@ fun DownloadsStudioScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.runRamBoosterAndCachePurge()
+                        viewModel.runRamBoosterAndCachePurge(dialogContext)
                         showManageDialog = false
                     }
                 ) {

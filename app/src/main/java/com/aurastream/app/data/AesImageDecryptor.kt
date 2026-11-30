@@ -118,13 +118,17 @@ object AesImageDecryptor {
         return count
     }
 
-    fun cacheSizeBytes(): Long {
-        val mem = synchronized(cacheLock) { bitmapCache.size().toLong() }
-        val disk = runCatching {
-            diskCacheDir?.listFiles()?.sumOf { it.length() } ?: 0L
-        }.getOrDefault(0L)
-        return mem + disk
+    fun memoryCacheBytes(): Long {
+        return synchronized(cacheLock) { bitmapCache.size().toLong() }
     }
+
+    fun diskCacheBytes(): Long {
+        return runCatching {
+            diskCacheDir?.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    fun cacheSizeBytes(): Long = memoryCacheBytes() + diskCacheBytes()
 
     fun isStandardImageHeader(bytes: ByteArray): Boolean {
         if (bytes.size < 12) return false

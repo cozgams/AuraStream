@@ -1,0 +1,473 @@
+package com.aurastream.app.data
+
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URI
+import java.util.Collections
+
+data class HlsPrebufferPlan(
+    val variantPlaylistUrl: String? = null,
+    val assetUrls: List<String> = emptyList()
+)
+
+/**
+ * Bounded Media3 SimpleCache & silent next-episode pre-buffering engine.
+ * Keeps temporary streaming pre-buffer strictly inside cacheDir/aura_video_prebuffer,
+ * completely isolated from filesDir/offline_media so offline downloads are never touched.
+ * This App Created by AAA. All rights reserved.
+ */
+@OptIn(UnstableApi::class)
+object EpisodePrebufferManager {
+
+    private const val TAG = "EpisodePrebuffer"
+    private const val CACHE_DIR_NAME = "aura_video_prebuffer"
+    private const val LOW_RAM_CACHE_BYTES = 64L * 1024L * 1024L
+    private const val STANDARD_CACHE_BYTES = 150L * 1024L * 1024L
+    private const val LOW_RAM_MP4_PREBUFFER_BYTES = 1024L * 1024L // 1.0 MB
+    private const val STANDARD_MP4_PREBUFFER_BYTES = 1_536L * 1024L // 1.5 MB
+    private const val MAX_SINGLE_HLS_SEGMENT_BYTES = 3L * 1024L * 1024L // 3.0 MB cap per segment
+    private const val MAX_PLAYLIST_BYTES = 512 * 1024 // 512 KB playlist safety limit
+    private const val MAX_TRACKED_URLS = 18
+
+    private const val DEFAULT_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val cacheLock = Any()
+    @Volatile
+    private var simpleCache: SimpleCache? = null
+    @Volatile
+    private var activeCacheDirPath: String? = null
+    private val prebufferedUrls: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+
+    fun cacheDir(context: Context): File =
+        File(context.applicationContext.cacheDir, CACHE_DIR_NAME)
+
+    fun maxCacheBytes(context: Context): Long {
+        val budget = DeviceMemoryProfile.detect(context.applicationContext)
+        return if (budget.isLowRamDevice) LOW_RAM_CACHE_BYTES else STANDARD_CACHE_BYTES
+    }
+
+    fun getOrCreateCache(context: Context): SimpleCache? {
+        val appCtx = context.applicationContext
+        val dir = cacheDir(appCtx)
+        val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        val existing = simpleCache
+        if (existing != null && activeCacheDirPath == dirPath && dir.exists()) return existing
+        return synchronized(cacheLock) {
+            val locked = simpleCache
+            if (locked != null && activeCacheDirPath == dirPath && dir.exists()) return locked
+            if (locked != null) {
+                runCatching { locked.release() }
+                simpleCache = null
+                activeCacheDirPath = null
+            }
+            runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                val evictor = LeastRecentlyUsedCacheEvictor(maxCacheBytes(appCtx))
+                val dbProvider = StandaloneDatabaseProvider(appCtx)
+                SimpleCache(dir, evictor, dbProvider).also { created ->
+                    simpleCache = created
+                    activeCacheDirPath = dirPath
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to initialize SimpleCache; continuing without disk video cache", err)
+            }.getOrNull()
+        }
+    }
+
+    fun releaseCache() {
+        prebufferedUrls.clear()
+        synchronized(cacheLock) {
+            runCatching { simpleCache?.release() }
+            simpleCache = null
+            activeCacheDirPath = null
+        }
+    }
+
+    /**
+     * Wraps the HTTP upstream with a bounded Media3 CacheDataSource while preserving
+     * DefaultDataSource routing so local file:// offline episodes bypass SimpleCache directly.
+     */
+    fun buildPlaybackDataSourceFactory(
+        context: Context,
+        upstreamHttpFactory: DataSource.Factory
+    ): DataSource.Factory {
+        val cache = getOrCreateCache(context)
+        if (cache == null) {
+            return DefaultDataSource.Factory(context.applicationContext, upstreamHttpFactory)
+        }
+        val cacheDataSourceFactory = CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstreamHttpFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        return DefaultDataSource.Factory(context.applicationContext, cacheDataSourceFactory)
+    }
+
+    /**
+     * Silently pre-buffers the opening seconds of an upcoming episode (HLS playlist + key + init + first segments,
+     * or opening 1-1.5 MB of an MP4) into the shared SimpleCache so switching episodes starts instantaneously.
+     */
+    suspend fun prebufferEpisode(
+        context: Context,
+        streamUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        isLowRam: Boolean = DeviceMemoryProfile.detect(context.applicationContext).isLowRamDevice
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanUrl = streamUrl.trim()
+        if (cleanUrl.isBlank() || cleanUrl.startsWith("file://") || !cleanUrl.startsWith("http")) {
+            return@withContext false
+        }
+        if (prebufferedUrls.contains(cleanUrl)) {
+            return@withContext true
+        }
+        val cache = getOrCreateCache(context) ?: return@withContext false
+        val cacheDataSource = buildPrebufferCacheDataSource(cache, headers)
+
+        try {
+            if (isHlsUrl(cleanUrl)) {
+                val primaryPlaylistText = fetchAndCachePlaylist(cacheDataSource, cleanUrl)
+                    ?: return@withContext false
+                val maxSegments = if (isLowRam) 1 else 2
+                var plan = parseHlsPrebufferPlan(cleanUrl, primaryPlaylistText, maxSegments = maxSegments, preferLowerBandwidth = isLowRam)
+                val variantUrl = plan.variantPlaylistUrl
+                if (!variantUrl.isNullOrBlank()) {
+                    if (!currentCoroutineContext().isActive) return@withContext false
+                    val variantText = fetchAndCachePlaylist(cacheDataSource, variantUrl)
+                        ?: return@withContext false
+                    plan = parseHlsPrebufferPlan(variantUrl, variantText, maxSegments = maxSegments, preferLowerBandwidth = isLowRam)
+                }
+                var warmedAny = false
+                for (assetUrl in plan.assetUrls) {
+                    if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
+                    val cached = cacheWholeAssetWithCap(
+                        cacheDataSource = cacheDataSource,
+                        url = assetUrl,
+                        maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
+                    )
+                    if (cached) warmedAny = true
+                }
+                if (warmedAny || plan.assetUrls.isEmpty()) {
+                    rememberPrebufferedUrl(cleanUrl)
+                    return@withContext true
+                }
+                false
+            } else {
+                val targetBytes = if (isLowRam) LOW_RAM_MP4_PREBUFFER_BYTES else STANDARD_MP4_PREBUFFER_BYTES
+                val cached = cacheRangeIntoSimpleCache(
+                    cacheDataSource = cacheDataSource,
+                    url = cleanUrl,
+                    maxBytes = targetBytes
+                ) || cacheWholeAssetWithCap(
+                    cacheDataSource = cacheDataSource,
+                    url = cleanUrl,
+                    maxBytes = targetBytes
+                )
+                if (cached) {
+                    rememberPrebufferedUrl(cleanUrl)
+                }
+                cached
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.d(TAG, "Prebuffer skipped for $cleanUrl: ${e.message}")
+            false
+        }
+    }
+
+    fun cacheSizeBytes(context: Context): Long {
+        val dir = cacheDir(context)
+        val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        val active = simpleCache
+        if (active != null && activeCacheDirPath == dirPath && dir.exists()) {
+            return runCatching { active.cacheSpace.coerceAtLeast(0L) }.getOrDefault(0L)
+        }
+        if (!dir.exists()) return 0L
+        return runCatching {
+            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
+    }
+
+    /**
+     * Safely evicts all cached video chunks without closing the active SimpleCache instance,
+     * so ongoing or future ExoPlayer playback continues seamlessly.
+     */
+    fun clearCache(context: Context): Long {
+        val dir = cacheDir(context)
+        val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        val beforeBytes = cacheSizeBytes(context)
+        prebufferedUrls.clear()
+        synchronized(cacheLock) {
+            val active = simpleCache
+            if (active != null && activeCacheDirPath == dirPath && dir.exists()) {
+                runCatching {
+                    val keys = ArrayList(active.keys)
+                    for (key in keys) {
+                        runCatching { active.removeResource(key) }
+                    }
+                }
+            } else {
+                runCatching {
+                    if (dir.exists()) {
+                        dir.listFiles()?.forEach { child ->
+                            if (child.isDirectory) child.deleteRecursively() else child.delete()
+                        }
+                    }
+                }
+            }
+        }
+        val afterBytes = cacheSizeBytes(context)
+        return (beforeBytes - afterBytes).coerceAtLeast(0L)
+    }
+
+    private fun rememberPrebufferedUrl(url: String) {
+        synchronized(prebufferedUrls) {
+            if (prebufferedUrls.size >= MAX_TRACKED_URLS) {
+                val iter = prebufferedUrls.iterator()
+                if (iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
+            }
+            prebufferedUrls.add(url)
+        }
+    }
+
+    private fun buildPrebufferCacheDataSource(
+        cache: SimpleCache,
+        headers: Map<String, String>
+    ): CacheDataSource {
+        val props = HashMap<String, String>(headers.size + 3).apply {
+            put("Referer", "${AuraApiClient.currentBase}/")
+            put("Origin", AuraApiClient.currentBase)
+            put("Accept", "*/*")
+            putAll(headers)
+        }
+        val upstreamFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(DEFAULT_USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(6_000)
+            .setReadTimeoutMs(10_000)
+            .setDefaultRequestProperties(props)
+        return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstreamFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .createDataSource()
+    }
+
+    private suspend fun fetchAndCachePlaylist(
+        cacheDataSource: CacheDataSource,
+        playlistUrl: String
+    ): String? {
+        val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse(playlistUrl))
+            .build()
+        val out = ByteArrayOutputStream(8192)
+        val buf = ByteArray(8192)
+        return try {
+            cacheDataSource.open(dataSpec)
+            var total = 0
+            while (currentCoroutineContext().isActive) {
+                val read = cacheDataSource.read(buf, 0, buf.size)
+                if (read == C.RESULT_END_OF_INPUT || read < 0) break
+                if (read > 0) {
+                    total += read
+                    if (total > MAX_PLAYLIST_BYTES) break
+                    out.write(buf, 0, read)
+                }
+            }
+            val text = out.toString(Charsets.UTF_8.name())
+            if (text.contains("#EXTM3U")) text else null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { cacheDataSource.close() }
+        }
+    }
+
+    /**
+     * Caches a full HLS asset (AES key, init segment, or TS/fMP4 chunk) using C.LENGTH_UNSET
+     * so no HTTP Range header is sent on small keys/segments and cache metadata matches HlsMediaSource 1:1.
+     */
+    private suspend fun cacheWholeAssetWithCap(
+        cacheDataSource: CacheDataSource,
+        url: String,
+        maxBytes: Long
+    ): Boolean {
+        val ctx = currentCoroutineContext()
+        val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse(url))
+            .setPosition(0L)
+            .setLength(C.LENGTH_UNSET.toLong())
+            .build()
+        var writerRef: CacheWriter? = null
+        var hitCap = false
+        val progressListener = CacheWriter.ProgressListener { _, bytesCached, _ ->
+            if (!ctx.isActive || bytesCached >= maxBytes) {
+                hitCap = bytesCached >= maxBytes
+                writerRef?.cancel()
+            }
+        }
+        val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
+        writerRef = writer
+        return try {
+            if (!ctx.isActive) return false
+            writer.cache()
+            true
+        } catch (ce: CancellationException) {
+            writer.cancel()
+            throw ce
+        } catch (_: Exception) {
+            hitCap
+        }
+    }
+
+    private suspend fun cacheRangeIntoSimpleCache(
+        cacheDataSource: CacheDataSource,
+        url: String,
+        maxBytes: Long
+    ): Boolean {
+        val ctx = currentCoroutineContext()
+        val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse(url))
+            .setPosition(0L)
+            .setLength(maxBytes)
+            .build()
+        var writerRef: CacheWriter? = null
+        val progressListener = CacheWriter.ProgressListener { _, _, _ ->
+            if (!ctx.isActive) {
+                writerRef?.cancel()
+            }
+        }
+        val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
+        writerRef = writer
+        return try {
+            if (!ctx.isActive) return false
+            writer.cache()
+            true
+        } catch (ce: CancellationException) {
+            writer.cancel()
+            throw ce
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun isHlsUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains(".m3u8") || lower.contains("/hls/") || lower.contains("format=hls")
+    }
+
+    internal fun resolveUrl(baseUrl: String, ref: String): String {
+        val trimmed = ref.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        return runCatching {
+            URI(baseUrl).resolve(trimmed).toString()
+        }.getOrDefault(trimmed)
+    }
+
+    /**
+     * Pure HLS playlist parser for pre-buffering.
+     * - For master playlists: picks a suitable variant playlist URL.
+     * - For media playlists: returns AES key URI, init map URI, and the first [maxSegments] segments in order.
+     */
+    internal fun parseHlsPrebufferPlan(
+        playlistUrl: String,
+        playlistText: String,
+        maxSegments: Int = 2,
+        preferLowerBandwidth: Boolean = false
+    ): HlsPrebufferPlan {
+        if (!playlistText.contains("#EXTM3U")) return HlsPrebufferPlan()
+        val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+
+        // 1. Detect master playlist (#EXT-X-STREAM-INF)
+        val variants = mutableListOf<Pair<Long, String>>()
+        var pendingBandwidth: Long? = null
+        val bwRegex = Regex("""BANDWIDTH=(\d+)""")
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingBandwidth = bwRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+            } else if (!line.startsWith("#") && pendingBandwidth != null) {
+                val resolved = resolveUrl(playlistUrl, line)
+                if (resolved.isNotBlank()) {
+                    variants.add(pendingBandwidth to resolved)
+                }
+                pendingBandwidth = null
+            }
+        }
+        if (variants.isNotEmpty()) {
+            val sorted = variants.sortedBy { it.first }
+            val chosen = if (preferLowerBandwidth) {
+                sorted.first().second
+            } else {
+                // Pick middle/balanced stream for fast startup + sharp quality
+                sorted[sorted.size / 2].second
+            }
+            return HlsPrebufferPlan(variantPlaylistUrl = chosen)
+        }
+
+        // 2. Media playlist: collect key URI, init map URI, and opening N segments
+        val assets = LinkedHashSet<String>()
+        val uriAttrRegex = Regex("""URI="([^"]+)"""")
+        var segmentsAdded = 0
+        val limit = maxSegments.coerceIn(1, 3)
+
+        for (line in lines) {
+            when {
+                line.startsWith("#EXT-X-KEY") -> {
+                    if (!line.contains("METHOD=NONE", ignoreCase = true)) {
+                        val ref = uriAttrRegex.find(line)?.groupValues?.getOrNull(1)
+                        if (!ref.isNullOrBlank()) {
+                            val resolved = resolveUrl(playlistUrl, ref)
+                            if (resolved.startsWith("http")) assets.add(resolved)
+                        }
+                    }
+                }
+                line.startsWith("#EXT-X-MAP") -> {
+                    val ref = uriAttrRegex.find(line)?.groupValues?.getOrNull(1)
+                    if (!ref.isNullOrBlank()) {
+                        val resolved = resolveUrl(playlistUrl, ref)
+                        if (resolved.startsWith("http")) assets.add(resolved)
+                    }
+                }
+                !line.startsWith("#") -> {
+                    if (segmentsAdded < limit) {
+                        val resolved = resolveUrl(playlistUrl, line)
+                        if (resolved.startsWith("http")) {
+                            assets.add(resolved)
+                            segmentsAdded++
+                        }
+                    }
+                }
+            }
+            if (segmentsAdded >= limit) break
+        }
+        return HlsPrebufferPlan(assetUrls = assets.toList())
+    }
+}

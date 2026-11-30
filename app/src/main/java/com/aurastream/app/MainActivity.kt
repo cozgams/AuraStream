@@ -160,7 +160,9 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
                                 repo.mergeFromAccount(mergeKey)
                             }
                             val databaseId = app.getString(R.string.firestore_database_id)
-                            val db = FirebaseFirestore.getInstance(databaseId)
+                            val db = AuraCloudSyncRepository.configureBoundedCache(
+                                FirebaseFirestore.getInstance(databaseId)
+                            )
                             AuraViewModel(
                                 repository = repo,
                                 cloudRepository = AuraCloudSyncRepository(db = db, auth = auth),

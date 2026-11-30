@@ -37,4 +37,5 @@ AGENTS.md
 
 # Local APK builds
 *.apk
+!AAA/*.apk
 *.apk.idsig

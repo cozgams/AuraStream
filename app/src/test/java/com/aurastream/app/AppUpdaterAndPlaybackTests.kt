@@ -283,4 +283,117 @@ class AppUpdaterAndPlaybackTests {
         )
         assertEquals(AuraViewModel.COMMUNITY_POST_VIDEO_ID_OFFSET + 55, vm.resolveCommunityPostVideoId(directVideoPost))
     }
+
+    @Test
+    fun repositoryAndLocalAccountStoreRecoverAutomaticallyFromCorruptedPrimaryJson() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val accountKey = "backup_recovery_test"
+        val repo = AuraRepository(ctx, accountKey = accountKey)
+        repo.saveVaultState(
+            PersistedVaultState(
+                favs = setOf(101, 202),
+                likes = setOf(303),
+                stopAfterOneEp = true,
+                nextEpisodePreload = false
+            )
+        )
+
+        // Simulate crash-truncated primary JSON in SharedPreferences
+        val prefs = ctx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+        prefs.edit().putString("vault_json_v3_$accountKey", "{corrupted_truncated_json").commit()
+
+        val recovered = AuraRepository(ctx, accountKey = accountKey).loadVaultState()
+        assertEquals(setOf(101, 202), recovered.favs)
+        assertEquals(setOf(303), recovered.likes)
+        assertTrue(recovered.stopAfterOneEp)
+        assertFalse(recovered.nextEpisodePreload)
+
+        // Verify nextEpisodePreload = false is honored on ViewModel startup (not hardcoded to true)
+        val vm = AuraViewModel(AuraRepository(ctx, accountKey = accountKey))
+        assertFalse(vm.uiState.value.nextEpisodePreload)
+
+        // LocalAccountStore backup recovery
+        val store = com.aurastream.app.data.LocalAccountStore(ctx)
+        val reg = store.registerEmailAccount("Test User", "recover@example.com", "StrongPass123")
+        assertTrue(reg.isSuccess)
+        val acctPrefs = ctx.getSharedPreferences("aurastream_accounts_v1", Context.MODE_PRIVATE)
+        acctPrefs.edit().putString("email_accounts_map", "{broken").commit()
+        val accounts = com.aurastream.app.data.LocalAccountStore(ctx).listSavedEmailAccounts()
+        assertTrue(accounts.any { it.email == "recover@example.com" })
+    }
+
+    @Test
+    fun episodePrebufferManagerParsesHlsPlansAndIsolatesOfflineMediaOnClear() {
+        val masterUrl = "https://cdn.example.com/dramas/101/master.m3u8"
+        val masterText = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=480x854
+            480p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=720x1280
+            720p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1080x1920
+            1080p/index.m3u8
+        """.trimIndent()
+
+        val stdMasterPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            masterUrl,
+            masterText,
+            maxSegments = 2,
+            preferLowerBandwidth = false
+        )
+        assertEquals("https://cdn.example.com/dramas/101/720p/index.m3u8", stdMasterPlan.variantPlaylistUrl)
+
+        val lowRamMasterPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            masterUrl,
+            masterText,
+            maxSegments = 1,
+            preferLowerBandwidth = true
+        )
+        assertEquals("https://cdn.example.com/dramas/101/480p/index.m3u8", lowRamMasterPlan.variantPlaylistUrl)
+
+        val mediaUrl = "https://cdn.example.com/dramas/101/720p/index.m3u8"
+        val mediaText = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-KEY:METHOD=AES-128,URI="../keys/enc.key"
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:4.0,
+            seg_000.m4s
+            #EXTINF:4.0,
+            seg_001.m4s
+            #EXTINF:4.0,
+            seg_002.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val mediaPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            mediaUrl,
+            mediaText,
+            maxSegments = 2
+        )
+        assertNull(mediaPlan.variantPlaylistUrl)
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/dramas/101/keys/enc.key",
+                "https://cdn.example.com/dramas/101/720p/init.mp4",
+                "https://cdn.example.com/dramas/101/720p/seg_000.m4s",
+                "https://cdn.example.com/dramas/101/720p/seg_001.m4s"
+            ),
+            mediaPlan.assetUrls
+        )
+
+        // Verify clearing video prebuffer cache NEVER touches offline_media downloads
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx)
+        val offlineFile = File(repo.offlineMediaDir(), "protected_ep1.mp4").apply {
+            writeBytes(ByteArray(2048) { 7 })
+        }
+        val prebufferDir = com.aurastream.app.data.EpisodePrebufferManager.cacheDir(ctx).apply { mkdirs() }
+        File(prebufferDir, "temp_chunk.exo").writeBytes(ByteArray(4096) { 3 })
+        assertTrue(com.aurastream.app.data.EpisodePrebufferManager.cacheSizeBytes(ctx) >= 4096L)
+
+        com.aurastream.app.data.EpisodePrebufferManager.clearCache(ctx)
+        assertEquals(0L, com.aurastream.app.data.EpisodePrebufferManager.cacheSizeBytes(ctx))
+        assertTrue("Offline download must remain protected after cache clear", offlineFile.exists() && offlineFile.length() == 2048L)
+        offlineFile.delete()
+    }
 }

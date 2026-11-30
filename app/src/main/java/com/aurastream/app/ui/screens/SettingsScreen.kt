@@ -80,6 +80,10 @@ fun SettingsScreen(
             }
         )
     }
+    LaunchedEffect(context, uiState.offlineEpisodes.size) {
+        viewModel.refreshCacheBreakdown(context)
+    }
+
     DisposableEffect(lifecycleOwner, context) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
@@ -91,6 +95,7 @@ fun SettingsScreen(
                 } else {
                     true
                 }
+                viewModel.refreshCacheBreakdown(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -118,7 +123,9 @@ fun SettingsScreen(
         HorizontalDivider(color = auraColors.borderSubtle, thickness = 0.6.dp)
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("settings_list"),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
@@ -234,6 +241,22 @@ fun SettingsScreen(
             item {
                 SettingsGroupCard(icon = Icons.Default.PlayCircleOutline, header = "PLAYBACK & DOWNLOADS") {
                     SettingsSwitchRow(
+                        title = "Instant Episode Pre-Buffering",
+                        subtitle = "Pre-buffer opening seconds of the next episode for instant start",
+                        checked = uiState.nextEpisodePreload,
+                        testTag = "settings_prebuffer_switch",
+                        onCheckedChange = { viewModel.setNextEpisodePreload(it) }
+                    )
+                    GroupDivider()
+                    SettingsSwitchRow(
+                        title = "1-Episode Home Mode",
+                        subtitle = "Stop after 1 episode per drama on Home and advance to the next series",
+                        checked = uiState.stopAfterOneEp,
+                        testTag = "settings_stop_one_ep_switch",
+                        onCheckedChange = { viewModel.setStopAfterOneEp(it) }
+                    )
+                    GroupDivider()
+                    SettingsSwitchRow(
                         title = "Mute on Startup",
                         subtitle = "Start feed playback muted",
                         checked = uiState.muteOnStartup,
@@ -256,9 +279,24 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 3: Storage & Notifications
+            // Section 3: Storage & Cache Manager
             item {
-                SettingsGroupCard(icon = Icons.Default.Tune, header = "STORAGE & NOTIFICATIONS") {
+                val breakdown = uiState.cacheBreakdown
+                val freePhoneBytes = if (breakdown.freeStorageBytes > 0L) {
+                    breakdown.freeStorageBytes
+                } else {
+                    4L * 1024L * 1024L * 1024L
+                }
+                val estCapacityEps = remember(freePhoneBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
+                    AuraRepository.calculateDownloadableEpisodeCount(
+                        freeBytes = freePhoneBytes,
+                        quality = uiState.downloadQuality,
+                        existingEpisodes = uiState.offlineEpisodes
+                    )
+                }
+                val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.coverImageBytes
+
+                SettingsGroupCard(icon = Icons.Default.Storage, header = "STORAGE & CACHE MANAGER") {
                     SettingsDisclosureRow(
                         title = "Download Notifications",
                         value = if (notificationsGranted) "Allowed" else "Off",
@@ -279,33 +317,44 @@ fun SettingsScreen(
                         }
                     )
                     GroupDivider()
-                    var freePhoneBytes by remember { mutableLongStateOf(4L * 1024L * 1024L * 1024L) }
-                    LaunchedEffect(context, uiState.offlineEpisodes.size) {
-                        freePhoneBytes = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val usable = context.filesDir.usableSpace
-                                if (usable > 0L) usable else 4L * 1024L * 1024L * 1024L
-                            }.getOrDefault(4L * 1024L * 1024L * 1024L)
-                        }
-                    }
-                    val estCapacityEps = remember(freePhoneBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
-                        AuraRepository.calculateDownloadableEpisodeCount(
-                            freeBytes = freePhoneBytes,
-                            quality = uiState.downloadQuality,
-                            existingEpisodes = uiState.offlineEpisodes
-                        )
-                    }
                     SettingsDisclosureRow(
-                        title = "Download Folder",
-                        value = "${formatBytes(freePhoneBytes)} free · ~$estCapacityEps eps",
+                        title = "Download Folder (Protected)",
+                        value = "${formatBytes(breakdown.offlineDownloadsBytes)} · ${uiState.offlineEpisodes.size} eps · ~$estCapacityEps free",
                         testTag = "settings_storage_capacity_button",
                         onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
+                    )
+                    GroupDivider()
+                    CacheBucketRow(
+                        title = "Video Pre-Buffer Cache",
+                        subtitle = "Bounded cap: ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode startup",
+                        sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
+                        actionLabel = "Clear",
+                        testTag = "clear_video_prebuffer_button",
+                        onAction = { viewModel.clearVideoPrebufferCache(context) }
+                    )
+                    GroupDivider()
+                    CacheBucketRow(
+                        title = "Cover Image Cache",
+                        subtitle = "Decrypted drama posters stored for smooth scrolling",
+                        sizeLabel = formatBytes(breakdown.coverImageBytes),
+                        actionLabel = "Clear",
+                        testTag = "clear_cover_cache_button",
+                        onAction = { viewModel.clearCoverImageCache(context) }
+                    )
+                    GroupDivider()
+                    CacheBucketRow(
+                        title = "API Metadata Cache",
+                        subtitle = "Cached feed lists and stream lookup responses",
+                        sizeLabel = "${breakdown.apiCacheEntries} entries",
+                        actionLabel = "Clear",
+                        testTag = "clear_api_cache_button",
+                        onAction = { viewModel.clearApiMetadataCache(context) }
                     )
                     GroupDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { viewModel.runRamBoosterAndCachePurge() }
+                            .clickable { viewModel.runRamBoosterAndCachePurge(context) }
                             .padding(horizontal = 14.dp, vertical = 13.dp)
                             .testTag("clear_cache_button"),
                         verticalAlignment = Alignment.CenterVertically,
@@ -313,32 +362,35 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Clear Cache",
+                                text = "Clear All Temp Cache",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = auraColors.textPrimary
                             )
                             Text(
-                                text = if (uiState.ramCacheFreedMb > 0f) {
-                                    String.format(java.util.Locale.US, "Last cleared %.1f MB of buffers", uiState.ramCacheFreedMb)
+                                text = if (totalTempCacheBytes > 0L) {
+                                    "${formatBytes(totalTempCacheBytes)} temporary cache · Offline downloads stay safe"
+                                } else if (uiState.ramCacheFreedMb > 0f) {
+                                    String.format(java.util.Locale.US, "Last cleared %.1f MB · Offline downloads stay safe", uiState.ramCacheFreedMb)
                                 } else {
-                                    "Free cached thumbnails and temporary buffers"
+                                    "Clears video, cover & API caches · Offline downloads stay safe"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = auraColors.textMuted
                             )
                         }
+                        Spacer(modifier = Modifier.width(10.dp))
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(auraColors.accentSoft)
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .background(auraColors.accent)
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
                         ) {
                             Text(
-                                text = "Clear",
+                                text = "Clean All",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold,
-                                color = auraColors.accent
+                                color = Color.White
                             )
                         }
                     }
@@ -586,6 +638,7 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    testTag: String? = null,
     onCheckedChange: (Boolean) -> Unit
 ) {
     val auraColors = LocalAuraColors.current
@@ -613,6 +666,7 @@ private fun SettingsSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = auraColors.accent,
@@ -622,6 +676,70 @@ private fun SettingsSwitchRow(
                 uncheckedBorderColor = auraColors.borderSubtle
             )
         )
+    }
+}
+
+@Composable
+private fun CacheBucketRow(
+    title: String,
+    subtitle: String,
+    sizeLabel: String,
+    actionLabel: String,
+    testTag: String,
+    onAction: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = auraColors.textPrimary
+                )
+                Text(
+                    text = sizeLabel,
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.accent
+                )
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = auraColors.textMuted
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(50))
+                .background(auraColors.accentSoft)
+                .clickable(onClick = onAction)
+                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .testTag(testTag),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = actionLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = auraColors.accent
+            )
+        }
     }
 }
 

@@ -432,6 +432,7 @@ fun HomeFeedScreen(
 
             DramaPlayerPage(
                 video = video,
+                nextFeedVideo = feedItems.getOrNull(pageIndex + 1),
                 epNum = epNum,
                 playInfo = playInfo,
                 isActivePage = isCurrentPage,
@@ -446,12 +447,13 @@ fun HomeFeedScreen(
                 onAdvanceToNextSeries = if (contextItems == null) {
                     {
                         val nextPage = pageIndex + 1
+                        if (nextPage >= (feedItems.size - 3).coerceAtLeast(0)) {
+                            viewModel.loadMoreHomeFeed()
+                        }
                         if (nextPage < feedItems.size) {
                             coroutineScope.launch {
                                 pagerState.animateScrollToPage(nextPage)
                             }
-                        } else {
-                            viewModel.loadMoreHomeFeed()
                         }
                     }
                 } else null,
@@ -725,6 +727,7 @@ fun HomeFeedScreen(
 @Composable
 private fun DramaPlayerPage(
     video: VideoCard,
+    nextFeedVideo: VideoCard?,
     epNum: Int,
     playInfo: PlayInfo?,
     isActivePage: Boolean,
@@ -1013,6 +1016,32 @@ private fun DramaPlayerPage(
         } else if (!isActivePage) {
             firstFrameRendered = false
             lastPreparedUrl = null
+        }
+    }
+
+    // Once the active video renders its first frame, silently pre-buffer the upcoming episode for instant start
+    LaunchedEffect(
+        firstFrameRendered,
+        isActivePage,
+        isPagerSettled,
+        video.id,
+        epNum,
+        totalEpisodes,
+        nextFeedVideo?.id,
+        uiState.nextEpisodePreload,
+        uiState.stopAfterOneEp,
+        isContextFeed
+    ) {
+        if (firstFrameRendered && isActivePage && isPagerSettled && uiState.nextEpisodePreload && !isInPreviewOrRobolectric) {
+            delay(450L)
+            viewModel.prebufferUpcomingPlayback(
+                context = context,
+                currentVideo = video,
+                currentEp = epNum,
+                totalEpisodes = totalEpisodes,
+                nextFeedVideo = nextFeedVideo,
+                isContextFeed = isContextFeed
+            )
         }
     }
 
@@ -3682,7 +3711,7 @@ private fun buildLowRamExoPlayer(
                 .createDataSource()
         }
 
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val dataSourceFactory = EpisodePrebufferManager.buildPlaybackDataSourceFactory(context, httpFactory)
         val retryPolicy = DefaultLoadErrorHandlingPolicy(3)
         val hlsFactory = HlsMediaSource.Factory(dataSourceFactory)
             .setAllowChunklessPreparation(true)

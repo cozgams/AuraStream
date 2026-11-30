@@ -1,0 +1,387 @@
+package com.aurastream.app
+
+import android.content.Context
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ApplicationProvider
+import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.Author
+import com.aurastream.app.data.AuraRepository
+import com.aurastream.app.data.EpisodePrebufferManager
+import com.aurastream.app.data.LocalSession
+import com.aurastream.app.data.PostItem
+import com.aurastream.app.ui.AuraViewModel
+import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.screens.AuthScreen
+import com.aurastream.app.ui.screens.PostDetailScreen
+import com.aurastream.app.ui.screens.SearchScreen
+import com.aurastream.app.ui.screens.SettingsScreen
+import com.aurastream.app.ui.theme.AuraStreamTheme
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.ServerSocket
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AuraComposeUiCujTests {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun createIsolatedViewModel(): Pair<Context, AuraViewModel> {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, accountKey = "test_${UUID.randomUUID()}")
+        val vm = AuraViewModel(
+            repository = repo,
+            cloudRepository = null,
+            currentUserId = "",
+            authMode = AuthMode.GUEST,
+            accountDisplayName = "Test Viewer"
+        )
+        return context to vm
+    }
+
+    @After
+    fun tearDownCache() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        runCatching { EpisodePrebufferManager.clearCache(context) }
+        runCatching { EpisodePrebufferManager.releaseCache() }
+    }
+
+    @Test
+    fun settingsScreen_togglesPrebufferAndOneEpMode_andPurgesTempCacheKeepingOfflineFilesSafe() {
+        val (context, viewModel) = createIsolatedViewModel()
+        val offlineDir = File(context.filesDir, "offline_media/9999_ep1").apply { mkdirs() }
+        val offlineVideo = File(offlineDir, "video.mp4").apply {
+            writeBytes(ByteArray(8192) { 0x42 })
+        }
+        val staleUpdateDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val staleApk = File(staleUpdateDir, "AuraStream_v0.1.75.apk").apply {
+            writeBytes(ByteArray(4096) { 0x50 })
+        }
+
+        try {
+            composeRule.setContent {
+                val uiState by viewModel.uiState.collectAsState()
+                AuraStreamTheme {
+                    SettingsScreen(
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        onBack = {}
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Verify defaults and toggle Instant Episode Pre-Buffering + 1-Episode Home Mode
+            assertTrue(viewModel.uiState.value.nextEpisodePreload)
+            assertFalse(viewModel.uiState.value.stopAfterOneEp)
+
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_prebuffer_switch"))
+            composeRule.onNodeWithTag("settings_prebuffer_switch")
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+            assertFalse("Instant Episode Pre-Buffering switch should toggle off", viewModel.uiState.value.nextEpisodePreload)
+
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_stop_one_ep_switch"))
+            composeRule.onNodeWithTag("settings_stop_one_ep_switch")
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+            assertTrue("1-Episode Home Mode switch should toggle on", viewModel.uiState.value.stopAfterOneEp)
+
+            // Verify all Cache Manager controls render and Clean All purges stale updates without touching offline_media
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_video_prebuffer_button"))
+            composeRule.onNodeWithTag("clear_video_prebuffer_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_cover_cache_button"))
+            composeRule.onNodeWithTag("clear_cover_cache_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_api_cache_button"))
+            composeRule.onNodeWithTag("clear_api_cache_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_cache_button"))
+            composeRule.onNodeWithTag("clear_cache_button")
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+
+            // Wait briefly for Dispatchers.IO purge coroutine to complete
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (staleApk.exists() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+            }
+            assertFalse("Clean All should purge stale update APKs in cacheDir/updates", staleApk.exists())
+            assertTrue("Offline downloads must remain completely protected", offlineVideo.exists() && offlineVideo.length() == 8192L)
+        } finally {
+            offlineDir.deleteRecursively()
+            staleUpdateDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun postDetailScreen_displaysWatchAndDownloadButtons_andFollowsAuthor() {
+        val (_, viewModel) = createIsolatedViewModel()
+        val threadPost = PostItem(
+            id = 5501,
+            title = "Midnight Secret Episode Discussion",
+            desc = "Review of the cliffhanger ending",
+            content = "Full breakdown of the final scene and soundtrack.",
+            cover = "",
+            videoUrl = "https://cdn.example.com/thread_clip.m3u8",
+            videoId = 0,
+            author = Author(id = 77, name = "DramaFan", followers = 320),
+            tags = listOf("Mystery", "Short Drama"),
+            hot = 12400,
+            createdAt = "2026-11-30"
+        )
+
+        composeRule.setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            AuraStreamTheme {
+                PostDetailScreen(
+                    post = threadPost,
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    onBack = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("post_watch_video_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("post_download_video_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("post_follow_author_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertTrue("Author should be added to followed set", viewModel.uiState.value.follows.contains(77))
+
+        composeRule.onNodeWithTag("post_watch_video_button").performClick()
+        composeRule.waitForIdle()
+        val topSubScreen = viewModel.uiState.value.subScreenStack.lastOrNull()
+        assertTrue(
+            "Tapping Watch Video should push ContextFeed for the thread video",
+            topSubScreen is SubScreen.ContextFeed
+        )
+    }
+
+    @Test
+    fun searchScreen_updatesQuery_clearsHistory_andOpensRankings() {
+        val (_, viewModel) = createIsolatedViewModel()
+        viewModel.submitSearch("Revenge")
+
+        composeRule.setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            AuraStreamTheme {
+                SearchScreen(
+                    uiState = uiState,
+                    viewModel = viewModel
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Clear query to reveal Recent Searches and Rankings button
+        viewModel.updateSearchQuery("")
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("clear_search_history_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertTrue("Search history should be empty after clicking Clear", viewModel.uiState.value.searchHist.isEmpty())
+
+        composeRule.onNodeWithTag("open_rankings_button").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertTrue(
+            "Tapping rankings button with empty query should open Rankings",
+            viewModel.uiState.value.subScreenStack.lastOrNull() is SubScreen.Rankings
+        )
+
+        composeRule.onNodeWithTag("search_input").performTextInput("CEO")
+        composeRule.waitForIdle()
+        assertEquals("CEO", viewModel.uiState.value.searchQuery)
+    }
+
+    @Test
+    fun authScreen_supportsEmailRegistrationAndGuestSignIn() {
+        var startedSession: LocalSession? = null
+
+        composeRule.setContent {
+            AuraStreamTheme {
+                AuthScreen(
+                    onLocalSessionStarted = { session -> startedSession = session }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Switch to Create Account tab and register a valid email account
+        composeRule.onNodeWithTag("email_tab_create").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("email_auth_name_input").performScrollTo().performTextInput("Alex Rivera")
+        composeRule.onNodeWithTag("email_auth_email_input").performScrollTo().performTextInput("alex.cuj@aurastream.test")
+        composeRule.onNodeWithTag("email_auth_password_input").performScrollTo().performTextInput("AuraPass2026!")
+        composeRule.onNodeWithTag("email_auth_submit_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        assertNotNull("Email registration should emit a LocalSession", startedSession)
+        assertEquals(AuthMode.EMAIL, startedSession?.mode)
+        assertEquals("alex.cuj@aurastream.test", startedSession?.email)
+
+        // Verify Guest sign-in works cleanly as well
+        startedSession = null
+        composeRule.onNodeWithTag("guest_sign_in_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(AuthMode.GUEST, startedSession?.mode)
+    }
+
+    @Test
+    fun episodePrebufferManager_prebuffersHlsAndMp4IntoSimpleCache_andClearsCleanly() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        EpisodePrebufferManager.clearCache(context)
+
+        val offlineDir = File(context.filesDir, "offline_media/7777_ep1").apply { mkdirs() }
+        val protectedFile = File(offlineDir, "saved_ep.mp4").apply {
+            writeBytes(ByteArray(4096) { 0x33 })
+        }
+
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=800000
+            media.m3u8
+        """.trimIndent().toByteArray()
+
+        val mediaPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:4
+            #EXT-X-KEY:METHOD=AES-128,URI="enc.key"
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:4.0,
+            seg0.ts
+            #EXTINF:4.0,
+            seg1.ts
+            #EXT-X-ENDLIST
+        """.trimIndent().toByteArray()
+
+        val aesKeyBytes = ByteArray(16) { (it + 1).toByte() }
+        val initBytes = ByteArray(2048) { 0x11 }
+        val seg0Bytes = ByteArray(16 * 1024) { 0x22 }
+        val seg1Bytes = ByteArray(16 * 1024) { 0x24 }
+        val mp4Bytes = ByteArray(64 * 1024) { 0x55 }
+
+        val serverSocket = ServerSocket(0)
+        val running = AtomicBoolean(true)
+        val serverThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    client.use { sock ->
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                        val requestLine = reader.readLine().orEmpty()
+                        var rangeHeader: String? = null
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", ignoreCase = true)) {
+                                rangeHeader = line.substringAfter(":").trim()
+                            }
+                        }
+                        val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                        val payload: ByteArray? = when {
+                            path.endsWith("/master.m3u8") -> masterPlaylist
+                            path.endsWith("/media.m3u8") -> mediaPlaylist
+                            path.endsWith("/enc.key") -> aesKeyBytes
+                            path.endsWith("/init.mp4") -> initBytes
+                            path.endsWith("/seg0.ts") -> seg0Bytes
+                            path.endsWith("/seg1.ts") -> seg1Bytes
+                            path.endsWith("/clip.mp4") -> mp4Bytes
+                            else -> null
+                        }
+                        val out = sock.getOutputStream()
+                        if (payload == null) {
+                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        } else if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                            val rangeSpec = rangeHeader.removePrefix("bytes=").split("-")
+                            val start = rangeSpec.getOrNull(0)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                            val endRaw = rangeSpec.getOrNull(1)?.toIntOrNull()
+                            val end = (endRaw ?: (payload.size - 1)).coerceAtMost(payload.size - 1)
+                            val slice = payload.copyOfRange(start, end + 1)
+                            val headers = buildString {
+                                append("HTTP/1.1 206 Partial Content\r\n")
+                                append("Content-Range: bytes $start-$end/${payload.size}\r\n")
+                                append("Content-Length: ${slice.size}\r\n")
+                                append("Accept-Ranges: bytes\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                            out.write(headers.toByteArray())
+                            out.write(slice)
+                        } else {
+                            val headers = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Length: ${payload.size}\r\n")
+                                append("Accept-Ranges: bytes\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                            out.write(headers.toByteArray())
+                            out.write(payload)
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        try {
+            val baseUrl = "http://127.0.0.1:${serverSocket.localPort}"
+
+            val hlsCached = EpisodePrebufferManager.prebufferEpisode(
+                context = context,
+                streamUrl = "$baseUrl/master.m3u8",
+                isLowRam = false
+            )
+            assertTrue("HLS pre-buffering should succeed and populate SimpleCache", hlsCached)
+            val sizeAfterHls = EpisodePrebufferManager.cacheSizeBytes(context)
+            assertTrue("Cache size after HLS pre-buffer should be > 0 (got $sizeAfterHls)", sizeAfterHls > 0L)
+
+            val mp4Cached = EpisodePrebufferManager.prebufferEpisode(
+                context = context,
+                streamUrl = "$baseUrl/clip.mp4",
+                isLowRam = false
+            )
+            assertTrue("MP4 pre-buffering should succeed and populate SimpleCache", mp4Cached)
+            val sizeAfterBoth = EpisodePrebufferManager.cacheSizeBytes(context)
+            assertTrue("Cache size should grow after MP4 pre-buffer (before=$sizeAfterHls, after=$sizeAfterBoth)", sizeAfterBoth > sizeAfterHls)
+
+            val freed = EpisodePrebufferManager.clearCache(context)
+            assertTrue("clearCache should report freed bytes > 0", freed > 0L)
+            assertEquals("Cache size should be 0 after clearCache", 0L, EpisodePrebufferManager.cacheSizeBytes(context))
+            assertTrue("clearCache must never touch offline_media files", protectedFile.exists() && protectedFile.length() == 4096L)
+        } finally {
+            running.set(false)
+            runCatching { serverSocket.close() }
+            serverThread.join(1000)
+            offlineDir.deleteRecursively()
+        }
+    }
+}

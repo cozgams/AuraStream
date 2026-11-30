@@ -20,13 +20,15 @@ function validVaultPayload(uid, overrides = {}) {
     email: "aaa@example.com",
     themePreference: "LIGHT",
     accentColor: "BLUE",
-    downloadQuality: "HEVC",
+    downloadQuality: "AUTO",
     baseLineUrl: "https://huangguoai.com",
     autoSkipIntroSec: 0,
     audioSyncOffsetMs: 0,
     muteOnStartup: false,
     preferHevc: true,
     autoLine: true,
+    stopAfterOneEp: false,
+    streamQualityMode: "AUTO",
     likes: [101, 202],
     favs: [101],
     watchLater: [202],
@@ -104,6 +106,31 @@ describe("AuraStream Firestore Security Rules", () => {
       ref.update({
         favs: [101, 303],
         themePreference: "DARK",
+        stopAfterOneEp: true,
+        streamQualityMode: "DATA_SAVER",
+        updatedAt: new Date(Date.now() - 500),
+      })
+    );
+  });
+
+  it("supports legacy vault docs without optional fields and rejects invalid streamQualityMode or stopAfterOneEp", async () => {
+    const aliceDb = testEnv.authenticatedContext("alice").firestore(DATABASE_ID);
+    const ref = aliceDb.collection("users").doc("alice");
+
+    const legacyPayload = validVaultPayload("alice");
+    delete legacyPayload.stopAfterOneEp;
+    delete legacyPayload.streamQualityMode;
+    await assertSucceeds(ref.set(legacyPayload));
+
+    await assertFails(
+      ref.update({
+        streamQualityMode: "ULTRA_8K",
+        updatedAt: new Date(Date.now() - 500),
+      })
+    );
+    await assertFails(
+      ref.update({
+        stopAfterOneEp: "yes",
         updatedAt: new Date(Date.now() - 500),
       })
     );
@@ -196,5 +223,16 @@ describe("AuraStream Firestore Security Rules", () => {
         .set(validHistoryPayload("alice", 10769))
     );
     await assertSucceeds(histRef.delete());
+
+    // Community thread standalone video ID (COMMUNITY_POST_VIDEO_ID_OFFSET + postId)
+    const threadRef = aliceDb
+      .collection("users")
+      .doc("alice")
+      .collection("watchHistory")
+      .doc("900000055");
+    await assertSucceeds(
+      threadRef.set(validHistoryPayload("alice", 900000055, { title: "Community Clip" }))
+    );
+    await assertSucceeds(threadRef.delete());
   });
 });

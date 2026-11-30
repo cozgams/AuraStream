@@ -276,6 +276,8 @@ object AuraApiClient {
         hostCooldownUntilMs.clear()
     }
 
+    fun apiCacheEntryCount(): Int = memoryCache.size
+
     fun clearApiCache(): Int {
         val size = memoryCache.size
         memoryCache.clear()

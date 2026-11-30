@@ -64,6 +64,7 @@ class AuraRepository internal constructor(
     } else {
         "vault_json_v3_$accountKey"
     }
+    private val backupKey: String = "${scopedKey}_backup"
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -140,9 +141,16 @@ class AuraRepository internal constructor(
     @Synchronized
     fun loadVaultState(): PersistedVaultState {
         val scopedRaw = prefs.getString(scopedKey, null)
-        val migratingLegacy = scopedRaw.isNullOrBlank() && scopedKey != "vault_json_v3"
-        val raw = scopedRaw ?: if (migratingLegacy) prefs.getString("vault_json_v3", null) else null
-        if (!raw.isNullOrBlank()) {
+        val backupRaw = prefs.getString(backupKey, null)
+        val migratingLegacy = scopedRaw.isNullOrBlank() && backupRaw.isNullOrBlank() && scopedKey != "vault_json_v3"
+        val candidates = buildList {
+            if (!scopedRaw.isNullOrBlank()) add(scopedRaw to false)
+            if (!backupRaw.isNullOrBlank()) add(backupRaw to true)
+            if (migratingLegacy) {
+                prefs.getString("vault_json_v3", null)?.takeIf { it.isNotBlank() }?.let { add(it to false) }
+            }
+        }
+        for ((raw, recoveredFromBackup) in candidates) {
             try {
                 val parsed = json.decodeFromString<PersistedVaultState>(raw)
                 api.preferHevc = parsed.preferHevc
@@ -173,7 +181,7 @@ class AuraRepository internal constructor(
                 if (shouldMigrateLight) {
                     prefs.edit().putBoolean(lightMigratedKey, true).apply()
                     saveVaultState(cleaned)
-                } else if (offlinePruned && !migratingLegacy) {
+                } else if (recoveredFromBackup || (offlinePruned && !migratingLegacy)) {
                     saveVaultState(cleaned)
                 }
                 if (migratingLegacy) {
@@ -182,7 +190,7 @@ class AuraRepository internal constructor(
                 }
                 return cleaned
             } catch (_: Exception) {
-                // Fall back to clean empty state
+                // Try next candidate (backup or legacy) before falling back to clean state
             }
         }
         val clean = PersistedVaultState()
@@ -197,7 +205,10 @@ class AuraRepository internal constructor(
         api.strictSecurity = state.strictSecurity
         runCatching {
             val encoded = json.encodeToString(state)
-            prefs.edit().putString(scopedKey, encoded).apply()
+            prefs.edit()
+                .putString(scopedKey, encoded)
+                .putString(backupKey, encoded)
+                .apply()
         }
     }
 
@@ -236,6 +247,8 @@ class AuraRepository internal constructor(
             dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         }.getOrDefault(0L)
     }
+
+    fun offlineDownloadsTotalBytes(): Long = measureDirectoryBytes(offlineMediaDir())
 
     companion object {
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve

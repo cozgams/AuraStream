@@ -48,6 +48,15 @@
         "autoLine": {
           "type": "boolean"
         },
+        "stopAfterOneEp": {
+          "type": "boolean",
+          "description": "Whether Home feed stops after 1 episode and advances to the next drama."
+        },
+        "streamQualityMode": {
+          "type": "string",
+          "enum": ["AUTO", "HIGH", "DATA_SAVER"],
+          "description": "Adaptive streaming quality preference."
+        },
         "likes": {
           "type": "array",
           "items": { "type": "integer" }
