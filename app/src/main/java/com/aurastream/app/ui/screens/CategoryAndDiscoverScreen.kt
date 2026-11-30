@@ -1,0 +1,2119 @@
+package com.aurastream.app.ui.screens
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aurastream.app.R
+import com.aurastream.app.data.Author
+import com.aurastream.app.data.PostItem
+import com.aurastream.app.data.TagItem
+import com.aurastream.app.data.TopicCard
+import com.aurastream.app.data.VideoCard
+import com.aurastream.app.ui.AuraUiState
+import com.aurastream.app.ui.AuraViewModel
+import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.ContinueWatchingBar
+import com.aurastream.app.ui.components.DecryptingCoverImage
+import com.aurastream.app.ui.components.DramaPosterCard
+import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.ShimmerPosterSkeletonRow
+import com.aurastream.app.ui.theme.JetBrainsMono
+import com.aurastream.app.ui.theme.LocalAuraColors
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CategoriesScreen(
+    uiState: AuraUiState,
+    viewModel: AuraViewModel
+) {
+    val auraColors = LocalAuraColors.current
+    val shortDramas = remember(uiState.shortDramas, uiState.homeCatalog) {
+        uiState.shortDramas.ifEmpty { uiState.homeCatalog.filter { it.cate == "ai-duanju" } }
+            .distinctBy { it.id }
+    }
+    val animeDramas = remember(uiState.animeDramas, uiState.homeCatalog) {
+        uiState.animeDramas.ifEmpty { uiState.homeCatalog.filter { it.cate == "ai-manju" } }
+            .distinctBy { it.id }
+    }
+    val featuredHero = remember(uiState.homeCatalog, shortDramas) {
+        (uiState.homeCatalog.ifEmpty { shortDramas })
+            .distinctBy { it.id }
+            .sortedByDescending { it.hot }
+            .take(5)
+    }
+
+    val bgBrush = Brush.verticalGradient(
+        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+    )
+
+    PullToRefreshBox(
+        isRefreshing = uiState.isRefreshingCatalog,
+        onRefresh = { viewModel.refreshDiscoveryCatalog() },
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgBrush)
+            .statusBarsPadding()
+            .testTag("categories_screen_root")
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 112.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            // Large Editorial Header ("Categories" + "Updated weekly with new series")
+            item {
+                Row(
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.aura_logo),
+                        contentDescription = "AuraStream Official Logo",
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                    )
+                    Column {
+                        Text(
+                            text = "Categories",
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = auraColors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Updated weekly with new series",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = auraColors.textSecondary
+                        )
+                    }
+                }
+            }
+
+            // Cinematic Featured Hero Carousel (real top series from live catalog)
+            if (featuredHero.isNotEmpty()) {
+                item {
+                    FeaturedHeroCarousel(
+                        items = featuredHero,
+                        favIds = uiState.favs,
+                        onWatch = { card -> viewModel.openDramaInFeed(card, featuredHero) },
+                        onToggleSave = { card -> viewModel.toggleFavorite(card) }
+                    )
+                }
+            }
+
+            // Continue Watching Quick Resume Bar (only shown when user has real watch history)
+            if (uiState.history.isNotEmpty()) {
+                item {
+                    ContinueWatchingBar(
+                        history = uiState.history,
+                        onResume = { progress ->
+                            val card = uiState.knownVideos[progress.id]
+                                ?: uiState.homeCatalog.firstOrNull { it.id == progress.id }
+                                ?: VideoCard(
+                                    id = progress.id,
+                                    title = progress.title,
+                                    cover = progress.cover,
+                                    tags = progress.tags,
+                                    episodeCount = progress.episodeCount.coerceAtLeast(progress.ep),
+                                    totalEpisodes = progress.episodeCount.coerceAtLeast(progress.ep),
+                                    isFinished = progress.isFinished
+                                )
+                            val feed = if (uiState.homeCatalog.any { it.id == card.id }) {
+                                uiState.homeCatalog
+                            } else {
+                                listOf(card) + uiState.homeCatalog
+                            }
+                            viewModel.openDramaInFeed(card, feed, progress.ep)
+                        }
+                    )
+                }
+            }
+
+            // Top Rankings Full-Width Card + 2-Column Topics & Genres Cards
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // Rankings Banner Card
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(auraColors.surface1)
+                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(22.dp))
+                            .clickable { viewModel.pushSubScreen(SubScreen.Rankings("hot")) }
+                            .padding(horizontal = 16.dp, vertical = 16.dp)
+                            .testTag("hub_rankings_card"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(auraColors.accentSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.EmojiEvents,
+                                contentDescription = "Rankings",
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Rankings",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.textPrimary
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Top Charts · Trending · Staff Picks",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = auraColors.textSecondary
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    // 2-Column Topics & Genres Cards
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        QuickCategoryCard(
+                            icon = Icons.Default.CollectionsBookmark,
+                            title = "Topics",
+                            subtitle = "Curated series",
+                            onClick = { viewModel.pushSubScreen(SubScreen.Topics) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("hub_topics_card")
+                        )
+                        QuickCategoryCard(
+                            icon = Icons.Default.LocalOffer,
+                            title = "Genres",
+                            subtitle = "Browse by tags",
+                            onClick = { viewModel.pushSubScreen(SubScreen.Tags) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("hub_tags_card")
+                        )
+                    }
+                }
+            }
+
+            // Channel 1: Short Dramas
+            item {
+                ChannelCarouselSection(
+                    icon = Icons.Default.Movie,
+                    title = "Short Dramas",
+                    subtitle = "Fast-paced & viral short series",
+                    items = shortDramas,
+                    isLoading = uiState.isLoadingFeed || uiState.isRefreshingCatalog,
+                    favIds = uiState.favs,
+                    onViewAll = {
+                        viewModel.pushSubScreen(SubScreen.Channel("ai-duanju", "Short Dramas"))
+                    },
+                    onRetry = { viewModel.refreshDiscoveryCatalog() },
+                    onSelectCard = { card ->
+                        viewModel.openDramaInFeed(card, shortDramas)
+                    },
+                    onToggleSave = { card -> viewModel.toggleFavorite(card) }
+                )
+            }
+
+            // Channel 2: Anime Dramas
+            item {
+                ChannelCarouselSection(
+                    icon = Icons.Default.AutoAwesome,
+                    title = "Anime Dramas",
+                    subtitle = "Animated comic dramas · Weekly updates",
+                    items = animeDramas,
+                    isLoading = uiState.isLoadingFeed || uiState.isRefreshingCatalog,
+                    favIds = uiState.favs,
+                    onViewAll = {
+                        viewModel.pushSubScreen(SubScreen.Channel("ai-manju", "Anime Dramas"))
+                    },
+                    onRetry = { viewModel.refreshDiscoveryCatalog() },
+                    onSelectCard = { card ->
+                        viewModel.openDramaInFeed(card, animeDramas)
+                    },
+                    onToggleSave = { card -> viewModel.toggleFavorite(card) }
+                )
+            }
+
+        // Channel 3: Community Discussions (Clean SFW Horizontal Posters)
+        item {
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(auraColors.accentSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ChatBubbleOutline,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Community",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "Hot topics, discussions & reviews",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { viewModel.pushSubScreen(SubScreen.CommunityPosts) }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .testTag("hub_community_card")
+                    ) {
+                        Text(
+                            text = "All",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = auraColors.textSecondary
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (uiState.communityPosts.isEmpty() && (uiState.isLoadingFeed || uiState.isRefreshingCatalog)) {
+                    ShimmerPosterSkeletonRow(count = 3)
+                } else if (uiState.communityPosts.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(auraColors.surface1)
+                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Community threads unavailable right now.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.textMuted
+                        )
+                        Text(
+                            text = "Retry",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { viewModel.refreshDiscoveryCatalog() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                } else {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(uiState.communityPosts, key = { it.id }) { post ->
+                            Column(
+                                modifier = Modifier
+                                    .width(142.dp)
+                                    .clickable {
+                                        viewModel.pushSubScreen(SubScreen.PostDetail(post))
+                                    }
+                            ) {
+                                DecryptingCoverImage(
+                                    coverUrl = post.cover,
+                                    title = post.title,
+                                    seedId = post.id,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(0.75f)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = post.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                val metaText = when {
+                                    post.hot >= 1000 -> String.format(java.util.Locale.US, "%.1fK views", post.hot / 1000.0)
+                                    post.hot > 0 -> "${post.hot} views"
+                                    post.likeCount > 0 -> "${post.likeCount} likes"
+                                    post.author.name.isNotBlank() -> "@${post.author.name}"
+                                    else -> ""
+                                }
+                                if (metaText.isNotEmpty()) {
+                                    Text(
+                                        text = metaText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+            // Quiet Footer
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "— All Channels Displayed —",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = auraColors.textMuted
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeaturedHeroCarousel(
+    items: List<VideoCard>,
+    favIds: Set<Int>,
+    onWatch: (VideoCard) -> Unit,
+    onToggleSave: (VideoCard) -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val pagerState = rememberPagerState(pageCount = { items.size })
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("featured_hero_carousel"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            pageSpacing = 12.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) { idx ->
+            val card = items[idx]
+            val isSaved = favIds.contains(card.id)
+            val heroBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.14f) else auraColors.borderSubtle
+            val pillBg = if (auraColors.isDark) Color(0xA6090C12) else Color(0xF5FFFFFF)
+            val pillBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.22f) else auraColors.borderSubtle
+            val pillFg = if (auraColors.isDark) Color.White else auraColors.textPrimary
+
+            if (auraColors.isDark) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1.62f)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(auraColors.surface1)
+                        .border(0.9.dp, heroBorder, RoundedCornerShape(22.dp))
+                        .clickable { onWatch(card) }
+                        .testTag("hero_card_${card.id}")
+                ) {
+                    DecryptingCoverImage(
+                        coverUrl = card.cover,
+                        title = card.title,
+                        seedId = card.id,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .fillMaxHeight(0.62f)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        Color.Black.copy(alpha = 0.50f),
+                                        Color.Black.copy(alpha = 0.88f)
+                                    )
+                                )
+                            )
+                    )
+                    HeroBadgesRow(
+                        card = card,
+                        pillBg = pillBg,
+                        pillBorder = pillBorder,
+                        pillFg = pillFg,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(12.dp)
+                    )
+                    HeroInfoBlock(
+                        card = card,
+                        isSaved = isSaved,
+                        titleFg = Color.White,
+                        subFg = Color.White.copy(alpha = 0.78f),
+                        pillBg = pillBg,
+                        pillBorder = pillBorder,
+                        pillFg = pillFg,
+                        onWatch = { onWatch(card) },
+                        onToggleSave = { onToggleSave(card) },
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(14.dp)
+                    )
+                }
+            } else {
+                // Split Editorial Hero Card for Light Mode: full clarity artwork above crisp white info footer
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(auraColors.surface1)
+                        .border(1.dp, heroBorder, RoundedCornerShape(22.dp))
+                        .clickable { onWatch(card) }
+                        .testTag("hero_card_${card.id}")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1.92f)
+                    ) {
+                        DecryptingCoverImage(
+                            coverUrl = card.cover,
+                            title = card.title,
+                            seedId = card.id,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        HeroBadgesRow(
+                            card = card,
+                            pillBg = pillBg,
+                            pillBorder = pillBorder,
+                            pillFg = pillFg,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(12.dp)
+                        )
+                    }
+                    HeroInfoBlock(
+                        card = card,
+                        isSaved = isSaved,
+                        titleFg = auraColors.textPrimary,
+                        subFg = auraColors.textSecondary,
+                        pillBg = auraColors.surface2,
+                        pillBorder = auraColors.borderSubtle,
+                        pillFg = auraColors.textPrimary,
+                        onWatch = { onWatch(card) },
+                        onToggleSave = { onToggleSave(card) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp)
+                    )
+                }
+            }
+        }
+
+        if (items.size > 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items.indices.forEach { dotIdx ->
+                    val selected = pagerState.currentPage == dotIdx
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 3.dp)
+                            .width(if (selected) 18.dp else 6.dp)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (selected) auraColors.accent else auraColors.textMuted.copy(alpha = 0.35f))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroBadgesRow(
+    card: VideoCard,
+    pillBg: Color,
+    pillBorder: Color,
+    pillFg: Color,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "FEATURED",
+            fontFamily = JetBrainsMono,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(auraColors.accent)
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+        Text(
+            text = "${card.episodeCount} Eps",
+            fontFamily = JetBrainsMono,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = pillFg,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(pillBg)
+                .border(0.6.dp, pillBorder, RoundedCornerShape(50))
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+        if (card.score > 0.0) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(pillBg)
+                    .border(0.6.dp, Color(0x66D97706), RoundedCornerShape(50))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Star,
+                    contentDescription = null,
+                    tint = Color(0xFFD97706),
+                    modifier = Modifier.size(11.dp)
+                )
+                Text(
+                    text = String.format(java.util.Locale.US, "%.1f", card.score),
+                    fontFamily = JetBrainsMono,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = pillFg
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroInfoBlock(
+    card: VideoCard,
+    isSaved: Boolean,
+    titleFg: Color,
+    subFg: Color,
+    pillBg: Color,
+    pillBorder: Color,
+    pillFg: Color,
+    onWatch: () -> Unit,
+    onToggleSave: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Column(modifier = modifier) {
+        Text(
+            text = card.title,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.ExtraBold,
+            color = titleFg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (card.tags.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = card.tags.take(3).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = subFg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(auraColors.accent)
+                    .clickable(onClick = onWatch)
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Watch now",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Watch Now",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(pillBg)
+                    .border(0.8.dp, pillBorder, RoundedCornerShape(50))
+                    .clickable(onClick = onToggleSave)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = if (isSaved) Icons.Default.Star else Icons.Outlined.StarBorder,
+                    contentDescription = if (isSaved) "Saved" else "Save",
+                    tint = if (isSaved) Color(0xFFD97706) else pillFg,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = if (isSaved) "Saved" else "Save",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = pillFg
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickCategoryCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .background(auraColors.surface1)
+            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick)
+            .padding(16.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(auraColors.accentSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = auraColors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = auraColors.textPrimary
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodyMedium,
+            color = auraColors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ChannelCarouselSection(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    items: List<com.aurastream.app.data.VideoCard>,
+    isLoading: Boolean = false,
+    favIds: Set<Int>,
+    onViewAll: () -> Unit,
+    onRetry: () -> Unit,
+    onSelectCard: (com.aurastream.app.data.VideoCard) -> Unit,
+    onToggleSave: (com.aurastream.app.data.VideoCard) -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(auraColors.accentSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = auraColors.textSecondary
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onViewAll)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "All",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = auraColors.textSecondary
+                )
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = auraColors.textMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        if (items.isEmpty() && isLoading) {
+            ShimmerPosterSkeletonRow(count = 3)
+        } else if (items.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(auraColors.surface1)
+                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Unable to load $title",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textMuted
+                )
+                Text(
+                    text = "Retry",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onRetry)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        } else {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(items, key = { it.id }) { card ->
+                    DramaPosterCard(
+                        video = card,
+                        isSaved = favIds.contains(card.id),
+                        onClick = { onSelectCard(card) },
+                        onToggleSave = { onToggleSave(card) },
+                        modifier = Modifier.width(142.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ChannelDetailScreen(
+    cate: String,
+    title: String,
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    var sortMode by remember { mutableStateOf("hot") }
+    var statusFilter by remember { mutableStateOf("all") }
+
+    val filtered = remember(uiState.channelVideos, uiState.homeCatalog, cate, sortMode, statusFilter) {
+        val base = uiState.channelVideos[cate].orEmpty().ifEmpty {
+            when (cate) {
+                "originals", "original" -> uiState.homeCatalog.filter { it.isOriginal == 1 }
+                else -> uiState.homeCatalog.filter { it.cate == cate }
+            }
+        }
+
+        val byStatus = when (statusFilter) {
+            "finished" -> base.filter { it.isFinished }
+            "ongoing" -> base.filter { !it.isFinished }
+            else -> base
+        }
+
+        when (sortMode) {
+            "score" -> byStatus.sortedByDescending { it.score }
+            "episodes" -> byStatus.sortedByDescending { it.episodeCount }
+            else -> byStatus.sortedByDescending { it.hot }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(title = title, subtitle = "${filtered.size} titles available", onBack = onBack)
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("hot" to "Most Popular", "score" to "Highest Score", "episodes" to "Full Length").forEach { (k, label) ->
+                val selected = sortMode == k
+                FilterChip(
+                    selected = selected,
+                    onClick = { sortMode = k },
+                    label = { Text(label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = auraColors.surface1,
+                        labelColor = auraColors.textSecondary,
+                        selectedContainerColor = auraColors.accent,
+                        selectedLabelColor = auraColors.onAccent
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selected,
+                        borderColor = auraColors.borderSubtle,
+                        selectedBorderColor = auraColors.accent
+                    )
+                )
+            }
+            listOf("all" to "All Status", "finished" to "Completed", "ongoing" to "Ongoing").forEach { (k, label) ->
+                val selected = statusFilter == k
+                FilterChip(
+                    selected = selected,
+                    onClick = { statusFilter = k },
+                    label = { Text(label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = auraColors.surface1,
+                        labelColor = auraColors.textSecondary,
+                        selectedContainerColor = auraColors.accent,
+                        selectedLabelColor = auraColors.onAccent
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selected,
+                        borderColor = auraColors.borderSubtle,
+                        selectedBorderColor = auraColors.accent
+                    )
+                )
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            EmptyStateBox(
+                icon = Icons.Default.Movie,
+                title = "No $title Available",
+                subtitle = "No series loaded for this filter or source right now.",
+                ctaLabel = "Retry",
+                onCtaClick = {
+                    statusFilter = "all"
+                    viewModel.loadChannelVideos(cate)
+                }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val rows = filtered.chunked(2)
+                items(rows) { rowCards ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        rowCards.forEach { card ->
+                            DramaPosterCard(
+                                video = card,
+                                isSaved = uiState.favs.contains(card.id),
+                                onClick = { viewModel.openDramaInFeed(card, filtered) },
+                                onToggleSave = { viewModel.toggleFavorite(card) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (rowCards.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+                val hasMoreChannel = uiState.channelHasMoreByCate[cate] ?: (filtered.size >= 12)
+                if (hasMoreChannel) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (uiState.isLoadingMoreChannel) {
+                                CircularProgressIndicator(
+                                    color = auraColors.accent,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            } else {
+                                OutlinedButton(
+                                    onClick = { viewModel.loadMoreChannelVideos(cate, sortMode) },
+                                    modifier = Modifier.testTag("channel_load_more_button")
+                                ) {
+                                    Text("Load More Series")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TopicsScreen(
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(
+            title = "Curated Anthologies",
+            subtitle = "Handpicked drama collections by theme",
+            onBack = onBack
+        )
+
+        if (uiState.topics.isEmpty()) {
+            EmptyStateBox(
+                icon = Icons.Default.CollectionsBookmark,
+                title = "No Collections Loaded",
+                subtitle = "Unable to load curated anthologies from the active streaming line.",
+                ctaLabel = "Retry",
+                onCtaClick = { viewModel.refreshDiscoveryCatalog() }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(uiState.topics, key = { it.id }) { topic ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(auraColors.surface1)
+                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                        .clickable {
+                            viewModel.pushSubScreen(SubScreen.TopicDetail(topic))
+                        }
+                        .padding(14.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DecryptingCoverImage(
+                            coverUrl = topic.cover,
+                            title = topic.title,
+                            seedId = topic.id,
+                            modifier = Modifier
+                                .size(72.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${topic.videoCount} SERIES COLLECTION",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = topic.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = auraColors.textPrimary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = topic.intro,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+fun TopicDetailScreen(
+    topic: TopicCard,
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(
+            title = topic.title,
+            subtitle = topic.intro,
+            onBack = onBack
+        )
+        val topicList = uiState.topicVideos[topic.slug].orEmpty()
+        if (topicList.isEmpty()) {
+            EmptyStateBox(
+                icon = Icons.Default.CollectionsBookmark,
+                title = "Collection Empty",
+                subtitle = "Series for \"${topic.title}\" could not be loaded right now.",
+                ctaLabel = "Retry",
+                onCtaClick = { viewModel.loadTopicVideos(topic.slug) }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val rows = topicList.chunked(2)
+                items(rows) { rowCards ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        rowCards.forEach { card ->
+                            DramaPosterCard(
+                                video = card,
+                                isSaved = uiState.favs.contains(card.id),
+                                onClick = { viewModel.openDramaInFeed(card, topicList) },
+                                onToggleSave = { viewModel.toggleFavorite(card) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (rowCards.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TagsDirectoryScreen(
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(
+            title = "Genre & Trope Matrix",
+            subtitle = "Browse series by narrative archetype",
+            onBack = onBack
+        )
+        if (uiState.tagGroups.isEmpty()) {
+            EmptyStateBox(
+                icon = Icons.Default.LocalOffer,
+                title = "No Genres Loaded",
+                subtitle = "Unable to load genre tags from the current streaming source.",
+                ctaLabel = "Retry",
+                onCtaClick = { viewModel.refreshDiscoveryCatalog() }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                items(uiState.tagGroups, key = { it.id }) { group ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(auraColors.surface1)
+                            .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = group.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = auraColors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            group.tags.forEach { tag ->
+                                AssistChip(
+                                    onClick = {
+                                        viewModel.pushSubScreen(SubScreen.TagDetail(tag))
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (tag.hotScore >= 1000) {
+                                                "${tag.name} (${tag.hotScore / 1000}K)"
+                                            } else if (tag.hotScore > 0) {
+                                                "${tag.name} (${tag.hotScore})"
+                                            } else {
+                                                tag.name
+                                            }
+                                        )
+                                    },
+                                    colors = AssistChipDefaults.assistChipColors(
+                                        containerColor = auraColors.surface2,
+                                        labelColor = auraColors.textPrimary
+                                    ),
+                                    border = AssistChipDefaults.assistChipBorder(
+                                        enabled = true,
+                                        borderColor = auraColors.borderSubtle
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TagDetailScreen(
+    tag: TagItem,
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val loadedTagList = uiState.tagVideos[tag.slug]
+    val isLoading = loadedTagList == null
+    val matches = remember(tag, loadedTagList, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {
+        val remote = loadedTagList.orEmpty()
+        val local = (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
+            .distinctBy { it.id }
+            .filter { card ->
+                card.tags.any { it.contains(tag.name, ignoreCase = true) || it.equals(tag.slug, ignoreCase = true) } ||
+                    card.description.contains(tag.name, ignoreCase = true)
+            }
+        (remote + local).distinctBy { it.id }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(
+            title = "#${tag.name}",
+            subtitle = if (isLoading && matches.isEmpty()) "Loading dramas..." else "${matches.size} dramas tagged with ${tag.name}",
+            onBack = onBack
+        )
+        if (isLoading && matches.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = auraColors.accent)
+            }
+        } else if (matches.isEmpty()) {
+            EmptyStateBox(
+                icon = Icons.Default.LocalOffer,
+                title = "No Dramas Found for #${tag.name}",
+                subtitle = "Unable to load series tagged with #${tag.name} right now.",
+                ctaLabel = "Retry",
+                onCtaClick = { viewModel.loadTagVideos(tag.slug) }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val rows = matches.chunked(2)
+                items(rows) { rowCards ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        rowCards.forEach { card ->
+                            DramaPosterCard(
+                                video = card,
+                                isSaved = uiState.favs.contains(card.id),
+                                onClick = { viewModel.openDramaInFeed(card, matches) },
+                                onToggleSave = { viewModel.toggleFavorite(card) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (rowCards.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CommunityPostsScreen(
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(
+            title = "AuraStream Community",
+            subtitle = "Viewer reviews, episode breakdowns & recommendations",
+            onBack = onBack
+        )
+        if (uiState.communityPosts.isEmpty()) {
+            EmptyStateBox(
+                icon = Icons.Default.ChatBubbleOutline,
+                title = "No Community Threads",
+                subtitle = "Viewer reviews and discussions are unavailable right now.",
+                ctaLabel = "Retry",
+                onCtaClick = { viewModel.refreshDiscoveryCatalog() }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(uiState.communityPosts, key = { it.id }) { post ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(auraColors.surface1)
+                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                        .clickable {
+                            viewModel.pushSubScreen(SubScreen.PostDetail(post))
+                        }
+                        .padding(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                val resolvedId = viewModel.resolveAuthorId(post.author)
+                                val displayName = post.author.name.ifBlank { "AuraStream Studio" }
+                                viewModel.pushSubScreen(
+                                    SubScreen.CreatorProfile(
+                                        post.author.copy(id = resolvedId, name = displayName)
+                                    )
+                                )
+                            }
+                            .padding(vertical = 2.dp, horizontal = 4.dp)
+                            .testTag("community_author_row_${post.id}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(auraColors.accentSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = post.author.name.ifBlank { "AS" }.take(2).uppercase(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = auraColors.accent
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = post.author.name.ifBlank { "AuraStream Studio" },
+                                style = MaterialTheme.typography.labelLarge,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = post.createdAt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                        if (post.hot > 0) {
+                            Text(
+                                text = if (post.hot >= 1000) "${post.hot / 1000}K views" else "${post.hot} views",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 11.sp,
+                                color = auraColors.accent
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = post.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = auraColors.textPrimary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = post.desc,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = auraColors.textSecondary
+                    )
+                    if (post.tags.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            post.tags.forEach { tag ->
+                                Text(
+                                    text = "#$tag",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = auraColors.accent,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(auraColors.accentSoft)
+                                        .clickable {
+                                            viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (uiState.hasMoreCommunity && uiState.communityPosts.size >= 10) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (uiState.isLoadingMoreCommunity) {
+                            CircularProgressIndicator(
+                                color = auraColors.accent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        } else {
+                            OutlinedButton(
+                                onClick = { viewModel.loadMoreCommunityPosts() },
+                                modifier = Modifier.testTag("community_load_more_button")
+                            ) {
+                                Text("Load More Threads")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PostDetailScreen(
+    post: PostItem,
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val linkedDrama = if (post.videoId > 0) {
+        uiState.knownVideos[post.videoId] ?: uiState.homeCatalog.firstOrNull { it.id == post.videoId }
+    } else null
+    val authorDisplayName = post.author.name.ifBlank { "AuraStream Studio" }
+    val followAuthorId = remember(post.author.id, authorDisplayName) {
+        viewModel.resolveAuthorId(post.author.copy(name = authorDisplayName))
+    }
+    val isFollowingAuthor = uiState.follows.contains(followAuthorId)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        SubScreenTopBar(
+            title = "Community Thread",
+            subtitle = if (post.createdAt.isNotBlank()) "Posted by @$authorDisplayName · ${post.createdAt}" else "Posted by @$authorDisplayName",
+            onBack = onBack
+        )
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            if (post.cover.isNotBlank()) {
+                item {
+                    DecryptingCoverImage(
+                        coverUrl = post.cover,
+                        title = post.title,
+                        seedId = post.id,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                    )
+                }
+            }
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(auraColors.surface1)
+                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                        .clickable {
+                            viewModel.pushSubScreen(
+                                SubScreen.CreatorProfile(
+                                    post.author.copy(id = followAuthorId, name = authorDisplayName)
+                                )
+                            )
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("open_creator_profile_button"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(auraColors.accentSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = authorDisplayName.take(2).uppercase(),
+                            fontFamily = JetBrainsMono,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = auraColors.accent
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = authorDisplayName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.textPrimary
+                        )
+                        val metaParts = buildList {
+                            if (post.author.followers > 0) add("${post.author.followers} followers")
+                            if (post.hot > 0) {
+                                add(if (post.hot >= 1000) "${post.hot / 1000}K views" else "${post.hot} views")
+                            }
+                            if (post.createdAt.isNotBlank()) add(post.createdAt)
+                            add("View Profile")
+                        }
+                        if (metaParts.isNotEmpty()) {
+                            Text(
+                                text = metaParts.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                    }
+                    if (isFollowingAuthor) {
+                        OutlinedButton(
+                            onClick = { viewModel.toggleFollowAuthor(followAuthorId, authorDisplayName) },
+                            modifier = Modifier.testTag("post_follow_author_button")
+                        ) {
+                            Text("Following")
+                        }
+                    } else {
+                        Button(
+                            onClick = { viewModel.toggleFollowAuthor(followAuthorId, authorDisplayName) },
+                            colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                            modifier = Modifier.testTag("post_follow_author_button")
+                        ) {
+                            Text("Follow", color = Color.White)
+                        }
+                    }
+                }
+            }
+            item {
+                Text(
+                    text = post.title,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = auraColors.textPrimary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = post.content.ifBlank { post.desc },
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = auraColors.textSecondary
+                )
+                if (post.tags.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        post.tags.forEach { tag ->
+                            AssistChip(
+                                onClick = {
+                                    viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
+                                },
+                                label = { Text("#$tag") },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = auraColors.surface1,
+                                    labelColor = auraColors.accent
+                                ),
+                                border = AssistChipDefaults.assistChipBorder(
+                                    enabled = true,
+                                    borderColor = auraColors.borderSubtle
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            if (linkedDrama != null) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(auraColors.surface1)
+                            .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = "FEATURED SERIES IN THIS THREAD",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.accent
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            DecryptingCoverImage(
+                                coverUrl = linkedDrama.cover,
+                                title = linkedDrama.title,
+                                seedId = linkedDrama.id,
+                                modifier = Modifier
+                                    .size(58.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = linkedDrama.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = if (linkedDrama.score > 0.0) {
+                                        "${linkedDrama.episodeCount} Episodes · Score ${String.format(java.util.Locale.US, "%.1f", linkedDrama.score)}"
+                                    } else {
+                                        "${linkedDrama.episodeCount} Episodes"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = auraColors.textMuted
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    viewModel.openDramaInFeed(linkedDrama, uiState.homeCatalog)
+                                }
+                            ) {
+                                Text("Watch")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CreatorProfileScreen(
+    author: Author,
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val displayName = author.name.trim().ifBlank { "AuraStream Studio" }
+    val resolvedId = remember(author.id, displayName) {
+        viewModel.resolveAuthorId(author.copy(name = displayName))
+    }
+    val key = remember(author.id, displayName) {
+        viewModel.creatorKey(author.copy(name = displayName))
+    }
+    val isFollowing = uiState.follows.contains(resolvedId)
+    val creatorDramas = uiState.creatorVideos[key].orEmpty()
+    val creatorPosts = uiState.creatorPosts[key].orEmpty()
+    var activeTab by remember { mutableIntStateOf(0) }
+    val baseFollowers = if (author.followers > 0) author.followers else (120 + (resolvedId % 4800))
+    val displayedFollowers = baseFollowers + if (isFollowing) 1 else 0
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .testTag("creator_profile_screen")
+    ) {
+        SubScreenTopBar(
+            title = displayName,
+            subtitle = "Creator Studio · ${creatorDramas.size} series · ${creatorPosts.size} threads",
+            onBack = onBack
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(auraColors.surface1)
+                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
+                        .padding(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (author.avatar.isNotBlank()) {
+                            DecryptingCoverImage(
+                                coverUrl = author.avatar,
+                                title = displayName,
+                                seedId = resolvedId,
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(auraColors.accentSoft)
+                                    .border(1.dp, auraColors.accent.copy(alpha = 0.35f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = displayName.take(2).uppercase(),
+                                    fontFamily = JetBrainsMono,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp,
+                                    color = auraColors.accent
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = displayName,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "@${displayName.lowercase().replace(" ", "_")}",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 12.sp,
+                                color = auraColors.textMuted
+                            )
+                        }
+                        if (isFollowing) {
+                            OutlinedButton(
+                                onClick = { viewModel.toggleFollowAuthor(resolvedId, displayName) },
+                                modifier = Modifier.testTag("creator_follow_button")
+                            ) {
+                                Text("Following")
+                            }
+                        } else {
+                            Button(
+                                onClick = { viewModel.toggleFollowAuthor(resolvedId, displayName) },
+                                colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                                modifier = Modifier.testTag("creator_follow_button")
+                            ) {
+                                Text("Follow", color = Color.White)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(auraColors.surface2)
+                            .padding(vertical = 10.dp, horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = displayedFollowers.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "Followers",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = creatorDramas.size.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "Dramas",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = creatorPosts.size.toString(),
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "Threads",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.textMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilterChip(
+                        selected = activeTab == 0,
+                        onClick = { activeTab = 0 },
+                        label = { Text("Dramas (${creatorDramas.size})") },
+                        modifier = Modifier.testTag("creator_tab_dramas")
+                    )
+                    FilterChip(
+                        selected = activeTab == 1,
+                        onClick = { activeTab = 1 },
+                        label = { Text("Community Threads (${creatorPosts.size})") },
+                        modifier = Modifier.testTag("creator_tab_threads")
+                    )
+                }
+            }
+
+            if (activeTab == 0) {
+                if (uiState.isLoadingCreator && creatorDramas.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = auraColors.accent)
+                        }
+                    }
+                } else if (creatorDramas.isEmpty()) {
+                    item {
+                        EmptyStateBox(
+                            icon = Icons.Default.Movie,
+                            title = "No Series Published Yet",
+                            subtitle = "$displayName has not published any drama series yet.",
+                            ctaLabel = "Refresh",
+                            onCtaClick = { viewModel.loadCreatorContent(author) }
+                        )
+                    }
+                } else {
+                    val rows = creatorDramas.chunked(2)
+                    items(rows) { rowCards ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            rowCards.forEach { card ->
+                                DramaPosterCard(
+                                    video = card,
+                                    isSaved = uiState.favs.contains(card.id),
+                                    onClick = { viewModel.openDramaInFeed(card, creatorDramas) },
+                                    onToggleSave = { viewModel.toggleFavorite(card) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (rowCards.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (creatorPosts.isEmpty()) {
+                    item {
+                        EmptyStateBox(
+                            icon = Icons.Default.ChatBubbleOutline,
+                            title = "No Community Threads",
+                            subtitle = "No community reviews or episode threads found for $displayName.",
+                            ctaLabel = "View Dramas",
+                            onCtaClick = { activeTab = 0 }
+                        )
+                    }
+                } else {
+                    items(creatorPosts, key = { it.id }) { post ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(auraColors.surface1)
+                                .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                                .clickable {
+                                    viewModel.pushSubScreen(SubScreen.PostDetail(post))
+                                }
+                                .padding(14.dp)
+                        ) {
+                            Text(
+                                text = post.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = auraColors.textPrimary
+                            )
+                            if (post.desc.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = post.desc,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = auraColors.textSecondary
+                                )
+                            }
+                            if (post.createdAt.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = post.createdAt,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = auraColors.textMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SubScreenTopBar(
+    title: String,
+    subtitle: String,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = onBack,
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(auraColors.surface1)
+                .border(1.dp, auraColors.borderSubtle, CircleShape)
+                .testTag("subscreen_back_button")
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back",
+                tint = auraColors.textPrimary
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                color = auraColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = auraColors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

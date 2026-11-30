@@ -1,0 +1,329 @@
+package com.aurastream.app.data
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class Author(
+    val id: Int,
+    val name: String,
+    val avatar: String = "",
+    val followers: Int = 0,
+    val isFollowing: Boolean = false
+)
+
+@Serializable
+data class VideoCard(
+    val id: Int,
+    val title: String,
+    val cover: String,
+    val description: String = "",
+    val tags: List<String> = emptyList(),
+    val score: Double = 0.0,
+    val episodeCount: Int = 1,
+    val totalEpisodes: Int = 1,
+    val duration: String = "",
+    val hot: Int = 0,
+    val likeCount: Int = 0,
+    val collectCount: Int = 0,
+    val commentCount: Int = 0,
+    val isFinished: Boolean = true,
+    val isOriginal: Int = 1,
+    val cate: String = "ai-duanju",
+    val author: Author = Author(0, "", "", 0)
+)
+
+@Serializable
+data class Episode(
+    val epNum: Int,
+    val title: String,
+    val duration: Int = 0,
+    val status: Int = 1,
+    val videoUrl: String = "",
+    val videoUrlHevc: String = ""
+)
+
+@Serializable
+data class Detail(
+    val id: Int,
+    val title: String,
+    val description: String,
+    val cover: String,
+    val tags: List<String>,
+    val score: Double,
+    val episodeCount: Int,
+    val totalEpisodes: Int,
+    val episodes: List<Episode>,
+    val likeCount: Int,
+    val collectCount: Int,
+    val commentCount: Int,
+    val hotCount: Int,
+    val author: Author,
+    val videoUrl: String,
+    val videoUrlHevc: String = "",
+    val isFinished: Boolean = true,
+    val isOriginal: Int = 1
+)
+
+@Serializable
+data class PlayInfo(
+    val id: Int,
+    val epNum: Int,
+    val duration: Int,
+    val title: String,
+    val videoUrl: String,
+    val videoUrlHevc: String = "",
+    val fallbackVideoUrl: String = "",
+    val subtitles: List<SubtitleCue> = emptyList(),
+    val headers: Map<String, String> = emptyMap()
+)
+
+@Serializable
+data class SubtitleCue(
+    val startSec: Float,
+    val endSec: Float,
+    val text: String
+)
+
+@Serializable
+data class RankItem(
+    val rank: Int,
+    val videoId: Int,
+    val title: String,
+    val cover: String,
+    val tags: List<String>,
+    val score: Double,
+    val cateName: String,
+    val episodeCount: Int,
+    val isFinished: Boolean,
+    val metricLabel: String,
+    val metricValue: Int,
+    val playCount: Int,
+    val likeCount: Int,
+    val commentCount: Int,
+    val collectCount: Int
+)
+
+@Serializable
+data class CommentItem(
+    val id: Int,
+    val userId: Int,
+    val nickname: String,
+    val avatarColor: String,
+    val text: String,
+    val time: String,
+    val likeCount: Int,
+    val liked: Boolean = false,
+    val replyCount: Int = 0,
+    val isPinned: Boolean = false,
+    val ipRegion: String = "Global"
+)
+
+@Serializable
+data class PostItem(
+    val id: Int,
+    val title: String,
+    val desc: String,
+    val content: String,
+    val cover: String,
+    val tags: List<String>,
+    val hot: Int,
+    val videoUrl: String = "",
+    val videoId: Int = 0,
+    val author: Author = Author(0, "", "", 0),
+    val likeCount: Int = 0,
+    val commentCount: Int = 0,
+    val collectCount: Int = 0,
+    val createdAt: String = ""
+)
+
+@Serializable
+data class TopicCard(
+    val id: Int,
+    val title: String,
+    val slug: String,
+    val cover: String,
+    val intro: String,
+    val videoCount: Int
+)
+
+@Serializable
+data class TagItem(
+    val id: Int,
+    val name: String,
+    val slug: String,
+    val hotScore: Int = 0,
+    val isHot: Boolean = false
+)
+
+@Serializable
+data class TagGroup(
+    val id: Int,
+    val name: String,
+    val tags: List<TagItem>
+)
+
+@Serializable
+data class HotSearchVideo(
+    val videoId: Int,
+    val title: String,
+    val plays: String
+)
+
+@Serializable
+data class UserProfile(
+    val id: Int,
+    val username: String,
+    val nickname: String,
+    val avatar: String = "",
+    val avatarColor: String = "#1A73E8",
+    val sign: String = "AuraStream Viewer",
+    val desc: String = "",
+    val userType: String = "local"
+)
+
+@Serializable
+data class WatchProgress(
+    val id: Int,
+    val ep: Int,
+    val t: Int,
+    val dur: Int,
+    val at: Long,
+    val title: String,
+    val cover: String,
+    val tags: List<String> = emptyList(),
+    val episodeCount: Int = 60,
+    val isFinished: Boolean = true
+)
+
+@Serializable
+data class OfflineEpisode(
+    val videoId: Int,
+    val epNum: Int,
+    val title: String,
+    val epTitle: String,
+    val cover: String,
+    val videoUrl: String,
+    val sizeBytes: Long,
+    val quality: String = "HEVC HD",
+    val downloadedAt: Long = System.currentTimeMillis()
+)
+
+data class ActiveDownload(
+    val key: String,
+    val videoId: Int,
+    val epNum: Int,
+    val title: String,
+    val cover: String,
+    val progressPercent: Int,
+    val speedBytesPerSec: Long,
+    val totalBytes: Long,
+    val downloadedBytes: Long,
+    val paused: Boolean = false,
+    val waitingReason: String? = null
+)
+
+@Serializable
+data class PendingDownloadTask(
+    val videoId: Int,
+    val epNum: Int,
+    val title: String,
+    val cover: String,
+    val qualityName: String = DownloadQuality.HEVC.name,
+    val paused: Boolean = false
+)
+
+@Serializable
+data class LineItem(
+    val name: String,
+    val url: String,
+    val host: String,
+    val tier: String = "main"
+)
+
+data class LineProbeResult(
+    val url: String,
+    val name: String,
+    val host: String,
+    val ok: Boolean,
+    val ms: Long,
+    val status: Int?,
+    val error: String? = null
+)
+
+enum class ThemePreference(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
+enum class AccentColor(val id: String, val label: String, val darkPrimaryHex: Long, val lightPrimaryHex: Long) {
+    BLUE("blue", "Electric Blue", 0xFF2563EB, 0xFF1D4ED8),
+    CYAN("cyan", "Cyan", 0xFF0891B2, 0xFF0E7490),
+    EMERALD("emerald", "Emerald", 0xFF059669, 0xFF047857),
+    ROSE("rose", "Rose", 0xFFE11D48, 0xFFBE123C),
+    AMBER("amber", "Amber", 0xFFD97706, 0xFFB45309),
+    VIOLET("violet", "Violet", 0xFF7C3AED, 0xFF6D28D9)
+}
+
+enum class ProxyMode(val id: String, val label: String) {
+    SYSTEM("system", "System Proxy"),
+    CUSTOM("custom", "Custom Proxy"),
+    OFF("off", "Direct Connection")
+}
+
+enum class DownloadQuality(val id: String, val label: String) {
+    HEVC("hevc", "Data Saver (HEVC ~40% smaller)"),
+    STANDARD("standard", "Standard HD (Universal)"),
+    AUTO("auto", "Auto (Best Available)")
+}
+
+enum class StreamQualityMode(val id: String, val label: String, val subtitle: String) {
+    AUTO("auto", "Auto", "Adaptive"),
+    HIGH("high", "High", "HD / HEVC"),
+    DATA_SAVER("data_saver", "Data Saver", "540p · Low data")
+}
+
+enum class SubtitlePreset(val label: String, val verticalPercent: Int) {
+    DOWNSIDE("Downside", 16),
+    ABOVE_TITLE("Above Title", 28),
+    MIDDLE("Middle", 52),
+    TOP("Top", 82)
+}
+
+enum class SubtitleColorOption(val label: String, val hex: Long) {
+    WHITE("Pure White", 0xFFFFFFFF),
+    AMBER("Cinema Gold", 0xFFFBBF24),
+    CYAN("Neon Cyan", 0xFF00E5FF),
+    MINT("Soft Mint", 0xFF4CC38A)
+}
+
+enum class SubtitleBgStyle(val label: String, val alpha: Float) {
+    PILL("Translucent Pill", 0.68f),
+    SOLID("Solid Box", 0.92f),
+    SHADOW_ONLY("Edge Shadow Only", 0.0f)
+}
+
+@Serializable
+data class SubtitleSettings(
+    val enabled: Boolean = true,
+    val verticalPercent: Int = 28,
+    val fontSizeSp: Int = 15,
+    val colorName: String = SubtitleColorOption.WHITE.name,
+    val bgStyleName: String = SubtitleBgStyle.PILL.name
+)
+
+data class NetDiagReport(
+    val verdict: String,
+    val summary: String,
+    val advice: String,
+    val baseLine: String,
+    val dnsOk: Boolean,
+    val dnsMs: Long,
+    val tcpOk: Boolean,
+    val tcpMs: Long,
+    val httpStatus: Int,
+    val httpMs: Long,
+    val proxyMode: String,
+    val strictSecurity: Boolean,
+    val rawText: String
+)

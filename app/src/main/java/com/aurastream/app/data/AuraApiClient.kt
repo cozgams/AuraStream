@@ -1,0 +1,2206 @@
+package com.aurastream.app.data
+
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.net.URI
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Real AuraStream Upstream API Client for Huangguo AI (huangguoai.com / .ai / .io + dynamic mirrors).
+ * Supports direct REST, /api/edge/request envelope, and dx150-edge-v1 (ECDH P-256 + HKDF-SHA256 + AES-GCM).
+ * Contains zero mock catalogs, zero placeholder covers, and zero sample videos.
+ * This App Created by AAA. All rights reserved.
+ */
+object AuraApiClient {
+
+    const val DEFAULT_BASE = "https://huangguoai.com"
+    const val DEFAULT_BASE_URL = DEFAULT_BASE
+    private const val PUBLISH_PAGE_URL = "https://huangguoai.pages.dev/publish.js"
+    private const val PUBLISH_HTML_URL = "https://huangguoai.pages.dev/"
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    val FIXED_LINES = listOf(
+        LineItem("Primary Line 1", "https://huangguoai.com", "huangguoai.com", "main"),
+        LineItem("Primary Line 2", "https://huangguoai.ai", "huangguoai.ai", "main"),
+        LineItem("Primary Line 3", "https://huangguoai.io", "huangguoai.io", "main")
+    )
+
+    val BUILTIN_LINES: List<LineItem>
+        get() = availableLines()
+
+    @Volatile
+    private var discoveredLines: List<LineItem> = emptyList()
+
+    @Volatile
+    private var lastMirrorDiscoveryMs: Long = 0L
+
+    @Volatile
+    var currentBase: String = DEFAULT_BASE
+        private set
+
+    @Volatile
+    var isCustomLine: Boolean = false
+        private set
+
+    @Volatile
+    var proxyMode: ProxyMode = ProxyMode.SYSTEM
+
+    @Volatile
+    var customProxyUrl: String = ""
+
+    @Volatile
+    var strictSecurity: Boolean = false
+
+    @Volatile
+    var preferHevc: Boolean = true
+
+    @Volatile
+    var autoLineFailover: Boolean = true
+
+    @Volatile
+    var lastNetworkError: String? = null
+        private set
+
+    var baseLineUrl: String
+        get() = currentBase
+        set(value) {
+            setLine(value, custom = FIXED_LINES.none { it.url == value })
+        }
+
+    private val memoryCache = ConcurrentHashMap<String, Pair<Long, Any>>()
+    private val dxSessions = ConcurrentHashMap<String, Dx150Session>()
+    private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    private val playbackJsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    private fun JSONObject?.cleanStr(vararg keys: String): String {
+        if (this == null) return ""
+        for (key in keys) {
+            if (!has(key) || isNull(key)) continue
+            val value = opt(key)
+            if (value == null || value === JSONObject.NULL || value is JSONObject || value is JSONArray) continue
+            val raw = value.toString().trim()
+            if (raw.isNotEmpty() && !raw.equals("null", ignoreCase = true) && !raw.equals("undefined", ignoreCase = true)) {
+                return raw
+            }
+        }
+        return ""
+    }
+
+    private fun JsonObject?.cleanJsonStr(vararg keys: String): String {
+        if (this == null) return ""
+        for (key in keys) {
+            val elem = this[key] ?: continue
+            if (elem is JsonNull || elem !is JsonPrimitive) continue
+            val raw = elem.content.trim()
+            if (raw.isNotEmpty() && !raw.equals("null", ignoreCase = true) && !raw.equals("undefined", ignoreCase = true)) {
+                return raw
+            }
+        }
+        return ""
+    }
+
+    private fun JsonObject?.cleanJsonInt(vararg keys: String, default: Int = 0): Int {
+        if (this == null) return default
+        for (key in keys) {
+            val elem = this[key] as? JsonPrimitive ?: continue
+            if (elem is JsonNull) continue
+            elem.intOrNull?.let { return it }
+            elem.doubleOrNull?.toInt()?.let { return it }
+        }
+        return default
+    }
+
+    private fun JsonObject?.cleanJsonFloat(vararg keys: String, default: Float = 0f): Float {
+        if (this == null) return default
+        for (key in keys) {
+            val elem = this[key] as? JsonPrimitive ?: continue
+            if (elem is JsonNull) continue
+            elem.doubleOrNull?.toFloat()?.let { return it }
+        }
+        return default
+    }
+
+    private data class Dx150Session(
+        val baseUrl: String,
+        val kid: String,
+        val sid: String,
+        val reqKey: ByteArray,
+        val resKey: ByteArray,
+        val expiresAtMs: Long,
+        val seq: AtomicInteger = AtomicInteger(1)
+    )
+
+    fun availableLines(): List<LineItem> {
+        val merged = linkedMapOf<String, LineItem>()
+        if (isCustomLine && currentBase.startsWith("https://")) {
+            val host = runCatching { URI(currentBase).host ?: currentBase }.getOrDefault(currentBase)
+            merged[currentBase] = LineItem("Custom Line", currentBase, host, "custom")
+        }
+        FIXED_LINES.forEach { merged.putIfAbsent(it.url, it) }
+        discoveredLines.forEach { merged.putIfAbsent(it.url, it) }
+        return merged.values.toList()
+    }
+
+    @Volatile
+    private var sharedBaseClient: OkHttpClient = createBaseHttpClient()
+    private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
+
+    private fun createBaseHttpClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 6
+            })
+            .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+
+        when (proxyMode) {
+            ProxyMode.OFF -> builder.proxy(Proxy.NO_PROXY)
+            ProxyMode.CUSTOM -> {
+                parseProxy(customProxyUrl)?.let { builder.proxy(it) }
+            }
+            ProxyMode.SYSTEM -> Unit
+        }
+        return builder.build()
+    }
+
+    fun buildHttpClient(timeoutSec: Long = 10L): OkHttpClient {
+        return timeoutClients.getOrPut(timeoutSec) {
+            sharedBaseClient.newBuilder()
+                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+                .build()
+        }
+    }
+
+    private fun parseProxy(raw: String): Proxy? {
+        if (raw.isBlank()) return null
+        return try {
+            val normalized = if (raw.contains("://")) raw else "http://$raw"
+            val uri = URI(normalized)
+            val host = uri.host ?: return null
+            val port = if (uri.port > 0) uri.port else 8080
+            val type = if (uri.scheme?.startsWith("socks", ignoreCase = true) == true) {
+                Proxy.Type.SOCKS
+            } else {
+                Proxy.Type.HTTP
+            }
+            Proxy(type, InetSocketAddress(host, port))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun setLine(url: String, custom: Boolean = false) {
+        val cleaned = url.trim().trimEnd('/')
+        if (cleaned.startsWith("https://") || (!strictSecurity && cleaned.startsWith("http://"))) {
+            val changed = currentBase != cleaned || isCustomLine != custom
+            currentBase = cleaned
+            isCustomLine = custom
+            if (changed) {
+                memoryCache.clear()
+                hostCooldownUntilMs.clear()
+            }
+        }
+    }
+
+    fun resetLine() {
+        currentBase = DEFAULT_BASE
+        isCustomLine = false
+        memoryCache.clear()
+        hostCooldownUntilMs.clear()
+    }
+
+    fun setProxyConfig(mode: ProxyMode, url: String) {
+        proxyMode = mode
+        customProxyUrl = url.trim()
+        sharedBaseClient = createBaseHttpClient()
+        timeoutClients.clear()
+        memoryCache.clear()
+        dxSessions.clear()
+        hostCooldownUntilMs.clear()
+    }
+
+    fun clearApiCache(): Int {
+        val size = memoryCache.size
+        memoryCache.clear()
+        dxSessions.clear()
+        hostCooldownUntilMs.clear()
+        return size
+    }
+
+    fun trimMemoryCache(maxEntries: Int = DeviceMemoryProfile.current().maxVideoCacheEntries) {
+        if (memoryCache.size <= maxEntries) return
+        val oldestKeys = memoryCache.entries
+            .sortedBy { it.value.first }
+            .take((memoryCache.size - maxEntries).coerceAtLeast(0))
+            .map { it.key }
+        oldestKeys.forEach { memoryCache.remove(it) }
+    }
+
+    fun resolveMediaUrl(raw: String?, base: String = currentBase): String {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isEmpty() ||
+            cleaned.equals("null", ignoreCase = true) ||
+            cleaned.equals("undefined", ignoreCase = true)
+        ) {
+            return ""
+        }
+        return when {
+            cleaned.startsWith("https://") || cleaned.startsWith("http://") || cleaned.startsWith("file://") -> cleaned
+            cleaned.startsWith("//") -> "https:$cleaned"
+            cleaned.startsWith("/") -> "${base.trimEnd('/')}$cleaned"
+            else -> "${base.trimEnd('/')}/$cleaned"
+        }
+    }
+
+    /**
+     * Dynamically fetches live mirror domains from https://huangguoai.pages.dev/publish.js
+     * matching src-tauri/src/lines.rs mirror discovery.
+     */
+    suspend fun discoverMirrors(force: Boolean = false): List<LineItem> {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastMirrorDiscoveryMs < 10 * 60 * 1000L && discoveredLines.isNotEmpty()) {
+            return availableLines()
+        }
+        return withContext(Dispatchers.IO) {
+            lastMirrorDiscoveryMs = now
+            val found = linkedSetOf<String>()
+            val client = buildHttpClient(7L)
+            val urlRegex = Regex("""https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?""")
+            val ignoredHosts = setOf(
+                "huangguoai.pages.dev",
+                "github.com",
+                "api.github.com",
+                "w3.org",
+                "cloudflare.com",
+                "google.com",
+                "googleapis.com",
+                "gstatic.com",
+                "t.me",
+                "telegram.org"
+            )
+            for (sourceUrl in listOf(PUBLISH_PAGE_URL, PUBLISH_HTML_URL)) {
+                try {
+                    val req = Request.Builder()
+                        .url(sourceUrl)
+                        .header("User-Agent", USER_AGENT)
+                        .header("Accept", "*/*")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string().orEmpty()
+                            urlRegex.findAll(body).forEach { match ->
+                                val candidate = match.value.trimEnd('/')
+                                val host = runCatching { URI(candidate).host?.lowercase() }.getOrNull()
+                                if (host != null &&
+                                    ignoredHosts.none { host == it || host.endsWith(".$it") } &&
+                                    !host.startsWith("pic.") &&
+                                    !host.startsWith("cdn.") &&
+                                    !candidate.endsWith(".js") &&
+                                    !candidate.endsWith(".css")
+                                ) {
+                                    found.add(candidate)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Continue with remaining sources
+                }
+            }
+            if (found.isNotEmpty()) {
+                val fixedUrls = FIXED_LINES.map { it.url }.toSet()
+                var idx = 1
+                discoveredLines = found
+                    .filterNot { it in fixedUrls }
+                    .take(8)
+                    .map { url ->
+                        val host = runCatching { URI(url).host ?: url }.getOrDefault(url)
+                        LineItem("Mirror Line ${idx++}", url, host, "mirror")
+                    }
+            }
+            availableLines()
+        }
+    }
+
+    private fun parseEnvelopeData(rawText: String): Any? {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    if (obj.has("status")) {
+                        val status = obj.optInt("status", -1)
+                        val msg = obj.optString("msg", "")
+                        val dataVal = obj.opt("data")
+                        val isSuccess = status == 1 ||
+                            (status == 0 && (msg.equals("success", ignoreCase = true) || msg.isBlank()) &&
+                                dataVal != null && dataVal != JSONObject.NULL)
+                        if (isSuccess) {
+                            if (dataVal != null && dataVal != JSONObject.NULL) dataVal else obj
+                        } else {
+                            null
+                        }
+                    } else if (obj.has("code")) {
+                        val code = obj.optInt("code", -1)
+                        if (code == 0 || code == 200 || code == 1) {
+                            obj.opt("data")?.takeIf { it != JSONObject.NULL } ?: obj
+                        } else {
+                            null
+                        }
+                    } else {
+                        obj
+                    }
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // --- dx150-edge-v1 Encrypted Tunnel (ECDH P-256 + HKDF-SHA256 + AES-GCM) ---
+
+    private fun base64UrlEncode(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    private fun base64UrlDecode(text: String): ByteArray =
+        Base64.decode(text, Base64.URL_SAFE or Base64.NO_WRAP)
+
+    private fun ecPublicKeyToUncompressedBytes(pubKey: ECPublicKey): ByteArray {
+        val x = pubKey.w.affineX.toByteArray()
+        val y = pubKey.w.affineY.toByteArray()
+        val out = ByteArray(65)
+        out[0] = 0x04
+        copyCoordinate(x, out, 1)
+        copyCoordinate(y, out, 33)
+        return out
+    }
+
+    private fun copyCoordinate(src: ByteArray, dst: ByteArray, offset: Int) {
+        val len = src.size
+        if (len >= 32) {
+            System.arraycopy(src, len - 32, dst, offset, 32)
+        } else {
+            System.arraycopy(src, 0, dst, offset + (32 - len), len)
+        }
+    }
+
+    private fun decodeUncompressedEcPublicKey(raw: ByteArray, params: java.security.spec.ECParameterSpec): ECPublicKey {
+        val offset = if (raw.size == 65 && raw[0] == 0x04.toByte()) 1 else 0
+        require(raw.size - offset >= 64) { "Invalid P-256 public key length" }
+        val xBytes = raw.copyOfRange(offset, offset + 32)
+        val yBytes = raw.copyOfRange(offset + 32, offset + 64)
+        val point = ECPoint(java.math.BigInteger(1, xBytes), java.math.BigInteger(1, yBytes))
+        val keySpec = ECPublicKeySpec(point, params)
+        return KeyFactory.getInstance("EC").generatePublic(keySpec) as ECPublicKey
+    }
+
+    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
+        val effectiveSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        val prkMac = Mac.getInstance("HmacSHA256")
+        prkMac.init(SecretKeySpec(effectiveSalt, "HmacSHA256"))
+        val prk = prkMac.doFinal(ikm)
+
+        val result = ByteArray(length)
+        var t = ByteArray(0)
+        var offset = 0
+        var counter = 1
+        while (offset < length) {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            mac.update(t)
+            mac.update(info)
+            mac.update(counter.toByte())
+            t = mac.doFinal()
+            val toCopy = minOf(t.size, length - offset)
+            System.arraycopy(t, 0, result, offset, toCopy)
+            offset += toCopy
+            counter++
+        }
+        return result
+    }
+
+    private fun getOrEstablishDx150Session(client: OkHttpClient, base: String): Dx150Session? {
+        val existing = dxSessions[base]
+        if (existing != null && existing.expiresAtMs > System.currentTimeMillis() + 15_000L) {
+            return existing
+        }
+        return try {
+            val kpg = KeyPairGenerator.getInstance("EC")
+            kpg.initialize(ECGenParameterSpec("secp256r1"))
+            val kp = kpg.generateKeyPair()
+            val ecPub = kp.public as ECPublicKey
+            val clientPubB64 = base64UrlEncode(ecPublicKeyToUncompressedBytes(ecPub))
+
+            val helloBody = JSONObject().apply {
+                put("v", 1)
+                put("type", "hello")
+                put("client_pub", clientPubB64)
+            }
+            val req = Request.Builder()
+                .url("$base/api/playback/request")
+                .header("Accept", "application/json")
+                .header("Origin", base)
+                .header("Referer", "$base/")
+                .header("User-Agent", USER_AGENT)
+                .post(helloBody.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val raw = resp.body?.string()?.trim().orEmpty()
+                if (!raw.startsWith("{")) return null
+                val root = JSONObject(raw)
+                val obj = root.optJSONObject("data") ?: root
+                val serverPubStr = obj.optString("server_pub", "")
+                val saltStr = obj.optString("salt", "")
+                val kid = obj.optString("kid", "")
+                val sid = obj.optString("sid", "")
+                if (serverPubStr.isBlank() || kid.isBlank() || sid.isBlank()) return null
+
+                val serverPubKey = decodeUncompressedEcPublicKey(base64UrlDecode(serverPubStr), ecPub.params)
+                val ka = KeyAgreement.getInstance("ECDH")
+                ka.init(kp.private)
+                ka.doPhase(serverPubKey, true)
+                val sharedSecret = ka.generateSecret()
+
+                val saltBytes = if (saltStr.isNotBlank()) {
+                    runCatching { base64UrlDecode(saltStr) }.getOrElse { saltStr.toByteArray(Charsets.UTF_8) }
+                } else ByteArray(32)
+                val scope = obj.optString("scope", "playback")
+                val site = obj.optString("site", runCatching { URI(base).host ?: "huangguoai.com" }.getOrDefault("huangguoai.com"))
+
+                val reqInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nreq".toByteArray(Charsets.UTF_8)
+                val resInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nres".toByteArray(Charsets.UTF_8)
+                val reqKey = hkdfSha256(sharedSecret, saltBytes, reqInfo, 32)
+                val resKey = hkdfSha256(sharedSecret, saltBytes, resInfo, 32)
+                val expiresAtSec = obj.optLong("expires_at", (System.currentTimeMillis() / 1000L) + 300L)
+                val expiresMs = if (expiresAtSec > 10_000_000_000L) expiresAtSec else expiresAtSec * 1000L
+
+                Dx150Session(
+                    baseUrl = base,
+                    kid = kid,
+                    sid = sid,
+                    reqKey = reqKey,
+                    resKey = resKey,
+                    expiresAtMs = expiresMs
+                ).also { dxSessions[base] = it }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun tryDx150Call(
+        client: OkHttpClient,
+        base: String,
+        method: String,
+        path: String,
+        bodyJson: JSONObject?
+    ): Any? {
+        val session = getOrEstablishDx150Session(client, base) ?: return null
+        return try {
+            val seq = session.seq.getAndIncrement()
+            val ts = System.currentTimeMillis() / 1000L
+            val innerPayload = JSONObject().apply {
+                put("method", method)
+                put("path", path)
+                put(
+                    "body",
+                    if (bodyJson != null) {
+                        Base64.encodeToString(bodyJson.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    } else ""
+                )
+                put("content_type", if (bodyJson != null) "application/json" else "")
+            }.toString().toByteArray(Charsets.UTF_8)
+
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(session.reqKey, "AES"), GCMParameterSpec(128, iv))
+            val encrypted = cipher.doFinal(innerPayload)
+
+            val callEnvelope = JSONObject().apply {
+                put("v", 1)
+                put("type", "call")
+                put("kid", session.kid)
+                put("sid", session.sid)
+                put("seq", seq)
+                put("ts", ts)
+                put("iv", base64UrlEncode(iv))
+                put("ciphertext", base64UrlEncode(encrypted))
+            }
+            val req = Request.Builder()
+                .url("$base/api/playback/request")
+                .header("Accept", "application/json")
+                .header("Origin", base)
+                .header("Referer", "$base/")
+                .header("User-Agent", USER_AGENT)
+                .post(callEnvelope.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val raw = resp.body?.string()?.trim().orEmpty()
+                if (!raw.startsWith("{")) return null
+                val respObj = JSONObject(raw)
+                val ctStr = respObj.optString("ciphertext", "")
+                if (ctStr.isBlank()) {
+                    return parseEnvelopeData(raw)
+                }
+                val ivField = respObj.optString("iv", "")
+                val ctBytes = base64UrlDecode(ctStr)
+                val (resIv, resCipher) = if (ivField.isNotBlank()) {
+                    base64UrlDecode(ivField) to ctBytes
+                } else {
+                    if (ctBytes.size <= 12) return null
+                    ctBytes.copyOfRange(0, 12) to ctBytes.copyOfRange(12, ctBytes.size)
+                }
+                val dec = Cipher.getInstance("AES/GCM/NoPadding")
+                dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(session.resKey, "AES"), GCMParameterSpec(128, resIv))
+                val plain = String(dec.doFinal(resCipher), Charsets.UTF_8)
+                parseEnvelopeData(plain)
+            }
+        } catch (_: Exception) {
+            dxSessions.remove(base)
+            null
+        }
+    }
+
+    private fun tryEdgeEnvelopeCall(
+        client: OkHttpClient,
+        base: String,
+        method: String,
+        path: String,
+        bodyJson: JSONObject?
+    ): Any? {
+        return try {
+            val encodedBody = if (bodyJson != null) {
+                Base64.encodeToString(bodyJson.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            } else ""
+            val envelope = JSONObject().apply {
+                put("method", method)
+                put("path", path)
+                put("body", encodedBody)
+                put("content_type", if (bodyJson != null) "application/json" else "")
+            }
+            val req = Request.Builder()
+                .url("$base/api/edge/request")
+                .header("Accept", "application/json")
+                .header("Origin", base)
+                .header("Referer", "$base/")
+                .header("User-Agent", USER_AGENT)
+                .post(envelope.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val text = resp.body?.string().orEmpty()
+                parseEnvelopeData(text)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun tryDirectCall(
+        client: OkHttpClient,
+        base: String,
+        method: String,
+        path: String,
+        bodyJson: JSONObject?
+    ): Any? {
+        return try {
+            val reqBuilder = Request.Builder()
+                .url("$base$path")
+                .header("Accept", "application/json")
+                .header("Origin", base)
+                .header("Referer", "$base/")
+                .header("User-Agent", USER_AGENT)
+            if (method.equals("POST", ignoreCase = true)) {
+                val payload = (bodyJson?.toString() ?: "{}").toRequestBody("application/json".toMediaType())
+                reqBuilder.post(payload)
+            } else {
+                reqBuilder.get()
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val text = resp.body?.string().orEmpty()
+                parseEnvelopeData(text)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun requestUpstream(
+        method: String,
+        path: String,
+        bodyJson: JSONObject? = null,
+        preferDx150: Boolean = false
+    ): Any? {
+        return withContext(Dispatchers.IO) {
+            val client = buildHttpClient(7L)
+            val now = System.currentTimeMillis()
+            val allCandidates = buildList {
+                add(currentBase)
+                if (autoLineFailover) {
+                    availableLines().forEach { line ->
+                        if (line.url != currentBase) add(line.url)
+                    }
+                }
+            }.distinct()
+
+            // Try healthy mirrors first; fall back to cooled-down mirrors only if none are healthy
+            val healthyCandidates = allCandidates.filter { (hostCooldownUntilMs[it] ?: 0L) <= now }
+            val candidates = healthyCandidates.ifEmpty { allCandidates }
+
+            var lastErr: String? = null
+            for (base in candidates) {
+                try {
+                    val result = if (preferDx150) {
+                        tryDx150Call(client, base, method, path, bodyJson)
+                            ?: tryEdgeEnvelopeCall(client, base, method, path, bodyJson)
+                            ?: tryDirectCall(client, base, method, path, bodyJson)
+                    } else {
+                        tryEdgeEnvelopeCall(client, base, method, path, bodyJson)
+                            ?: tryDirectCall(client, base, method, path, bodyJson)
+                            ?: tryDx150Call(client, base, method, path, bodyJson)
+                    }
+                    if (result != null) {
+                        hostCooldownUntilMs.remove(base)
+                        if (base != currentBase && !isCustomLine) {
+                            currentBase = base
+                        }
+                        lastNetworkError = null
+                        return@withContext result
+                    } else {
+                        if (candidates.size > 1) {
+                            hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
+                        }
+                        lastErr = "Upstream $base returned no valid JSON for $path"
+                    }
+                } catch (e: Exception) {
+                    if (candidates.size > 1) {
+                        hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
+                    }
+                    lastErr = "$base: ${e.message ?: e.javaClass.simpleName}"
+                }
+            }
+            lastNetworkError = lastErr ?: "Unable to reach upstream streaming servers"
+            null
+        }
+    }
+
+    private fun extractArray(payload: Any?): JSONArray? {
+        if (payload == null) return null
+        if (payload is JSONArray) return payload
+        if (payload is JSONObject) {
+            for (key in listOf("items", "list", "videos", "records", "rows", "ranks", "topics", "tags", "posts", "comments", "hot")) {
+                val arr = payload.optJSONArray(key)
+                if (arr != null) return arr
+            }
+            val nested = payload.opt("data")
+            if (nested is JSONArray) return nested
+            if (nested is JSONObject) return extractArray(nested)
+        }
+        return null
+    }
+
+    private fun parseTags(item: JSONObject): List<String> {
+        val out = mutableListOf<String>()
+        val tagsArr = item.optJSONArray("tags") ?: item.optJSONArray("tag_list")
+        if (tagsArr != null) {
+            for (i in 0 until tagsArr.length()) {
+                val raw = tagsArr.opt(i)
+                val name = when (raw) {
+                    is JSONObject -> raw.optString("name", raw.optString("title", ""))
+                    is String -> raw
+                    else -> ""
+                }
+                if (name.isNotBlank()) out.add(DramaTranslator.formatDramaTag(name))
+            }
+        } else {
+            val tagStr = item.optString("tags", "")
+            if (tagStr.isNotBlank()) {
+                tagStr.split(",", "，", "/", " ").map { it.trim() }.filter { it.isNotBlank() }.forEach {
+                    out.add(DramaTranslator.formatDramaTag(it))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseAuthor(item: JSONObject): Author {
+        val authorObj = item.optJSONObject("author") ?: item.optJSONObject("user")
+        val rawName = authorObj.cleanStr("name", "nickname")
+            .ifBlank { item.cleanStr("author_name", "creator_name") }
+        return Author(
+            id = authorObj?.optInt("id", item.optInt("author_id", 0)) ?: item.optInt("author_id", 0),
+            name = DramaTranslator.formatDramaAuthor(rawName.ifBlank { "Creator" }),
+            avatar = resolveMediaUrl(authorObj.cleanStr("avatar", "avatar_url", "head_img")),
+            followers = authorObj?.optInt("followers", authorObj.optInt("fans_count", 0)) ?: 0
+        )
+    }
+
+    private fun extractCoverUrl(item: JSONObject): String {
+        val raw = item.cleanStr(
+            "cover",
+            "cover_url",
+            "vertical_cover",
+            "poster",
+            "poster_url",
+            "thumb",
+            "thumb_url",
+            "pic",
+            "pic_url",
+            "img",
+            "image",
+            "horizontal_cover",
+            "banner"
+        )
+        return resolveMediaUrl(raw)
+    }
+
+    private fun parseVideoCards(payload: Any?, fallbackCate: String = "ai-duanju"): List<VideoCard> {
+        val items = extractArray(payload) ?: return emptyList()
+        val out = mutableListOf<VideoCard>()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val id = item.optInt("id", item.optInt("video_id", 0))
+            val rawTitle = item.cleanStr("title", "name")
+            if (id <= 0 || rawTitle.isBlank()) continue
+            val tags = parseTags(item)
+            val epCount = item.optInt("episode_count", item.optInt("episodes_count", item.optInt("total_episodes", 1)))
+                .coerceAtLeast(1)
+            val totalEp = item.optInt("total_episodes", epCount).coerceAtLeast(epCount)
+            val scoreVal = item.optDouble("score", item.optDouble("rating", 0.0))
+                .let { if (it.isNaN() || it <= 0.0) 0.0 else it }
+            val cateVal = item.cleanStr("cate", "category_slug", "category").ifBlank { fallbackCate }
+            val coverUrl = extractCoverUrl(item)
+            val titleText = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+            out.add(
+                VideoCard(
+                    id = id,
+                    title = titleText,
+                    cover = coverUrl,
+                    description = DramaTranslator.formatDramaDesc(
+                        item.cleanStr("description", "intro", "desc", "summary")
+                    ),
+                    tags = tags,
+                    score = scoreVal,
+                    episodeCount = epCount,
+                    totalEpisodes = totalEp,
+                    duration = item.cleanStr("duration"),
+                    hot = item.optInt("hot", item.optInt("views", item.optInt("play_count", 0))),
+                    likeCount = item.optInt("like_count", item.optInt("likes", 0)),
+                    collectCount = item.optInt("collect_count", item.optInt("fav_count", 0)),
+                    commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
+                    isFinished = item.optBoolean("is_finished", item.optInt("is_finished", 1) == 1),
+                    isOriginal = item.optInt("is_original", 0),
+                    cate = cateVal,
+                    author = parseAuthor(item)
+                )
+            )
+        }
+        return out.distinctBy { it.id }
+    }
+
+    suspend fun fetchFeedList(page: Int = 1, size: Int = 20, isOriginal: Int? = null, sort: String? = null): List<VideoCard> {
+        val cacheKey = "feed:$page:$size:$isOriginal:$sort"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<VideoCard>
+        }
+        val queryParts = mutableListOf("page=$page", "size=$size")
+        if (isOriginal != null) queryParts.add("is_original=$isOriginal")
+        if (!sort.isNullOrBlank()) queryParts.add("sort=$sort")
+        val path = "/api/videos?${queryParts.joinToString("&")}"
+        val remote = requestUpstream("GET", path)
+        val parsed = parseVideoCards(remote)
+        if (parsed.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 3 * 60 * 1000L) to parsed
+        }
+        return parsed
+    }
+
+    suspend fun fetchCategory(cate: String, sort: String = "latest", page: Int = 1): List<VideoCard> {
+        val cacheKey = "cat:$cate:$sort:$page"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<VideoCard>
+        }
+        val path = if (cate == "original") {
+            "/api/videos?is_original=1&page=$page&size=24&sort=$sort"
+        } else {
+            "/api/videos/category/$cate?page=$page&size=24&sort=$sort"
+        }
+        val remote = requestUpstream("GET", path)
+            ?: if (cate != "original") requestUpstream("GET", "/api/videos?cate=$cate&page=$page&size=24&sort=$sort") else null
+        val parsed = parseVideoCards(remote, fallbackCate = cate)
+        if (parsed.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 3 * 60 * 1000L) to parsed
+        }
+        return parsed
+    }
+
+    suspend fun fetchDetail(id: Int): Detail? {
+        val cacheKey = "detail:$id"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            return cached.second as? Detail
+        }
+        val remote = (requestUpstream("GET", "/api/videos/$id")
+            ?: requestUpstream("GET", "/api/detail/$id")) as? JSONObject ?: return null
+
+        val obj = remote.optJSONObject("video") ?: remote
+        val rawTitle = obj.cleanStr("title", "name")
+        val epArray = obj.optJSONArray("episodes") ?: remote.optJSONArray("episodes")
+        val episodes = mutableListOf<Episode>()
+        if (epArray != null) {
+            for (i in 0 until epArray.length()) {
+                val epObj = epArray.optJSONObject(i) ?: continue
+                val num = epObj.optInt("ep_num", epObj.optInt("ep", epObj.optInt("num", i + 1))).coerceAtLeast(1)
+                val rawEpTitle = epObj.cleanStr("title", "name")
+                val translatedEpTitle = if (rawEpTitle.isNotBlank()) {
+                    DramaTranslator.formatDramaTitle(rawEpTitle)
+                } else {
+                    ""
+                }.ifBlank { "Episode $num" }
+                episodes.add(
+                    Episode(
+                        epNum = num,
+                        title = translatedEpTitle,
+                        duration = epObj.optInt("duration", 0),
+                        status = epObj.optInt("status", 1),
+                        videoUrl = resolveMediaUrl(epObj.cleanStr("video_url", "play_url", "hls", "m3u8", "url", "src")),
+                        videoUrlHevc = resolveMediaUrl(epObj.cleanStr("video_url_hevc", "hevc_url", "hevc", "h265"))
+                    )
+                )
+            }
+        }
+        val dedupedEpisodes = episodes.distinctBy { it.epNum }.sortedBy { it.epNum }
+        val epCount = obj.optInt("episode_count", dedupedEpisodes.size.coerceAtLeast(1))
+            .coerceAtLeast(dedupedEpisodes.size.coerceAtLeast(1))
+        val totalEp = obj.optInt("total_episodes", epCount).coerceAtLeast(epCount)
+        val finalEpisodes = if (dedupedEpisodes.isNotEmpty()) {
+            dedupedEpisodes
+        } else {
+            (1..epCount).map { ep -> Episode(epNum = ep, title = "Episode $ep") }
+        }
+        val detail = Detail(
+            id = obj.optInt("id", id),
+            title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle.ifBlank { "Series #$id" } },
+            description = DramaTranslator.formatDramaDesc(obj.cleanStr("description", "intro", "desc")),
+            cover = extractCoverUrl(obj),
+            tags = parseTags(obj),
+            score = obj.optDouble("score", 0.0).let { if (it.isNaN() || it <= 0.0) 0.0 else it },
+            episodeCount = epCount,
+            totalEpisodes = totalEp,
+            episodes = finalEpisodes,
+            likeCount = obj.optInt("like_count", obj.optInt("likes", 0)),
+            collectCount = obj.optInt("collect_count", obj.optInt("fav_count", 0)),
+            commentCount = obj.optInt("comment_count", obj.optInt("comments", 0)),
+            hotCount = obj.optInt("hot", obj.optInt("views", obj.optInt("play_count", 0))),
+            author = parseAuthor(obj),
+            videoUrl = resolveMediaUrl(obj.cleanStr("video_url", "play_url", "hls", "url")),
+            videoUrlHevc = resolveMediaUrl(obj.cleanStr("video_url_hevc", "hevc_url", "hevc")),
+            isFinished = obj.optBoolean("is_finished", obj.optInt("is_finished", 1) == 1),
+            isOriginal = obj.optInt("is_original", 0)
+        )
+        memoryCache[cacheKey] = (System.currentTimeMillis() + 5 * 60 * 1000L) to detail
+        return detail
+    }
+
+    private fun parseSubtitlesJson(obj: JsonObject): List<SubtitleCue> {
+        val arr = (obj["subtitles"] as? JsonArray) ?: (obj["captions"] as? JsonArray) ?: return emptyList()
+        val out = mutableListOf<SubtitleCue>()
+        for (elem in arr) {
+            val cue = elem as? JsonObject ?: continue
+            val text = cue.cleanJsonStr("text", "content")
+            if (text.isBlank()) continue
+            val start = cue.cleanJsonFloat("start", "startSec", default = 0f)
+            val end = cue.cleanJsonFloat("end", "endSec", default = start + 3f)
+            out.add(SubtitleCue(startSec = start, endSec = end, text = text))
+        }
+        return out
+    }
+
+    internal fun parsePlaybackObject(id: Int, epNum: Int, rootObj: JSONObject): PlayInfo? {
+        return parsePlaybackJson(id, epNum, rootObj.toString())
+    }
+
+    internal fun parsePlaybackJson(id: Int, epNum: Int, rawJson: String): PlayInfo? {
+        val rootObj = runCatching { playbackJsonParser.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            ?: return null
+        val obj = (rootObj["playback"] as? JsonObject)
+            ?: (rootObj["episode"] as? JsonObject)
+            ?: rootObj
+        val streams = obj["streams"] as? JsonObject
+        var mainStream = resolveMediaUrl(
+            streams.cleanJsonStr("main", "hls", "m3u8", "default", "hd", "sd", "play_url", "video_url", "url", "mp4")
+                .ifBlank { obj.cleanJsonStr("video_url", "play_url", "hls", "m3u8", "url", "src", "mp4") }
+        )
+        var hevcStream = resolveMediaUrl(
+            streams.cleanJsonStr("hevc", "hls_hevc", "h265", "video_url_hevc")
+                .ifBlank { obj.cleanJsonStr("video_url_hevc", "hevc_url", "hevc", "h265") }
+        )
+
+        // Support array-shaped streams/sources/urls payloads
+        if (mainStream.isBlank() || hevcStream.isBlank()) {
+            val arr = (obj["streams"] as? JsonArray)
+                ?: (obj["sources"] as? JsonArray)
+                ?: (obj["urls"] as? JsonArray)
+            if (arr != null) {
+                for (entry in arr) {
+                    when (entry) {
+                        is JsonPrimitive -> {
+                            if (entry is JsonNull) continue
+                            val resolved = resolveMediaUrl(entry.content)
+                            if (mainStream.isBlank() && resolved.startsWith("http")) mainStream = resolved
+                        }
+                        is JsonObject -> {
+                            val resolved = resolveMediaUrl(entry.cleanJsonStr("url", "src", "play_url", "hls", "video_url"))
+                            if (!resolved.startsWith("http")) continue
+                            val codec = entry.cleanJsonStr("codec", "format", "name", "type").lowercase()
+                            if ((codec.contains("hevc") || codec.contains("265")) && hevcStream.isBlank()) {
+                                hevcStream = resolved
+                            } else if (mainStream.isBlank()) {
+                                mainStream = resolved
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+
+        val chosen = if (preferHevc && hevcStream.startsWith("http")) {
+            hevcStream
+        } else {
+            mainStream.ifBlank { hevcStream }
+        }
+        if (!chosen.startsWith("http")) return null
+
+        val headers = mutableMapOf<String, String>()
+        val cdn = (obj["cdn"] as? JsonObject) ?: (rootObj["cdn"] as? JsonObject)
+        if (cdn != null) {
+            val authKey = cdn.cleanJsonStr("authKey", "auth_key")
+            val authValue = cdn.cleanJsonStr("authValue", "auth_value", "token")
+            if (authKey.isNotBlank() && authValue.isNotBlank()) {
+                headers[authKey] = authValue
+            }
+        }
+        for (headerObj in listOfNotNull(
+            cdn?.get("headers") as? JsonObject,
+            obj["headers"] as? JsonObject,
+            rootObj["headers"] as? JsonObject
+        )) {
+            for (k in headerObj.keys) {
+                val v = headerObj.cleanJsonStr(k)
+                if (v.isNotBlank()) headers[k] = v
+            }
+        }
+        val fallbackStream = when {
+            chosen == hevcStream && mainStream.startsWith("http") && mainStream != hevcStream -> mainStream
+            chosen == mainStream && hevcStream.startsWith("http") && hevcStream != mainStream -> hevcStream
+            else -> ""
+        }
+        val title = DramaTranslator.formatDramaTitle(obj.cleanJsonStr("title", "name").ifBlank { "Episode $epNum" })
+        return PlayInfo(
+            id = id,
+            epNum = obj.cleanJsonInt("ep_num", default = epNum).coerceAtLeast(1),
+            duration = obj.cleanJsonInt("duration", "declaredDuration", default = 0).coerceAtLeast(0),
+            title = title,
+            videoUrl = chosen,
+            videoUrlHevc = hevcStream,
+            fallbackVideoUrl = fallbackStream,
+            subtitles = parseSubtitlesJson(obj),
+            headers = headers
+        )
+    }
+
+    suspend fun fetchPlayInfo(id: Int, epNum: Int, forceRefresh: Boolean = false): PlayInfo? {
+        val cacheKey = "play:$id:$epNum:$preferHevc"
+        if (!forceRefresh) {
+            val cached = memoryCache[cacheKey]
+            if (cached != null && cached.first > System.currentTimeMillis()) {
+                (cached.second as? PlayInfo)?.let { return it }
+            }
+        } else {
+            memoryCache.remove(cacheKey)
+        }
+
+        // 1. Modern endpoint (POST /api/videos/{id}/episodes/{ep}/playback)
+        val modern = requestUpstream(
+            method = "POST",
+            path = "/api/videos/$id/episodes/$epNum/playback",
+            bodyJson = JSONObject(),
+            preferDx150 = true
+        ) as? JSONObject
+        if (modern != null) {
+            parsePlaybackObject(id, epNum, modern)?.let { info ->
+                memoryCache[cacheKey] = (System.currentTimeMillis() + 2 * 60 * 1000L) to info
+                return info
+            }
+        }
+
+        // 2. Legacy endpoint (GET /api/videos/{id}/play?ep={ep})
+        val legacy = requestUpstream(
+            method = "GET",
+            path = "/api/videos/$id/play?ep=$epNum"
+        ) as? JSONObject
+        if (legacy != null) {
+            parsePlaybackObject(id, epNum, legacy)?.let { info ->
+                memoryCache[cacheKey] = (System.currentTimeMillis() + 2 * 60 * 1000L) to info
+                return info
+            }
+        }
+
+        // 3. Episode-level stream URL from detail response if present
+        val detail = fetchDetail(id)
+        val epItem = detail?.episodes?.firstOrNull { it.epNum == epNum }
+        val fallbackUrl = when {
+            preferHevc && epItem?.videoUrlHevc?.startsWith("http") == true -> epItem.videoUrlHevc
+            epItem?.videoUrl?.startsWith("http") == true -> epItem.videoUrl
+            preferHevc && detail?.videoUrlHevc?.startsWith("http") == true -> detail.videoUrlHevc
+            detail?.videoUrl?.startsWith("http") == true -> detail.videoUrl
+            else -> ""
+        }
+        if (fallbackUrl.startsWith("http")) {
+            val altStandard = epItem?.videoUrl?.takeIf { it.startsWith("http") }
+                ?: detail?.videoUrl?.takeIf { it.startsWith("http") }
+                ?: ""
+            val fallbackInfo = PlayInfo(
+                id = id,
+                epNum = epNum,
+                duration = epItem?.duration ?: 0,
+                title = "${detail?.title ?: "Series #$id"} · Ep. $epNum",
+                videoUrl = fallbackUrl,
+                videoUrlHevc = epItem?.videoUrlHevc ?: detail?.videoUrlHevc.orEmpty(),
+                fallbackVideoUrl = if (altStandard != fallbackUrl) altStandard else ""
+            )
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 2 * 60 * 1000L) to fallbackInfo
+            return fallbackInfo
+        }
+        return null
+    }
+
+    suspend fun fetchRankings(kind: String): List<RankItem> {
+        val cacheKey = "rank:$kind"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<RankItem>
+        }
+        val remote = requestUpstream("GET", "/api/ranks/$kind?page=1&size=50")
+            ?: requestUpstream("GET", "/api/rank/$kind?page=1&size=50")
+        val items = extractArray(remote)
+        val out = mutableListOf<RankItem>()
+        if (items != null) {
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                val vid = item.optInt("video_id", item.optInt("id", 0))
+                val rawTitle = item.cleanStr("title", "name")
+                if (vid <= 0 || rawTitle.isBlank()) continue
+                val hotVal = item.optInt("hot", item.optInt("views", item.optInt("play_count", 0)))
+                val score = item.optDouble("score", 0.0).let { if (it.isNaN() || it <= 0.0) 0.0 else it }
+                val metricLabel = when (kind) {
+                    "recommend" -> "Score"
+                    "potential" -> "Saved"
+                    else -> "Heat"
+                }
+                val cateRaw = item.cleanStr("cate_name", "cate").ifBlank { "Short Dramas" }
+                val cateName = when (cateRaw) {
+                    "ai-manju" -> "Anime Dramas"
+                    "original" -> "Originals"
+                    "ai-duanju" -> "Short Dramas"
+                    else -> DramaTranslator.formatDramaTag(cateRaw).ifBlank { cateRaw }
+                }
+                out.add(
+                    RankItem(
+                        rank = item.optInt("rank", i + 1),
+                        videoId = vid,
+                        title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle },
+                        cover = extractCoverUrl(item),
+                        tags = parseTags(item),
+                        score = score,
+                        cateName = cateName,
+                        episodeCount = item.optInt("episode_count", 1).coerceAtLeast(1),
+                        isFinished = item.optBoolean("is_finished", item.optInt("is_finished", 1) == 1),
+                        metricLabel = metricLabel,
+                        metricValue = item.optInt("metric_value", hotVal),
+                        playCount = item.optInt("play_count", hotVal),
+                        likeCount = item.optInt("like_count", 0),
+                        commentCount = item.optInt("comment_count", 0),
+                        collectCount = item.optInt("collect_count", 0)
+                    )
+                )
+            }
+        }
+        val uniqueOut = out.distinctBy { it.videoId }
+        if (uniqueOut.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 3 * 60 * 1000L) to uniqueOut
+        }
+        return uniqueOut
+    }
+
+    suspend fun fetchTopics(): List<TopicCard> {
+        val cacheKey = "topics"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<TopicCard>
+        }
+        val remote = requestUpstream("GET", "/api/topics")
+            ?: requestUpstream("GET", "/api/topic")
+        val arr = extractArray(remote) ?: return emptyList()
+        val out = mutableListOf<TopicCard>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optInt("id", i + 1)
+            val rawTitle = item.cleanStr("title", "name")
+            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+            if (title.isBlank()) continue
+            out.add(
+                TopicCard(
+                    id = id,
+                    title = title,
+                    slug = item.cleanStr("slug").ifBlank { id.toString() },
+                    cover = extractCoverUrl(item),
+                    intro = DramaTranslator.formatDramaDesc(item.cleanStr("intro", "description", "desc")),
+                    videoCount = item.optInt("video_count", item.optInt("count", 0))
+                )
+            )
+        }
+        val uniqueTopics = out.distinctBy { it.id }
+        if (uniqueTopics.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 5 * 60 * 1000L) to uniqueTopics
+        }
+        return uniqueTopics
+    }
+
+    suspend fun fetchTopicVideos(slug: String): List<VideoCard> {
+        val enc = URLEncoder.encode(slug, "UTF-8")
+        val remote = requestUpstream("GET", "/api/topics?slug=$enc")
+            ?: requestUpstream("GET", "/api/topics/$enc")
+        return parseVideoCards(remote)
+    }
+
+    suspend fun fetchTagGroups(): List<TagGroup> {
+        val cacheKey = "tags"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<TagGroup>
+        }
+        val remote = requestUpstream("GET", "/api/tags")
+            ?: requestUpstream("GET", "/api/tag")
+        val arr = extractArray(remote) ?: return emptyList()
+        val groups = mutableListOf<TagGroup>()
+        val flatTags = mutableListOf<TagItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val nestedTags = item.optJSONArray("tags") ?: item.optJSONArray("items")
+            if (nestedTags != null) {
+                val list = mutableListOf<TagItem>()
+                for (j in 0 until nestedTags.length()) {
+                    val t = nestedTags.optJSONObject(j) ?: continue
+                    val rawTag = t.cleanStr("name", "title")
+                    val name = DramaTranslator.formatDramaTag(rawTag).ifBlank { rawTag }
+                    if (name.isBlank()) continue
+                    list.add(
+                        TagItem(
+                            id = t.optInt("id", j + 1),
+                            name = name,
+                            slug = t.cleanStr("slug").ifBlank { name },
+                            hotScore = t.optInt("hot_score", t.optInt("hot", t.optInt("count", 0))),
+                            isHot = t.optBoolean("is_hot", t.optInt("is_hot", 0) == 1)
+                        )
+                    )
+                }
+                val uniqueTags = list.distinctBy { it.slug.lowercase() }
+                if (uniqueTags.isNotEmpty()) {
+                    val rawGroupName = item.cleanStr("name", "title")
+                    groups.add(
+                        TagGroup(
+                            id = item.optInt("id", i + 1),
+                            name = DramaTranslator.formatDramaTag(rawGroupName).ifBlank { rawGroupName.ifBlank { "Genres" } },
+                            tags = uniqueTags
+                        )
+                    )
+                }
+            } else {
+                val rawTag = item.cleanStr("name", "title")
+                val name = DramaTranslator.formatDramaTag(rawTag).ifBlank { rawTag }
+                if (name.isNotBlank()) {
+                    flatTags.add(
+                        TagItem(
+                            id = item.optInt("id", i + 1),
+                            name = name,
+                            slug = item.cleanStr("slug").ifBlank { name },
+                            hotScore = item.optInt("hot_score", item.optInt("hot", item.optInt("count", 0))),
+                            isHot = item.optBoolean("is_hot", item.optInt("is_hot", 0) == 1)
+                        )
+                    )
+                }
+            }
+        }
+        if (groups.isEmpty() && flatTags.isNotEmpty()) {
+            groups.add(TagGroup(id = 1, name = "All Genres", tags = flatTags.distinctBy { it.slug.lowercase() }))
+        }
+        val uniqueGroups = groups.distinctBy { it.id }
+        if (uniqueGroups.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 5 * 60 * 1000L) to uniqueGroups
+        }
+        return uniqueGroups
+    }
+
+    suspend fun fetchTagVideos(tagSlug: String): List<VideoCard> {
+        val enc = URLEncoder.encode(tagSlug, "UTF-8")
+        val remote = requestUpstream("GET", "/api/videos?tag=$enc&page=1&size=24")
+            ?: requestUpstream("GET", "/api/tags/$enc?page=1&size=24")
+        return parseVideoCards(remote)
+    }
+
+    suspend fun fetchCommunityPosts(page: Int = 1): List<PostItem> {
+        val cacheKey = "posts:$page"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            @Suppress("UNCHECKED_CAST")
+            return cached.second as List<PostItem>
+        }
+        val remote = requestUpstream("GET", "/api/posts?page=$page&size=20")
+        val arr = extractArray(remote) ?: return emptyList()
+        val out = mutableListOf<PostItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optInt("id", 0)
+            val rawTitle = item.cleanStr("title", "name")
+            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+            if (id <= 0 || title.isBlank()) continue
+            out.add(
+                PostItem(
+                    id = id,
+                    title = title,
+                    desc = DramaTranslator.formatDramaDesc(item.cleanStr("desc", "summary")),
+                    content = DramaTranslator.formatDramaDesc(item.cleanStr("content", "desc", "summary")),
+                    cover = extractCoverUrl(item),
+                    tags = parseTags(item),
+                    hot = item.optInt("hot", item.optInt("views", 0)),
+                    videoUrl = resolveMediaUrl(item.cleanStr("video_url", "play_url")),
+                    videoId = item.optInt("video_id", 0),
+                    author = parseAuthor(item),
+                    likeCount = item.optInt("like_count", item.optInt("likes", 0)),
+                    commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
+                    collectCount = item.optInt("collect_count", 0),
+                    createdAt = item.cleanStr("created_at")
+                )
+            )
+        }
+        val uniquePosts = out.distinctBy { it.id }
+        if (uniquePosts.isNotEmpty()) {
+            memoryCache[cacheKey] = (System.currentTimeMillis() + 3 * 60 * 1000L) to uniquePosts
+        }
+        return uniquePosts
+    }
+
+    suspend fun fetchHotSearches(): List<HotSearchVideo> {
+        val remote = requestUpstream("GET", "/api/search/hot")
+            ?: requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
+        val arr = extractArray(remote) ?: return emptyList()
+        val out = mutableListOf<HotSearchVideo>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val vid = item.optInt("video_id", item.optInt("id", 0))
+            val rawTitle = item.cleanStr("title", "keyword", "name")
+            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+            if (title.isBlank()) continue
+            val plays = item.optInt("play_count", item.optInt("hot", item.optInt("views", 0)))
+            out.add(
+                HotSearchVideo(
+                    videoId = vid,
+                    title = title,
+                    plays = if (plays > 0) formatCount(plays) else ""
+                )
+            )
+        }
+        return out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase()}" }
+    }
+
+    suspend fun searchVideos(query: String): List<VideoCard> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val enc = URLEncoder.encode(q, "UTF-8")
+        val remote = requestUpstream("GET", "/api/search?q=$enc&page=1&size=24&type=video")
+            ?: requestUpstream("GET", "/api/videos?q=$enc&page=1&size=24")
+        return parseVideoCards(remote)
+    }
+
+    suspend fun searchPosts(query: String): List<PostItem> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val enc = URLEncoder.encode(q, "UTF-8")
+        val remote = requestUpstream("GET", "/api/search?q=$enc&page=1&size=20&type=post")
+        val arr = extractArray(remote) ?: return emptyList()
+        val out = mutableListOf<PostItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optInt("id", 0)
+            val rawTitle = item.cleanStr("title", "name")
+            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+            if (id <= 0 || title.isBlank()) continue
+            out.add(
+                PostItem(
+                    id = id,
+                    title = title,
+                    desc = DramaTranslator.formatDramaDesc(item.cleanStr("desc", "summary")),
+                    content = DramaTranslator.formatDramaDesc(item.cleanStr("content", "desc", "summary")),
+                    cover = extractCoverUrl(item),
+                    tags = parseTags(item),
+                    hot = item.optInt("hot", item.optInt("views", 0)),
+                    videoUrl = resolveMediaUrl(item.cleanStr("video_url", "play_url")),
+                    videoId = item.optInt("video_id", 0),
+                    author = parseAuthor(item),
+                    likeCount = item.optInt("like_count", 0),
+                    commentCount = item.optInt("comment_count", 0),
+                    collectCount = item.optInt("collect_count", 0),
+                    createdAt = item.cleanStr("created_at")
+                )
+            )
+        }
+        return out.distinctBy { it.id }
+    }
+
+    suspend fun fetchComments(videoId: Int, epNum: Int = 1): List<CommentItem> {
+        val remote = requestUpstream("GET", "/api/videos/$videoId/comments?ep=$epNum&page=1&size=20")
+        val arr = extractArray(remote) ?: return emptyList()
+        val out = mutableListOf<CommentItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val rawText = item.cleanStr("content", "text")
+            val text = DramaTranslator.formatCommentText(rawText).ifBlank { rawText }
+            if (text.isBlank()) continue
+            val userObj = item.optJSONObject("user")
+            val rawNick = userObj.cleanStr("nickname", "name").ifBlank { item.cleanStr("nickname", "author") }
+            val nick = DramaTranslator.formatDramaAuthor(rawNick).ifBlank { rawNick.ifBlank { "Viewer" } }
+            out.add(
+                CommentItem(
+                    id = item.optInt("id", i + 1),
+                    userId = item.optInt("user_id", userObj?.optInt("id", 0) ?: 0),
+                    nickname = nick,
+                    avatarColor = "#0068E6",
+                    text = text,
+                    time = item.cleanStr("created_at", "time"),
+                    likeCount = item.optInt("like_count", item.optInt("likes", 0)),
+                    liked = item.optBoolean("liked", false),
+                    replyCount = item.optInt("reply_count", 0),
+                    isPinned = item.optBoolean("is_pinned", false),
+                    ipRegion = item.cleanStr("ip_region", "region")
+                        .let { raw -> DramaTranslator.stripEmojis(raw) }
+                        .let { clean ->
+                            if (clean.isBlank() || DramaTranslator.containsCjk(clean)) "Global" else clean
+                        }
+                )
+            )
+        }
+        return out.distinctBy { it.id }
+    }
+
+    class DownloadSlotYieldedException : Exception("Download slot yielded while item paused")
+
+    /**
+     * Real offline episode downloader: downloads actual MP4 bytes or full HLS (.m3u8 + AES key + EXT-X-MAP + segments)
+     * into targetDir with retry resilience, pause/cancel support, resumable segment cache, atomic playlist writes,
+     * and real byte/speed telemetry.
+     */
+    suspend fun downloadEpisodeMedia(
+        streamUrl: String,
+        headers: Map<String, String>,
+        targetDir: File,
+        isPaused: () -> Boolean = { false },
+        shouldYieldSlot: () -> Boolean = { false },
+        canUseNetwork: () -> Boolean = { true },
+        networkWaitReason: () -> String? = { if (canUseNetwork()) null else "Waiting for Wi-Fi" },
+        onWaitingChanged: (String?) -> Unit = {},
+        onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
+    ): Pair<File, Long> = withContext(Dispatchers.IO) {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val usable = targetDir.usableSpace
+        if (usable in 1L until (25L * 1024L * 1024L)) {
+            error("Low phone storage (<25 MB free) — free up space to continue downloading")
+        }
+        val client = buildHttpClient(25L)
+
+        fun buildMediaReq(url: String, rangeStart: Long = 0L, rangeEnd: Long? = null): Request {
+            val rb = Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .header("Referer", "$currentBase/")
+                .header("Origin", currentBase)
+                .header("Accept", "*/*")
+            if (rangeEnd != null && rangeEnd >= rangeStart.coerceAtLeast(0L)) {
+                rb.header("Range", "bytes=${rangeStart.coerceAtLeast(0L)}-$rangeEnd")
+            } else if (rangeStart > 0L) {
+                rb.header("Range", "bytes=$rangeStart-")
+            }
+            headers.forEach { (k, v) -> rb.header(k, v) }
+            return rb.build()
+        }
+
+        fun normalizeSourceSig(rawUrl: String): String {
+            return runCatching {
+                val uri = URI(rawUrl.trim())
+                val ephemeralParams = setOf(
+                    "sign", "sig", "token", "auth", "expires", "expire", "exp",
+                    "t", "timestamp", "nonce", "hdnts", "policy", "signature",
+                    "key-pair-id", "x-amz-signature", "x-amz-credential",
+                    "x-amz-date", "x-amz-expires", "oss-signature", "accesskeyid"
+                )
+                val stableQuery = uri.rawQuery
+                    ?.split("&")
+                    ?.filter { pair ->
+                        val key = pair.substringBefore('=').lowercase()
+                        key.isNotEmpty() && !ephemeralParams.contains(key)
+                    }
+                    ?.sorted()
+                    ?.joinToString("&")
+                    .orEmpty()
+                val basePart = buildString {
+                    append(uri.scheme?.lowercase().orEmpty())
+                    append("://")
+                    append(uri.host?.lowercase().orEmpty())
+                    if (uri.port != -1) append(":${uri.port}")
+                    append(uri.rawPath.orEmpty())
+                    if (stableQuery.isNotEmpty()) append("?$stableQuery")
+                }
+                basePart
+            }.getOrElse { rawUrl.substringBefore('?') }
+        }
+
+        fun clearHlsArtifacts(dir: File) {
+            dir.listFiles()?.forEach { f ->
+                val name = f.name
+                if (name == "index.m3u8" || name == "index.m3u8.tmp" || name == ".hls_source_sig" ||
+                    name.startsWith("seg_") || name.startsWith("key_") || name.startsWith("init_")
+                ) {
+                    f.delete()
+                }
+            }
+        }
+
+        fun clearMp4Artifacts(dir: File) {
+            listOf("episode.mp4", "episode.mp4.tmp", ".mp4_source_sig").forEach { name ->
+                File(dir, name).delete()
+            }
+        }
+
+        suspend fun waitIfPaused() {
+            if (shouldYieldSlot()) {
+                throw DownloadSlotYieldedException()
+            }
+            var lastWaitingReason: String? = null
+            while (isPaused() || !canUseNetwork()) {
+                currentCoroutineContext().ensureActive()
+                if (shouldYieldSlot()) {
+                    throw DownloadSlotYieldedException()
+                }
+                val desiredReason = if (!isPaused() && !canUseNetwork()) {
+                    networkWaitReason() ?: "Waiting for network"
+                } else {
+                    null
+                }
+                if (desiredReason != lastWaitingReason) {
+                    lastWaitingReason = desiredReason
+                    onWaitingChanged(desiredReason)
+                }
+                delay(300)
+            }
+            if (lastWaitingReason != null) {
+                onWaitingChanged(null)
+            }
+            currentCoroutineContext().ensureActive()
+        }
+
+        suspend fun fetchBytesWithRetry(url: String, label: String): ByteArray {
+            var lastErr: Exception? = null
+            repeat(3) { attempt ->
+                waitIfPaused()
+                try {
+                    client.newCall(buildMediaReq(url)).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val bytes = resp.body?.bytes()
+                            if (bytes != null && bytes.isNotEmpty()) return bytes
+                            lastErr = IllegalStateException("Empty body while downloading $label")
+                        } else {
+                            lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
+                    lastErr = e
+                }
+                if (attempt < 2) delay(400L * (attempt + 1))
+            }
+            throw lastErr ?: IllegalStateException("Failed downloading $label")
+        }
+
+        suspend fun streamToFileWithRetry(
+            url: String,
+            destFile: File,
+            label: String,
+            byteRange: Pair<Long, Long>? = null
+        ): Pair<Long, Boolean> {
+            if (destFile.exists() && destFile.isFile && destFile.length() > 0L) {
+                return destFile.length() to false
+            }
+            val partFile = File(destFile.parentFile ?: targetDir, "${destFile.name}.part")
+            var lastErr: Exception? = null
+            val ioBuf = ByteArray(32 * 1024)
+            repeat(3) { attempt ->
+                waitIfPaused()
+                try {
+                    val req = if (byteRange != null) {
+                        buildMediaReq(url, rangeStart = byteRange.first, rangeEnd = byteRange.second)
+                    } else {
+                        buildMediaReq(url)
+                    }
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful || (byteRange != null && resp.code == 206)) {
+                            val body = resp.body
+                            if (body != null) {
+                                var written = 0L
+                                val maxRangeBytes = if (byteRange != null && resp.code == 200) {
+                                    // Server ignored Range header and sent the full object: slice [first..second] manually
+                                    val skipCount = byteRange.first.coerceAtLeast(0L)
+                                    val keepCount = (byteRange.second - skipCount + 1L).coerceAtLeast(1L)
+                                    skipCount to keepCount
+                                } else {
+                                    null
+                                }
+                                BufferedOutputStream(FileOutputStream(partFile), 64 * 1024).use { bos ->
+                                    body.byteStream().use { ins ->
+                                        if (maxRangeBytes != null) {
+                                            var toSkip = maxRangeBytes.first
+                                            while (toSkip > 0L) {
+                                                waitIfPaused()
+                                                val skipped = ins.read(ioBuf, 0, minOf(ioBuf.size.toLong(), toSkip).toInt())
+                                                if (skipped == -1) break
+                                                toSkip -= skipped
+                                            }
+                                            var remaining = maxRangeBytes.second
+                                            while (remaining > 0L) {
+                                                waitIfPaused()
+                                                val r = ins.read(ioBuf, 0, minOf(ioBuf.size.toLong(), remaining).toInt())
+                                                if (r == -1) break
+                                                bos.write(ioBuf, 0, r)
+                                                written += r
+                                                remaining -= r
+                                            }
+                                        } else {
+                                            while (true) {
+                                                waitIfPaused()
+                                                val r = ins.read(ioBuf)
+                                                if (r == -1) break
+                                                bos.write(ioBuf, 0, r)
+                                                written += r
+                                            }
+                                        }
+                                    }
+                                    bos.flush()
+                                }
+                                if (written > 0L) {
+                                    if (destFile.exists()) destFile.delete()
+                                    if (!partFile.renameTo(destFile)) {
+                                        partFile.copyTo(destFile, overwrite = true)
+                                        partFile.delete()
+                                    }
+                                    return written to true
+                                }
+                                partFile.delete()
+                                lastErr = IllegalStateException("Empty body while downloading $label")
+                            } else {
+                                lastErr = IllegalStateException("Empty body while downloading $label")
+                            }
+                        } else {
+                            lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
+                        }
+                    }
+                } catch (e: Exception) {
+                    partFile.delete()
+                    if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
+                    lastErr = e
+                }
+                if (attempt < 2) delay(400L * (attempt + 1))
+            }
+            throw lastErr ?: IllegalStateException("Failed downloading $label")
+        }
+
+        fun resolveRelative(baseUrl: String, ref: String): String {
+            val clean = ref.trim()
+            if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+            if (clean.startsWith("//")) return "https:$clean"
+            return runCatching { URI(baseUrl).resolve(clean).toString() }.getOrDefault(clean)
+        }
+
+        fun selectBestVariant(masterUrl: String, masterText: String): String? {
+            val lines = masterText.lines().map { it.trim() }
+            var bestUrl: String? = null
+            var bestBandwidth = -1L
+            var pendingBandwidth = 0L
+            for (line in lines) {
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    val bwMatch = Regex("""BANDWIDTH=(\d+)""").find(line)
+                    pendingBandwidth = bwMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                    val resolved = resolveRelative(masterUrl, line)
+                    if (bestUrl == null || pendingBandwidth > bestBandwidth) {
+                        bestUrl = resolved
+                        bestBandwidth = pendingBandwidth
+                    }
+                    pendingBandwidth = 0L
+                }
+            }
+            return bestUrl
+        }
+
+        waitIfPaused()
+        val started = System.currentTimeMillis()
+        val lastProgressEmitMs = AtomicLong(0L)
+        var isHls = streamUrl.contains(".m3u8", ignoreCase = true)
+        var initialPlaylistText: String? = null
+
+        if (!isHls) {
+            val tempFile = File(targetDir, "episode.mp4.tmp")
+            val finalFile = File(targetDir, "episode.mp4")
+            val mp4SigFile = File(targetDir, ".mp4_source_sig")
+            val currentMp4Sig = normalizeSourceSig(streamUrl)
+
+            if (finalFile.exists() && finalFile.length() > 0L) {
+                if (!mp4SigFile.exists() || mp4SigFile.readText() == currentMp4Sig) {
+                    val existingFinal = finalFile.length()
+                    onProgress(existingFinal, existingFinal, 100, existingFinal)
+                    return@withContext finalFile to existingFinal
+                }
+                finalFile.delete()
+            }
+            if (tempFile.exists() && mp4SigFile.exists() && mp4SigFile.readText() != currentMp4Sig) {
+                tempFile.delete()
+            }
+            clearHlsArtifacts(targetDir)
+            runCatching { mp4SigFile.writeText(currentMp4Sig) }
+
+            var sniffedAsHls = false
+            var existingTempBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+            var downloaded = existingTempBytes
+
+            var attemptReset = false
+            while (true) {
+                waitIfPaused()
+                client.newCall(buildMediaReq(streamUrl, existingTempBytes)).execute().use { resp ->
+                    if (resp.code == 416 && existingTempBytes > 0L && !attemptReset) {
+                        attemptReset = true
+                        tempFile.delete()
+                        existingTempBytes = 0L
+                        downloaded = 0L
+                        return@use
+                    }
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        error("HTTP ${resp.code} while downloading stream")
+                    }
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    val body = resp.body ?: error("Empty response body")
+                    if (contentType.contains("mpegurl") || contentType.contains("m3u8")) {
+                        sniffedAsHls = true
+                        initialPlaylistText = body.string()
+                    } else {
+                        val isAppend = (resp.code == 206 && existingTempBytes > 0L)
+                        if (!isAppend && existingTempBytes > 0L) {
+                            downloaded = 0L
+                        }
+                        val remainingLen = body.contentLength()
+                        val total = when {
+                            isAppend && remainingLen > 0L -> existingTempBytes + remainingLen
+                            remainingLen > 0L -> remainingLen
+                            else -> 0L
+                        }.coerceAtLeast(1L)
+                        val buf = ByteArray(32 * 1024)
+                        var checkedPrefix = isAppend
+                        BufferedOutputStream(FileOutputStream(tempFile, isAppend), 64 * 1024).use { fos ->
+                            body.byteStream().use { ins ->
+                                while (true) {
+                                    waitIfPaused()
+                                    val read = ins.read(buf)
+                                    if (read == -1) break
+                                    if (!checkedPrefix && read >= 7) {
+                                        checkedPrefix = true
+                                        val prefix = String(buf, 0, minOf(read, 32), Charsets.UTF_8).trimStart()
+                                        if (prefix.startsWith("#EXTM3U")) {
+                                            sniffedAsHls = true
+                                            val rest = ins.readBytes()
+                                            val combined = ByteArray(read + rest.size)
+                                            System.arraycopy(buf, 0, combined, 0, read)
+                                            System.arraycopy(rest, 0, combined, read, rest.size)
+                                            initialPlaylistText = String(combined, Charsets.UTF_8)
+                                            break
+                                        }
+                                    }
+                                    fos.write(buf, 0, read)
+                                    downloaded += read
+                                    val now = System.currentTimeMillis()
+                                    val prevEmit = lastProgressEmitMs.get()
+                                    if (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now)) {
+                                        val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
+                                        val sessionBytes = (downloaded - if (isAppend) existingTempBytes else 0L).coerceAtLeast(0L)
+                                        val speed = (sessionBytes / elapsedSec).toLong()
+                                        val pct = if (remainingLen > 0L) {
+                                            ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
+                                        } else 50
+                                        onProgress(downloaded, maxOf(total, downloaded), pct, speed)
+                                    }
+                                }
+                            }
+                            fos.flush()
+                        }
+                    }
+                    attemptReset = false
+                }
+                if (!attemptReset) break
+            }
+
+            if (sniffedAsHls) {
+                tempFile.delete()
+                mp4SigFile.delete()
+                isHls = true
+            } else {
+                if (downloaded <= 0L || !tempFile.exists()) {
+                    tempFile.delete()
+                    error("Downloaded video file was empty")
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tempFile.renameTo(finalFile)) {
+                    tempFile.copyTo(finalFile, overwrite = true)
+                    tempFile.delete()
+                }
+                val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
+                val finalSpeed = ((downloaded - existingTempBytes).coerceAtLeast(0L) / elapsedSec).toLong()
+                onProgress(downloaded, downloaded, 100, finalSpeed)
+                return@withContext finalFile to downloaded
+            }
+        }
+
+        // HLS download: resolve master -> media playlist, validate source signature, stream EXT-X-KEY + EXT-X-MAP + segments to disk, write local VOD index.m3u8
+        clearMp4Artifacts(targetDir)
+        var mediaPlaylistUrl = streamUrl
+        var playlistText = initialPlaylistText ?: String(fetchBytesWithRetry(mediaPlaylistUrl, "playlist"), Charsets.UTF_8)
+        if (!playlistText.trimStart().startsWith("#EXTM3U")) {
+            error("Upstream did not return a valid HLS playlist")
+        }
+        if (playlistText.contains("#EXT-X-STREAM-INF")) {
+            val variantUrl = selectBestVariant(mediaPlaylistUrl, playlistText)
+            if (!variantUrl.isNullOrBlank()) {
+                mediaPlaylistUrl = variantUrl
+                playlistText = String(fetchBytesWithRetry(mediaPlaylistUrl, "media playlist"), Charsets.UTF_8)
+            }
+        }
+
+        val lines = playlistText.lines()
+        val segmentLines = lines.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+        if (segmentLines.isEmpty()) error("HLS playlist contained no playable media segments")
+
+        val hlsSig = "${normalizeSourceSig(mediaPlaylistUrl)}|segs=${segmentLines.size}|keys=${lines.count { it.trim().startsWith("#EXT-X-KEY") }}|maps=${lines.count { it.trim().startsWith("#EXT-X-MAP") }}"
+        val hlsSigFile = File(targetDir, ".hls_source_sig")
+        val hasExistingHlsFiles = targetDir.listFiles()?.any {
+            val n = it.name
+            n == "index.m3u8" || n.startsWith("seg_") || n.startsWith("key_") || n.startsWith("init_")
+        } == true
+        if ((hlsSigFile.exists() && hlsSigFile.readText() != hlsSig) || (!hlsSigFile.exists() && hasExistingHlsFiles)) {
+            clearHlsArtifacts(targetDir)
+        }
+        runCatching { hlsSigFile.writeText(hlsSig) }
+
+        val totalDownloaded = AtomicLong(0L)
+        val newlyDownloaded = AtomicLong(0L)
+        val completedSegs = AtomicInteger(0)
+        var keyCount = 0
+        var mapCount = 0
+        var segCount = 0
+        val uriAttrRegex = Regex("""URI="([^"]+)"""")
+        val byteRangeAttrRegex = Regex(""",?\s*BYTERANGE="([^"]+)"""")
+        val lastByteRangeEndByUrl = HashMap<String, Long>()
+        var pendingByteRangeRaw: String? = null
+
+        fun parseByteRangeSpec(spec: String, resourceUrl: String): Pair<Long, Long>? {
+            val parts = spec.trim().split("@")
+            val len = parts.getOrNull(0)?.toLongOrNull() ?: return null
+            if (len <= 0L) return null
+            val offset = parts.getOrNull(1)?.toLongOrNull() ?: lastByteRangeEndByUrl[resourceUrl] ?: 0L
+            val end = offset + len - 1L
+            lastByteRangeEndByUrl[resourceUrl] = end + 1L
+            return offset to end
+        }
+
+        data class HlsSegJob(
+            val segIndex: Int,
+            val url: String,
+            val destFile: File,
+            val byteRange: Pair<Long, Long>?
+        )
+
+        val rewrittenLines = ArrayList<String>(lines.size + 4)
+        val segJobs = mutableListOf<HlsSegJob>()
+        val hasPlaylistType = lines.any { it.trim().startsWith("#EXT-X-PLAYLIST-TYPE", ignoreCase = true) }
+
+        for (rawLine in lines) {
+            waitIfPaused()
+            val trimmed = rawLine.trim()
+            if (trimmed == "#EXTM3U") {
+                rewrittenLines.add(trimmed)
+                if (!hasPlaylistType) {
+                    rewrittenLines.add("#EXT-X-PLAYLIST-TYPE:VOD")
+                }
+                continue
+            }
+            if (trimmed.startsWith("#EXT-X-BYTERANGE:")) {
+                pendingByteRangeRaw = trimmed.removePrefix("#EXT-X-BYTERANGE:").trim()
+                continue
+            }
+            if (trimmed.startsWith("#EXT-X-KEY") && trimmed.contains("URI=")) {
+                val match = uriAttrRegex.find(trimmed)
+                if (match != null) {
+                    val keyUrl = resolveRelative(mediaPlaylistUrl, match.groupValues[1])
+                    val keyFile = File(targetDir, "key_${keyCount++}.key")
+                    val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount")
+                    totalDownloaded.addAndGet(bytes)
+                    if (fresh) newlyDownloaded.addAndGet(bytes)
+                    val localKeyUri = "file://${keyFile.absolutePath}"
+                    rewrittenLines.add(trimmed.replace(match.value, """URI="$localKeyUri""""))
+                    continue
+                }
+            }
+            if (trimmed.startsWith("#EXT-X-MAP") && trimmed.contains("URI=")) {
+                val match = uriAttrRegex.find(trimmed)
+                if (match != null) {
+                    val mapUrl = resolveRelative(mediaPlaylistUrl, match.groupValues[1])
+                    val mapByteRangeSpec = byteRangeAttrRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                    val mapRange = mapByteRangeSpec?.let { parseByteRangeSpec(it, mapUrl) }
+                    val ext = if (mapUrl.substringBefore('?').endsWith(".mp4", true)) "mp4" else "m4s"
+                    val mapFile = File(targetDir, "init_${mapCount++}.$ext")
+                    val (bytes, fresh) = streamToFileWithRetry(mapUrl, mapFile, "init segment $mapCount", mapRange)
+                    totalDownloaded.addAndGet(bytes)
+                    if (fresh) newlyDownloaded.addAndGet(bytes)
+                    val localMapUri = "file://${mapFile.absolutePath}"
+                    val cleanedMapLine = trimmed
+                        .replace(match.value, """URI="$localMapUri"""")
+                        .replace(byteRangeAttrRegex, "")
+                    rewrittenLines.add(cleanedMapLine)
+                    continue
+                }
+            }
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                val segUrl = resolveRelative(mediaPlaylistUrl, trimmed)
+                val segRange = pendingByteRangeRaw?.let { parseByteRangeSpec(it, segUrl) }
+                pendingByteRangeRaw = null
+                val segExt = when {
+                    segUrl.substringBefore('?').endsWith(".m4s", true) -> "m4s"
+                    segUrl.substringBefore('?').endsWith(".mp4", true) -> "mp4"
+                    else -> "ts"
+                }
+                val segIdx = segCount++
+                val segFile = File(targetDir, "seg_${segIdx}.$segExt")
+                segJobs.add(HlsSegJob(segIdx, segUrl, segFile, segRange))
+                rewrittenLines.add("file://${segFile.absolutePath}")
+            } else {
+                rewrittenLines.add(rawLine)
+            }
+        }
+        if (rewrittenLines.none { it.trim() == "#EXT-X-ENDLIST" }) {
+            rewrittenLines.add("#EXT-X-ENDLIST")
+        }
+
+        fun emitHlsProgress(force: Boolean) {
+            val done = completedSegs.get().coerceAtLeast(1)
+            val bytes = totalDownloaded.get()
+            val freshBytes = newlyDownloaded.get()
+            val now = System.currentTimeMillis()
+            val prev = lastProgressEmitMs.get()
+            if (force || (now - prev >= 200L && lastProgressEmitMs.compareAndSet(prev, now))) {
+                val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
+                val speed = (freshBytes / elapsedSec).toLong()
+                val pct = ((done * 100) / segmentLines.size).coerceIn(1, 99)
+                val estTotal = (bytes * segmentLines.size) / done
+                onProgress(bytes, estTotal, pct, speed)
+            }
+        }
+
+        if (segJobs.size >= 4) {
+            val workerPermits = if (DeviceMemoryProfile.current().isLowRamDevice) 2 else 3
+            val sem = Semaphore(workerPermits)
+            coroutineScope {
+                segJobs.map { job ->
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            waitIfPaused()
+                            val (segBytes, fresh) = streamToFileWithRetry(
+                                job.url,
+                                job.destFile,
+                                "segment ${job.segIndex + 1}/${segmentLines.size}",
+                                job.byteRange
+                            )
+                            totalDownloaded.addAndGet(segBytes)
+                            if (fresh) newlyDownloaded.addAndGet(segBytes)
+                            val done = completedSegs.incrementAndGet()
+                            emitHlsProgress(force = done == segmentLines.size)
+                        }
+                    }
+                }.awaitAll()
+            }
+        } else {
+            for (job in segJobs) {
+                waitIfPaused()
+                val (segBytes, fresh) = streamToFileWithRetry(
+                    job.url,
+                    job.destFile,
+                    "segment ${job.segIndex + 1}/${segmentLines.size}",
+                    job.byteRange
+                )
+                totalDownloaded.addAndGet(segBytes)
+                if (fresh) newlyDownloaded.addAndGet(segBytes)
+                val done = completedSegs.incrementAndGet()
+                emitHlsProgress(force = done == segmentLines.size)
+            }
+        }
+
+        val finalBytes = totalDownloaded.get()
+        if (finalBytes <= 0L) error("Downloaded HLS episode had zero bytes")
+        val tempIndex = File(targetDir, "index.m3u8.tmp")
+        val localIndex = File(targetDir, "index.m3u8")
+        tempIndex.writeText(rewrittenLines.joinToString("\n", postfix = "\n"))
+        if (localIndex.exists()) localIndex.delete()
+        if (!tempIndex.renameTo(localIndex)) {
+            tempIndex.copyTo(localIndex, overwrite = true)
+            tempIndex.delete()
+        }
+        val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
+        val finalSpeed = (newlyDownloaded.get() / elapsedSec).toLong()
+        onProgress(finalBytes, finalBytes, 100, finalSpeed)
+        localIndex to finalBytes
+    }
+
+    suspend fun probeLine(line: LineItem): LineProbeResult {
+        return withContext(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
+            val client = buildHttpClient(5L)
+            try {
+                val envelope = JSONObject().apply {
+                    put("method", "GET")
+                    put("path", "/api/videos?page=1&size=1")
+                    put("body", "")
+                    put("content_type", "")
+                }
+                val req = Request.Builder()
+                    .url("${line.url}/api/edge/request")
+                    .header("Accept", "application/json")
+                    .header("Origin", line.url)
+                    .header("Referer", "${line.url}/")
+                    .header("User-Agent", USER_AGENT)
+                    .post(envelope.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    val code = resp.code
+                    val body = resp.body?.string().orEmpty()
+                    val validJson = parseEnvelopeData(body) != null
+                    val ok = resp.isSuccessful && validJson
+                    LineProbeResult(
+                        url = line.url,
+                        name = line.name,
+                        host = line.host,
+                        ok = ok,
+                        ms = elapsed,
+                        status = code,
+                        error = if (ok) null else if (!resp.isSuccessful) "HTTP $code" else "Non-JSON response"
+                    )
+                }
+            } catch (e: Exception) {
+                val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                LineProbeResult(
+                    url = line.url,
+                    name = line.name,
+                    host = line.host,
+                    ok = false,
+                    ms = elapsed,
+                    status = null,
+                    error = e.message ?: e.javaClass.simpleName
+                )
+            }
+        }
+    }
+
+    suspend fun probeAllLines(): List<LineProbeResult> {
+        hostCooldownUntilMs.clear()
+        discoverMirrors(force = true)
+        return coroutineScope {
+            availableLines().map { line ->
+                async(Dispatchers.IO) { probeLine(line) }
+            }.awaitAll()
+        }
+    }
+
+    suspend fun runNetworkDiagnostics(): NetDiagReport {
+        return withContext(Dispatchers.IO) {
+            val base = currentBase
+            val host = runCatching { URI(base).host ?: "huangguoai.com" }.getOrDefault("huangguoai.com")
+
+            val dnsStart = System.currentTimeMillis()
+            val dnsOk = try {
+                InetAddress.getByName(host) != null
+            } catch (_: Exception) {
+                false
+            }
+            val dnsMs = (System.currentTimeMillis() - dnsStart).coerceAtLeast(1L)
+
+            val tcpStart = System.currentTimeMillis()
+            val tcpOk = try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(host, 443), 3000)
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+            val tcpMs = (System.currentTimeMillis() - tcpStart).coerceAtLeast(1L)
+
+            val probe = probeLine(LineItem("Current Line", base, host))
+            val httpStatus = probe.status ?: 0
+            val httpMs = probe.ms
+
+            val verdict = when {
+                dnsOk && tcpOk && probe.ok -> "HEALTHY"
+                dnsOk && tcpOk -> "DEGRADED"
+                else -> "UNREACHABLE"
+            }
+            val summary = when (verdict) {
+                "HEALTHY" -> "All transport layers healthy ($host responded in ${httpMs}ms)"
+                "DEGRADED" -> "Host reachable over TCP but API probe returned ${probe.error ?: "HTTP $httpStatus"}"
+                else -> "Cannot reach $host (${probe.error ?: "DNS/TCP blocked"}). Switch mirror line or configure proxy."
+            }
+            val advice = "Active Line: $base | Proxy: ${proxyMode.label} | Strict Security: ${if (strictSecurity) "ON" else "OFF"}"
+            val rawReport = buildString {
+                appendLine("=== AuraStream Network Diagnostic Report ===")
+                appendLine("Version: 0.1.72 (Android Native Client)")
+                appendLine("Verdict: $verdict")
+                appendLine("Summary: $summary")
+                appendLine("Active Line: $base (custom=$isCustomLine)")
+                appendLine("DNS Lookup ($host): ${if (dnsOk) "OK" else "FAIL"} (${dnsMs}ms)")
+                appendLine("TCP Handshake (:443): ${if (tcpOk) "OK" else "FAIL"} (${tcpMs}ms)")
+                appendLine("HTTPS Edge Probe: ${if (probe.ok) "OK" else "FAIL"} (HTTP $httpStatus, ${httpMs}ms)")
+                if (!probe.error.isNullOrBlank()) {
+                    appendLine("Probe Error: ${probe.error}")
+                }
+                appendLine("Proxy Mode: ${proxyMode.id} (${customProxyUrl.ifEmpty { "none" }})")
+                appendLine("Strict Security Guard: $strictSecurity")
+                appendLine("Author: This App Created by AAA. All rights reserved.")
+            }
+
+            NetDiagReport(
+                verdict = verdict,
+                summary = summary,
+                advice = advice,
+                baseLine = base,
+                dnsOk = dnsOk,
+                dnsMs = dnsMs,
+                tcpOk = tcpOk,
+                tcpMs = tcpMs,
+                httpStatus = httpStatus,
+                httpMs = httpMs,
+                proxyMode = proxyMode.label,
+                strictSecurity = strictSecurity,
+                rawText = rawReport
+            )
+        }
+    }
+
+    fun formatCount(n: Int): String {
+        return when {
+            n >= 1_000_000 -> String.format(java.util.Locale.US, "%.1fM", n / 1_000_000.0).replace(".0M", "M")
+            n >= 1_000 -> String.format(java.util.Locale.US, "%.1fK", n / 1_000.0).replace(".0K", "K")
+            else -> n.toString()
+        }
+    }
+
+    fun formatTime(seconds: Int): String {
+        val safe = seconds.coerceAtLeast(0)
+        val m = safe / 60
+        val s = safe % 60
+        return String.format(java.util.Locale.US, "%d:%02d", m, s)
+    }
+
+    fun formatBytes(bytes: Long): String {
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        return if (mb >= 1024.0) {
+            String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+        } else {
+            String.format(java.util.Locale.US, "%.1f MB", mb.coerceAtLeast(0.1))
+        }
+    }
+}

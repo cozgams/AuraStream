@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Official AuraStream Monogram A + Wave Ribbon + Play Core Silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,22 C50.5,22 47.4,24.1 45.8,27.3 L29,62.5 C33.2,62.1 37.8,60.3 42.5,57.4 L51.6,38.2 C52.5,36.4 55.5,36.4 56.4,38.2 L61.5,48.9 C64.9,47.2 68.3,45.8 71.7,44.9 L62.2,27.3 C60.6,24.1 57.5,22 54,22 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M21,60 C23.5,68.8 31.4,73.5 41.2,69.2 C53.4,63.8 66.2,52.2 79.4,50.8 C84.2,50.3 87.6,52.1 89.5,55.2 C89.2,48.2 83.2,43.2 74.5,44.1 C61.8,45.4 47.8,56.8 35.8,61.6 C28.8,64.4 23.6,63.3 21,60 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65.2,56.8 L75.2,76.8 C76.6,79.5 79.3,81.2 82.4,81.2 L87,81.2 L74.2,52.6 C71.2,53.6 68.2,55.0 65.2,56.8 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,62.5 C54,60.9 55.7,59.9 57.1,60.7 L66.8,66.3 C68.2,67.1 68.2,69.1 66.8,69.9 L57.1,75.5 C55.7,76.3 54,75.3 54,73.7 Z" />
+</vector>

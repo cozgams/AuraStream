@@ -1,0 +1,298 @@
+package com.aurastream.app.data
+
+import android.content.Context
+import androidx.annotation.Keep
+import com.aurastream.app.R
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.ServerTimestamp
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+
+@Keep
+@IgnoreExtraProperties
+data class CloudUserVault(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val displayName: String = "",
+    val email: String = "",
+    val themePreference: String = ThemePreference.LIGHT.name,
+    val accentColor: String = AccentColor.BLUE.name,
+    val downloadQuality: String = DownloadQuality.HEVC.name,
+    val baseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
+    val autoSkipIntroSec: Long = 0L,
+    val audioSyncOffsetMs: Long = 0L,
+    val muteOnStartup: Boolean = false,
+    val preferHevc: Boolean = true,
+    val autoLine: Boolean = true,
+    val likes: List<Long> = emptyList(),
+    val favs: List<Long> = emptyList(),
+    val watchLater: List<Long> = emptyList(),
+    val follows: List<Long> = emptyList(),
+    val searchHist: List<String> = emptyList(),
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CloudWatchHistoryEntry(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val videoId: Long = 0L,
+    val ep: Long = 1L,
+    val positionSec: Long = 0L,
+    val durationSec: Long = 120L,
+    val title: String = "",
+    val cover: String = "",
+    val episodeCount: Long = 1L,
+    val finished: Boolean = true,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+class AuraCloudSyncRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+    constructor(context: Context) : this(
+        FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        )
+    )
+
+    private fun requireSignedInUid(expectedUserId: String): String {
+        val uid = auth.currentUser?.uid
+        check(!uid.isNullOrBlank()) { "User must be signed in with Google before accessing cloud sync." }
+        check(uid == expectedUserId) { "Signed-in user changed; refusing cross-user write." }
+        return uid
+    }
+
+    fun observeUserVault(userId: String): Flow<CloudUserVault?> {
+        require(userId.isNotBlank()) { "userId must not be blank" }
+        return db.collection("users")
+            .document(userId)
+            .snapshots()
+            .map { snapshot ->
+                if (snapshot.exists()) {
+                    snapshot.toObject(
+                        CloudUserVault::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                } else {
+                    null
+                }
+            }
+    }
+
+    fun observeWatchHistory(userId: String): Flow<List<WatchProgress>> {
+        require(userId.isNotBlank()) { "userId must not be blank" }
+        return db.collection("users")
+            .document(userId)
+            .collection("watchHistory")
+            .orderBy("updatedAt", Query.Direction.DESCENDING)
+            .limit(40)
+            .snapshots()
+            .map { querySnapshot ->
+                val entries = querySnapshot.toObjects(
+                    CloudWatchHistoryEntry::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                entries
+                    .sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+                    .mapNotNull { entry ->
+                        val vid = entry.videoId.toInt()
+                        if (vid <= 0) return@mapNotNull null
+                        val updatedMs = (entry.updatedAt ?: entry.createdAt)?.toDate()?.time
+                            ?: System.currentTimeMillis()
+                        WatchProgress(
+                            id = vid,
+                            ep = entry.ep.toInt().coerceAtLeast(1),
+                            t = entry.positionSec.toInt().coerceAtLeast(0),
+                            dur = entry.durationSec.toInt().coerceAtLeast(1),
+                            at = updatedMs,
+                            title = entry.title.ifBlank { "Series #$vid" },
+                            cover = entry.cover,
+                            episodeCount = entry.episodeCount.toInt().coerceAtLeast(1),
+                            isFinished = entry.finished
+                        )
+                    }
+            }
+    }
+
+    suspend fun saveUserVault(
+        userId: String,
+        displayName: String,
+        email: String?,
+        state: PersistedVaultState
+    ): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            requireSignedInUid(userId)
+            val docRef = db.collection("users").document(userId)
+            val existing = docRef.get().await()
+            val safeName = displayName.trim().take(100)
+            val safeEmail = email?.trim()?.take(200)?.ifBlank { null }
+            val safeTheme = runCatching { ThemePreference.valueOf(state.themePreference).name }
+                .getOrDefault(ThemePreference.LIGHT.name)
+            val safeAccent = runCatching { AccentColor.valueOf(state.accentColor).name }
+                .getOrDefault(AccentColor.BLUE.name)
+            val safeQuality = runCatching { DownloadQuality.valueOf(state.downloadQuality).name }
+                .getOrDefault(DownloadQuality.HEVC.name)
+            val safeBaseLine = state.customBaseLineUrl.trim().take(300)
+                .ifBlank { AuraApiClient.DEFAULT_BASE_URL }
+
+            val mutableFields = mutableMapOf<String, Any?>(
+                "displayName" to safeName,
+                "email" to safeEmail,
+                "themePreference" to safeTheme,
+                "accentColor" to safeAccent,
+                "downloadQuality" to safeQuality,
+                "baseLineUrl" to safeBaseLine,
+                "autoSkipIntroSec" to state.autoSkipIntroSec.coerceIn(0, 90),
+                "audioSyncOffsetMs" to state.audioSyncOffsetMs.coerceIn(-500, 500),
+                "muteOnStartup" to state.muteOnStartup,
+                "preferHevc" to state.preferHevc,
+                "autoLine" to state.autoLine,
+                "likes" to state.likes.take(500).map { it.toLong() },
+                "favs" to state.favs.take(500).map { it.toLong() },
+                "watchLater" to state.watchLater.take(500).map { it.toLong() },
+                "follows" to state.follows.take(500).map { it.toLong() },
+                "searchHist" to state.searchHist.take(20).map { it.take(80) },
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+
+            @Suppress("UNCHECKED_CAST")
+            val filtered = mutableFields.filterValues { it != null } as Map<String, Any>
+
+            if (existing.exists()) {
+                docRef.update(filtered).await()
+            } else {
+                val createPayload = filtered + mapOf(
+                    "userId" to userId,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+                docRef.set(createPayload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun upsertWatchHistory(userId: String, entry: WatchProgress): Result<Unit> {
+        val docId = entry.id.toString()
+        val path = "users/$userId/watchHistory/$docId"
+        return try {
+            requireSignedInUid(userId)
+            require(entry.id >= 1) { "Invalid videoId for watchHistory" }
+            val docRef = db.collection("users")
+                .document(userId)
+                .collection("watchHistory")
+                .document(docId)
+            val existing = docRef.get().await()
+            val updateFields = mapOf<String, Any>(
+                "ep" to entry.ep.coerceIn(1, 5000),
+                "positionSec" to entry.t.coerceIn(0, 86400),
+                "durationSec" to entry.dur.coerceIn(1, 86400),
+                "title" to entry.title.trim().take(200).ifBlank { "Series #${entry.id}" },
+                "cover" to entry.cover.trim().take(500),
+                "episodeCount" to entry.episodeCount.coerceIn(1, 5000),
+                "finished" to entry.isFinished,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (existing.exists()) {
+                docRef.update(updateFields).await()
+            } else {
+                val createPayload = updateFields + mapOf(
+                    "userId" to userId,
+                    "videoId" to entry.id,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+                docRef.set(createPayload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearWatchHistory(userId: String): Result<Unit> {
+        val path = "users/$userId/watchHistory"
+        return try {
+            requireSignedInUid(userId)
+            val docs = db.collection("users")
+                .document(userId)
+                .collection("watchHistory")
+                .get()
+                .await()
+            if (!docs.isEmpty) {
+                val batch = db.batch()
+                docs.documents.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteWatchHistoryItem(userId: String, videoId: Int): Result<Unit> {
+        val docId = videoId.toString()
+        val path = "users/$userId/watchHistory/$docId"
+        return try {
+            requireSignedInUid(userId)
+            require(videoId >= 1) { "Invalid videoId for deleteWatchHistoryItem" }
+            db.collection("users")
+                .document(userId)
+                .collection("watchHistory")
+                .document(docId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncWatchHistoryBatch(userId: String, entries: List<WatchProgress>): Result<Unit> {
+        if (entries.isEmpty()) return Result.success(Unit)
+        val path = "users/$userId/watchHistory"
+        return try {
+            requireSignedInUid(userId)
+            val validEntries = entries.filter { it.id >= 1 }.distinctBy { it.id }.take(40)
+            for (entry in validEntries) {
+                upsertWatchHistory(userId, entry)
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+}

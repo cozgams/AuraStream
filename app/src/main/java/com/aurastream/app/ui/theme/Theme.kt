@@ -1,0 +1,291 @@
+package com.aurastream.app.ui.theme
+
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.aurastream.app.R
+import com.aurastream.app.data.AccentColor
+import com.aurastream.app.data.ThemePreference
+
+// Single Regular weight entry lets Compose FontSynthesis render crisp SemiBold/Bold/ExtraBold weights
+val PlusJakartaSans = FontFamily(
+    Font(R.font.plus_jakarta_sans, FontWeight.Normal)
+)
+
+val JetBrainsMono = FontFamily(
+    Font(R.font.jetbrains_mono, FontWeight.Normal)
+)
+
+data class AuraExtendedColors(
+    val isDark: Boolean,
+    val canvas: Color,
+    val background: Color,
+    val topGlow: Color,
+    val surface1: Color,
+    val surface2: Color,
+    val surface3: Color,
+    val glassBar: Color,
+    val borderSubtle: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textMuted: Color,
+    val accent: Color,
+    val onAccent: Color,
+    val accentSoft: Color,
+    val danger: Color,
+    val success: Color,
+    val warning: Color
+)
+
+val LocalAuraColors = staticCompositionLocalOf {
+    AuraExtendedColors(
+        isDark = false,
+        canvas = Color(0xFFF6F8FC),
+        background = Color(0xFFF6F8FC),
+        topGlow = Color(0xFFEAF1FF),
+        surface1 = Color(0xFFFFFFFF),
+        surface2 = Color(0xFFEDF1F7),
+        surface3 = Color(0xFFE0E6F0),
+        glassBar = Color(0xFAFFFFFF),
+        borderSubtle = Color(0x180F172A),
+        textPrimary = Color(0xFF0E131F),
+        textSecondary = Color(0xFF424B5E),
+        textMuted = Color(0xFF6B7487),
+        accent = Color(0xFF1D4ED8),
+        onAccent = Color.White,
+        accentSoft = Color(0x1F1D4ED8),
+        danger = Color(0xFFE53935),
+        success = Color(0xFF12A150),
+        warning = Color(0xFFE68A00)
+    )
+}
+
+val AuraTypography = Typography(
+    headlineLarge = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.ExtraBold,
+        fontSize = 30.sp,
+        lineHeight = 36.sp,
+        letterSpacing = (-0.6).sp
+    ),
+    headlineMedium = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Bold,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.4).sp
+    ),
+    titleLarge = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Bold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp
+    ),
+    titleMedium = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        lineHeight = 20.sp
+    ),
+    titleSmall = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+        lineHeight = 18.sp
+    ),
+    bodyLarge = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 22.sp
+    ),
+    bodyMedium = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.sp,
+        lineHeight = 19.sp
+    ),
+    bodySmall = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp
+    ),
+    labelLarge = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+        lineHeight = 17.sp
+    ),
+    labelMedium = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 14.sp
+    ),
+    labelSmall = TextStyle(
+        fontFamily = PlusJakartaSans,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.2.sp
+    )
+)
+
+@Composable
+fun AuraStreamTheme(
+    themePreference: ThemePreference = ThemePreference.LIGHT,
+    accentColor: AccentColor = AccentColor.BLUE,
+    content: @Composable () -> Unit
+) {
+    val systemDark = isSystemInDarkTheme()
+    val useDark = when (themePreference) {
+        ThemePreference.DARK -> true
+        ThemePreference.LIGHT -> false
+        ThemePreference.SYSTEM -> systemDark
+    }
+
+    val primaryColor = if (useDark) {
+        Color(accentColor.darkPrimaryHex)
+    } else {
+        Color(accentColor.lightPrimaryHex)
+    }
+
+    val darkBg = Color(0xFF080B10)
+    val lightBg = Color(0xFFF6F8FC)
+
+    val topGlowColor = if (useDark) {
+        Color(
+            red = (darkBg.red * 0.85f + primaryColor.red * 0.15f).coerceIn(0f, 1f),
+            green = (darkBg.green * 0.85f + primaryColor.green * 0.15f).coerceIn(0f, 1f),
+            blue = (darkBg.blue * 0.85f + primaryColor.blue * 0.15f).coerceIn(0f, 1f),
+            alpha = 1f
+        )
+    } else {
+        Color(
+            red = (lightBg.red * 0.92f + primaryColor.red * 0.08f).coerceIn(0f, 1f),
+            green = (lightBg.green * 0.92f + primaryColor.green * 0.08f).coerceIn(0f, 1f),
+            blue = (lightBg.blue * 0.92f + primaryColor.blue * 0.08f).coerceIn(0f, 1f),
+            alpha = 1f
+        )
+    }
+
+    val extended = if (useDark) {
+        AuraExtendedColors(
+            isDark = true,
+            canvas = Color(0xFF06080C),
+            background = darkBg,
+            topGlow = topGlowColor,
+            surface1 = Color(0xFF10141D),
+            surface2 = Color(0xFF171D29),
+            surface3 = Color(0xFF212838),
+            glassBar = Color(0xE80C0F16),
+            borderSubtle = Color(0x1CFFFFFF),
+            textPrimary = Color(0xFFF5F7FA),
+            textSecondary = Color(0xFFB3BCCB),
+            textMuted = Color(0xFF7A8396),
+            accent = primaryColor,
+            onAccent = Color.White,
+            accentSoft = primaryColor.copy(alpha = 0.18f),
+            danger = Color(0xFFFF4D4F),
+            success = Color(0xFF32D768),
+            warning = Color(0xFFFFB020)
+        )
+    } else {
+        AuraExtendedColors(
+            isDark = false,
+            canvas = lightBg,
+            background = lightBg,
+            topGlow = topGlowColor,
+            surface1 = Color(0xFFFFFFFF),
+            surface2 = Color(0xFFEDF1F7),
+            surface3 = Color(0xFFE0E6F0),
+            glassBar = Color(0xFAFFFFFF),
+            borderSubtle = Color(0x180F172A),
+            textPrimary = Color(0xFF0E131F),
+            textSecondary = Color(0xFF424B5E),
+            textMuted = Color(0xFF6B7487),
+            accent = primaryColor,
+            onAccent = Color.White,
+            accentSoft = primaryColor.copy(alpha = 0.12f),
+            danger = Color(0xFFE53935),
+            success = Color(0xFF12A150),
+            warning = Color(0xFFE68A00)
+        )
+    }
+
+    val colorScheme = if (useDark) {
+        darkColorScheme(
+            primary = primaryColor,
+            onPrimary = Color.White,
+            primaryContainer = primaryColor.copy(alpha = 0.22f),
+            onPrimaryContainer = extended.textPrimary,
+            secondary = primaryColor,
+            onSecondary = Color.White,
+            secondaryContainer = extended.surface2,
+            onSecondaryContainer = extended.textPrimary,
+            tertiary = extended.success,
+            background = extended.background,
+            onBackground = extended.textPrimary,
+            surface = extended.surface1,
+            onSurface = extended.textPrimary,
+            surfaceVariant = extended.surface2,
+            onSurfaceVariant = extended.textSecondary,
+            surfaceContainerLowest = extended.canvas,
+            surfaceContainerLow = extended.background,
+            surfaceContainer = extended.surface1,
+            surfaceContainerHigh = extended.surface2,
+            surfaceContainerHighest = extended.surface3,
+            outline = extended.borderSubtle,
+            outlineVariant = extended.borderSubtle,
+            error = extended.danger,
+            onError = Color.White
+        )
+    } else {
+        lightColorScheme(
+            primary = primaryColor,
+            onPrimary = Color.White,
+            primaryContainer = primaryColor.copy(alpha = 0.14f),
+            onPrimaryContainer = extended.textPrimary,
+            secondary = primaryColor,
+            onSecondary = Color.White,
+            secondaryContainer = extended.surface2,
+            onSecondaryContainer = extended.textPrimary,
+            tertiary = extended.success,
+            background = extended.background,
+            onBackground = extended.textPrimary,
+            surface = extended.surface1,
+            onSurface = extended.textPrimary,
+            surfaceVariant = extended.surface2,
+            onSurfaceVariant = extended.textSecondary,
+            surfaceContainerLowest = extended.surface1,
+            surfaceContainerLow = extended.background,
+            surfaceContainer = extended.surface1,
+            surfaceContainerHigh = extended.surface2,
+            surfaceContainerHighest = extended.surface3,
+            outline = extended.borderSubtle,
+            outlineVariant = extended.borderSubtle,
+            error = extended.danger,
+            onError = Color.White
+        )
+    }
+
+    CompositionLocalProvider(LocalAuraColors provides extended) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = AuraTypography,
+            content = content
+        )
+    }
+}

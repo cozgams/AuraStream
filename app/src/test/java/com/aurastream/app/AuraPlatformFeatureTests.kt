@@ -1,0 +1,655 @@
+package com.aurastream.app
+
+import android.content.SharedPreferences
+import androidx.lifecycle.ViewModelStore
+import com.aurastream.app.data.*
+import com.aurastream.app.ui.AuraViewModel
+import com.aurastream.app.ui.HomeFeedFilter
+import com.aurastream.app.ui.PrimaryTab
+import com.aurastream.app.ui.SubScreen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.serialization.json.Json
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class AuraPlatformFeatureTests {
+
+    @Before
+    fun setUp() {
+        AuraApiClient.resetLine()
+        AuraApiClient.clearApiCache()
+        AuraApiClient.autoLineFailover = true
+        AuraApiClient.strictSecurity = false
+        AuraApiClient.preferHevc = true
+    }
+
+    @After
+    fun tearDown() {
+        AuraApiClient.resetLine()
+        AuraApiClient.clearApiCache()
+        AuraApiClient.autoLineFailover = true
+        AuraApiClient.strictSecurity = false
+        AuraApiClient.preferHevc = true
+    }
+
+    @Test
+    fun localAccountStore_handlesGuestEmailRegistrationSignInPasswordResetAndRemoval() {
+        val prefs = InMemorySharedPreferences()
+        val store = LocalAccountStore(prefs)
+
+        assertNull(store.loadActiveSession())
+
+        val guest = store.startGuestSession("Movie Lover")
+        assertEquals(AuthMode.GUEST, guest.mode)
+        assertEquals(LocalAccountStore.GUEST_ACCOUNT_KEY, guest.accountKey)
+        assertEquals("Movie Lover", store.loadActiveSession()?.displayName)
+
+        // Update guest name
+        val renamedGuest = store.updateDisplayName(guest, "Night Viewer")
+        assertEquals("Night Viewer", renamedGuest.displayName)
+        assertEquals("Night Viewer", store.loadActiveSession()?.displayName)
+
+        // Reject malformed email & weak/long password
+        assertTrue(store.registerEmailAccount("Alice", "bad-email", "StrongPass1").isFailure)
+        assertTrue(store.registerEmailAccount("Alice", "alice@example.com", "short").isFailure)
+        assertTrue(store.registerEmailAccount("Alice", "alice@example.com", "a".repeat(129)).isFailure)
+
+        // Successful registration
+        val registered = store.registerEmailAccount("Alice Cooper", "  Alice.Cooper@Example.COM ", "SecretPass99")
+        assertTrue(registered.isSuccess)
+        val emailSession = registered.getOrThrow()
+        assertEquals(AuthMode.EMAIL, emailSession.mode)
+        assertEquals("alice.cooper@example.com", emailSession.email)
+        assertEquals("Alice Cooper", emailSession.displayName)
+        assertTrue(emailSession.accountKey.startsWith("email_"))
+
+        // Duplicate registration rejected
+        assertTrue(store.registerEmailAccount("Alice 2", "alice.cooper@example.com", "AnotherPass1").isFailure)
+
+        // Wrong password & unknown email rejected
+        assertTrue(store.signInEmailAccount("alice.cooper@example.com", "WrongPass99").isFailure)
+        assertTrue(store.signInEmailAccount("nobody@example.com", "SecretPass99").isFailure)
+
+        // Email prefix alone must NOT bypass display-name check on password reset
+        assertTrue(
+            "Resetting password with email prefix instead of registered displayName must fail",
+            store.resetPasswordWithDisplayName("alice.cooper@example.com", "alice.cooper", "NewPass123").isFailure
+        )
+
+        // Exact registered displayName (case-insensitive) succeeds
+        val resetResult = store.resetPasswordWithDisplayName(
+            "ALICE.COOPER@example.com",
+            "alice cooper",
+            "ResetPass88"
+        )
+        assertTrue(resetResult.isSuccess)
+        assertTrue(store.signInEmailAccount("alice.cooper@example.com", "SecretPass99").isFailure)
+        assertTrue(store.signInEmailAccount("alice.cooper@example.com", "ResetPass88").isSuccess)
+
+        // Saved accounts listing and removal
+        assertEquals(1, store.listSavedEmailAccounts().size)
+        assertTrue(store.removeSavedEmailAccount("alice.cooper@example.com"))
+        assertNull("Removing active email account must clear active session", store.loadActiveSession())
+        assertTrue(store.listSavedEmailAccounts().isEmpty())
+        assertFalse(store.removeSavedEmailAccount("alice.cooper@example.com"))
+
+        // Google account key sanitization
+        val gKey = LocalAccountStore.computeGoogleAccountKey("uid/123?abc_XYZ-9")
+        assertEquals("google_uid123abc_XYZ-9", gKey)
+    }
+
+    @Test
+    fun auraRepository_handlesPersistenceMigrationMergeAndAutoCapacityEstimation() {
+        val prefs = InMemorySharedPreferences()
+        val mediaRoot = Files.createTempDirectory("aura_repo_media").toFile()
+        try {
+            // 1. Corrupt legacy JSON recovers cleanly without crashing
+            prefs.edit().putString("vault_json_v3", "{not-valid-json").apply()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "email_test1")
+            val emptyState = repo.loadVaultState()
+            assertTrue(emptyState.likes.isEmpty())
+
+            // 2. Valid offline MP4 vs missing offline MP4 during load & merge
+            val validFile = File(mediaRoot, "101_ep1/episode.mp4").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(2048) { 1 })
+            }
+            val missingPath = "file://${File(mediaRoot, "101_ep2/episode.mp4").absolutePath}"
+            val validPath = "file://${validFile.absolutePath}"
+
+            val sourceKey = "guest_local"
+            val sourceRepo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = sourceKey)
+            val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val brokenTarget = PersistedVaultState(
+                likes = setOf(10),
+                offlineEpisodes = listOf(
+                    OfflineEpisode(101, 1, "Broken Target Entry", "Ep 1", "", missingPath, 100L),
+                    OfflineEpisode(101, 1, "Fallback", "Ep 1", "", missingPath, 100L)
+                ),
+                history = listOf(WatchProgress(101, 1, 20, 100, 500L, "Drama", ""))
+            )
+            // Persist target directly so broken entry hasn't been pruned yet
+            prefs.edit().putString(
+                "vault_json_v3_email_test1",
+                json.encodeToString(PersistedVaultState.serializer(), brokenTarget)
+            ).apply()
+
+            sourceRepo.saveVaultState(
+                PersistedVaultState(
+                    favs = setOf(101),
+                    offlineEpisodes = listOf(
+                        OfflineEpisode(101, 1, "Valid Source Entry", "Ep 1", "", validPath, 2048L)
+                    ),
+                    history = listOf(WatchProgress(101, 2, 80, 100, 900L, "Drama", "")),
+                    searchHist = listOf("revenge", "ceo")
+                )
+            )
+
+            repo.mergeFromAccount(sourceKey)
+            val merged = repo.loadVaultState()
+            assertTrue(merged.likes.contains(10))
+            assertTrue(merged.favs.contains(101))
+            assertEquals("Valid Source Entry must not be shadowed by invalid entry", 1, merged.offlineEpisodes.size)
+            assertEquals(validPath, merged.offlineEpisodes.first().videoUrl)
+            assertEquals("Newest watch progress should win on merge", 2, merged.history.first().ep)
+            assertEquals(listOf("revenge", "ceo"), merged.searchHist)
+
+            // 3. DownloadQuality.AUTO uses preferHevc preference accurately
+            AuraApiClient.preferHevc = true
+            assertEquals(
+                AuraRepository.DEFAULT_HEVC_EPISODE_BYTES,
+                AuraRepository.estimateAverageEpisodeBytes(DownloadQuality.AUTO)
+            )
+            AuraApiClient.preferHevc = false
+            assertEquals(
+                AuraRepository.DEFAULT_STANDARD_EPISODE_BYTES,
+                AuraRepository.estimateAverageEpisodeBytes(DownloadQuality.AUTO)
+            )
+
+            // 4. Directory measurement works accurately
+            assertEquals(2048L, repo.measureDirectoryBytes(mediaRoot))
+        } finally {
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun auraApiClient_parsesSubtitlesCdnAuthAndSecurityLineRules() {
+        val playbackPayload = """
+            {
+              "episode": {
+                "ep_num": 5,
+                "declaredDuration": 180,
+                "title": "战神归来",
+                "streams": {
+                  "main": "/hls/5/main.m3u8",
+                  "hevc": "/hls/5/hevc.m3u8"
+                },
+                "subtitles": [
+                  {"start": 1.0, "end": 4.5, "text": "Hold the line!"},
+                  {"start": 5.0, "text": "Backup has arrived."}
+                ],
+                "cdn": {
+                  "authKey": "X-Auth-Token",
+                  "authValue": "tok_9988"
+                }
+              }
+            }
+        """.trimIndent()
+
+        AuraApiClient.preferHevc = true
+        val parsed = AuraApiClient.parsePlaybackJson(5001, 1, playbackPayload)
+        assertNotNull(parsed)
+        assertEquals(5, parsed!!.epNum)
+        assertEquals(180, parsed.duration)
+        assertEquals("Return of the God of War", parsed.title)
+        assertEquals("https://huangguoai.com/hls/5/hevc.m3u8", parsed.videoUrl)
+        assertEquals("https://huangguoai.com/hls/5/main.m3u8", parsed.fallbackVideoUrl)
+        assertEquals("tok_9988", parsed.headers["X-Auth-Token"])
+        assertEquals(2, parsed.subtitles.size)
+        assertEquals(4.5f, parsed.subtitles[0].endSec, 0.01f)
+        assertEquals(8.0f, parsed.subtitles[1].endSec, 0.01f)
+
+        // Strict security rejects insecure http:// custom lines while accepting https://
+        AuraApiClient.strictSecurity = true
+        AuraApiClient.setLine("http://insecure.example.com", custom = true)
+        assertEquals(AuraApiClient.DEFAULT_BASE, AuraApiClient.currentBase)
+
+        AuraApiClient.setLine("https://mirror.example.com/", custom = true)
+        assertEquals("https://mirror.example.com", AuraApiClient.currentBase)
+        assertTrue(AuraApiClient.isCustomLine)
+        assertTrue(AuraApiClient.availableLines().any { it.url == "https://mirror.example.com" })
+
+        AuraApiClient.setProxyConfig(ProxyMode.CUSTOM, "127.0.0.1:8888")
+        assertEquals(ProxyMode.CUSTOM, AuraApiClient.proxyMode)
+        assertEquals("127.0.0.1:8888", AuraApiClient.customProxyUrl)
+        AuraApiClient.setProxyConfig(ProxyMode.SYSTEM, "")
+    }
+
+    @Test
+    fun formattingAndRankerEdgeCases_behaveDeterministically() {
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.FRANCE)
+            assertEquals("1.5M", AuraApiClient.formatCount(1_500_000))
+            assertEquals("2.4K", AuraApiClient.formatCount(2_400))
+            assertEquals("1:05", AuraApiClient.formatTime(65))
+            assertEquals("1.5 MB", AuraApiClient.formatBytes((1.5 * 1024 * 1024).toLong()))
+        } finally {
+            Locale.setDefault(prev)
+        }
+
+        // Empty affinities still deduplicates cleanly without reordering randomly
+        val items = listOf(
+            VideoCard(id = 1, title = "One", cover = ""),
+            VideoCard(id = 2, title = "Two", cover = ""),
+            VideoCard(id = 1, title = "One Dup", cover = ""),
+            VideoCard(id = 3, title = "Three", cover = "")
+        )
+        val ranked = LocalTasteRanker.rankForYou(items, emptySet(), emptySet(), emptyList(), emptyMap())
+        assertEquals(listOf(1, 2, 3), ranked.map { it.id })
+
+        // Decryptor safely passes through empty bytes without crashing
+        assertEquals(0, AesImageDecryptor.decryptCoverBytes(ByteArray(0)).size)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun auraViewModel_managesCollectionsSettingsOfflineIntegrityAndAutoDeleteWatched() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val mediaRoot = Files.createTempDirectory("aura_vm_media").toFile()
+        val prefs = InMemorySharedPreferences()
+        val vmStore = ViewModelStore()
+
+        try {
+            val ep1File = File(mediaRoot, "8801_ep1/episode.mp4").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(2048) { 0x1A })
+            }
+            val ep2File = File(mediaRoot, "8801_ep2/episode.mp4").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(2048) { 0x2B })
+            }
+            val missingFilePath = "file://${File(mediaRoot, "8801_ep3/episode.mp4").absolutePath}"
+
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "vm_test")
+            repo.saveVaultState(
+                PersistedVaultState(
+                    autoDeleteWatched = true,
+                    offlineEpisodes = listOf(
+                        OfflineEpisode(8801, 1, "Return of the Legend", "Ep 1", "", "file://${ep1File.absolutePath}", 2048L),
+                        OfflineEpisode(8801, 2, "Return of the Legend", "Ep 2", "", "file://${ep2File.absolutePath}", 2048L),
+                        OfflineEpisode(8801, 3, "Return of the Legend", "Ep 3", "", missingFilePath, 2048L)
+                    )
+                )
+            )
+            // Also create an orphaned dir that should be swept cleanly by ViewModel init
+            val orphanDir = File(mediaRoot, "9999_ep9").apply {
+                mkdirs()
+                File(this, "stale.tmp").writeBytes(ByteArray(128))
+            }
+
+            val vm = AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = AuthMode.GUEST,
+                accountDisplayName = "Tester"
+            )
+            vmStore.put("test_vm", vm)
+            delay(150)
+
+            // Startup pruned missing ep3 and kept verified ep1 + ep2
+            assertEquals(2, vm.uiState.value.offlineEpisodes.size)
+            assertEquals(setOf(8801 to 1, 8801 to 2), vm.uiState.value.verifiedOfflineKeys)
+            assertEquals(listOf(1, 2), vm.playableOfflineEpisodesForVideo(8801))
+            assertEquals(2, vm.nextOfflineEpisode(8801, 1))
+            assertFalse("Orphan directory must be swept on startup", orphanDir.exists())
+
+            val drama = VideoCard(id = 8801, title = "Return of the Legend", cover = "", episodeCount = 3)
+
+            // Collections & Playback Settings
+            vm.toggleLike(drama.id)
+            vm.toggleFavorite(drama)
+            vm.toggleWatchLater(drama)
+            vm.toggleFollowAuthor(42, "AuroraMedia")
+            vm.setThemePreference(ThemePreference.DARK)
+            vm.setAccentColor(AccentColor.CYAN)
+            vm.setDownloadQuality(DownloadQuality.AUTO)
+            vm.setStreamQualityMode(StreamQualityMode.HIGH)
+            vm.setPlaybackSpeed(1.5f)
+            vm.toggleMute()
+            vm.setAutoSkipIntro(15)
+            vm.setAudioSyncOffset(-100)
+            vm.updateSubtitleSettings { it.copy(fontSizeSp = 19, colorName = SubtitleColorOption.AMBER.name) }
+
+            val st = vm.uiState.value
+            assertTrue(st.likes.contains(8801))
+            assertTrue(st.favs.contains(8801))
+            assertTrue(st.watchLater.contains(8801))
+            assertTrue(st.follows.contains(42))
+            assertEquals(ThemePreference.DARK, st.themePreference)
+            assertEquals(AccentColor.CYAN, st.accentColor)
+            assertEquals(DownloadQuality.AUTO, st.downloadQuality)
+            assertEquals(StreamQualityMode.HIGH, st.streamQualityMode)
+            assertEquals(1.5f, st.playbackSpeed, 0.01f)
+            assertTrue(st.isMuted)
+            assertEquals(15, st.autoSkipIntroSec)
+            assertEquals(-100, st.audioSyncOffsetMs)
+            assertEquals(19, st.subtitleSettings.fontSizeSp)
+
+            // Record progress and verify resume position lookup
+            vm.recordWatchProgress(drama, epNum = 2, positionSec = 42, durationSec = 120)
+            assertEquals(42, vm.getResumePositionSec(8801, 2))
+            assertEquals(0, vm.getResumePositionSec(8801, 1))
+
+            // Completing >=95% of Ep 1 triggers autoDeleteWatched removal + file cleanup
+            vm.onPlaybackProgress(drama, epNum = 1, positionSec = 58, durationSec = 60)
+            assertEquals(1, vm.uiState.value.offlineEpisodes.size)
+            assertFalse(vm.uiState.value.verifiedOfflineKeys.contains(8801 to 1))
+            assertTrue(vm.uiState.value.verifiedOfflineKeys.contains(8801 to 2))
+
+            // Delete remaining series removes disk files & verified keys
+            vm.deleteOfflineSeries(8801)
+            assertTrue(vm.uiState.value.offlineEpisodes.isEmpty())
+            assertTrue(vm.uiState.value.verifiedOfflineKeys.isEmpty())
+            assertFalse(ep2File.exists())
+
+            // History removal & Navigation backstack
+            vm.removeWatchHistoryItem(8801)
+            assertTrue(vm.uiState.value.history.isEmpty())
+
+            vm.pushSubScreen(SubScreen.Downloads(0))
+            assertEquals(1, vm.uiState.value.subScreenStack.size)
+            assertTrue(vm.popSubScreen())
+            assertTrue(vm.uiState.value.subScreenStack.isEmpty())
+            vm.selectTab(PrimaryTab.SEARCH)
+            assertEquals(PrimaryTab.SEARCH, vm.uiState.value.activeTab)
+        } finally {
+            vmStore.clear()
+            delay(200)
+            Dispatchers.resetMain()
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun auraViewModel_homeFiltersPaginationGuardsEpisodeResolutionAndClearWatchLater() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val requestedPaths = ConcurrentHashMap.newKeySet<String>()
+
+        executor.submit {
+            while (running.get()) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    socket.use { s ->
+                        val input = s.getInputStream().bufferedReader()
+                        val requestLine = input.readLine() ?: return@use
+                        var contentLength = 0
+                        while (true) {
+                            val header = input.readLine() ?: break
+                            if (header.isEmpty()) break
+                            if (header.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = header.substringAfter(":").trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (contentLength > 0) {
+                            val buf = CharArray(contentLength)
+                            var read = 0
+                            while (read < contentLength) {
+                                val n = input.read(buf, read, contentLength - read)
+                                if (n < 0) break
+                                read += n
+                            }
+                        }
+                        val target = requestLine.split(" ").getOrNull(1).orEmpty()
+                        if (target.isNotBlank()) requestedPaths.add(target)
+                        val body = """{"items":[]}"""
+                        val status = if (target.startsWith("/api/edge/request") || target.startsWith("/api/playback/request")) {
+                            "404 Not Found"
+                        } else {
+                            "200 OK"
+                        }
+                        val bytes = if (status.startsWith("200")) body.toByteArray(Charsets.UTF_8) else ByteArray(0)
+                        val resp = buildString {
+                            append("HTTP/1.1 $status\r\n")
+                            append("Content-Type: application/json\r\n")
+                            append("Content-Length: ${bytes.size}\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }.toByteArray(Charsets.UTF_8)
+                        val out = s.getOutputStream()
+                        out.write(resp)
+                        out.write(bytes)
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val mediaRoot = Files.createTempDirectory("aura_page_media").toFile()
+        val prefs = InMemorySharedPreferences()
+        val vmStore = ViewModelStore()
+
+        suspend fun awaitUntil(timeoutMs: Long = 4000L, predicate: () -> Boolean) {
+            val start = System.currentTimeMillis()
+            while (!predicate() && System.currentTimeMillis() - start < timeoutMs) {
+                delay(25)
+            }
+            assertTrue("Timed out waiting for ViewModel state transition", predicate())
+        }
+
+        try {
+            AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
+            val ep2File = File(mediaRoot, "7701_ep2/episode.mp4").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(2048) { 0x33 })
+            }
+            val ep4File = File(mediaRoot, "7701_ep4/episode.mp4").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(2048) { 0x44 })
+            }
+
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "page_test")
+            repo.saveVaultState(
+                PersistedVaultState(
+                    customBaseLineUrl = "http://127.0.0.1:$port",
+                    watchLater = setOf(7701, 7702),
+                    favs = setOf(7701),
+                    likes = setOf(7701),
+                    offlineEpisodes = listOf(
+                        OfflineEpisode(7701, 2, "Sample Series", "Ep 2", "", "file://${ep2File.absolutePath}", 2048L),
+                        OfflineEpisode(7701, 4, "Sample Series", "Ep 4", "", "file://${ep4File.absolutePath}", 2048L)
+                    )
+                )
+            )
+
+            val vm = AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = AuthMode.GUEST,
+                accountDisplayName = "Tester"
+            )
+            vmStore.put("page_vm", vm)
+
+            awaitUntil { !vm.uiState.value.isLoadingFeed }
+            assertEquals(HomeFeedFilter.RECOMMEND, vm.uiState.value.homeFilter)
+            assertEquals(1, vm.uiState.value.homePage)
+            assertTrue("Expected /api/videos?page=1 but got: $requestedPaths", requestedPaths.any { it.startsWith("/api/videos?page=1") })
+
+            // Switch Home filters -> resets index, requests corresponding filter query params, finishes cleanly
+            vm.setCurrentHomeIndex(3)
+            vm.setHomeFilter(HomeFeedFilter.ORIGINAL)
+            awaitUntil {
+                !vm.uiState.value.isLoadingFeed &&
+                    vm.uiState.value.homeFilter == HomeFeedFilter.ORIGINAL &&
+                    requestedPaths.any { it.contains("is_original=1") }
+            }
+            assertEquals(0, vm.uiState.value.currentHomeIndex)
+
+            vm.setHomeFilter(HomeFeedFilter.HOT)
+            awaitUntil {
+                !vm.uiState.value.isLoadingFeed &&
+                    vm.uiState.value.homeFilter == HomeFeedFilter.HOT &&
+                    requestedPaths.any { it.contains("sort=hot_window") }
+            }
+            assertEquals("Trending", vm.uiState.value.homeFilter.label)
+
+            // Pagination completion guards never hang when upstream has no more pages
+            vm.loadMoreHomeFeed()
+            awaitUntil { !vm.uiState.value.isLoadingMoreFeed }
+            vm.loadChannelVideos("ai-duanju", "latest")
+            awaitUntil { vm.uiState.value.channelPageByCate["ai-duanju"] == 1 }
+            vm.loadMoreChannelVideos("ai-duanju", "latest")
+            awaitUntil { !vm.uiState.value.isLoadingMoreChannel }
+            vm.loadMoreCommunityPosts()
+            awaitUntil { !vm.uiState.value.isLoadingMoreCommunity }
+
+            // Offline episode lookup & episode selection
+            assertEquals(listOf(2, 4), vm.playableOfflineEpisodesForVideo(7701))
+            assertEquals(4, vm.nextOfflineEpisode(7701, 2))
+            assertNull(vm.nextOfflineEpisode(7701, 4))
+
+            val sample = VideoCard(id = 7701, title = "Sample Series", cover = "", episodeCount = 6)
+            vm.selectEpisode(sample, 4)
+            assertEquals(4, vm.getActiveEpisode(7701))
+            vm.recordWatchProgress(sample, epNum = 4, positionSec = 25, durationSec = 90)
+            assertEquals(25, vm.getResumePositionSec(7701, 4))
+
+            // clearWatchLater clears persisted Watch Later while keeping favs, likes, and history intact
+            assertEquals(setOf(7701, 7702), vm.uiState.value.watchLater)
+            vm.clearWatchLater()
+            awaitUntil { vm.uiState.value.watchLater.isEmpty() }
+
+            // CreatorProfile navigation, author ID resolution, and follow toggle
+            val creator = Author(id = 0, name = "Studio Aurora", followers = 1200)
+            val resolvedCreatorId = vm.resolveAuthorId(creator)
+            assertTrue(resolvedCreatorId > 0)
+            vm.pushSubScreen(SubScreen.CreatorProfile(creator))
+            assertTrue(vm.uiState.value.subScreenStack.lastOrNull() is SubScreen.CreatorProfile)
+            awaitUntil { !vm.uiState.value.isLoadingCreator }
+            val cKey = vm.creatorKey(creator)
+            assertTrue(vm.uiState.value.creatorVideos.containsKey(cKey))
+            vm.toggleFollowAuthor(0, "Studio Aurora")
+            assertTrue(vm.uiState.value.follows.contains(resolvedCreatorId))
+            val followedCreators = vm.resolveFollowedCreators()
+            assertTrue(followedCreators.any { it.id == resolvedCreatorId })
+            assertTrue(vm.popSubScreen())
+
+            // Individual search history removal
+            vm.submitSearch("revenge")
+            vm.submitSearch("billionaire")
+            assertEquals(listOf("billionaire", "revenge"), vm.uiState.value.searchHist)
+            vm.removeSearchHistoryItem("revenge")
+            assertEquals(listOf("billionaire"), vm.uiState.value.searchHist)
+
+            // Bulk deleteOfflineEpisodes removes multiple episodes in one operation
+            vm.deleteOfflineEpisodes(setOf(7701 to 2, 7701 to 4))
+            assertTrue(vm.uiState.value.offlineEpisodes.none { it.videoId == 7701 })
+
+            delay(150) // allow saveLocalOnly debounce to flush
+            val persisted = repo.loadVaultState()
+            assertTrue(persisted.watchLater.isEmpty())
+            assertTrue(persisted.favs.contains(7701))
+            assertTrue(persisted.likes.contains(7701))
+            assertTrue(persisted.follows.contains(resolvedCreatorId))
+            assertTrue(persisted.offlineEpisodes.isEmpty())
+            assertEquals(1, persisted.history.size)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            executor.shutdownNow()
+            vmStore.clear()
+            delay(200)
+            Dispatchers.resetMain()
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = ConcurrentHashMap<String, Any>()
+
+        override fun getAll(): MutableMap<String, *> = data.toMutableMap()
+        override fun getString(key: String?, defValue: String?): String? =
+            if (key == null) defValue else (data[key] as? String ?: defValue)
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            if (key == null) defValues else (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int =
+            if (key == null) defValue else (data[key] as? Int ?: defValue)
+
+        override fun getLong(key: String?, defValue: Long): Long =
+            if (key == null) defValue else (data[key] as? Long ?: defValue)
+
+        override fun getFloat(key: String?, defValue: Float): Float =
+            if (key == null) defValue else (data[key] as? Float ?: defValue)
+
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            if (key == null) defValue else (data[key] as? Boolean ?: defValue)
+
+        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val pending = linkedMapOf<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = null
+            }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                pending.forEach { (k, v) ->
+                    if (v == null) data.remove(k) else data[k] = v
+                }
+            }
+        }
+    }
+}

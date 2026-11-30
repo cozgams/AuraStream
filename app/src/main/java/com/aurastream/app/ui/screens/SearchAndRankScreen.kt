@@ -1,0 +1,951 @@
+package com.aurastream.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aurastream.app.data.VideoCard
+import com.aurastream.app.ui.AuraUiState
+import com.aurastream.app.ui.AuraViewModel
+import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.DecryptingCoverImage
+import com.aurastream.app.ui.components.DramaPosterCard
+import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.RankRowItem
+import com.aurastream.app.ui.components.ShimmerRankSkeletonList
+import com.aurastream.app.ui.theme.JetBrainsMono
+import com.aurastream.app.ui.theme.LocalAuraColors
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun SearchScreen(
+    uiState: AuraUiState,
+    viewModel: AuraViewModel
+) {
+    val auraColors = LocalAuraColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var searchTab by remember { mutableStateOf("dramas") }
+
+    val bgBrush = Brush.verticalGradient(
+        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgBrush)
+            .statusBarsPadding()
+            .testTag("search_screen_root")
+    ) {
+        // Large editorial header ("Search")
+        Text(
+            text = "Search",
+            style = MaterialTheme.typography.headlineLarge,
+            color = auraColors.textPrimary,
+            modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 10.dp)
+        )
+
+        // Pill Search Bar + Circular Trophy Button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50)),
+                shape = RoundedCornerShape(50),
+                color = auraColors.surface2
+            ) {
+                TextField(
+                    value = uiState.searchQuery,
+                    onValueChange = { viewModel.updateSearchQuery(it) },
+                    placeholder = {
+                        Text(
+                            text = "Search dramas, actors...",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = auraColors.textMuted
+                        )
+                    },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (uiState.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                                Icon(
+                                    imageVector = Icons.Default.Clear,
+                                    contentDescription = "Clear search",
+                                    tint = auraColors.textMuted
+                                )
+                            }
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            viewModel.submitSearch()
+                        }
+                    ),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        focusedTextColor = auraColors.textPrimary,
+                        unfocusedTextColor = auraColors.textPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("search_input")
+                )
+            }
+
+            Surface(
+                onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    if (uiState.searchQuery.isNotBlank()) {
+                        viewModel.submitSearch()
+                    } else {
+                        viewModel.pushSubScreen(SubScreen.Rankings("hot"))
+                    }
+                },
+                shape = CircleShape,
+                color = auraColors.surface1,
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .size(50.dp)
+                    .border(0.8.dp, auraColors.borderSubtle, CircleShape)
+                    .testTag("open_rankings_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (uiState.searchQuery.isNotBlank()) Icons.Default.Search else Icons.Default.EmojiEvents,
+                        contentDescription = if (uiState.searchQuery.isNotBlank()) "Search" else "Rankings",
+                        tint = auraColors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+
+        if (uiState.searchQuery.isBlank()) {
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshingCatalog,
+                onRefresh = { viewModel.refreshDiscoveryCatalog() },
+                modifier = Modifier.fillMaxSize()
+            ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                // Recent Searches (shown only when non-empty)
+                if (uiState.searchHist.isNotEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(auraColors.surface1)
+                                .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(24.dp))
+                                .padding(16.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Recent Searches",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = "Clear",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = auraColors.accent,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { viewModel.clearSearchHistory() }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                        .testTag("clear_search_history_button")
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                uiState.searchHist.forEach { term ->
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(auraColors.surface2)
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                viewModel.submitSearch(term)
+                                            }
+                                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                                    ) {
+                                        Text(
+                                            text = term,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = auraColors.textPrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .clickable { viewModel.removeSearchHistoryItem(term) }
+                                                .testTag("remove_search_hist_$term"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Remove $term",
+                                                tint = auraColors.textMuted,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Trending Searches White Card with Stacked Pill Rows (01..06)
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(26.dp))
+                            .background(auraColors.surface1)
+                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(26.dp))
+                            .padding(18.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.LocalFireDepartment,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Trending Searches",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.refreshTrendingSearches() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("refresh_trending_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Refresh trending",
+                                    tint = auraColors.textSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        val hotItems = uiState.hotSearches.take(6)
+                        if (hotItems.isEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "No trending titles loaded yet.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = auraColors.textMuted
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                TextButton(
+                                    onClick = { viewModel.refreshTrendingSearches() },
+                                    modifier = Modifier.testTag("retry_trending_button")
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.accent
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                hotItems.forEachIndexed { idx, hot ->
+                                    val rank = idx + 1
+                                    val rankLabel = String.format(java.util.Locale.US, "%02d", rank)
+                                    val badgeBg = when (rank) {
+                                        1 -> Color(0x28F59E0B)
+                                        2 -> Color(0x2694A3B8)
+                                        3 -> Color(0x26D97706)
+                                        else -> auraColors.surface3
+                                    }
+                                    val rankColor = when (rank) {
+                                        1 -> Color(0xFFF59E0B)
+                                        2 -> if (auraColors.isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
+                                        3 -> Color(0xFFD97706)
+                                        else -> auraColors.textSecondary
+                                    }
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(auraColors.surface2)
+                                            .border(
+                                                width = if (rank <= 3) 0.9.dp else 0.7.dp,
+                                                color = if (rank == 1) auraColors.accent.copy(alpha = 0.42f) else auraColors.borderSubtle,
+                                                shape = RoundedCornerShape(16.dp)
+                                            )
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                val rankMatch = uiState.rankingItems.firstOrNull { it.videoId == hot.videoId }
+                                                val card = uiState.knownVideos[hot.videoId]
+                                                    ?: uiState.homeCatalog.firstOrNull { it.id == hot.videoId }
+                                                    ?: uiState.shortDramas.firstOrNull { it.id == hot.videoId }
+                                                    ?: uiState.animeDramas.firstOrNull { it.id == hot.videoId }
+                                                    ?: rankMatch?.let { r ->
+                                                        VideoCard(
+                                                            id = r.videoId,
+                                                            title = r.title,
+                                                            cover = r.cover,
+                                                            score = r.score,
+                                                            hot = r.playCount,
+                                                            tags = r.tags,
+                                                            episodeCount = r.episodeCount,
+                                                            totalEpisodes = r.episodeCount,
+                                                            isFinished = r.isFinished
+                                                        )
+                                                    }
+                                                    ?: if (hot.videoId > 0) {
+                                                        VideoCard(
+                                                            id = hot.videoId,
+                                                            title = hot.title,
+                                                            cover = ""
+                                                        )
+                                                    } else null
+                                                if (card != null) {
+                                                    val feed = if (uiState.homeCatalog.any { it.id == card.id }) {
+                                                        uiState.homeCatalog
+                                                    } else {
+                                                        listOf(card) + uiState.homeCatalog
+                                                    }
+                                                    viewModel.openDramaInFeed(card, feed)
+                                                } else {
+                                                    viewModel.submitSearch(hot.title)
+                                                }
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(32.dp)
+                                                .height(24.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(badgeBg),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = rankLabel,
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = rankColor
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = hot.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                imageVector = Icons.Default.PlayArrow,
+                                                contentDescription = null,
+                                                tint = auraColors.textMuted,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = if (hot.plays.isNotBlank()) "${hot.plays} plays" else "Trending",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = auraColors.textSecondary
+                                            )
+                                        }
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.ChevronRight,
+                                        contentDescription = null,
+                                        tint = auraColors.textMuted,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            }
+                        }
+                    }
+                }
+
+                // Trending Genres White Card with "Full Rankings >" link & pill chips
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(26.dp))
+                            .background(auraColors.surface1)
+                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(26.dp))
+                            .padding(18.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Style,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Trending Genres",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        viewModel.pushSubScreen(SubScreen.Tags)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "All Genres",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.accent
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        val flatTags = remember(uiState.tagGroups) {
+                            uiState.tagGroups.flatMap { it.tags }
+                        }
+                        if (uiState.searchKeywords.isEmpty()) {
+                            Text(
+                                text = "Popular genres will appear here once catalog tags finish loading.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
+                            )
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                uiState.searchKeywords.forEach { kw ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(auraColors.surface2)
+                                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                val matchedTag = flatTags.firstOrNull {
+                                                    it.name.equals(kw, ignoreCase = true) ||
+                                                        it.slug.equals(kw, ignoreCase = true)
+                                                }
+                                                if (matchedTag != null) {
+                                                    viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
+                                                } else {
+                                                    viewModel.submitSearch(kw)
+                                                }
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = kw,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = auraColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        } else {
+            // Active Search Results View
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilterChip(
+                        selected = searchTab == "dramas",
+                        onClick = { searchTab = "dramas" },
+                        label = { Text("Dramas (${uiState.searchResults.size})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = auraColors.surface1,
+                            labelColor = auraColors.textSecondary,
+                            selectedContainerColor = auraColors.accent,
+                            selectedLabelColor = auraColors.onAccent
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = searchTab == "dramas",
+                            borderColor = auraColors.borderSubtle,
+                            selectedBorderColor = auraColors.accent
+                        )
+                    )
+                    FilterChip(
+                        selected = searchTab == "posts",
+                        onClick = { searchTab = "posts" },
+                        label = { Text("Community Posts (${uiState.searchPostResults.size})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = auraColors.surface1,
+                            labelColor = auraColors.textSecondary,
+                            selectedContainerColor = auraColors.accent,
+                            selectedLabelColor = auraColors.onAccent
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = searchTab == "posts",
+                            borderColor = auraColors.borderSubtle,
+                            selectedBorderColor = auraColors.accent
+                        )
+                    )
+                }
+
+                if (searchTab == "dramas") {
+                    if (uiState.isSearching && uiState.searchResults.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = auraColors.accent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    } else if (uiState.searchResults.isEmpty()) {
+                        val isOnline = viewModel.isNetworkAvailable()
+                        EmptyStateBox(
+                            icon = Icons.Default.SearchOff,
+                            title = "No Dramas Found",
+                            subtitle = if (isOnline) {
+                                "No live catalog dramas matched \"${uiState.searchQuery}\". Try another title or genre."
+                            } else {
+                                "You are offline and no downloaded or recent titles matched \"${uiState.searchQuery}\"."
+                            },
+                            ctaLabel = "Retry Search",
+                            onCtaClick = { viewModel.submitSearch() }
+                        )
+                    } else {
+                        val rows = remember(uiState.searchResults) {
+                            uiState.searchResults.chunked(2)
+                        }
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(rows, key = { row -> row.first().id }) { rowCards ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    rowCards.forEach { card ->
+                                        DramaPosterCard(
+                                            video = card,
+                                            isSaved = uiState.favs.contains(card.id),
+                                            onClick = {
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                viewModel.openDramaInFeed(card, uiState.searchResults)
+                                            },
+                                            onToggleSave = { viewModel.toggleFavorite(card) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (rowCards.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (uiState.isSearching && uiState.searchPostResults.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = auraColors.accent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    } else if (uiState.searchPostResults.isEmpty()) {
+                        val isOnline = viewModel.isNetworkAvailable()
+                        EmptyStateBox(
+                            icon = Icons.Default.Forum,
+                            title = "No Community Posts Found",
+                            subtitle = if (isOnline) {
+                                "No community discussions matched \"${uiState.searchQuery}\"."
+                            } else {
+                                "You are offline. Reconnect to search community posts."
+                            },
+                            ctaLabel = "Retry Search",
+                            onCtaClick = { viewModel.submitSearch() }
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(uiState.searchPostResults, key = { it.id }) { post ->
+                                val postAuthorName = post.author.name.ifBlank { "AuraStream Studio" }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(auraColors.surface1)
+                                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                            viewModel.pushSubScreen(SubScreen.PostDetail(post))
+                                        }
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DecryptingCoverImage(
+                                        coverUrl = post.cover,
+                                        title = post.title,
+                                        seedId = post.id,
+                                        maxDecodeDimensionPx = 280,
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "@$postAuthorName",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.accent,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable {
+                                                        focusManager.clearFocus()
+                                                        keyboardController?.hide()
+                                                        val resolvedId = viewModel.resolveAuthorId(post.author)
+                                                        viewModel.pushSubScreen(
+                                                            SubScreen.CreatorProfile(
+                                                                post.author.copy(id = resolvedId, name = postAuthorName)
+                                                            )
+                                                        )
+                                                    }
+                                                    .padding(vertical = 2.dp)
+                                            )
+                                            if (post.hot > 0) {
+                                                Text(
+                                                    text = if (post.hot >= 1000) "· ${post.hot / 1000}K views" else "· ${post.hot} views",
+                                                    fontFamily = JetBrainsMono,
+                                                    fontSize = 10.sp,
+                                                    color = auraColors.textMuted
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = post.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = auraColors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = post.desc,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = auraColors.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RankingsScreen(
+    initialType: String,
+    uiState: AuraUiState,
+    viewModel: AuraViewModel,
+    onBack: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+
+    LaunchedEffect(initialType) {
+        if (uiState.rankingType != initialType || uiState.rankingItems.isEmpty()) {
+            viewModel.setRankingType(initialType)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(auraColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .testTag("rankings_screen_root")
+    ) {
+        // Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(auraColors.surface1)
+                    .border(0.8.dp, auraColors.borderSubtle, CircleShape)
+                    .testTag("rankings_back_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = auraColors.textPrimary
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column {
+                Text(
+                    text = "AuraStream Official Charts",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = auraColors.textPrimary
+                )
+                Text(
+                    text = "Real-time popular short dramas & originals",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textMuted
+                )
+            }
+        }
+
+        // Ranking category tabs
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                "hot" to "Hot Chart",
+                "recommend" to "Top Rated",
+                "potential" to "Rising Gems"
+            ).forEach { (key, label) ->
+                val selected = uiState.rankingType == key
+                FilterChip(
+                    selected = selected,
+                    onClick = { viewModel.setRankingType(key) },
+                    label = { Text(label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = auraColors.surface1,
+                        labelColor = auraColors.textSecondary,
+                        selectedContainerColor = auraColors.accent,
+                        selectedLabelColor = auraColors.onAccent
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selected,
+                        borderColor = auraColors.borderSubtle,
+                        selectedBorderColor = auraColors.accent
+                    ),
+                    modifier = Modifier.testTag("rank_tab_$key")
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingCatalog,
+            onRefresh = {
+                viewModel.setRankingType(uiState.rankingType)
+                viewModel.refreshDiscoveryCatalog()
+            },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (uiState.rankingItems.isEmpty()) {
+                if (uiState.isLoadingFeed || uiState.isRefreshingCatalog) {
+                    ShimmerRankSkeletonList(
+                        count = 6,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                } else {
+                    EmptyStateBox(
+                        icon = Icons.Default.EmojiEvents,
+                        title = "Charts Unavailable",
+                        subtitle = "Unable to load live rankings from the current streaming source.",
+                        ctaLabel = "Retry",
+                        onCtaClick = { viewModel.setRankingType(uiState.rankingType) }
+                    )
+                }
+            } else {
+                val rankingCards = remember(uiState.rankingItems, uiState.knownVideos) {
+                    uiState.rankingItems.map { rankItem ->
+                        uiState.knownVideos[rankItem.videoId] ?: VideoCard(
+                            id = rankItem.videoId,
+                            title = rankItem.title,
+                            cover = rankItem.cover,
+                            score = rankItem.score,
+                            hot = rankItem.playCount,
+                            tags = rankItem.tags,
+                            episodeCount = rankItem.episodeCount,
+                            totalEpisodes = rankItem.episodeCount,
+                            isFinished = rankItem.isFinished
+                        )
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(uiState.rankingItems, key = { it.videoId }) { rankItem ->
+                        RankRowItem(
+                            item = rankItem,
+                            onClick = {
+                                val card = rankingCards.firstOrNull { it.id == rankItem.videoId }
+                                if (card != null) {
+                                    viewModel.openDramaInFeed(card, rankingCards)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

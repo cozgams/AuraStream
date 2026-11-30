@@ -1,0 +1,783 @@
+package com.aurastream.app
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.EmojiEvents
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import android.content.ComponentCallbacks2
+import com.aurastream.app.data.AesImageDecryptor
+import com.aurastream.app.data.AuraApiClient
+import com.aurastream.app.data.AuraCloudSyncRepository
+import com.aurastream.app.data.AuraRepository
+import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.DeviceMemoryProfile
+import com.aurastream.app.data.LocalAccountStore
+import com.aurastream.app.data.LocalSession
+import com.aurastream.app.data.ThemePreference
+import com.aurastream.app.data.AccentColor
+import com.aurastream.app.ui.*
+import com.aurastream.app.ui.components.ToastOverlay
+import com.aurastream.app.ui.screens.*
+import com.aurastream.app.ui.theme.AuraStreamTheme
+import com.aurastream.app.ui.theme.LocalAuraColors
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+
+private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+        trySend(firebaseAuth.currentUser)
+    }
+    addAuthStateListener(listener)
+    awaitClose { removeAuthStateListener(listener) }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val budget = DeviceMemoryProfile.detect(applicationContext)
+        AesImageDecryptor.configureForMemory(budget, cacheRootDir = applicationContext.cacheDir)
+        enableEdgeToEdge()
+        setContent {
+            AuraStreamRoot()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                AesImageDecryptor.clearMemoryCache()
+                AuraApiClient.clearApiCache()
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                AesImageDecryptor.trimCache(0.4f)
+                AuraApiClient.trimMemoryCache(12)
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        AesImageDecryptor.clearMemoryCache()
+        AuraApiClient.clearApiCache()
+    }
+}
+
+@Composable
+fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
+    val context = LocalContext.current
+    val accountStore = remember(context) { LocalAccountStore(context) }
+    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
+    var pendingMergeSourceKey by remember { mutableStateOf<String?>(null) }
+
+    val user = currentUser
+    val currentLocal = localSession
+    LaunchedEffect(user?.uid) {
+        if (user != null) {
+            val previousLocal = localSession
+            if (previousLocal != null) {
+                pendingMergeSourceKey = previousLocal.accountKey
+                accountStore.clearActiveSession()
+                localSession = null
+            }
+        }
+    }
+
+    when {
+        user != null -> {
+            val googleAccountKey = LocalAccountStore.computeGoogleAccountKey(user.uid)
+            val mergeKey = pendingMergeSourceKey
+            key(googleAccountKey) {
+                val vm: AuraViewModel = viewModel(
+                    key = googleAccountKey,
+                    factory = viewModelFactory {
+                        initializer {
+                            val app = checkNotNull(this[APPLICATION_KEY]) {
+                                "APPLICATION_KEY missing from CreationExtras"
+                            }
+                            val repo = AuraRepository(app.applicationContext, accountKey = googleAccountKey)
+                            if (!mergeKey.isNullOrBlank()) {
+                                repo.mergeFromAccount(mergeKey)
+                            }
+                            val databaseId = app.getString(R.string.firestore_database_id)
+                            val db = FirebaseFirestore.getInstance(databaseId)
+                            AuraViewModel(
+                                repository = repo,
+                                cloudRepository = AuraCloudSyncRepository(db = db, auth = auth),
+                                currentUserId = user.uid,
+                                authMode = AuthMode.GOOGLE,
+                                accountDisplayName = user.displayName.orEmpty(),
+                                accountEmail = user.email
+                            )
+                        }
+                    }
+                )
+                LaunchedEffect(mergeKey) {
+                    if (!mergeKey.isNullOrBlank()) {
+                        pendingMergeSourceKey = null
+                    }
+                }
+                AuraStreamApp(
+                    viewModel = vm,
+                    onSignOutSession = {
+                        accountStore.clearActiveSession()
+                        localSession = null
+                    }
+                )
+            }
+        }
+        currentLocal != null -> {
+            key(currentLocal.accountKey) {
+                val vm: AuraViewModel = viewModel(
+                    key = currentLocal.accountKey,
+                    factory = viewModelFactory {
+                        initializer {
+                            val app = checkNotNull(this[APPLICATION_KEY]) {
+                                "APPLICATION_KEY missing from CreationExtras"
+                            }
+                            AuraViewModel(
+                                repository = AuraRepository(
+                                    app.applicationContext,
+                                    accountKey = currentLocal.accountKey
+                                ),
+                                cloudRepository = null,
+                                currentUserId = "",
+                                authMode = currentLocal.mode,
+                                accountDisplayName = currentLocal.displayName,
+                                accountEmail = currentLocal.email.ifBlank { null },
+                                onLocalDisplayNameUpdated = { newName ->
+                                    val updated = accountStore.updateDisplayName(currentLocal, newName)
+                                    localSession = updated
+                                }
+                            )
+                        }
+                    }
+                )
+                AuraStreamApp(
+                    viewModel = vm,
+                    onSignOutSession = {
+                        accountStore.clearActiveSession()
+                        localSession = null
+                    }
+                )
+            }
+        }
+        else -> {
+            AuraStreamTheme(
+                themePreference = ThemePreference.LIGHT,
+                accentColor = AccentColor.BLUE
+            ) {
+                AuthScreen(
+                    onLocalSessionStarted = { session ->
+                        localSession = session
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun AuraStreamApp(
+    viewModel: AuraViewModel,
+    onSignOutSession: () -> Unit = {}
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var isOverlaySheetOpen by remember { mutableStateOf(false) }
+    var isCleanViewMode by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
+    val permPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("aurastream_perm_prefs", Context.MODE_PRIVATE)
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    // Ask for POST_NOTIFICATIONS at most once, and ONLY when the user explicitly initiates a download
+    LaunchedEffect(uiState.manualDownloadRequestCount) {
+        if (uiState.manualDownloadRequestCount > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val alreadyAsked = permPrefs.getBoolean("asked_post_notifications", false)
+            if (!alreadyAsked) {
+                permPrefs.edit().putBoolean("asked_post_notifications", true).apply()
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
+    AuraStreamTheme(
+        themePreference = uiState.themePreference,
+        accentColor = uiState.accentColor
+    ) {
+        val auraColors = LocalAuraColors.current
+        val activeSubScreen = uiState.subScreenStack.lastOrNull()
+        val isOverVideo = activeSubScreen is SubScreen.ContextFeed ||
+            (activeSubScreen == null && uiState.activeTab == PrimaryTab.HOME)
+
+        LaunchedEffect(isOverVideo) {
+            if (!isOverVideo) {
+                isCleanViewMode = false
+            }
+        }
+
+        LaunchedEffect(auraColors.isDark) {
+            val window = (context as? Activity)?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                val lightIcons = !auraColors.isDark
+                controller.isAppearanceLightStatusBars = lightIcons
+                controller.isAppearanceLightNavigationBars = lightIcons
+            }
+        }
+
+        // Graceful Back navigation & double-tap exit on Home tab (v0.1.9)
+        BackHandler(enabled = true) {
+            when {
+                viewModel.popSubScreen() -> Unit
+                uiState.activeTab != PrimaryTab.HOME -> viewModel.selectTab(PrimaryTab.HOME)
+                else -> {
+                    val now = System.currentTimeMillis()
+                    if (now - lastBackPressMs < 2000L) {
+                        (context as? Activity)?.finish()
+                    } else {
+                        lastBackPressMs = now
+                        viewModel.showToast("Press back again to exit")
+                    }
+                }
+            }
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isWideScreen = maxWidth >= 720.dp
+            val isVideoSceneHidden = isOverVideo && (uiState.playbackLocked || isCleanViewMode)
+            val showMobileBottomBar = !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
+                (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                // Wide-Screen Sidebar for tablet/foldable layouts
+                if (isWideScreen) {
+                    AuraWideSidebar(
+                        activeTab = uiState.activeTab,
+                        isRankingsActive = activeSubScreen is SubScreen.Rankings,
+                        userNickname = uiState.userProfile?.nickname ?: "AuraStream",
+                        onSelectTab = { tab -> viewModel.selectTab(tab) },
+                        onOpenRankings = { viewModel.pushSubScreen(SubScreen.Rankings("hot")) }
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(auraColors.background)
+                ) {
+                    when (val sub = activeSubScreen) {
+                        is SubScreen.Channel -> {
+                            ChannelDetailScreen(
+                                cate = sub.cate,
+                                title = sub.title,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.Rankings -> {
+                            RankingsScreen(
+                                initialType = sub.initialType,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.Topics -> {
+                            TopicsScreen(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.TopicDetail -> {
+                            TopicDetailScreen(
+                                topic = sub.topic,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.Tags -> {
+                            TagsDirectoryScreen(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.TagDetail -> {
+                            TagDetailScreen(
+                                tag = sub.tag,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.CommunityPosts -> {
+                            CommunityPostsScreen(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.PostDetail -> {
+                            PostDetailScreen(
+                                post = sub.post,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.Settings -> {
+                            SettingsScreen(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.Downloads -> {
+                            DownloadsStudioScreen(
+                                initialTab = sub.initialTab,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() },
+                                onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open }
+                            )
+                        }
+                        is SubScreen.ProfileCollection -> {
+                            ProfileCollectionDetailScreen(
+                                section = sub.section,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.CreatorProfile -> {
+                            CreatorProfileScreen(
+                                author = sub.author,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onBack = { viewModel.popSubScreen() }
+                            )
+                        }
+                        is SubScreen.ContextFeed -> {
+                            HomeFeedScreen(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                contextItems = sub.items,
+                                contextTitle = sub.title,
+                                initialIndex = sub.initialIndex,
+                                onBackFromContext = { viewModel.popSubScreen() },
+                                onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
+                                onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                            )
+                        }
+                        null -> {
+                            when (uiState.activeTab) {
+                                PrimaryTab.HOME -> {
+                                    HomeFeedScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel,
+                                        initialIndex = uiState.currentHomeIndex,
+                                        onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
+                                        onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                                    )
+                                }
+                                PrimaryTab.CATEGORIES -> {
+                                    CategoriesScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel
+                                    )
+                                }
+                                PrimaryTab.SEARCH -> {
+                                    SearchScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel
+                                    )
+                                }
+                                PrimaryTab.PROFILE -> {
+                                    ProfileScreen(
+                                        uiState = uiState,
+                                        viewModel = viewModel,
+                                        initialTab = ProfileCollectionTab.FAVORITES,
+                                        onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
+                                        onSignOutSession = onSignOutSession
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Floating Capsule Bottom Navigation Bar matching AuraStream v0.1.71
+                    if (showMobileBottomBar) {
+                        val highlightedTab = if (activeSubScreen is SubScreen.Downloads) {
+                            PrimaryTab.PROFILE
+                        } else {
+                            uiState.activeTab
+                        }
+                        AuraBottomNavBar(
+                            activeTab = highlightedTab,
+                            isVideoOverlay = isOverVideo,
+                            onSelectTab = { tab -> viewModel.selectTab(tab) },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+
+                    ToastOverlay(
+                        message = uiState.toastMessage,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = if (showMobileBottomBar) 88.dp else 18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private data class NavTabItem(
+    val tab: PrimaryTab,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+@Composable
+private fun AuraBottomNavBar(
+    activeTab: PrimaryTab,
+    isVideoOverlay: Boolean,
+    onSelectTab: (PrimaryTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    val navItems = listOf(
+        NavTabItem(PrimaryTab.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
+        NavTabItem(PrimaryTab.SEARCH, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
+        NavTabItem(PrimaryTab.CATEGORIES, "Categories", Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
+        NavTabItem(PrimaryTab.PROFILE, "Profile", Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
+    )
+
+    val useDarkDock = auraColors.isDark
+    val capsuleBg = if (useDarkDock) Color(0xEB0C1018) else Color(0xFCFFFFFF)
+    val capsuleBorder = if (useDarkDock) Color.White.copy(alpha = 0.14f) else Color(0x1F0F172A)
+
+    androidx.compose.material3.Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = capsuleBg,
+        shadowElevation = if (useDarkDock) 6.dp else 10.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(0.85.dp, capsuleBorder, RoundedCornerShape(28.dp))
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            navItems.forEach { item ->
+                val selected = activeTab == item.tab
+                val pillBg = when {
+                    !selected -> Color.Transparent
+                    useDarkDock -> auraColors.accent.copy(alpha = 0.24f)
+                    else -> auraColors.accentSoft
+                }
+                val contentTint = when {
+                    selected && useDarkDock -> Color.White
+                    selected -> auraColors.accent
+                    useDarkDock -> Color.White.copy(alpha = 0.68f)
+                    else -> auraColors.textSecondary
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 50.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(pillBg)
+                        .clickable { onSelectTab(item.tab) }
+                        .padding(vertical = 7.dp)
+                        .testTag(item.testTag),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                        contentDescription = item.label,
+                        tint = contentTint,
+                        modifier = Modifier.size(21.dp)
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = contentTint,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuraWideSidebar(
+    activeTab: PrimaryTab,
+    isRankingsActive: Boolean,
+    userNickname: String,
+    onSelectTab: (PrimaryTab) -> Unit,
+    onOpenRankings: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+
+    Column(
+        modifier = Modifier
+            .width(220.dp)
+            .fillMaxHeight()
+            .background(auraColors.surface1)
+            .border(0.6.dp, auraColors.borderSubtle)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 14.dp)
+    ) {
+        // Brand Header (matching docs/image.png)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.aura_logo),
+                contentDescription = "AuraStream",
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(7.dp))
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "AuraStream",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = auraColors.textPrimary
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // Sidebar Search Trigger Pill
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(auraColors.surface2)
+                .clickable { onSelectTab(PrimaryTab.SEARCH) }
+                .padding(horizontal = 10.dp, vertical = 9.dp)
+                .testTag("nav_tab_search"),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Search,
+                contentDescription = "Search",
+                tint = auraColors.textMuted,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Search dramas...",
+                style = MaterialTheme.typography.bodySmall,
+                color = auraColors.textMuted
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        SidebarNavRow(
+            icon = Icons.Default.Home,
+            label = "Home",
+            selected = !isRankingsActive && activeTab == PrimaryTab.HOME,
+            testTag = "nav_tab_home",
+            onClick = { onSelectTab(PrimaryTab.HOME) }
+        )
+        SidebarNavRow(
+            icon = Icons.Default.GridView,
+            label = "Categories",
+            selected = !isRankingsActive && activeTab == PrimaryTab.CATEGORIES,
+            testTag = "nav_tab_categories",
+            onClick = { onSelectTab(PrimaryTab.CATEGORIES) }
+        )
+        SidebarNavRow(
+            icon = Icons.Default.Person,
+            label = "Profile",
+            selected = !isRankingsActive && activeTab == PrimaryTab.PROFILE,
+            testTag = "nav_tab_profile",
+            onClick = { onSelectTab(PrimaryTab.PROFILE) }
+        )
+        SidebarNavRow(
+            icon = Icons.Default.EmojiEvents,
+            label = "Rankings",
+            selected = isRankingsActive,
+            testTag = "nav_tab_rankings",
+            onClick = onOpenRankings
+        )
+
+        Spacer(modifier = Modifier.weight(1f))
+
+        // Bottom User Footer (matching docs/image.png)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onSelectTab(PrimaryTab.PROFILE) }
+                .padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(auraColors.accentSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = userNickname.take(1).uppercase(),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = auraColors.accent
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column {
+                Text(
+                    text = userNickname,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = auraColors.textPrimary
+                )
+                Text(
+                    text = "Created by AAA",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = auraColors.textMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SidebarNavRow(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) auraColors.accentSoft else Color.Transparent)
+            .border(
+                width = if (selected) 0.7.dp else 0.dp,
+                color = if (selected) auraColors.accent.copy(alpha = 0.35f) else Color.Transparent,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) auraColors.accent else auraColors.textMuted,
+            modifier = Modifier.size(19.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = if (selected) auraColors.textPrimary else auraColors.textSecondary
+        )
+    }
+}

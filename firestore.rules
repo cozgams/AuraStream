@@ -1,0 +1,192 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null && request.auth.uid.size() > 0;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_-]+$');
+    }
+
+    function isValidTheme(v) {
+      return v in ['SYSTEM', 'LIGHT', 'DARK'];
+    }
+
+    function isValidAccent(v) {
+      return v in ['BLUE', 'CYAN', 'EMERALD', 'ROSE', 'AMBER', 'VIOLET'];
+    }
+
+    function isValidQuality(v) {
+      return v in ['HEVC', 'STANDARD', 'AUTO'];
+    }
+
+    function isValidUserVault(data, userId) {
+      return data.keys().hasOnly([
+        'userId',
+        'displayName',
+        'email',
+        'themePreference',
+        'accentColor',
+        'downloadQuality',
+        'baseLineUrl',
+        'autoSkipIntroSec',
+        'audioSyncOffsetMs',
+        'muteOnStartup',
+        'preferHevc',
+        'autoLine',
+        'likes',
+        'favs',
+        'watchLater',
+        'follows',
+        'searchHist',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasAll([
+        'userId',
+        'displayName',
+        'themePreference',
+        'accentColor',
+        'downloadQuality',
+        'baseLineUrl',
+        'autoSkipIntroSec',
+        'audioSyncOffsetMs',
+        'muteOnStartup',
+        'preferHevc',
+        'autoLine',
+        'likes',
+        'favs',
+        'watchLater',
+        'follows',
+        'searchHist',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.userId == userId
+      && data.displayName is string && data.displayName.size() <= 100
+      && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+      && data.themePreference is string && isValidTheme(data.themePreference)
+      && data.accentColor is string && isValidAccent(data.accentColor)
+      && data.downloadQuality is string && isValidQuality(data.downloadQuality)
+      && data.baseLineUrl is string && data.baseLineUrl.size() <= 300
+      && data.autoSkipIntroSec is int && data.autoSkipIntroSec >= 0 && data.autoSkipIntroSec <= 90
+      && data.audioSyncOffsetMs is int && data.audioSyncOffsetMs >= -500 && data.audioSyncOffsetMs <= 500
+      && data.muteOnStartup is bool
+      && data.preferHevc is bool
+      && data.autoLine is bool
+      && data.likes is list && data.likes.size() <= 500
+      && data.favs is list && data.favs.size() <= 500
+      && data.watchLater is list && data.watchLater.size() <= 500
+      && data.follows is list && data.follows.size() <= 500
+      && data.searchHist is list && data.searchHist.size() <= 20
+      && data.createdAt is timestamp && data.createdAt <= request.time
+      && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWatchHistory(data, userId, docId) {
+      return data.keys().hasOnly([
+        'userId',
+        'videoId',
+        'ep',
+        'positionSec',
+        'durationSec',
+        'title',
+        'cover',
+        'episodeCount',
+        'finished',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasAll([
+        'userId',
+        'videoId',
+        'ep',
+        'positionSec',
+        'durationSec',
+        'title',
+        'cover',
+        'episodeCount',
+        'finished',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.userId == userId
+      && data.videoId is int && data.videoId >= 1 && string(data.videoId) == docId
+      && data.ep is int && data.ep >= 1 && data.ep <= 5000
+      && data.positionSec is int && data.positionSec >= 0 && data.positionSec <= 86400
+      && data.durationSec is int && data.durationSec >= 1 && data.durationSec <= 86400
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+      && data.cover is string && data.cover.size() <= 500
+      && data.episodeCount is int && data.episodeCount >= 1 && data.episodeCount <= 5000
+      && data.finished is bool
+      && data.createdAt is timestamp && data.createdAt <= request.time
+      && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserVault(request.resource.data, userId);
+      allow update: if isOwner(userId)
+        && isValidUserVault(request.resource.data, userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'themePreference',
+          'accentColor',
+          'downloadQuality',
+          'baseLineUrl',
+          'autoSkipIntroSec',
+          'audioSyncOffsetMs',
+          'muteOnStartup',
+          'preferHevc',
+          'autoLine',
+          'likes',
+          'favs',
+          'watchLater',
+          'follows',
+          'searchHist',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+
+      match /watchHistory/{videoId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && isValidId(videoId)
+          && isValidWatchHistory(request.resource.data, userId, videoId);
+        allow update: if isOwner(userId)
+          && isValidWatchHistory(request.resource.data, userId, videoId)
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.videoId == resource.data.videoId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'ep',
+            'positionSec',
+            'durationSec',
+            'title',
+            'cover',
+            'episodeCount',
+            'finished',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

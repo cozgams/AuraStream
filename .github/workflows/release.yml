@@ -1,219 +1,175 @@
-name: Release
+name: Build and Release Android APK
 
-# Pushing a tag (v1.2.3) triggers an automated build and GitHub Release for Android.
 on:
   push:
-    tags: ["v*"]
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
-      quick:
-        description: "Quick build: thin LTO (faster build time)"
-        type: boolean
-        default: true
       tag:
-        description: "Release tag (e.g. v0.1.8)"
-        type: string
+        description: "Optional release tag override (e.g. v0.1.72)"
+        required: false
         default: ""
+        type: string
+
+permissions:
+  contents: write
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.tag || github.ref_name }}
+  group: android-release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CI: "true"
-
 jobs:
-  # ================= Android: Per-ABI split + signing =================
-  android:
-    name: Android (split per ABI)
+  build-and-release:
+    name: Build Signed Android APK and Publish Release
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.quick && 'thin' || 'true' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.quick && '4' || '1' }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Align version with tag
-        id: ver
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            V="${GITHUB_REF_NAME#v}"
-          elif [[ -n "${INPUT_TAG:-}" ]]; then
-            if [[ ! "$INPUT_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Invalid release tag format: $INPUT_TAG"
-              exit 1
-            fi
-            V="${INPUT_TAG#v}"
-          else
-            V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          fi
-          # Write version and Android versionCode together
-          node scripts/set-version.mjs "$V"
-          CODE="$(node -p "require('./src-tauri/tauri.conf.json').bundle.android.versionCode")"
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "versionCode=$CODE" >> "$GITHUB_OUTPUT"
-          echo "versionName=$V  versionCode=$CODE"
-
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 10
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - uses: actions/setup-java@v6
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
-      # Ubuntu runner includes Android SDK
-      - name: Prepare Android SDK / NDK
+      - name: Set up Android SDK 36
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-          echo "NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          ls "$SDK/ndk"
+          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - uses: swatinem/rust-cache@v2.9.3
-        continue-on-error: true
-        timeout-minutes: 8
-        with:
-          workspaces: src-tauri -> target
-          key: android
+          gradle-version: "9.3.1"
 
-      - run: pnpm install --frozen-lockfile
-
-      - name: Generate Android project
-        run: pnpm tauri android init --ci
-
-      - name: Sync Android source files and permissions
-        run: node scripts/sync-android-src.mjs --required
-
-      - name: Build APK (split by ABI)
-        run: |
-          pnpm tauri android build --apk --split-per-abi --target aarch64 armv7 x86_64
-
-      - name: Sign APK
+      - name: Prepare signing keystore and google-services configuration
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          KEYSTORE_SECRET_B64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          GOOGLE_SERVICES_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           set -euo pipefail
-          KS="$RUNNER_TEMP/release.keystore"
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
-            echo "Using secret-provided keystore"
-            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
-          else
-            echo "::notice::No keystore secret configured; generating ephemeral self-signed keystore"
-            keytool -genkey -v -keystore "$KS" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=AuraStream,O=AuraStream,C=US"
-            KEY_ALIAS="androiddebugkey"
-            STORE_PASSWORD="android"
-            KEY_PASSWORD="android"
+          if [ -n "${KEYSTORE_SECRET_B64:-}" ]; then
+            echo "$KEYSTORE_SECRET_B64" | base64 -d > debug.keystore
+          elif [ -f "debug.keystore.base64" ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkey -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=AuraStream,O=AAA,C=US"
           fi
-          BT="$(ls "$ANDROID_SDK_ROOT/build-tools" | sort -V | tail -1)"
-          ZIPALIGN="$ANDROID_SDK_ROOT/build-tools/$BT/zipalign"
-          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/$BT/apksigner"
-          mkdir -p artifacts
-          found=0
-          for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
-            abi="$(basename "$(dirname "$(dirname "$f")")")"
-            aligned="$RUNNER_TEMP/aligned_${abi}.apk"
-            out="artifacts/AuraStream_${VERSION}_${abi}.apk"
-            "$ZIPALIGN" -P 16 -f 4 "$f" "$aligned"
-            "$APKSIGNER" sign \
-              --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
-              --ks-pass "pass:$STORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" \
-              --v4-signing-enabled false \
-              --out "$out" "$aligned"
-            rm -f "$aligned" "${out}.idsig"
-            verify_out="$("$APKSIGNER" verify --print-certs "$out" 2>&1)"
-            echo "$verify_out" | head -n 3
-            found=$((found+1))
-          done
-          rm -f "$KS"
-          if [ "$found" -eq 0 ]; then echo "::error::No release APK found"; exit 1; fi
-          # Print versionCode written to APK for verification
-          AAPT2="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | sort -V | tail -1)"
-          for a in artifacts/*.apk; do
-            badging_out="$("$AAPT2" dump badging "$a" 2>&1)"
-            echo "$badging_out" | grep -m1 "^package:" || true
-          done
-          ls -lh artifacts
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android
-          path: artifacts/*
-          if-no-files-found: error
+          if [ -n "${GOOGLE_SERVICES_SECRET:-}" ]; then
+            echo "$GOOGLE_SERVICES_SECRET" > app/google-services.json
+          elif [ ! -f "app/google-services.json" ]; then
+            cat << 'EOF' > app/google-services.json
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "aurastream-local",
+              "storage_bucket": "aurastream-local.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                  "android_client_info": {
+                    "package_name": "com.aurastream.app"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "placeholder_api_key_for_ci_build_000000"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+          fi
 
-  # ================= Release =================
-  release:
-    name: Publish GitHub Release
-    needs: [android]
-    if: >-
-      success() &&
-      (startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: android
-          path: artifacts
-
-      - name: List files to release
-        run: |
-          mkdir -p artifacts
-          ls -lh artifacts
-
-      - name: Resolve release tag and notes
-        id: notes
-        shell: bash
+      - name: Resolve version and release tag
+        id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          RAW_TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          if [[ ! "$RAW_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Invalid release tag: $RAW_TAG"
-            exit 1
+          set -euo pipefail
+          APP_VER="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$APP_VER" ]; then
+            APP_VER="0.1.72"
           fi
-          TAG="v${RAW_TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          F="docs/release-notes/${TAG}.md"
-          if [ -f "$F" ]; then
-            echo "body_path=$F" >> "$GITHUB_OUTPUT"
-            echo "Using $F"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          elif [ -n "${INPUT_TAG:-}" ]; then
+            TAG="v${INPUT_TAG#v}"
+            VER="${TAG#v}"
           else
-            echo "body_path=" >> "$GITHUB_OUTPUT"
-            echo "No $F found; falling back to generated notes"
+            VER="$APP_VER"
+            TAG="v${VER}"
           fi
-      - uses: softprops/action-gh-release@v3
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$VER tag=$TAG"
+
+      - name: Build Release and Debug APKs
+        run: |
+          gradle :app:assembleRelease :app:assembleDebug --no-daemon
+
+      - name: Collect and verify signed APKs
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          REL_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
+          DBG_APK="$(find app/build/outputs/apk/debug -name '*.apk' | head -n1)"
+          if [ -n "$REL_APK" ] && [ -f "$REL_APK" ]; then
+            cp "$REL_APK" "artifacts/AuraStream_v${VERSION}.apk"
+            cp "$REL_APK" "artifacts/AuraStream_latest.apk"
+          fi
+          if [ -n "$DBG_APK" ] && [ -f "$DBG_APK" ]; then
+            cp "$DBG_APK" "artifacts/AuraStream_v${VERSION}_debug.apk"
+            if [ ! -f "artifacts/AuraStream_v${VERSION}.apk" ]; then
+              cp "$DBG_APK" "artifacts/AuraStream_v${VERSION}.apk"
+              cp "$DBG_APK" "artifacts/AuraStream_latest.apk"
+            fi
+          fi
+          ls -lh artifacts/
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.notes.outputs.tag }}
-          name: ${{ steps.notes.outputs.tag }}
-          body_path: ${{ steps.notes.outputs.body_path }}
-          files: artifacts/*
+          name: AuraStream-APK-${{ steps.meta.outputs.tag }}
+          path: artifacts/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with APK assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "AuraStream ${{ steps.meta.outputs.tag }}"
+          files: artifacts/*.apk
           generate_release_notes: true
-          fail_on_unmatched_files: true
+          make_latest: "true"

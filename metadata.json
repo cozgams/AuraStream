@@ -1,0 +1,8 @@
+{
+  "name": "AuraStream",
+  "description": "Multi-platform short drama and anime streaming experience with customizable captions, offline downloads, and smart line failover.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
