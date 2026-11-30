@@ -98,6 +98,7 @@ data class AuraUiState(
     val topics: List<TopicCard> = emptyList(),
     val tagGroups: List<TagGroup> = emptyList(),
     val communityPosts: List<PostItem> = emptyList(),
+    val postDetailCache: Map<Int, PostItem> = emptyMap(),
     val communityPage: Int = 1,
     val hasMoreCommunity: Boolean = true,
     val isLoadingMoreCommunity: Boolean = false,
@@ -119,6 +120,7 @@ data class AuraUiState(
     val sleepTimerRemainingSec: Int = 0,
     val sleepTimerTriggeredCount: Int = 0,
     val swipeEp: Boolean = true,
+    val stopAfterOneEp: Boolean = false,
     val preferHevc: Boolean = true,
     val autoLine: Boolean = true,
     val strictSecurity: Boolean = false,
@@ -272,6 +274,7 @@ class AuraViewModel(
                 muteOnStartup = vault.muteOnStartup,
                 isMuted = vault.muteOnStartup,
                 swipeEp = vault.swipeEp,
+                stopAfterOneEp = vault.stopAfterOneEp,
                 preferHevc = vault.preferHevc,
                 autoLine = true,
                 strictSecurity = vault.strictSecurity,
@@ -572,6 +575,7 @@ class AuraViewModel(
             accentColor = s.accentColor.name,
             muteOnStartup = s.muteOnStartup,
             swipeEp = s.swipeEp,
+            stopAfterOneEp = s.stopAfterOneEp,
             preferHevc = s.preferHevc,
             autoLine = s.autoLine,
             strictSecurity = s.strictSecurity,
@@ -831,7 +835,7 @@ class AuraViewModel(
             if (_uiState.value.homeFilter != filter) return@launch
             indexVideos(rawItems)
             val snap = _uiState.value
-            val items = if (filter == HomeFeedFilter.RECOMMEND) {
+            val ranked = if (filter == HomeFeedFilter.RECOMMEND) {
                 LocalTasteRanker.rankForYou(
                     catalog = rawItems,
                     favIds = snap.favs,
@@ -842,6 +846,7 @@ class AuraViewModel(
             } else {
                 rawItems.distinctBy { it.id }
             }
+            val items = dedupeHomeFeedSeries(ranked)
             _uiState.update {
                 it.copy(
                     homeCatalog = items,
@@ -900,7 +905,8 @@ class AuraViewModel(
                 unseenRaw.distinctBy { it.id }
             }
             _uiState.update { cur ->
-                val merged = (cur.homeCatalog + rankedAdditions).distinctBy { it.id }
+                val uniqueAdditions = dedupeHomeFeedSeries(rankedAdditions, existing = cur.homeCatalog)
+                val merged = (cur.homeCatalog + uniqueAdditions).distinctBy { it.id }
                 cur.copy(
                     homeCatalog = merged,
                     homePage = if (unseenRaw.isNotEmpty()) nextPage else cur.homePage,
@@ -2094,6 +2100,20 @@ class AuraViewModel(
         showToast(if (next) "Screen controls locked" else "Screen unlocked")
     }
 
+    fun toggleStopAfterOneEp() {
+        setStopAfterOneEp(!_uiState.value.stopAfterOneEp)
+    }
+
+    fun setStopAfterOneEp(enabled: Boolean) {
+        if (_uiState.value.stopAfterOneEp == enabled) return
+        _uiState.update { it.copy(stopAfterOneEp = enabled) }
+        persistVault()
+        showToast(
+            if (enabled) "1-Ep Stop ON · Moves to next drama after 1 episode"
+            else "1-Ep Stop OFF · Continues next episode"
+        )
+    }
+
     fun setAutoSkipIntro(seconds: Int) {
         _uiState.update { it.copy(autoSkipIntroSec = seconds.coerceIn(0, 90)) }
         persistVault()
@@ -2143,6 +2163,211 @@ class AuraViewModel(
                 it.copy(sleepTimerTriggeredCount = it.sleepTimerTriggeredCount + 1)
             }
             showToast("Sleep timer reached · Playback paused")
+        }
+    }
+
+    fun resolveCommunityPostVideoId(post: PostItem): Int {
+        val merged = _uiState.value.postDetailCache[post.id] ?: post
+        return if (merged.videoId > 0) merged.videoId else (COMMUNITY_POST_VIDEO_ID_OFFSET + merged.id)
+    }
+
+    private fun mergePostDetails(base: PostItem, remote: PostItem): PostItem {
+        return base.copy(
+            title = remote.title.ifBlank { base.title },
+            desc = remote.desc.ifBlank { base.desc },
+            content = remote.content.ifBlank { base.content },
+            cover = remote.cover.ifBlank { base.cover },
+            tags = remote.tags.ifEmpty { base.tags },
+            hot = maxOf(base.hot, remote.hot),
+            videoUrl = remote.videoUrl.ifBlank { base.videoUrl },
+            videoId = if (remote.videoId > 0) remote.videoId else base.videoId,
+            author = if (remote.author.name.isNotBlank()) remote.author else base.author,
+            likeCount = maxOf(base.likeCount, remote.likeCount),
+            commentCount = maxOf(base.commentCount, remote.commentCount),
+            collectCount = maxOf(base.collectCount, remote.collectCount),
+            createdAt = remote.createdAt.ifBlank { base.createdAt }
+        )
+    }
+
+    private fun buildCommunityVideoCard(post: PostItem, videoId: Int): VideoCard {
+        val existing = _uiState.value.knownVideos[videoId]
+        if (existing != null) return existing
+        return VideoCard(
+            id = videoId,
+            title = post.title,
+            cover = post.cover,
+            description = post.content.ifBlank { post.desc },
+            tags = post.tags,
+            episodeCount = 1,
+            totalEpisodes = 1,
+            hot = post.hot,
+            likeCount = post.likeCount,
+            collectCount = post.collectCount,
+            commentCount = post.commentCount,
+            author = post.author
+        )
+    }
+
+    fun loadPostDetail(post: PostItem) {
+        if (post.id <= 0) return
+        viewModelScope.launch {
+            val remote = runCatching { api.fetchPostDetail(post.id) }.getOrNull()
+            val merged = if (remote != null) mergePostDetails(post, remote) else post
+            _uiState.update { state ->
+                state.copy(postDetailCache = state.postDetailCache + (post.id to merged))
+            }
+            if (merged.videoId > 0) {
+                ensureVideoDetailLoaded(merged.videoId, 1)
+            }
+        }
+    }
+
+    private suspend fun resolveCommunityPostTarget(post: PostItem): Pair<VideoCard, PlayInfo?>? {
+        val cached = _uiState.value.postDetailCache[post.id] ?: post
+        var resolved = cached
+        if (resolved.videoUrl.isBlank() && resolved.videoId <= 0) {
+            val remote = runCatching { api.fetchPostDetail(post.id) }.getOrNull()
+            if (remote != null) {
+                resolved = mergePostDetails(resolved, remote)
+                _uiState.update { state ->
+                    state.copy(postDetailCache = state.postDetailCache + (post.id to resolved))
+                }
+            }
+        }
+        val targetVideoId = if (resolved.videoId > 0) resolved.videoId else (COMMUNITY_POST_VIDEO_ID_OFFSET + resolved.id)
+
+        // 1. Direct video URL attached to thread
+        if (resolved.videoUrl.isNotBlank()) {
+            val card = buildCommunityVideoCard(resolved, targetVideoId)
+            val info = PlayInfo(
+                id = targetVideoId,
+                epNum = 1,
+                duration = 0,
+                title = resolved.title,
+                videoUrl = resolved.videoUrl
+            )
+            return card to info
+        }
+        // 2. Linked drama videoId
+        if (resolved.videoId > 0) {
+            val card = buildCommunityVideoCard(resolved, resolved.videoId)
+            return card to null
+        }
+        // 3. Fallback: check if post.id itself is playable on /api/videos/{id} or matches a drama by title
+        val directPlay = runCatching { api.fetchPlayInfo(resolved.id, 1) }.getOrNull()
+        if (directPlay != null && (directPlay.videoUrl.isNotBlank() || directPlay.videoUrlHevc.isNotBlank())) {
+            val card = buildCommunityVideoCard(resolved, resolved.id)
+            return card to directPlay
+        }
+        val matched = runCatching { api.searchVideos(resolved.title).firstOrNull() }.getOrNull()
+        if (matched != null) {
+            val updated = resolved.copy(videoId = matched.id)
+            _uiState.update { state ->
+                state.copy(
+                    postDetailCache = state.postDetailCache + (post.id to updated),
+                    knownVideos = state.knownVideos + (matched.id to matched)
+                )
+            }
+            return matched to null
+        }
+        return null
+    }
+
+    fun watchCommunityPostVideo(post: PostItem) {
+        val resolved = _uiState.value.postDetailCache[post.id] ?: post
+        val targetVideoId = resolveCommunityPostVideoId(resolved)
+        // Instant offline playback if already saved
+        val offlineSaved = _uiState.value.offlineEpisodes.firstOrNull {
+            it.videoId == targetVideoId && it.epNum == 1
+        }
+        if (offlineSaved != null && _uiState.value.verifiedOfflineKeys.contains(targetVideoId to 1)) {
+            val card = buildCommunityVideoCard(resolved, targetVideoId)
+            openDramaInFeed(card, listOf(card), epNum = 1)
+            return
+        }
+        viewModelScope.launch {
+            val target = resolveCommunityPostTarget(resolved)
+            if (target == null) {
+                showToast("No playable video attached to this thread")
+                return@launch
+            }
+            val (card, directPlayInfo) = target
+            if (directPlayInfo != null) {
+                _uiState.update { state ->
+                    state.copy(
+                        playInfoCache = state.playInfoCache + ("${card.id}:1" to directPlayInfo),
+                        knownVideos = state.knownVideos + (card.id to card)
+                    )
+                }
+            }
+            openDramaInFeed(card, listOf(card), epNum = 1)
+        }
+    }
+
+    fun downloadCommunityPostVideo(post: PostItem) {
+        val resolved = _uiState.value.postDetailCache[post.id] ?: post
+        val targetVideoId = resolveCommunityPostVideoId(resolved)
+        val key = "$targetVideoId:1"
+
+        // If already saved offline, open it cleanly or notify user
+        val existingOffline = _uiState.value.offlineEpisodes.firstOrNull {
+            it.videoId == targetVideoId && it.epNum == 1
+        }
+        if (existingOffline != null && _uiState.value.verifiedOfflineKeys.contains(targetVideoId to 1)) {
+            showToast("Saved offline · Opening Download Folder")
+            pushSubScreen(SubScreen.Downloads(0))
+            return
+        }
+
+        // If already in active downloads queue, toggle pause/resume cleanly
+        if (_uiState.value.activeDownloads.containsKey(key)) {
+            togglePauseDownload(key)
+            return
+        }
+
+        // Fast-path when videoUrl or videoId is already known
+        if (resolved.videoUrl.isNotBlank()) {
+            val card = buildCommunityVideoCard(resolved, targetVideoId)
+            val info = PlayInfo(
+                id = targetVideoId,
+                epNum = 1,
+                duration = 0,
+                title = resolved.title,
+                videoUrl = resolved.videoUrl
+            )
+            _uiState.update { state ->
+                state.copy(
+                    playInfoCache = state.playInfoCache + ("${card.id}:1" to info),
+                    knownVideos = state.knownVideos + (card.id to card)
+                )
+            }
+            downloadEpisodeOffline(card, epNum = 1)
+            return
+        }
+        if (resolved.videoId > 0) {
+            val card = buildCommunityVideoCard(resolved, resolved.videoId)
+            downloadEpisodeOffline(card, epNum = 1)
+            return
+        }
+
+        // Resolve asynchronously from post detail / linked video
+        showToast("Resolving thread video for download...")
+        viewModelScope.launch {
+            val target = resolveCommunityPostTarget(resolved)
+            if (target == null) {
+                showToast("No downloadable video attached to this thread")
+                return@launch
+            }
+            val (card, directPlayInfo) = target
+            if (directPlayInfo != null) {
+                _uiState.update { state ->
+                    state.copy(
+                        playInfoCache = state.playInfoCache + ("${card.id}:1" to directPlayInfo),
+                        knownVideos = state.knownVideos + (card.id to card)
+                    )
+                }
+            }
+            downloadEpisodeOffline(card, epNum = 1)
         }
     }
 
@@ -3253,5 +3478,41 @@ class AuraViewModel(
 
     companion object {
         private const val TAG = "AuraViewModel"
+        const val COMMUNITY_POST_VIDEO_ID_OFFSET = 900_000_000
+
+        private val SERIES_KEY_STRIP_REGEX = Regex("""[^\p{L}\p{N}]+""")
+
+        internal fun normalizeSeriesKey(title: String): String {
+            val base = extractSeasonBaseTitle(title) ?: title.trim()
+            return base.lowercase().replace(SERIES_KEY_STRIP_REGEX, "")
+        }
+
+        /**
+         * Ensures the Home vertical feed shows one representative entry per drama franchise
+         * so scrolling always moves to a distinct series (other seasons remain accessible in Episodes & Seasons).
+         */
+        fun dedupeHomeFeedSeries(
+            candidates: List<VideoCard>,
+            existing: List<VideoCard> = emptyList()
+        ): List<VideoCard> {
+            if (candidates.isEmpty()) return emptyList()
+            val seenIds = existing.map { it.id }.toMutableSet()
+            val seenSeriesKeys = existing.mapNotNull { card ->
+                normalizeSeriesKey(card.title).takeIf { it.length >= 3 }
+            }.toMutableSet()
+            val result = ArrayList<VideoCard>(candidates.size)
+            for (card in candidates) {
+                if (!seenIds.add(card.id)) continue
+                val key = normalizeSeriesKey(card.title)
+                if (key.length >= 3 && !seenSeriesKeys.add(key)) {
+                    continue
+                }
+                result.add(card)
+            }
+            if (result.isEmpty() && existing.isEmpty()) {
+                return candidates.distinctBy { it.id }
+            }
+            return result
+        }
     }
 }

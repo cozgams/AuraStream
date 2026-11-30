@@ -116,6 +116,7 @@ import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Stable
@@ -269,6 +270,7 @@ fun HomeFeedScreen(
     val context = LocalContext.current
     val isInPreviewOrRobolectric = LocalInspectionMode.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
 
     val sharedHeaders = remember { AtomicReference<Map<String, String>>(emptyMap()) }
     val playerBundle = remember(context, isInPreviewOrRobolectric) {
@@ -441,6 +443,18 @@ fun HomeFeedScreen(
                 sharedHeaders = sharedHeaders,
                 uiState = uiState,
                 viewModel = viewModel,
+                onAdvanceToNextSeries = if (contextItems == null) {
+                    {
+                        val nextPage = pageIndex + 1
+                        if (nextPage < feedItems.size) {
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(nextPage)
+                            }
+                        } else {
+                            viewModel.loadMoreHomeFeed()
+                        }
+                    }
+                } else null,
                 onExitCleanView = { cleanViewMode = false },
                 onOpenEpisodes = { activeSheet = ActivePlayerSheet.EPISODES },
                 onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
@@ -449,185 +463,117 @@ fun HomeFeedScreen(
             )
         }
 
-        // Cinema Top Overlay Controls: Context Back / Status Pill + Unified Frosted Control Cluster + Feed Filter Bar
+        // Minimalist Cinema Top Overlay: Single clean row (Episode/Back pill on left, Mute + Clean View on right)
         if (!uiState.playbackLocked && !cleanViewMode) {
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    if (onBackFromContext != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .padding(end = 8.dp)
-                                .heightIn(min = 40.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(chromePillBg)
-                                .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
-                                .clickable(onClick = onBackFromContext)
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .testTag("context_feed_back_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back",
-                                tint = chromePillFg,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            if (currentOffline) {
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(auraColors.success)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = contextTitle ?: currentVideo.title,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = chromePillFg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    } else {
-                        // Minimalist Episode & Source Pill
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .heightIn(min = 38.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(chromePillBg)
-                                .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
-                                .clickable { activeSheet = ActivePlayerSheet.EPISODES }
-                                .padding(horizontal = 11.dp, vertical = 6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (currentOffline) auraColors.success else auraColors.accent)
-                            )
-                            Text(
-                                text = if (currentOffline) "OFFLINE · EP $currentEp" else "EP $currentEp / $currentTotalEps",
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = chromePillFg
-                            )
-                        }
-                    }
-
-                    // Unified Frosted Glass Top-Right Control Pill: Mute, Fit/Fill, Clean View, Lock
+                if (onBackFromContext != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp)
+                            .heightIn(min = 40.dp)
                             .clip(RoundedCornerShape(50))
                             .background(chromePillBg)
                             .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .clickable(onClick = onBackFromContext)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("context_feed_back_button")
                     ) {
-                        IconButton(
-                            onClick = { viewModel.toggleMute() },
-                            modifier = Modifier
-                                .size(40.dp)
-                                .testTag("mute_toggle_button")
-                        ) {
-                            Icon(
-                                imageVector = if (uiState.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                                contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
-                                tint = if (uiState.isMuted) auraColors.danger else chromePillFg,
-                                modifier = Modifier.size(19.dp)
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = chromePillFg,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        if (currentOffline) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(auraColors.success)
                             )
                         }
-                        IconButton(
-                            onClick = {
-                                fitVideoToScreen = !fitVideoToScreen
-                                viewModel.showToast(if (fitVideoToScreen) "Aspect: Fit frame" else "Aspect: Fill screen")
-                            },
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = contextTitle ?: currentVideo.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = chromePillFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(chromePillBg)
+                            .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
+                            .clickable { activeSheet = ActivePlayerSheet.EPISODES }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("top_episode_status_pill")
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .testTag("aspect_ratio_toggle_button")
-                        ) {
-                            Icon(
-                                imageVector = if (fitVideoToScreen) Icons.Default.CropFree else Icons.Default.FitScreen,
-                                contentDescription = if (fitVideoToScreen) "Fill screen" else "Fit frame",
-                                tint = chromePillFg,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { cleanViewMode = true },
-                            modifier = Modifier
-                                .size(40.dp)
-                                .testTag("clean_mode_toggle_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.VisibilityOff,
-                                contentDescription = "Clean view",
-                                tint = chromePillFg,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { viewModel.togglePlaybackLock() },
-                            modifier = Modifier
-                                .size(40.dp)
-                                .testTag("top_lock_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Lock,
-                                contentDescription = "Lock screen",
-                                tint = chromePillFg,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (currentOffline) auraColors.success else auraColors.accent)
+                        )
+                        Text(
+                            text = if (currentOffline) "OFFLINE · EP $currentEp" else "EP $currentEp / $currentTotalEps",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = chromePillFg
+                        )
                     }
                 }
 
-                if (onBackFromContext == null) {
-                    Row(
+                // Sleek 2-icon Top-Right Control Pill (Mute & Clean View; Aspect Ratio & Lock live in More)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(chromePillBg)
+                        .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    IconButton(
+                        onClick = { viewModel.toggleMute() },
                         modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color(0x54090D16))
-                            .border(0.75.dp, chromePillBorder, RoundedCornerShape(50))
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .size(40.dp)
+                            .testTag("mute_toggle_button")
                     ) {
-                        HomeFeedFilter.entries.forEach { filter ->
-                            val selected = uiState.homeFilter == filter
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (selected) auraColors.accent else Color.Transparent)
-                                    .clickable { viewModel.setHomeFilter(filter) }
-                                    .padding(horizontal = 12.dp, vertical = 5.dp)
-                                    .testTag("home_filter_${filter.name.lowercase()}"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = filter.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) Color.White else chromePillFg.copy(alpha = 0.80f)
-                                )
-                            }
-                        }
+                        Icon(
+                            imageVector = if (uiState.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
+                            tint = if (uiState.isMuted) auraColors.danger else chromePillFg,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { cleanViewMode = true },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("clean_mode_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VisibilityOff,
+                            contentDescription = "Clean view",
+                            tint = chromePillFg,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }
@@ -761,6 +707,11 @@ fun HomeFeedScreen(
             ActivePlayerSheet.MORE -> {
                 MoreControlsSheet(
                     video = currentVideo,
+                    fitVideoToScreen = fitVideoToScreen,
+                    onSetFitVideoToScreen = { fit ->
+                        fitVideoToScreen = fit
+                        viewModel.showToast(if (fit) "Aspect: Fit frame" else "Aspect: Fill screen")
+                    },
                     uiState = uiState,
                     viewModel = viewModel,
                     onDismiss = { activeSheet = ActivePlayerSheet.NONE }
@@ -785,6 +736,7 @@ private fun DramaPlayerPage(
     sharedHeaders: AtomicReference<Map<String, String>>,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
+    onAdvanceToNextSeries: (() -> Unit)?,
     onExitCleanView: () -> Unit,
     onOpenEpisodes: () -> Unit,
     onOpenComments: () -> Unit,
@@ -874,7 +826,18 @@ private fun DramaPlayerPage(
 
     val exoPlayer = if (isActivePage) playerBundle?.player else null
 
-    DisposableEffect(exoPlayer, candidateStreams, isActivePage, epNum, totalEpisodes, nextOfflineEp, isPlayingOfflineFile, isContextFeed) {
+    DisposableEffect(
+        exoPlayer,
+        candidateStreams,
+        isActivePage,
+        epNum,
+        totalEpisodes,
+        nextOfflineEp,
+        isPlayingOfflineFile,
+        isContextFeed,
+        uiState.stopAfterOneEp,
+        onAdvanceToNextSeries
+    ) {
         if (exoPlayer == null || !isActivePage) {
             onDispose { }
         } else {
@@ -886,19 +849,26 @@ private fun DramaPlayerPage(
                         val dur = runCatching { (exoPlayer.duration.coerceAtLeast(0L) / 1000L).toInt() }.getOrDefault(0)
                         if (dur > 0) timelineState.durationSec = dur
                     } else if (playbackState == Player.STATE_ENDED) {
-                        val onlineNow = viewModel.isNetworkAvailable()
-                        val targetNextEp = when {
-                            isContextFeed && isPlayingOfflineFile && nextOfflineEp != null -> nextOfflineEp
-                            onlineNow && epNum < totalEpisodes -> epNum + 1
-                            !onlineNow -> nextOfflineEp
-                            else -> null
-                        }
-                        if (targetNextEp != null) {
-                            viewModel.selectEpisode(video, targetNextEp)
+                        if (uiState.stopAfterOneEp && !isContextFeed) {
+                            // 1-Episode Mode: stop advancing episodes of this drama and move cleanly to the next series
+                            isPlaying = false
+                            runCatching { exoPlayer.pause() }
+                            onAdvanceToNextSeries?.invoke()
                         } else {
-                            runCatching {
-                                exoPlayer.seekTo(0L)
-                                exoPlayer.playWhenReady = true
+                            val onlineNow = viewModel.isNetworkAvailable()
+                            val targetNextEp = when {
+                                isContextFeed && isPlayingOfflineFile && nextOfflineEp != null -> nextOfflineEp
+                                onlineNow && epNum < totalEpisodes -> epNum + 1
+                                !onlineNow -> nextOfflineEp
+                                else -> null
+                            }
+                            if (targetNextEp != null) {
+                                viewModel.selectEpisode(video, targetNextEp)
+                            } else {
+                                runCatching {
+                                    exoPlayer.seekTo(0L)
+                                    exoPlayer.playWhenReady = true
+                                }
                             }
                         }
                     }
@@ -983,7 +953,7 @@ private fun DramaPlayerPage(
     }
 
     // Defer ExoPlayer codec setup until VerticalPager settles so swipes stay completely hitch-free
-    LaunchedEffect(activeStreamUrl, playInfo?.headers, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum, totalEpisodes) {
+    LaunchedEffect(activeStreamUrl, playInfo?.headers, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum, totalEpisodes, uiState.stopAfterOneEp) {
         val activeBundle = playerBundle
         if (exoPlayer != null && activeBundle != null && isActivePage && isPagerSettled && !streamExhausted && !activeStreamUrl.isNullOrBlank()) {
             val nextHeaders = LinkedHashMap<String, String>(8).apply {
@@ -994,7 +964,8 @@ private fun DramaPlayerPage(
             }
             sharedHeaders.set(nextHeaders)
 
-            val hasNextAdvance = (viewModel.isNetworkAvailable() && epNum < totalEpisodes) || nextOfflineEp != null
+            val stopOneEpActive = uiState.stopAfterOneEp && !isContextFeed
+            val hasNextAdvance = stopOneEpActive || (viewModel.isNetworkAvailable() && epNum < totalEpisodes) || nextOfflineEp != null
             exoPlayer.repeatMode = if (hasNextAdvance) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
 
             if (lastPreparedUrl == activeStreamUrl && exoPlayer.playbackState != Player.STATE_IDLE) {
@@ -1694,114 +1665,61 @@ private fun DramaPlayerPage(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(end = 66.dp)
+                        .padding(end = 68.dp)
                 ) {
-                    // Compact Metadata Tags + Offline Indicator directly on cinema scrim (no white clutter)
-                    val displayTags = remember(video.tags, detail?.tags) {
-                        (detail?.tags?.takeIf { it.isNotEmpty() } ?: video.tags).take(2)
-                    }
+                    // Clean editorial Creator handle (and OFFLINE badge only when playing downloaded file)
                     val resolvedAuthor = remember(video.author, detail?.author) {
                         val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
                         base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
                     }
-                    val displayScore = if ((detail?.score ?: 0.0) > 0.0) detail?.score ?: 0.0 else video.score
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(bottom = 5.dp)
+                        modifier = Modifier.padding(bottom = 3.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        Text(
+                            text = "@${resolvedAuthor.name}",
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = overlayFg.copy(alpha = 0.88f),
+                                shadow = cinemaShadow
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(Color(0x66090D16))
-                                .border(0.7.dp, overlayPillBorder, RoundedCornerShape(50))
                                 .clickable {
                                     val resolvedId = viewModel.resolveAuthorId(resolvedAuthor)
                                     viewModel.pushSubScreen(
                                         SubScreen.CreatorProfile(resolvedAuthor.copy(id = resolvedId))
                                     )
                                 }
-                                .padding(horizontal = 8.dp, vertical = 2.5.dp)
                                 .testTag("player_creator_pill")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = "Creator profile",
-                                tint = auraColors.accent,
-                                modifier = Modifier.size(11.dp)
-                            )
-                            Text(
-                                text = "@${resolvedAuthor.name}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = overlayFg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        )
                         if (isPlayingOfflineFile) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color(0x52090D16))
-                                    .border(0.7.dp, Color(0x8834D399), RoundedCornerShape(50))
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.OfflinePin,
-                                    contentDescription = "Offline video",
-                                    tint = Color(0xFF34D399),
-                                    modifier = Modifier.size(11.dp)
-                                )
-                                Text(
-                                    text = "OFFLINE",
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = overlayFg
-                                )
-                            }
-                        }
-                        if (displayScore > 0.0) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
                                     .background(Color(0x52090D16))
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    .border(0.7.dp, Color(0x8834D399), RoundedCornerShape(50))
+                                    .padding(horizontal = 6.dp, vertical = 1.5.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Star,
-                                    contentDescription = null,
-                                    tint = Color(0xFFFBBF24),
+                                    imageVector = Icons.Default.OfflinePin,
+                                    contentDescription = "Offline video",
+                                    tint = Color(0xFF34D399),
                                     modifier = Modifier.size(10.dp)
                                 )
                                 Text(
-                                    text = String.format(java.util.Locale.US, "%.1f", displayScore),
+                                    text = "OFFLINE",
                                     fontFamily = JetBrainsMono,
-                                    fontSize = 9.5.sp,
+                                    fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = overlayFg
                                 )
                             }
-                        }
-                        displayTags.forEach { tag ->
-                            Text(
-                                text = tag,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontSize = 9.5.sp,
-                                color = overlayFg.copy(alpha = 0.92f),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color(0x52090D16))
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
                         }
                     }
 
@@ -1810,8 +1728,8 @@ private fun DramaPlayerPage(
                         Text(
                             text = video.title,
                             style = TextStyle(
-                                fontSize = 15.5.sp,
-                                lineHeight = 19.sp,
+                                fontSize = 16.sp,
+                                lineHeight = 20.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = overlayFg,
                                 shadow = cinemaShadow
@@ -1840,9 +1758,9 @@ private fun DramaPlayerPage(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(9.dp))
 
-                    // Sleek Translucent Episode Bar + Next Ep + Speed Pill
+                    // Clean, Focused Action Row: Episodes · 1-Ep Stop Toggle (Home) · Next Ep / Next Drama
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -1881,12 +1799,71 @@ private fun DramaPlayerPage(
                             )
                         }
 
+                        if (!isContextFeed) {
+                            val oneEpActive = uiState.stopAfterOneEp
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (oneEpActive) auraColors.accent.copy(alpha = 0.90f) else overlayPillBg)
+                                    .border(
+                                        0.75.dp,
+                                        if (oneEpActive) auraColors.accent else overlayPillBorder,
+                                        RoundedCornerShape(50)
+                                    )
+                                    .clickable { viewModel.toggleStopAfterOneEp() }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("stop_one_ep_toggle_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (oneEpActive) Icons.Default.StopCircle else Icons.Default.Stop,
+                                    contentDescription = if (oneEpActive) "1-Episode Stop enabled" else "Enable 1-Episode Stop",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = if (oneEpActive) "1 EP · Stop" else "1 EP",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+
                         val nextPillEp = when {
                             viewModel.isNetworkAvailable() && epNum < totalEpisodes -> epNum + 1
                             nextOfflineEp != null -> nextOfflineEp
                             else -> null
                         }
-                        if (nextPillEp != null) {
+                        if (uiState.stopAfterOneEp && !isContextFeed && onAdvanceToNextSeries != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(overlayPillBg)
+                                    .border(0.75.dp, overlayPillBorder, RoundedCornerShape(50))
+                                    .clickable { onAdvanceToNextSeries() }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("next_series_pill")
+                            ) {
+                                Text(
+                                    text = "Next Drama",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = overlayFg
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Icon(
+                                    imageVector = Icons.Default.SkipNext,
+                                    contentDescription = "Next drama",
+                                    tint = overlayFg,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        } else if (nextPillEp != null) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
@@ -1911,34 +1888,6 @@ private fun DramaPlayerPage(
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
-                        }
-
-                        // Compact Speed Toggle Chip
-                        val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(overlayPillBg)
-                                .border(
-                                    0.75.dp,
-                                    if (uiState.playbackSpeed != 1.0f) auraColors.accent.copy(alpha = 0.75f) else overlayPillBorder,
-                                    RoundedCornerShape(50)
-                                )
-                                .clickable {
-                                    val idx = speeds.indexOf(uiState.playbackSpeed)
-                                    val nextSpeed = speeds[(idx + 1) % speeds.size]
-                                    viewModel.setPlaybackSpeed(nextSpeed)
-                                }
-                                .padding(horizontal = 9.dp, vertical = 6.dp)
-                                .testTag("speed_cycle_pill")
-                        ) {
-                            Text(
-                                text = "${uiState.playbackSpeed}x",
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (uiState.playbackSpeed != 1.0f) Color(0xFF93C5FD) else overlayFg
-                            )
                         }
                     }
                 }
@@ -3243,6 +3192,8 @@ fun DownloadAndBatchSheet(
 @Composable
 private fun MoreControlsSheet(
     video: VideoCard,
+    fitVideoToScreen: Boolean,
+    onSetFitVideoToScreen: (Boolean) -> Unit,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
     onDismiss: () -> Unit
@@ -3299,6 +3250,66 @@ private fun MoreControlsSheet(
                 activeTrackColor = auraColors.accent,
                 inactiveTrackColor = auraColors.surface3
             )
+
+            // 1-Episode Auto-Stop Mode on Home Feed
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(auraColors.surface2)
+                    .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                    .clickable { viewModel.toggleStopAfterOneEp() }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "1-Episode Home Mode",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary
+                    )
+                    Text(
+                        text = "Stop after 1 episode on Home and move to the next drama",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = auraColors.textSecondary
+                    )
+                }
+                Switch(
+                    checked = uiState.stopAfterOneEp,
+                    onCheckedChange = { viewModel.setStopAfterOneEp(it) },
+                    modifier = Modifier.testTag("more_stop_one_ep_switch")
+                )
+            }
+
+            // Video Aspect Ratio (Fill / Fit)
+            Column {
+                Text(
+                    text = "Display Aspect",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = auraColors.textSecondary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(false to "Fill Screen", true to "Fit Frame").forEach { (fit, label) ->
+                        val selected = fitVideoToScreen == fit
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSetFitVideoToScreen(fit) },
+                            label = { Text(label, fontSize = 11.5.sp) },
+                            colors = sheetChipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = auraColors.borderSubtle,
+                                selectedBorderColor = auraColors.accent
+                            ),
+                            modifier = Modifier.testTag(if (fit) "aspect_fit_chip" else "aspect_fill_chip")
+                        )
+                    }
+                }
+            }
 
             // Stream Quality Selector
             Column {

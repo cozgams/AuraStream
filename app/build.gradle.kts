@@ -13,8 +13,8 @@ android {
         applicationId = "com.aurastream.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 174
-        versionName = "0.1.74"
+        versionCode = 175
+        versionName = "0.1.75"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag override (e.g. v0.1.74)"
+        description: "Optional release tag override (e.g. v0.1.75)"
         required: false
         default: ""
         type: string
@@ -130,7 +130,7 @@ jobs:
           set -euo pipefail
           APP_VER="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ -z "$APP_VER" ]; then
-            APP_VER="0.1.74"
+            APP_VER="0.1.75"
           fi
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"

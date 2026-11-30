@@ -1574,14 +1574,24 @@ fun PostDetailScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val linkedDrama = if (post.videoId > 0) {
-        uiState.knownVideos[post.videoId] ?: uiState.homeCatalog.firstOrNull { it.id == post.videoId }
+    LaunchedEffect(post.id) {
+        viewModel.loadPostDetail(post)
+    }
+    val resolvedPost = uiState.postDetailCache[post.id] ?: post
+    val linkedDrama = if (resolvedPost.videoId > 0) {
+        uiState.knownVideos[resolvedPost.videoId] ?: uiState.homeCatalog.firstOrNull { it.id == resolvedPost.videoId }
     } else null
-    val authorDisplayName = post.author.name.ifBlank { "AuraStream Studio" }
-    val followAuthorId = remember(post.author.id, authorDisplayName) {
-        viewModel.resolveAuthorId(post.author.copy(name = authorDisplayName))
+    val authorDisplayName = resolvedPost.author.name.ifBlank { "AuraStream Studio" }
+    val followAuthorId = remember(resolvedPost.author.id, authorDisplayName) {
+        viewModel.resolveAuthorId(resolvedPost.author.copy(name = authorDisplayName))
     }
     val isFollowingAuthor = uiState.follows.contains(followAuthorId)
+
+    val threadVideoId = viewModel.resolveCommunityPostVideoId(resolvedPost)
+    val threadDownloadKey = "$threadVideoId:1"
+    val threadActiveDownload = uiState.activeDownloads[threadDownloadKey]
+    val isThreadSavedOffline = uiState.verifiedOfflineKeys.contains(threadVideoId to 1)
+    val isThreadPaused = threadActiveDownload != null && (threadActiveDownload.paused || uiState.isDownloadQueuePaused)
 
     Column(
         modifier = Modifier
@@ -1592,27 +1602,161 @@ fun PostDetailScreen(
     ) {
         SubScreenTopBar(
             title = "Community Thread",
-            subtitle = if (post.createdAt.isNotBlank()) "Posted by @$authorDisplayName · ${post.createdAt}" else "Posted by @$authorDisplayName",
+            subtitle = if (resolvedPost.createdAt.isNotBlank()) "Posted by @$authorDisplayName · ${resolvedPost.createdAt}" else "Posted by @$authorDisplayName",
             onBack = onBack
         )
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (post.cover.isNotBlank()) {
+            if (resolvedPost.cover.isNotBlank()) {
                 item {
-                    DecryptingCoverImage(
-                        coverUrl = post.cover,
-                        title = post.title,
-                        seedId = post.id,
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(200.dp)
+                            .height(210.dp)
                             .clip(RoundedCornerShape(16.dp))
-                    )
+                            .clickable { viewModel.watchCommunityPostVideo(resolvedPost) }
+                            .testTag("post_video_preview_card")
+                    ) {
+                        DecryptingCoverImage(
+                            coverUrl = resolvedPost.cover,
+                            title = resolvedPost.title,
+                            seedId = resolvedPost.id,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color(0x66090D16)
+                                        )
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(54.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xAA090D16))
+                                .border(1.2.dp, Color.White.copy(alpha = 0.75f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "Play thread video",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        if (isThreadSavedOffline) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0xCC090D16))
+                                    .border(0.8.dp, Color(0xFF34D399), RoundedCornerShape(50))
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.OfflinePin,
+                                    contentDescription = "Saved offline",
+                                    tint = Color(0xFF34D399),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "OFFLINE",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
                 }
             }
+
+            // Primary Watch & Download Video Action Bar
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = { viewModel.watchCommunityPostVideo(resolvedPost) },
+                        colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("post_watch_video_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isThreadSavedOffline) "Play Offline" else "Watch Video",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    val dlIcon = when {
+                        isThreadSavedOffline -> Icons.Default.DownloadDone
+                        isThreadPaused -> Icons.Default.PauseCircle
+                        threadActiveDownload != null -> Icons.Default.Downloading
+                        else -> Icons.Default.Download
+                    }
+                    val dlText = when {
+                        isThreadSavedOffline -> "Saved"
+                        isThreadPaused -> "Paused ${threadActiveDownload?.progressPercent ?: 0}%"
+                        threadActiveDownload != null -> "${threadActiveDownload.progressPercent}%"
+                        else -> "Download"
+                    }
+                    val dlTint = when {
+                        isThreadSavedOffline -> auraColors.success
+                        isThreadPaused -> auraColors.warning
+                        threadActiveDownload != null -> auraColors.accent
+                        else -> auraColors.accent
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.downloadCommunityPostVideo(resolvedPost) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("post_download_video_button")
+                    ) {
+                        Icon(
+                            imageVector = dlIcon,
+                            contentDescription = "Download thread video",
+                            tint = dlTint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = dlText,
+                            color = if (isThreadSavedOffline) auraColors.success else auraColors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
             item {
                 Row(
                     modifier = Modifier
@@ -1623,7 +1767,7 @@ fun PostDetailScreen(
                         .clickable {
                             viewModel.pushSubScreen(
                                 SubScreen.CreatorProfile(
-                                    post.author.copy(id = followAuthorId, name = authorDisplayName)
+                                    resolvedPost.author.copy(id = followAuthorId, name = authorDisplayName)
                                 )
                             )
                         }
@@ -1655,11 +1799,11 @@ fun PostDetailScreen(
                             color = auraColors.textPrimary
                         )
                         val metaParts = buildList {
-                            if (post.author.followers > 0) add("${post.author.followers} followers")
-                            if (post.hot > 0) {
-                                add(if (post.hot >= 1000) "${post.hot / 1000}K views" else "${post.hot} views")
+                            if (resolvedPost.author.followers > 0) add("${resolvedPost.author.followers} followers")
+                            if (resolvedPost.hot > 0) {
+                                add(if (resolvedPost.hot >= 1000) "${resolvedPost.hot / 1000}K views" else "${resolvedPost.hot} views")
                             }
-                            if (post.createdAt.isNotBlank()) add(post.createdAt)
+                            if (resolvedPost.createdAt.isNotBlank()) add(resolvedPost.createdAt)
                             add("View Profile")
                         }
                         if (metaParts.isNotEmpty()) {
@@ -1690,23 +1834,23 @@ fun PostDetailScreen(
             }
             item {
                 Text(
-                    text = post.title,
+                    text = resolvedPost.title,
                     style = MaterialTheme.typography.headlineMedium,
                     color = auraColors.textPrimary
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = post.content.ifBlank { post.desc },
+                    text = resolvedPost.content.ifBlank { resolvedPost.desc },
                     style = MaterialTheme.typography.bodyLarge,
                     color = auraColors.textSecondary
                 )
-                if (post.tags.isNotEmpty()) {
+                if (resolvedPost.tags.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(14.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        post.tags.forEach { tag ->
+                        resolvedPost.tags.forEach { tag ->
                             AssistChip(
                                 onClick = {
                                     viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
@@ -1727,6 +1871,7 @@ fun PostDetailScreen(
             }
             if (linkedDrama != null) {
                 item {
+                    val linkedSaved = uiState.verifiedOfflineKeys.contains(linkedDrama.id to 1)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1743,7 +1888,10 @@ fun PostDetailScreen(
                             color = auraColors.accent
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             DecryptingCoverImage(
                                 coverUrl = linkedDrama.cover,
                                 title = linkedDrama.title,
@@ -1752,12 +1900,13 @@ fun PostDetailScreen(
                                     .size(58.dp)
                                     .clip(RoundedCornerShape(10.dp))
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = linkedDrama.title,
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = auraColors.textPrimary
+                                    color = auraColors.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = if (linkedDrama.score > 0.0) {
@@ -1767,6 +1916,18 @@ fun PostDetailScreen(
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = auraColors.textMuted
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.downloadEpisodeOffline(linkedDrama, epNum = 1) },
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .testTag("post_linked_download_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (linkedSaved) Icons.Default.DownloadDone else Icons.Default.Download,
+                                    contentDescription = "Download featured series",
+                                    tint = if (linkedSaved) auraColors.success else auraColors.accent
                                 )
                             }
                             Button(

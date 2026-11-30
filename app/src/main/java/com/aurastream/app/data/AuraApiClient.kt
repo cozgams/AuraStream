@@ -1352,6 +1352,33 @@ object AuraApiClient {
         return parseVideoCards(remote)
     }
 
+    private fun parsePostItemJson(item: JSONObject): PostItem? {
+        val id = item.optInt("id", 0)
+        val rawTitle = item.cleanStr("title", "name")
+        val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+        if (id <= 0 || title.isBlank()) return null
+        val nestedVideo = item.optJSONObject("video") ?: item.optJSONObject("media")
+        val rawVideoUrl = item.cleanStr("video_url", "play_url", "hls_url", "mp4_url", "media_url", "video_url_hevc")
+            .ifBlank { nestedVideo?.cleanStr("video_url", "play_url", "hls_url", "mp4_url", "url").orEmpty() }
+        val resolvedVideoId = item.optInt("video_id", item.optInt("drama_id", item.optInt("vid", nestedVideo?.optInt("id", 0) ?: 0)))
+        return PostItem(
+            id = id,
+            title = title,
+            desc = DramaTranslator.formatDramaDesc(item.cleanStr("desc", "summary")),
+            content = DramaTranslator.formatDramaDesc(item.cleanStr("content", "desc", "summary")),
+            cover = extractCoverUrl(item).ifBlank { nestedVideo?.let { extractCoverUrl(it) }.orEmpty() },
+            tags = parseTags(item),
+            hot = item.optInt("hot", item.optInt("views", 0)),
+            videoUrl = resolveMediaUrl(rawVideoUrl),
+            videoId = resolvedVideoId,
+            author = parseAuthor(item),
+            likeCount = item.optInt("like_count", item.optInt("likes", 0)),
+            commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
+            collectCount = item.optInt("collect_count", 0),
+            createdAt = item.cleanStr("created_at")
+        )
+    }
+
     suspend fun fetchCommunityPosts(page: Int = 1): List<PostItem> {
         val cacheKey = "posts:$page"
         val cached = memoryCache[cacheKey]
@@ -1364,34 +1391,30 @@ object AuraApiClient {
         val out = mutableListOf<PostItem>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
-            val id = item.optInt("id", 0)
-            val rawTitle = item.cleanStr("title", "name")
-            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
-            if (id <= 0 || title.isBlank()) continue
-            out.add(
-                PostItem(
-                    id = id,
-                    title = title,
-                    desc = DramaTranslator.formatDramaDesc(item.cleanStr("desc", "summary")),
-                    content = DramaTranslator.formatDramaDesc(item.cleanStr("content", "desc", "summary")),
-                    cover = extractCoverUrl(item),
-                    tags = parseTags(item),
-                    hot = item.optInt("hot", item.optInt("views", 0)),
-                    videoUrl = resolveMediaUrl(item.cleanStr("video_url", "play_url")),
-                    videoId = item.optInt("video_id", 0),
-                    author = parseAuthor(item),
-                    likeCount = item.optInt("like_count", item.optInt("likes", 0)),
-                    commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
-                    collectCount = item.optInt("collect_count", 0),
-                    createdAt = item.cleanStr("created_at")
-                )
-            )
+            parsePostItemJson(item)?.let { out.add(it) }
         }
         val uniquePosts = out.distinctBy { it.id }
         if (uniquePosts.isNotEmpty()) {
             memoryCache[cacheKey] = (System.currentTimeMillis() + 3 * 60 * 1000L) to uniquePosts
         }
         return uniquePosts
+    }
+
+    suspend fun fetchPostDetail(postId: Int): PostItem? {
+        if (postId <= 0) return null
+        val cacheKey = "post_detail:$postId"
+        val cached = memoryCache[cacheKey]
+        if (cached != null && cached.first > System.currentTimeMillis()) {
+            return cached.second as? PostItem
+        }
+        val remote = requestUpstream("GET", "/api/posts/$postId") as? JSONObject ?: return null
+        val obj = remote.optJSONObject("data")
+            ?: remote.optJSONObject("post")
+            ?: remote.optJSONObject("item")
+            ?: remote
+        val parsed = parsePostItemJson(obj) ?: return null
+        memoryCache[cacheKey] = (System.currentTimeMillis() + 5 * 60 * 1000L) to parsed
+        return parsed
     }
 
     suspend fun fetchHotSearches(): List<HotSearchVideo> {

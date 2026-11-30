@@ -213,4 +213,74 @@ class AppUpdaterAndPlaybackTests {
         vm.invalidateOfflineEpisodeVerification(777, 1)
         assertFalse(vm.uiState.value.verifiedOfflineKeys.contains(777 to 1))
     }
+
+    @Test
+    fun stopAfterOneEpTogglesAndPersistsAndHomeFeedDedupesSiblingSeasons() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "one_ep_mode_test")
+        repo.saveVaultState(PersistedVaultState(stopAfterOneEp = false))
+
+        val vm = AuraViewModel(repo)
+        assertFalse(vm.uiState.value.stopAfterOneEp)
+
+        vm.toggleStopAfterOneEp()
+        assertTrue(vm.uiState.value.stopAfterOneEp)
+
+        vm.setStopAfterOneEp(false)
+        assertFalse(vm.uiState.value.stopAfterOneEp)
+
+        // Verify Home feed deduplicates sibling seasons of the same series so scrolling moves to new dramas
+        val candidates = listOf(
+            VideoCard(id = 101, title = "Awakening of Mystic Eyes: Season 1", cover = ""),
+            VideoCard(id = 102, title = "Awakening of Mystic Eyes: Season 2", cover = ""),
+            VideoCard(id = 201, title = "Time Watch", cover = ""),
+            VideoCard(id = 202, title = "Time Watch Part 2", cover = ""),
+            VideoCard(id = 301, title = "神瞳觉醒 第一季", cover = ""),
+            VideoCard(id = 302, title = "神瞳觉醒 第二季", cover = ""),
+            VideoCard(id = 401, title = "Standalone Drama", cover = "")
+        )
+        val deduped = AuraViewModel.dedupeHomeFeedSeries(candidates)
+        assertEquals(listOf(101, 201, 301, 401), deduped.map { it.id })
+
+        // Subsequent pagination page also skips sibling seasons already on the Home feed
+        val page2 = listOf(
+            VideoCard(id = 103, title = "Awakening of Mystic Eyes Season 3", cover = ""),
+            VideoCard(id = 501, title = "Brand New Drama", cover = "")
+        )
+        val dedupedPage2 = AuraViewModel.dedupeHomeFeedSeries(page2, existing = deduped)
+        assertEquals(listOf(501), dedupedPage2.map { it.id })
+    }
+
+    @Test
+    fun communityThreadVideoIdResolutionSupportsLinkedDramaAndStandalonePostVideos() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "community_thread_dl_test")
+        val vm = AuraViewModel(repo)
+
+        val linkedPost = com.aurastream.app.data.PostItem(
+            id = 42,
+            title = "Linked Drama Thread",
+            desc = "Preview",
+            content = "Watch now",
+            cover = "",
+            tags = listOf("Drama"),
+            hot = 100,
+            videoUrl = "",
+            videoId = 8801
+        )
+        assertEquals(8801, vm.resolveCommunityPostVideoId(linkedPost))
+
+        val directVideoPost = com.aurastream.app.data.PostItem(
+            id = 55,
+            title = "Standalone Thread Video",
+            desc = "Preview",
+            content = "Direct video clip",
+            cover = "",
+            tags = listOf("Short"),
+            hot = 250,
+            videoUrl = "https://cdn.example.com/thread/clip.mp4",
+            videoId = 0
+        )
+        assertEquals(AuraViewModel.COMMUNITY_POST_VIDEO_ID_OFFSET + 55, vm.resolveCommunityPostVideoId(directVideoPost))
+    }
 }
