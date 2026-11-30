@@ -40,3 +40,10 @@ Whenever ANY UI improvements, new features, bug fixes, or design adjustments are
 - Forbidden in the repository and git history: GitHub tokens (`ghp_`, `github_pat_`), API keys (`AIza`, `AQ.`, `sk-`, `gsk_`), Android signing keystores (`*.keystore`, `*.jks`, `*.p12`, `*.pem`), keystore/signing passwords (`--ks-pass pass:...`), `.env` files, private certificates, or personal credentials.
 - Keep signing keystores exclusively outside the repository (e.g. `/data/home/Project/A/.signing/release.keystore` with `0600` permissions) and inject signing credentials only via environment variables (`AURASTREAM_KEYSTORE`, `AURASTREAM_KEYSTORE_PASS`, `AURASTREAM_KEY_ALIAS`) or GitHub Actions Secrets (`${{ secrets.* }}`).
 - Before ANY commit, tag push, or release, scan tracked files and git history to verify zero leaked tokens, keys, or signing passwords exist.
+
+## 5. MANDATORY AAA Folder APK & ZIP Bundle Rule
+Whenever ANY code, UI, feature, or bug-fix change is completed for the AuraStream Android app:
+1. Verify unit tests (`gradle :app:testDebugUnitTest`) and applet compilation (`compile_applet`).
+2. Build the signed release APK with `gradle :app:assembleRelease` (`app/build/outputs/apk/release/app-release.apk`) using `versionName` from `app/build.gradle.kts` (named `AuraStream_v<versionName>_release.apk`).
+3. Generate `SHA256SUMS.txt` and `README.txt` (including exact APK byte size, `"This App Created by AAA. All rights reserved."`, and zero emojis).
+4. Bundle `AuraStream_v<versionName>_release.apk`, `SHA256SUMS.txt`, and `README.txt` into `AAA/AuraStream_v<versionName>_release.zip`, update `AAA/SHA256SUMS.txt` and `AAA/README.txt`, and verify archive integrity (`unzip -t`).

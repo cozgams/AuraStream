@@ -2,7 +2,7 @@ AuraStream Android Release Bundle (v0.1.76)
 This App Created by AAA. All rights reserved.
 
 Contents:
-- AuraStream_v0.1.76_release.apk (21,516,812 bytes)
+- AuraStream_v0.1.76_release.apk (21,549,604 bytes)
 - SHA256SUMS.txt
 
 Install Instructions:
