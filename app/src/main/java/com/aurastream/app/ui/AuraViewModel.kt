@@ -314,15 +314,19 @@ class AuraViewModel(
         observeNotificationCommands()
 
         // Sweep orphaned partial/corrupted episode directories AND verify offline playability off the main thread
-        val activeKeys = completedKeys + restoredActive.keys
+        val initialActiveKeys = completedKeys + restoredActive.keys
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val regex = Regex("""^(\d+)_ep(\d+)$""")
+                val liveState = _uiState.value
+                val liveKeys = initialActiveKeys +
+                    liveState.offlineEpisodes.map { "${it.videoId}:${it.epNum}" } +
+                    liveState.activeDownloads.keys
                 mediaRoot.listFiles()?.forEach { child ->
                     if (child.isDirectory) {
                         val m = regex.matchEntire(child.name) ?: return@forEach
                         val folderKey = "${m.groupValues[1]}:${m.groupValues[2]}"
-                        if (!activeKeys.contains(folderKey)) {
+                        if (!liveKeys.contains(folderKey)) {
                             child.deleteRecursively()
                         }
                     }
@@ -2583,6 +2587,13 @@ class AuraViewModel(
         }
     }
 
+    private fun resolveAlternateDownloadStreamUrls(playInfo: PlayInfo?, excludeUrls: Set<String>): List<String> {
+        if (playInfo == null) return emptyList()
+        return listOf(playInfo.videoUrl, playInfo.fallbackVideoUrl, playInfo.videoUrlHevc)
+            .filter { it.startsWith("http", ignoreCase = true) && !excludeUrls.contains(it) }
+            .distinct()
+    }
+
     private fun launchDownloadJob(
         video: VideoCard,
         epNum: Int,
@@ -2618,8 +2629,13 @@ class AuraViewModel(
                             }
                             repository.syncDownloadNotification(_uiState.value.activeDownloads)
 
-                            var playInfo = _uiState.value.playInfoCache[key] ?: api.fetchPlayInfo(video.id, epNum)
+                            val cachedPlayInfo = _uiState.value.playInfoCache[key]
+                            var playInfo = cachedPlayInfo ?: api.fetchPlayInfo(video.id, epNum)
                             var streamUrl = resolveDownloadStreamUrl(playInfo, chosenQuality)
+                            if (streamUrl.isBlank() && cachedPlayInfo != null) {
+                                playInfo = api.fetchPlayInfo(video.id, epNum)
+                                streamUrl = resolveDownloadStreamUrl(playInfo, chosenQuality)
+                            }
                             if (streamUrl.isBlank()) {
                                 // Clear stale state and remove empty entry
                                 _uiState.update { it.copy(activeDownloads = it.activeDownloads - key) }
@@ -2710,23 +2726,59 @@ class AuraViewModel(
 
                             val (savedFile, totalBytes) = try {
                                 runDownloadAttempt(streamUrl, playInfo?.headers.orEmpty())
-                            } catch (e: Exception) {
-                                if (e is CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
-                                val msg = e.message.orEmpty()
-                                val shouldRefreshUrl = msg.contains("HTTP 403") || msg.contains("HTTP 410") || msg.contains("HTTP 401")
+                            } catch (primaryErr: Exception) {
+                                if (primaryErr is CancellationException || primaryErr is AuraApiClient.DownloadSlotYieldedException) {
+                                    throw primaryErr
+                                }
+                                val msg = primaryErr.message.orEmpty()
+                                val shouldRefreshUrl = cachedPlayInfo != null ||
+                                    msg.contains("HTTP 403") ||
+                                    msg.contains("HTTP 410") ||
+                                    msg.contains("HTTP 401") ||
+                                    msg.contains("HTTP 404") ||
+                                    msg.contains("HTTP 400") ||
+                                    msg.contains("valid HLS playlist", ignoreCase = true) ||
+                                    msg.contains("Empty body", ignoreCase = true)
+                                val triedUrls = linkedSetOf(streamUrl)
+                                var lastErr: Exception = primaryErr
+                                var recovered: Pair<File, Long>? = null
+
                                 if (shouldRefreshUrl) {
                                     val refreshedInfo = api.fetchPlayInfo(video.id, epNum)
-                                    val refreshedUrl = resolveDownloadStreamUrl(refreshedInfo, chosenQuality)
-                                    if (refreshedUrl.isNotBlank()) {
+                                    if (refreshedInfo != null) {
                                         playInfo = refreshedInfo
-                                        streamUrl = refreshedUrl
-                                        runDownloadAttempt(refreshedUrl, refreshedInfo?.headers.orEmpty())
-                                    } else {
-                                        throw e
+                                        _uiState.update { st ->
+                                            st.copy(playInfoCache = st.playInfoCache + (key to refreshedInfo))
+                                        }
+                                        val refreshedUrl = resolveDownloadStreamUrl(refreshedInfo, chosenQuality)
+                                        if (refreshedUrl.isNotBlank()) {
+                                            streamUrl = refreshedUrl
+                                            triedUrls.add(refreshedUrl)
+                                            recovered = try {
+                                                runDownloadAttempt(refreshedUrl, refreshedInfo.headers)
+                                            } catch (e: Exception) {
+                                                if (e is CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                                                lastErr = e
+                                                null
+                                            }
+                                        }
                                     }
-                                } else {
-                                    throw e
                                 }
+                                if (recovered == null) {
+                                    val alternates = resolveAlternateDownloadStreamUrls(playInfo, triedUrls)
+                                    for (altUrl in alternates) {
+                                        triedUrls.add(altUrl)
+                                        recovered = try {
+                                            runDownloadAttempt(altUrl, playInfo?.headers.orEmpty())
+                                        } catch (e: Exception) {
+                                            if (e is CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                                            lastErr = e
+                                            null
+                                        }
+                                        if (recovered != null) break
+                                    }
+                                }
+                                recovered ?: throw lastErr
                             }
 
                             val localUrl = "file://${savedFile.absolutePath}"

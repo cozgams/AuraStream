@@ -1360,9 +1360,18 @@ object AuraApiClient {
         val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
         if (id <= 0 || title.isBlank()) return null
         val nestedVideo = item.optJSONObject("video") ?: item.optJSONObject("media")
-        val rawVideoUrl = item.cleanStr("video_url", "play_url", "hls_url", "mp4_url", "media_url", "video_url_hevc")
-            .ifBlank { nestedVideo?.cleanStr("video_url", "play_url", "hls_url", "mp4_url", "url").orEmpty() }
-        val resolvedVideoId = item.optInt("video_id", item.optInt("drama_id", item.optInt("vid", nestedVideo?.optInt("id", 0) ?: 0)))
+        val nestedArrayVideo = item.optJSONArray("videos")?.optJSONObject(0)
+            ?: item.optJSONArray("attachments")?.optJSONObject(0)
+            ?: item.optJSONArray("media_list")?.optJSONObject(0)
+        val rawVideoUrl = item.cleanStr(
+            "video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "media_url", "video_src", "video_url_hevc"
+        )
+            .ifBlank { nestedVideo?.cleanStr("video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "src", "url").orEmpty() }
+            .ifBlank { nestedArrayVideo?.cleanStr("video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "src", "url").orEmpty() }
+        val resolvedVideoId = item.optInt(
+            "video_id",
+            item.optInt("drama_id", item.optInt("vid", nestedVideo?.optInt("id", nestedArrayVideo?.optInt("id", 0) ?: 0) ?: 0))
+        )
         return PostItem(
             id = id,
             title = title,
@@ -1568,19 +1577,30 @@ object AuraApiClient {
         }
         val client = buildHttpClient(25L)
 
-        fun buildMediaReq(url: String, rangeStart: Long = 0L, rangeEnd: Long? = null): Request {
+        fun buildMediaReq(
+            url: String,
+            rangeStart: Long = 0L,
+            rangeEnd: Long? = null,
+            includeOriginHeaders: Boolean = true
+        ): Request {
             val rb = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
-                .header("Referer", "$currentBase/")
-                .header("Origin", currentBase)
                 .header("Accept", "*/*")
+            if (includeOriginHeaders) {
+                rb.header("Referer", "$currentBase/")
+                rb.header("Origin", currentBase)
+            }
             if (rangeEnd != null && rangeEnd >= rangeStart.coerceAtLeast(0L)) {
                 rb.header("Range", "bytes=${rangeStart.coerceAtLeast(0L)}-$rangeEnd")
             } else if (rangeStart > 0L) {
                 rb.header("Range", "bytes=$rangeStart-")
             }
-            headers.forEach { (k, v) -> rb.header(k, v) }
+            headers.forEach { (k, v) ->
+                if (includeOriginHeaders || (!k.equals("Origin", ignoreCase = true) && !k.equals("Referer", ignoreCase = true))) {
+                    rb.header(k, v)
+                }
+            }
             return rb.build()
         }
 
@@ -1660,15 +1680,19 @@ object AuraApiClient {
 
         suspend fun fetchBytesWithRetry(url: String, label: String): ByteArray {
             var lastErr: Exception? = null
+            var includeOriginHeaders = true
             repeat(3) { attempt ->
                 waitIfPaused()
                 try {
-                    client.newCall(buildMediaReq(url)).execute().use { resp ->
+                    client.newCall(buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val bytes = resp.body?.bytes()
                             if (bytes != null && bytes.isNotEmpty()) return bytes
                             lastErr = IllegalStateException("Empty body while downloading $label")
                         } else {
+                            if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
+                                includeOriginHeaders = false
+                            }
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
                         }
                     }
@@ -1692,14 +1716,20 @@ object AuraApiClient {
             }
             val partFile = File(destFile.parentFile ?: targetDir, "${destFile.name}.part")
             var lastErr: Exception? = null
+            var includeOriginHeaders = true
             val ioBuf = ByteArray(32 * 1024)
             repeat(3) { attempt ->
                 waitIfPaused()
                 try {
                     val req = if (byteRange != null) {
-                        buildMediaReq(url, rangeStart = byteRange.first, rangeEnd = byteRange.second)
+                        buildMediaReq(
+                            url,
+                            rangeStart = byteRange.first,
+                            rangeEnd = byteRange.second,
+                            includeOriginHeaders = includeOriginHeaders
+                        )
                     } else {
-                        buildMediaReq(url)
+                        buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)
                     }
                     client.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful || (byteRange != null && resp.code == 206)) {
@@ -1759,6 +1789,9 @@ object AuraApiClient {
                                 lastErr = IllegalStateException("Empty body while downloading $label")
                             }
                         } else {
+                            if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
+                                includeOriginHeaders = false
+                            }
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
                         }
                     }
@@ -1827,82 +1860,129 @@ object AuraApiClient {
             runCatching { mp4SigFile.writeText(currentMp4Sig) }
 
             var sniffedAsHls = false
-            var existingTempBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+            val initialExistingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+            var existingTempBytes = initialExistingBytes
             var downloaded = existingTempBytes
+            var includeOriginHeaders = true
+            var lastMp4Err: Exception? = null
+            var mp4Completed = false
+            var rangeResetUsed = false
+            val maxMp4Attempts = 4
 
-            var attemptReset = false
-            while (true) {
+            for (attempt in 0 until maxMp4Attempts) {
                 waitIfPaused()
-                client.newCall(buildMediaReq(streamUrl, existingTempBytes)).execute().use { resp ->
-                    if (resp.code == 416 && existingTempBytes > 0L && !attemptReset) {
-                        attemptReset = true
-                        tempFile.delete()
-                        existingTempBytes = 0L
-                        downloaded = 0L
-                        return@use
-                    }
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        error("HTTP ${resp.code} while downloading stream")
-                    }
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                    val body = resp.body ?: error("Empty response body")
-                    if (contentType.contains("mpegurl") || contentType.contains("m3u8")) {
-                        sniffedAsHls = true
-                        initialPlaylistText = body.string()
-                    } else {
-                        val isAppend = (resp.code == 206 && existingTempBytes > 0L)
-                        if (!isAppend && existingTempBytes > 0L) {
+                existingTempBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+                downloaded = existingTempBytes
+                try {
+                    var shouldRetryImmediately = false
+                    client.newCall(
+                        buildMediaReq(
+                            streamUrl,
+                            rangeStart = existingTempBytes,
+                            includeOriginHeaders = includeOriginHeaders
+                        )
+                    ).execute().use { resp ->
+                        if (resp.code == 416 && existingTempBytes > 0L && !rangeResetUsed) {
+                            rangeResetUsed = true
+                            tempFile.delete()
+                            existingTempBytes = 0L
                             downloaded = 0L
+                            shouldRetryImmediately = true
+                            return@use
                         }
-                        val remainingLen = body.contentLength()
-                        val total = when {
-                            isAppend && remainingLen > 0L -> existingTempBytes + remainingLen
-                            remainingLen > 0L -> remainingLen
-                            else -> 0L
-                        }.coerceAtLeast(1L)
-                        val buf = ByteArray(32 * 1024)
-                        var checkedPrefix = isAppend
-                        BufferedOutputStream(FileOutputStream(tempFile, isAppend), 64 * 1024).use { fos ->
-                            body.byteStream().use { ins ->
-                                while (true) {
-                                    waitIfPaused()
-                                    val read = ins.read(buf)
-                                    if (read == -1) break
-                                    if (!checkedPrefix && read >= 7) {
-                                        checkedPrefix = true
-                                        val prefix = String(buf, 0, minOf(read, 32), Charsets.UTF_8).trimStart()
-                                        if (prefix.startsWith("#EXTM3U")) {
-                                            sniffedAsHls = true
-                                            val rest = ins.readBytes()
-                                            val combined = ByteArray(read + rest.size)
-                                            System.arraycopy(buf, 0, combined, 0, read)
-                                            System.arraycopy(rest, 0, combined, read, rest.size)
-                                            initialPlaylistText = String(combined, Charsets.UTF_8)
-                                            break
+                        if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
+                            includeOriginHeaders = false
+                            lastMp4Err = IllegalStateException("HTTP ${resp.code} while downloading stream")
+                            shouldRetryImmediately = true
+                            return@use
+                        }
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            throw IllegalStateException("HTTP ${resp.code} while downloading stream")
+                        }
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        val body = resp.body ?: throw IllegalStateException("Empty response body")
+                        if (contentType.contains("mpegurl") || contentType.contains("m3u8")) {
+                            sniffedAsHls = true
+                            initialPlaylistText = body.string()
+                            mp4Completed = true
+                        } else {
+                            val isAppend = (resp.code == 206 && existingTempBytes > 0L)
+                            if (!isAppend && existingTempBytes > 0L) {
+                                downloaded = 0L
+                            }
+                            val remainingLen = body.contentLength()
+                            val expectedTotal = when {
+                                isAppend && remainingLen > 0L -> existingTempBytes + remainingLen
+                                remainingLen > 0L -> remainingLen
+                                else -> -1L
+                            }
+                            val total = expectedTotal.coerceAtLeast(1L)
+                            val buf = ByteArray(32 * 1024)
+                            var checkedPrefix = isAppend
+                            BufferedOutputStream(FileOutputStream(tempFile, isAppend), 64 * 1024).use { fos ->
+                                body.byteStream().use { ins ->
+                                    while (true) {
+                                        waitIfPaused()
+                                        val read = ins.read(buf)
+                                        if (read == -1) break
+                                        if (!checkedPrefix && read >= 7) {
+                                            checkedPrefix = true
+                                            val prefix = String(buf, 0, minOf(read, 32), Charsets.UTF_8).trimStart()
+                                            if (prefix.startsWith("#EXTM3U")) {
+                                                sniffedAsHls = true
+                                                val rest = ins.readBytes()
+                                                val combined = ByteArray(read + rest.size)
+                                                System.arraycopy(buf, 0, combined, 0, read)
+                                                System.arraycopy(rest, 0, combined, read, rest.size)
+                                                initialPlaylistText = String(combined, Charsets.UTF_8)
+                                                break
+                                            }
+                                        }
+                                        fos.write(buf, 0, read)
+                                        downloaded += read
+                                        val now = System.currentTimeMillis()
+                                        val prevEmit = lastProgressEmitMs.get()
+                                        if (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now)) {
+                                            val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
+                                            val sessionBytes = (downloaded - initialExistingBytes).coerceAtLeast(0L)
+                                            val speed = (sessionBytes / elapsedSec).toLong()
+                                            val pct = if (expectedTotal > 0L) {
+                                                ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
+                                            } else 50
+                                            onProgress(downloaded, maxOf(total, downloaded), pct, speed)
                                         }
                                     }
-                                    fos.write(buf, 0, read)
-                                    downloaded += read
-                                    val now = System.currentTimeMillis()
-                                    val prevEmit = lastProgressEmitMs.get()
-                                    if (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now)) {
-                                        val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
-                                        val sessionBytes = (downloaded - if (isAppend) existingTempBytes else 0L).coerceAtLeast(0L)
-                                        val speed = (sessionBytes / elapsedSec).toLong()
-                                        val pct = if (remainingLen > 0L) {
-                                            ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
-                                        } else 50
-                                        onProgress(downloaded, maxOf(total, downloaded), pct, speed)
-                                    }
                                 }
+                                fos.flush()
                             }
-                            fos.flush()
+                            if (!sniffedAsHls && expectedTotal > 0L && downloaded < expectedTotal) {
+                                throw java.io.IOException("Incomplete stream ($downloaded / $expectedTotal bytes)")
+                            }
+                            mp4Completed = true
                         }
                     }
-                    attemptReset = false
+                    if (mp4Completed) break
+                    if (shouldRetryImmediately) continue
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
+                    lastMp4Err = e
+                    val msg = e.message.orEmpty()
+                    val isPermanentClientErr = msg.startsWith("HTTP 4") &&
+                        !msg.contains("HTTP 408") &&
+                        !msg.contains("HTTP 429") &&
+                        !msg.contains("HTTP 416")
+                    if (isPermanentClientErr && !includeOriginHeaders) {
+                        throw e
+                    }
+                    if (attempt < maxMp4Attempts - 1) {
+                        delay(400L * (attempt + 1))
+                    }
                 }
-                if (!attemptReset) break
             }
+            if (!mp4Completed) {
+                throw lastMp4Err ?: IllegalStateException("Failed downloading video stream")
+            }
+            existingTempBytes = initialExistingBytes
 
             if (sniffedAsHls) {
                 tempFile.delete()

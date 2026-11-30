@@ -299,72 +299,103 @@ object AppUpdater {
         val tempFile = File(updatesDir, "${finalFile.name}.part")
         if (tempFile.exists()) tempFile.delete()
 
-        val request = Request.Builder()
-            .url(update.downloadUrl)
-            .header("Accept", "application/octet-stream")
-            .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
-            .get()
-            .build()
+        val maxAttempts = 3
+        var lastError: Throwable? = null
+        var rangeResetUsed = false
 
-        val call = httpClient.newCall(request)
-        try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("Download failed (HTTP ${response.code})"))
-                }
-                val body = response.body ?: return@withContext Result.failure(IllegalStateException("Empty APK response"))
-                val totalBytes = body.contentLength().takeIf { it > 0L } ?: update.sizeBytes
-                var downloaded = 0L
-                var lastEmitMs = 0L
+        for (attempt in 0 until maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+            val reqBuilder = Request.Builder()
+                .url(update.downloadUrl)
+                .header("Accept", "application/octet-stream")
+                .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+                .get()
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+            }
+            val call = httpClient.newCall(reqBuilder.build())
+            try {
+                var retryImmediately = false
+                call.execute().use { response ->
+                    if (response.code == 416 && existingBytes > 0L && !rangeResetUsed) {
+                        rangeResetUsed = true
+                        tempFile.delete()
+                        existingBytes = 0L
+                        retryImmediately = true
+                        return@use
+                    }
+                    if (!response.isSuccessful && response.code != 206) {
+                        throw IllegalStateException("Download failed (HTTP ${response.code})")
+                    }
+                    val body = response.body ?: throw IllegalStateException("Empty APK response")
+                    val isAppend = response.code == 206 && existingBytes > 0L
+                    val remainingLen = body.contentLength()
+                    val expectedTotalBytes = when {
+                        isAppend && remainingLen > 0L -> existingBytes + remainingLen
+                        remainingLen > 0L -> remainingLen
+                        else -> update.sizeBytes
+                    }
+                    var downloaded = if (isAppend) existingBytes else 0L
+                    var lastEmitMs = 0L
 
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(32 * 1024)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            if (read > 0) {
-                                output.write(buffer, 0, read)
-                                downloaded += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 150L) {
-                                    lastEmitMs = now
-                                    val pct = if (totalBytes > 0L) {
-                                        ((downloaded * 100L) / totalBytes).toInt().coerceIn(1, 99)
-                                    } else {
-                                        0
+                    body.byteStream().use { input ->
+                        FileOutputStream(tempFile, isAppend).use { output ->
+                            val buffer = ByteArray(32 * 1024)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read > 0) {
+                                    output.write(buffer, 0, read)
+                                    downloaded += read
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= 150L) {
+                                        lastEmitMs = now
+                                        val pct = if (expectedTotalBytes > 0L) {
+                                            ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
+                                        } else {
+                                            0
+                                        }
+                                        onProgress(downloaded, expectedTotalBytes, pct)
                                     }
-                                    onProgress(downloaded, totalBytes, pct)
                                 }
                             }
+                            output.flush()
                         }
-                        output.flush()
                     }
-                }
 
-                if (!verifyApkFile(tempFile)) {
-                    tempFile.delete()
-                    return@withContext Result.failure(IllegalStateException("Downloaded APK failed integrity check"))
+                    if (expectedTotalBytes > 0L && downloaded < expectedTotalBytes) {
+                        throw java.io.IOException("Incomplete APK download ($downloaded / $expectedTotalBytes bytes)")
+                    }
+                    if (!verifyApkFile(tempFile)) {
+                        tempFile.delete()
+                        throw IllegalStateException("Downloaded APK failed integrity check")
+                    }
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!tempFile.renameTo(finalFile)) {
+                        tempFile.copyTo(finalFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                    val finalSize = finalFile.length()
+                    onProgress(finalSize, finalSize, 100)
+                    return@withContext Result.success(finalFile)
                 }
-                if (finalFile.exists()) finalFile.delete()
-                if (!tempFile.renameTo(finalFile)) {
-                    tempFile.copyTo(finalFile, overwrite = true)
-                    tempFile.delete()
+                if (retryImmediately) continue
+            } catch (ce: CancellationException) {
+                call.cancel()
+                tempFile.delete()
+                throw ce
+            } catch (t: Throwable) {
+                call.cancel()
+                lastError = t
+                if (attempt < maxAttempts - 1) {
+                    kotlinx.coroutines.delay(500L * (attempt + 1))
                 }
-                val finalSize = finalFile.length()
-                onProgress(finalSize, finalSize, 100)
-                Result.success(finalFile)
             }
-        } catch (ce: CancellationException) {
-            call.cancel()
-            tempFile.delete()
-            throw ce
-        } catch (t: Throwable) {
-            call.cancel()
-            tempFile.delete()
-            Result.failure(t)
         }
+        tempFile.delete()
+        Result.failure(lastError ?: IllegalStateException("APK download failed"))
     }
 
     fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
