@@ -286,6 +286,14 @@ fun SettingsScreen(
                         checked = uiState.wifiOnlyDownload,
                         onCheckedChange = { viewModel.setWifiOnlyDownload(it) }
                     )
+                    GroupDivider()
+                    SettingsSwitchRow(
+                        title = "Auto-Generate English CC on Download",
+                        subtitle = "Off by default · Generate English CC from voice only for videos you choose, or enable to auto-generate after every download",
+                        checked = uiState.autoGenerateOfflineCc,
+                        testTag = "settings_auto_offline_cc_switch",
+                        onCheckedChange = { viewModel.setAutoGenerateOfflineCc(it) }
+                    )
                 }
             }
 

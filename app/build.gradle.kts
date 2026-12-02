@@ -13,8 +13,8 @@ android {
         applicationId = "com.aurastream.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 195
-        versionName = "0.1.95"
+        versionCode = 199
+        versionName = "0.1.99"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -92,6 +92,10 @@ dependencies {
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.firestore)
     implementation(libs.firebase.auth)
+    implementation(libs.firebase.ai)
+    implementation(libs.firebase.appcheck.recaptcha)
+    implementation(libs.firebase.appcheck.debug)
+    implementation(libs.mlkit.translate)
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)

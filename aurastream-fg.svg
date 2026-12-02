@@ -1,6 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    
     <!-- Background Canvas -->
     <linearGradient id="c1-bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0a081d"/>
@@ -68,25 +67,14 @@
     <filter id="c1-glow-star" x="-40%" y="-40%" width="180%" height="180%">
       <feDropShadow dx="0" dy="0" stdDeviation="14" flood-color="#ffffff" flood-opacity="0.95"/>
     </filter>
-  
   </defs>
   <g transform="translate(512 512) scale(0.68) translate(-512 -512)">
-    
-  
-
-  <!-- Canvas Squircle -->
-  
-  
-
-  <!-- Halo -->
-  
-
   <!-- Main Monogram Group -->
   <g filter="url(#c1-shadow)">
     <!-- Left Ascending Leg -->
     <path d="M 276 764 Q 380 440, 512 204"
           stroke="url(#c1-left)" stroke-width="84" stroke-linecap="round" fill="none"/>
-    
+
     <!-- Right Descending Leg -->
     <path d="M 512 204 Q 644 440, 748 764"
           stroke="url(#c1-right)" stroke-width="84" stroke-linecap="round" fill="none"/>
@@ -124,6 +112,5 @@
       <circle cx="0" cy="0" r="18" fill="#7ee7fc" opacity="0.4"/>
     </g>
   </g>
-
   </g>
 </svg>

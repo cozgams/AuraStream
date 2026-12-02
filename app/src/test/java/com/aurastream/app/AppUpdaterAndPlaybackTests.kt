@@ -18,9 +18,14 @@ import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.OfflineEpisode
+import com.aurastream.app.data.OfflineSubtitleGenerator
 import com.aurastream.app.data.PendingDownloadTask
 import com.aurastream.app.data.PersistedVaultState
+import com.aurastream.app.data.PlayInfo
+import com.aurastream.app.data.SubtitleCue
+import com.aurastream.app.data.TranslationBatchDelta
 import com.aurastream.app.data.VideoCard
+import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.data.extractSeasonBaseTitle
 import com.aurastream.app.ui.AuraViewModel
 import kotlinx.coroutines.Dispatchers
@@ -2553,8 +2558,606 @@ class AppUpdaterAndPlaybackTests {
         assertEquals("score", vm.uiState.value.channelSortByCate["ai-duanju"])
         assertEquals(listOf(42), vm.uiState.value.channelVideos["ai-duanju"]?.map { it.id })
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun hybridTranslatorUpgradesUnknownChineseTitlesAndPatchesViewModelState() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val hybrid = com.aurastream.app.data.HybridDramaTranslator
+        hybrid.init(ctx)
+        hybrid.resetForTesting()
+        try {
+            val rawA = "苍穹孤舟踏浪行"
+            val rawB = "幽冥古剑破长空"
+
+            // First call with empty cache must never leak CJK and must not collapse distinct dramas into "Short Drama"
+            val fallbackA = DramaTranslator.translateTitle(rawA)
+            val fallbackB = DramaTranslator.translateTitle(rawB)
+            assertFalse("Fallback A must contain zero CJK", DramaTranslator.containsCjk(fallbackA))
+            assertFalse("Fallback B must contain zero CJK", DramaTranslator.containsCjk(fallbackB))
+            assertFalse("Unknown title must not collapse to generic Short Drama", fallbackA.equals("Short Drama", ignoreCase = true))
+            assertTrue("Distinct unknown titles must produce distinct fallback labels", fallbackA != fallbackB)
+
+            // Wire deterministic ML Kit + Gemini overrides and verify Gemini (tier 2) upgrades ML Kit (tier 1)
+            hybrid.testMlKitTranslatorOverride = { raw ->
+                if (raw == rawA) "Sky Boat Wave" else null
+            }
+            hybrid.testBatchTranslatorOverride = { items ->
+                items.associate { (cacheKey, raw) ->
+                    cacheKey to when (raw) {
+                        rawA -> "Lone Boat Across the Sky"
+                        rawB -> "Phantom Blade Splits the Heavens"
+                        else -> "Translated Series"
+                    }
+                }
+            }
+
+            // Re-enqueue so the debounced batch runs with overrides active
+            hybrid.enqueue(com.aurastream.app.data.TranslationFieldKind.TITLE, rawA, fallbackA)
+            hybrid.enqueue(com.aurastream.app.data.TranslationFieldKind.TITLE, rawB, fallbackB)
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline &&
+                DramaTranslator.translateTitle(rawA) != "Lone Boat Across the Sky"
+            ) {
+                delay(50L)
+            }
+
+            assertEquals("Lone Boat Across the Sky", DramaTranslator.translateTitle(rawA))
+            assertEquals("Phantom Blade Splits the Heavens", DramaTranslator.translateTitle(rawB))
+
+            // Reverse search keywords must now resolve learned English title back to raw Chinese
+            val reverseTerms = DramaTranslator.reverseSearchKeywords("Lone Boat")
+            assertTrue("Expected reverse search to include learned Chinese title", reverseTerms.contains(rawA))
+
+            // Seed ViewModel with fallbackA and verify reactive ViewModel patching updates homeCatalog and activeDownloads
+            val repo = AuraRepository(ctx, accountKey = "hybrid_translator_test")
+            val vm = AuraViewModel(repo)
+            val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            val card = VideoCard(id = 7101, title = fallbackA, cover = "")
+            mutableState.value = mutableState.value.copy(
+                homeCatalog = listOf(card),
+                activeDownloads = mapOf(
+                    "7101:1" to ActiveDownload(
+                        key = "7101:1",
+                        videoId = 7101,
+                        epNum = 1,
+                        title = "$fallbackA - EP 1",
+                        cover = "",
+                        progressPercent = 25,
+                        speedBytesPerSec = 0L,
+                        totalBytes = 1000L,
+                        downloadedBytes = 250L
+                    )
+                )
+            )
+            vm.applyTranslationDelta(
+                com.aurastream.app.data.TranslationBatchDelta(
+                    fallbackToTranslated = mapOf(fallbackA to "Lone Boat Across the Sky"),
+                    rawToTranslated = mapOf(rawA to "Lone Boat Across the Sky")
+                )
+            )
+            assertEquals("Lone Boat Across the Sky", vm.uiState.value.homeCatalog.first { it.id == 7101 }.title)
+            assertEquals("Lone Boat Across the Sky - EP 1", vm.uiState.value.activeDownloads["7101:1"]?.title)
+        } finally {
+            hybrid.resetForTesting()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun downloaderHandlesHls302RedirectUtf8BomAndInlineDataKeyUri() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(ctx.cacheDir, "test_hls_redirect_bom").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val segBytes = ByteArray(2048) { idx -> if (idx % 188 == 0) 0x47 else 0x2A }
+        val base64Key = android.util.Base64.encodeToString(ByteArray(16) { 0x5A }, android.util.Base64.NO_WRAP)
+
+        executor.submit {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    runCatching {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine() ?: return@use
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                            val out = s.getOutputStream()
+                            when (path) {
+                                "/entry/start.m3u8" -> {
+                                    val resp = (
+                                        "HTTP/1.1 302 Found\r\n" +
+                                            "Location: http://127.0.0.1:$port/cdn/v2/master.m3u8\r\n" +
+                                            "Content-Length: 0\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                    out.write(resp)
+                                    out.flush()
+                                }
+                                "/cdn/v2/master.m3u8" -> {
+                                    // UTF-8 BOM prefixed media playlist with relative segment + inline data: key URI
+                                    val m3u8 = "\uFEFF#EXTM3U\n" +
+                                        "#EXT-X-VERSION:3\n" +
+                                        "#EXT-X-TARGETDURATION:5\n" +
+                                        "#EXT-X-KEY:METHOD=AES-128,URI=\"data:application/octet-stream;base64,$base64Key\"\n" +
+                                        "#EXTINF:4.0,\n" +
+                                        "seg_0.ts\n" +
+                                        "#EXT-X-ENDLIST\n"
+                                    val bytes = m3u8.toByteArray(Charsets.UTF_8)
+                                    val resp = (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: application/vnd.apple.mpegurl\r\n" +
+                                            "Content-Length: ${bytes.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                    out.write(resp)
+                                    out.write(bytes)
+                                    out.flush()
+                                }
+                                "/cdn/v2/seg_0.ts" -> {
+                                    val resp = (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: video/mp2t\r\n" +
+                                            "Content-Length: ${segBytes.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                    out.write(resp)
+                                    out.write(segBytes)
+                                    out.flush()
+                                }
+                                else -> {
+                                    val body = "Not Found".toByteArray(Charsets.UTF_8)
+                                    val resp = (
+                                        "HTTP/1.1 404 Not Found\r\n" +
+                                            "Content-Length: ${body.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                    out.write(resp)
+                                    out.write(body)
+                                    out.flush()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            val outDir = File(tempDir, "ep_out").apply { mkdirs() }
+            val progressSeen = mutableListOf<Int>()
+            val (outFile, _) = runBlocking {
+                AuraApiClient.downloadEpisodeMedia(
+                    streamUrl = "http://127.0.0.1:$port/entry/start.m3u8",
+                    headers = emptyMap(),
+                    targetDir = outDir,
+                    onProgress = { _, _, pct, _ -> progressSeen.add(pct) }
+                )
+            }
+            assertTrue("Downloaded redirected BOM HLS must be offline playable", AuraRepository.isOfflineMediaPlayable("file://${outFile.absolutePath}"))
+            val indexFile = File(outDir, "index.m3u8")
+            val indexText = indexFile.readText()
+            assertTrue("Inline data: key URI must remain intact", indexText.contains("data:application/octet-stream;base64,$base64Key"))
+            assertTrue("Segment must be rewritten locally", indexText.contains("seg_0.ts"))
+            assertTrue("Progress callback should report non-zero progress early", progressSeen.any { it >= 1 })
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun retryDownloadEvictsStalePlayInfoCacheEntryForFreshUrl() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "retry_evict_cache_test")
+        val vm = AuraViewModel(repo)
+
+        val key = "9501:1"
+        val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+        mutableState.value = mutableState.value.copy(
+            playInfoCache = mapOf(
+                key to com.aurastream.app.data.PlayInfo(
+                    id = 9501,
+                    epNum = 1,
+                    duration = 120,
+                    title = "Sample Drama",
+                    videoUrl = "https://expired.cdn.example.com/old_token.m3u8"
+                )
+            ),
+            activeDownloads = mapOf(
+                key to ActiveDownload(
+                    key = key,
+                    videoId = 9501,
+                    epNum = 1,
+                    title = "Sample Drama - EP 1",
+                    cover = "",
+                    progressPercent = 0,
+                    speedBytesPerSec = 0L,
+                    totalBytes = 0L,
+                    downloadedBytes = 0L,
+                    failedReason = "Stream link expired or unauthorized (HTTP 403)"
+                )
+            )
+        )
+
+        vm.retryDownload(key, silent = true)
+        assertFalse(
+            "retryDownload must evict stale playInfoCache token so a fresh signed stream URL is fetched",
+            vm.uiState.value.playInfoCache.containsKey(key)
+        )
+        assertNull(vm.uiState.value.activeDownloads[key]?.failedReason)
+        vm.cancelActiveDownload(key)
+    }
+
+    @Test
+    fun dramaTranslatorTranslatesTitlesByMeaningAndTranslatesChineseCommentsToEnglish() {
+        assertEquals("Sister Lost in Thailand", DramaTranslator.formatDramaTitle("姐在囧途泰国篇"))
+        assertEquals("The Gynecology Master", DramaTranslator.formatDramaTitle("妇科圣手"))
+        assertEquals("Drain Me! Botanical Girl", DramaTranslator.formatDramaTitle("榨干我吧！植物娘"))
+        assertEquals("Path of Deception", DramaTranslator.formatDramaTitle("无奸道"))
+        assertEquals("Golden Lotus Chronicles", DramaTranslator.formatDramaTitle("潘金莲"))
+        assertEquals("Emerald Short Drama", DramaTranslator.formatDramaTitle("黄瓜短剧"))
+        assertEquals("Winter Passion", DramaTranslator.formatDramaTitle("冬情"))
+
+        // Titles containing "短剧" must never collapse into a generic "Short Drama" placeholder
+        val compoundTitle = DramaTranslator.formatDramaTitle("星河霸总短剧")
+        assertFalse("Compound drama title should not collapse to generic Short Drama", compoundTitle.equals("Short Drama", ignoreCase = true))
+        assertFalse("Translated title must contain zero Chinese characters", DramaTranslator.containsCjk(compoundTitle))
+
+        // Chinese viewer comments must translate into English with zero CJK characters remaining
+        val comment1 = DramaTranslator.formatCommentText("这剧情在好几个地方看过")
+        assertEquals("I've seen this plot in several places", comment1)
+        val comment2 = DramaTranslator.formatCommentText("男主好帅，剧情好看")
+        assertFalse("Translated comment must not contain raw Chinese characters: $comment2", DramaTranslator.containsCjk(comment2))
+        assertTrue("Translated comment should contain English words: $comment2", comment2.contains("male lead", ignoreCase = true))
+
+        assertEquals("Just now", DramaTranslator.formatRelativeTime("刚刚"))
+        assertEquals("3m ago", DramaTranslator.formatRelativeTime("3分钟前"))
+        assertEquals("2h ago", DramaTranslator.formatRelativeTime("2小时前"))
+        assertEquals("Yesterday", DramaTranslator.formatRelativeTime("昨天"))
+    }
+
+    @Test
+    fun detectBakedLetterboxZoomDetectsTopAndBottomBlackBarsInVerticalVideo() {
+        val bmp = android.graphics.Bitmap.createBitmap(48, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        for (y in 0 until 96) {
+            val isBlackBar = y < 16 || y >= 80
+            val color = if (isBlackBar) android.graphics.Color.BLACK else android.graphics.Color.rgb(180, 120, 90)
+            for (x in 0 until 48) {
+                bmp.setPixel(x, y, color)
+            }
+        }
+        val zoom = com.aurastream.app.ui.screens.detectBakedLetterboxZoom(bmp)
+        assertTrue("Expected zoom > 1.35f for baked top/bottom black bars, got $zoom", zoom > 1.35f)
+
+        // Full-bleed vertical video with no black bars should return 1.0f
+        val fullBmp = android.graphics.Bitmap.createBitmap(48, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        fullBmp.eraseColor(android.graphics.Color.rgb(140, 160, 200))
+        val noZoom = com.aurastream.app.ui.screens.detectBakedLetterboxZoom(fullBmp)
+        assertEquals(1.0f, noZoom, 0.01f)
+    }
+
+    @Test
+    fun generateOfflineEnglishSubtitlesPersistsCuesAndLoadsIntoUiState() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "offline_cc_test")
+        val mediaRoot = repo.offlineMediaDir()
+        val videoId = 8842
+        val epNum = 1
+        val epDir = File(mediaRoot, "${videoId}_ep$epNum").apply { mkdirs() }
+        val dummyMp4 = File(epDir, "video.mp4")
+        dummyMp4.writeBytes(ByteArray(4096) { (it % 127).toByte() })
+
+        OfflineSubtitleGenerator.testTranscriberOverride = { _, _ ->
+            listOf(
+                SubtitleCue(startMs = 500L, endMs = 2800L, text = "Wait for me at the palace gate."),
+                SubtitleCue(startMs = 3100L, endMs = 5900L, text = "I will never let anyone hurt you again.")
+            )
+        }
+        try {
+            val res = OfflineSubtitleGenerator.generateEnglishSubtitlesForDownload(
+                mediaDir = mediaRoot,
+                videoId = videoId,
+                epNum = epNum,
+                forceRegenerate = true
+            )
+            assertTrue("Expected offline CC generation to succeed", res.isSuccess)
+            val savedCues = OfflineSubtitleGenerator.loadSavedSubtitles(mediaRoot, videoId, epNum)
+            assertEquals(2, savedCues.size)
+            assertEquals("Wait for me at the palace gate.", savedCues[0].text)
+            assertTrue(File(epDir, "subtitles_en.vtt").exists())
+        } finally {
+            OfflineSubtitleGenerator.testTranscriberOverride = null
+            epDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun generateOfflineEnglishSubtitlesResolvesEpisodeMp4AndAes128Hls() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "offline_cc_aes_test")
+        val mediaRoot = repo.offlineMediaDir()
+
+        // 1. Verify exact AuraApiClient filename (`episode.mp4`) resolves cleanly
+        val mp4VideoId = 8843
+        val mp4EpDir = File(mediaRoot, "${mp4VideoId}_ep1").apply { mkdirs() }
+        val episodeMp4 = File(mp4EpDir, "episode.mp4")
+        episodeMp4.writeBytes(ByteArray(2048) { (it % 97).toByte() })
+
+        OfflineSubtitleGenerator.testTranscriberOverride = { payloadFile, _ ->
+            assertTrue("Expected episode.mp4 or extracted m4a payload", payloadFile.exists() && payloadFile.length() > 0L)
+            listOf(SubtitleCue(startMs = 200L, endMs = 2200L, text = "We need to leave before dawn."))
+        }
+        try {
+            val mp4Res = OfflineSubtitleGenerator.generateEnglishSubtitlesForDownload(
+                mediaDir = mediaRoot,
+                videoId = mp4VideoId,
+                epNum = 1,
+                forceRegenerate = true
+            )
+            assertTrue("Expected episode.mp4 CC generation to succeed", mp4Res.isSuccess)
+            assertEquals("We need to leave before dawn.", mp4Res.getOrNull()?.firstOrNull()?.text)
+        } finally {
+            OfflineSubtitleGenerator.testTranscriberOverride = null
+            mp4EpDir.deleteRecursively()
+        }
+
+        // 2. Verify AES-128 encrypted HLS decryption + concatenation for offline CC
+        val hlsVideoId = 8844
+        val hlsEpDir = File(mediaRoot, "${hlsVideoId}_ep2").apply { mkdirs() }
+        val keyBytes = ByteArray(16) { (it + 10).toByte() }
+        val ivHex = "00000000000000000000000000000005"
+        val ivBytes = OfflineSubtitleGenerator.hexTo16ByteIv(ivHex)
+        assertEquals(5, OfflineSubtitleGenerator.sequenceToIv(5L)[15].toInt())
+
+        val plainTs = ByteArray(188 * 4) { idx -> if (idx % 188 == 0) 0x47.toByte() else (idx and 0x7F).toByte() }
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+            init(
+                javax.crypto.Cipher.ENCRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                javax.crypto.spec.IvParameterSpec(ivBytes)
+            )
+        }
+        val encryptedSeg = cipher.doFinal(plainTs)
+        File(hlsEpDir, "key_0.key").writeBytes(keyBytes)
+        File(hlsEpDir, "seg_0.ts").writeBytes(encryptedSeg)
+        File(hlsEpDir, "index.m3u8").writeText(
+            """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-MEDIA-SEQUENCE:5
+            #EXT-X-KEY:METHOD=AES-128,URI="key_0.key",IV=0x$ivHex
+            #EXTINF:4.0,
+            seg_0.ts
+            #EXT-X-ENDLIST
+            """.trimIndent()
+        )
+
+        var seenPayloadBytes: ByteArray? = null
+        OfflineSubtitleGenerator.testTranscriberOverride = { payloadFile, mimeType ->
+            seenPayloadBytes = payloadFile.readBytes()
+            assertEquals("video/mp2t", mimeType)
+            listOf(SubtitleCue(startMs = 400L, endMs = 2600L, text = "The truth is finally out."))
+        }
+        try {
+            val hlsRes = OfflineSubtitleGenerator.generateEnglishSubtitlesForDownload(
+                mediaDir = mediaRoot,
+                videoId = hlsVideoId,
+                epNum = 2,
+                forceRegenerate = true
+            )
+            assertTrue("Expected AES-128 HLS CC generation to succeed", hlsRes.isSuccess)
+            assertTrue(
+                "Decrypted concatenated TS payload must match original plaintext",
+                plainTs.contentEquals(seenPayloadBytes)
+            )
+            val leftoverTempFiles = hlsEpDir.listFiles()?.filter { it.name.startsWith("temp_cc_") }.orEmpty()
+            assertTrue("Temp CC extraction files must be cleaned up", leftoverTempFiles.isEmpty())
+        } finally {
+            OfflineSubtitleGenerator.testTranscriberOverride = null
+            hlsEpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun detectBakedLetterboxZoomHandlesTvRangeBlackAndCaptionRowsInsideBottomBar() {
+        val bmp = android.graphics.Bitmap.createBitmap(48, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        for (y in 0 until 96) {
+            val isTopBar = y < 18
+            val isBottomBar = y >= 78
+            val isThinCaptionInBottomBar = y == 85
+            val color = when {
+                isThinCaptionInBottomBar -> android.graphics.Color.WHITE
+                isTopBar || isBottomBar -> android.graphics.Color.rgb(22, 22, 24)
+                else -> android.graphics.Color.rgb(175, 130, 95)
+            }
+            for (x in 0 until 48) {
+                bmp.setPixel(x, y, color)
+            }
+        }
+        val zoom = com.aurastream.app.ui.screens.detectBakedLetterboxZoom(bmp)
+        assertTrue("Expected zoom > 1.35f for TV-range black bars with bottom caption row, got $zoom", zoom > 1.35f)
+    }
+
+    @Test
+    fun dramaTranslatorFormatsHighCjkDescriptionsWithoutDiscardingPhraseTranslations() {
+        val desc = "离婚后，她逆袭成为女帝，这剧情真的太好看了"
+        val formatted = DramaTranslator.formatDramaDesc(desc)
+        assertFalse("Formatted description must contain zero CJK characters: $formatted", DramaTranslator.containsCjk(formatted))
+        assertTrue("Expected meaningful English translation in description: $formatted", formatted.length > 10)
+    }
+
+    @Test
+    fun parsePlaybackJsonParsesMillisecondSubtitlesAndTranslatesCjkText() {
+        val json = """
+            {
+              "playback": {
+                "title": "妇科圣手",
+                "duration": 95,
+                "video_url": "https://cdn.example.com/stream.m3u8",
+                "subtitles": [
+                  {
+                    "startMs": 1500,
+                    "endMs": 4200,
+                    "caption": "这剧情在好几个地方看过"
+                  },
+                  {
+                    "start_sec": 5.0,
+                    "end_sec": 8.0,
+                    "line": "男主好帅，剧情好看"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val info = AuraApiClient.parsePlaybackJson(9601, 1, json)
+        assertNotNull("Expected valid PlayInfo", info)
+        requireNotNull(info)
+        assertEquals("The Gynecology Master", info.title)
+        assertEquals(2, info.subtitles.size)
+        assertEquals(1.5f, info.subtitles[0].startSec, 0.01f)
+        assertEquals(4.2f, info.subtitles[0].endSec, 0.01f)
+        assertEquals("I've seen this plot in several places", info.subtitles[0].text)
+        assertEquals(5.0f, info.subtitles[1].startSec, 0.01f)
+        assertEquals(8.0f, info.subtitles[1].endSec, 0.01f)
+        assertFalse("Subtitle line must contain zero CJK characters", DramaTranslator.containsCjk(info.subtitles[1].text))
+    }
+
+    @Test
+    fun applyTranslationDeltaPatchesPlayInfoCacheAndInvalidatesApiMemoryCache() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "delta_playinfo_test")
+        val vm = AuraViewModel(repo)
+
+        // Populate memoryCache via reflection to verify invalidateTranslatedMemoryCache() clears it cleanly
+        val memField = AuraApiClient::class.java.getDeclaredField("memoryCache").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val memMap = memField.get(AuraApiClient) as java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Any>>
+        memMap["test_stale_catalog_key"] = (System.currentTimeMillis() + 60_000L) to "stale_entry"
+        assertTrue(AuraApiClient.apiCacheEntryCount() >= 1)
+        AuraApiClient.invalidateTranslatedMemoryCache()
+        assertEquals(0, AuraApiClient.apiCacheEntryCount())
+
+        val key = "9602:1"
+        val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+        mutableState.value = mutableState.value.copy(
+            playInfoCache = mapOf(
+                key to PlayInfo(
+                    id = 9602,
+                    epNum = 1,
+                    duration = 80,
+                    title = "Xinghe Bazong Fallback",
+                    videoUrl = "https://cdn.example.com/ep1.m3u8",
+                    subtitles = listOf(SubtitleCue(startSec = 1f, endSec = 3f, text = "Raw Fallback Line"))
+                )
+            )
+        )
+
+        val delta = TranslationBatchDelta(
+            rawToTranslated = emptyMap(),
+            fallbackToTranslated = mapOf(
+                "Xinghe Bazong Fallback" to "Starlight CEO Awakening",
+                "Raw Fallback Line" to "Do not underestimate me."
+            )
+        )
+        vm.applyTranslationDelta(delta)
+
+        val updated = vm.uiState.value.playInfoCache[key]
+        assertNotNull(updated)
+        assertEquals("Starlight CEO Awakening", updated?.title)
+        assertEquals("Do not underestimate me.", updated?.subtitles?.firstOrNull()?.text)
+    }
+
+    @Test
+    fun viewModelNormalizesRestoredPendingAndMergedVaultTitles() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val sourceRepo = AuraRepository(ctx, accountKey = "source_cjk_vault")
+        val epDir = File(sourceRepo.offlineMediaDir(), "7702_ep2").apply { mkdirs() }
+        val epFile = File(epDir, "episode.mp4").apply {
+            writeBytes(ByteArray(2048) { (it % 113).toByte() })
+        }
+        try {
+            sourceRepo.saveVaultState(
+                PersistedVaultState(
+                    history = listOf(
+                        WatchProgress(
+                            id = 7701,
+                            ep = 1,
+                            t = 12,
+                            dur = 90,
+                            at = 1000L,
+                            title = "无奸道",
+                            cover = ""
+                        )
+                    ),
+                    offlineEpisodes = listOf(
+                        OfflineEpisode(
+                            videoId = 7702,
+                            epNum = 2,
+                            title = "冬情",
+                            epTitle = "EP 2",
+                            cover = "",
+                            videoUrl = "file://${epFile.absolutePath}",
+                            sizeBytes = epFile.length()
+                        )
+                    )
+                )
+            )
+
+            val targetRepo = AuraRepository(ctx, accountKey = "target_merged_vault")
+            targetRepo.saveVaultState(
+                PersistedVaultState(
+                    pendingDownloads = listOf(
+                        PendingDownloadTask(
+                            videoId = 7703,
+                            epNum = 1,
+                            title = "妇科圣手",
+                            cover = "",
+                            userPaused = true
+                        )
+                    )
+                )
+            )
+
+            val vm = AuraViewModel(targetRepo, pendingMergeAccountKey = "source_cjk_vault")
+            val pendingTitle = vm.uiState.value.activeDownloads["7703:1"]?.title.orEmpty()
+            assertEquals("The Gynecology Master - EP 1", pendingTitle)
+
+            var mergedReady = false
+            for (i in 0 until 25) {
+                val hasHistory = vm.uiState.value.history.any { it.id == 7701 }
+                val hasOffline = vm.uiState.value.offlineEpisodes.any { it.videoId == 7702 }
+                if (hasHistory && hasOffline) {
+                    mergedReady = true
+                    break
+                }
+                delay(100L)
+            }
+            assertTrue("Expected pendingMergeAccountKey vault merge to complete", mergedReady)
+            assertEquals("Path of Deception", vm.uiState.value.history.first { it.id == 7701 }.title)
+            assertEquals("Winter Passion", vm.uiState.value.offlineEpisodes.first { it.videoId == 7702 }.title)
+        } finally {
+            epDir.deleteRecursively()
+        }
+    }
 }
-
-
-
-

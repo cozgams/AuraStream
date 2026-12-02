@@ -342,6 +342,10 @@ object AuraApiClient {
         return size
     }
 
+    fun invalidateTranslatedMemoryCache() {
+        memoryCache.clear()
+    }
+
     fun trimMemoryCache(maxEntries: Int = DeviceMemoryProfile.current().maxVideoCacheEntries) {
         if (memoryCache.size <= maxEntries) return
         val oldestKeys = memoryCache.entries
@@ -1188,10 +1192,25 @@ object AuraApiClient {
         val out = mutableListOf<SubtitleCue>()
         for (elem in arr) {
             val cue = elem as? JsonObject ?: continue
-            val text = cue.cleanJsonStr("text", "content")
+            val rawText = cue.cleanJsonStr("text", "content", "caption", "line")
+            if (rawText.isBlank()) continue
+            val text = DramaTranslator.formatCommentText(rawText)
+                .ifBlank { DramaTranslator.stripEmojis(rawText).trim() }
             if (text.isBlank()) continue
-            val start = cue.cleanJsonFloat("start", "startSec", default = 0f)
-            val end = cue.cleanJsonFloat("end", "endSec", default = start + 3f)
+            val rawStartSec = cue.cleanJsonFloat("start", "startSec", "start_sec", default = -1f)
+            val start = if (rawStartSec >= 0f) {
+                rawStartSec
+            } else {
+                (cue.cleanJsonFloat("startMs", "start_ms", default = 0f) / 1000f).coerceAtLeast(0f)
+            }
+            val rawEndSec = cue.cleanJsonFloat("end", "endSec", "end_sec", default = -1f)
+            val rawEnd = if (rawEndSec >= 0f) {
+                rawEndSec
+            } else {
+                val rawEndMs = cue.cleanJsonFloat("endMs", "end_ms", default = -1f)
+                if (rawEndMs >= 0f) rawEndMs / 1000f else start + 3f
+            }
+            val end = maxOf(rawEnd, start + 0.6f)
             out.add(SubtitleCue(startSec = start, endSec = end, text = text))
         }
         return out
@@ -1577,7 +1596,7 @@ object AuraApiClient {
             likeCount = item.optInt("like_count", item.optInt("likes", 0)),
             commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
             collectCount = item.optInt("collect_count", 0),
-            createdAt = item.cleanStr("created_at")
+            createdAt = DramaTranslator.formatRelativeTime(item.cleanStr("created_at"))
         )
     }
 
@@ -1716,7 +1735,7 @@ object AuraApiClient {
                     nickname = nick,
                     avatarColor = "#0068E6",
                     text = text,
-                    time = item.cleanStr("created_at", "time"),
+                    time = DramaTranslator.formatRelativeTime(item.cleanStr("created_at", "time")),
                     likeCount = item.optInt("like_count", item.optInt("likes", 0)),
                     liked = item.optBoolean("liked", false),
                     replyCount = item.optInt("reply_count", 0),
@@ -1942,13 +1961,13 @@ object AuraApiClient {
             return AuraRepository.isLikelyTextErrorBytes(buf, len)
         }
 
-        suspend fun fetchBytesWithRetry(url: String, label: String): ByteArray {
+        suspend fun fetchBytesWithRetry(url: String, label: String): Pair<ByteArray, String> {
             var lastErr: Exception? = null
             var includeOriginHeaders = true
             repeat(3) { attempt ->
                 waitIfPaused()
                 try {
-                    var fetchedBytes: ByteArray? = null
+                    var fetchedPair: Pair<ByteArray, String>? = null
                     executeCancellable(buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)) { resp ->
                         if (resp.isSuccessful) {
                             val ct = resp.header("Content-Type")
@@ -1960,7 +1979,7 @@ object AuraApiClient {
                                 if (isRejectedErrorBytesPrefix(bytes, bytes.size)) {
                                     throw IllegalStateException("Upstream returned error payload while downloading $label")
                                 }
-                                fetchedBytes = bytes
+                                fetchedPair = bytes to resp.request.url.toString()
                             } else {
                                 lastErr = IllegalStateException("Empty body while downloading $label")
                             }
@@ -1973,7 +1992,7 @@ object AuraApiClient {
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
                         }
                     }
-                    if (fetchedBytes != null) return fetchedBytes!!
+                    if (fetchedPair != null) return fetchedPair!!
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                     lastErr = e
@@ -2197,6 +2216,7 @@ object AuraApiClient {
         val speedSampler = SpeedSampler()
         var isHls = streamUrl.contains(".m3u8", ignoreCase = true)
         var initialPlaylistText: String? = null
+        var initialPlaylistFinalUrl: String? = null
 
         if (!isHls) {
             val tempFile = File(targetDir, "episode.mp4.tmp")
@@ -2532,7 +2552,7 @@ object AuraApiClient {
                             includeOriginHeaders = includeOriginHeaders
                         )
                     ) { resp ->
-                        if (resp.code == 416 && existingTempBytes > 0L && !rangeResetUsed) {
+                        if ((resp.code == 416 || resp.code == 400 || resp.code == 403) && existingTempBytes > 0L && !rangeResetUsed) {
                             rangeResetUsed = true
                             tempFile.delete()
                             existingTempBytes = 0L
@@ -2554,6 +2574,7 @@ object AuraApiClient {
                         val body = resp.body ?: throw IllegalStateException("Empty response body")
                         if (contentType.contains("mpegurl") || contentType.contains("m3u8")) {
                             sniffedAsHls = true
+                            initialPlaylistFinalUrl = resp.request.url.toString()
                             initialPlaylistText = body.string()
                             mp4Completed = true
                         } else if (isRejectedTextErrorContentType(contentType)) {
@@ -2577,6 +2598,7 @@ object AuraApiClient {
                             }
                             val buf = ByteArray(32 * 1024)
                             var checkedPrefix = isAppend
+                            var emittedFirstChunk = false
                             BufferedOutputStream(FileOutputStream(tempFile, isAppend), 64 * 1024).use { fos ->
                                 body.byteStream().use { ins ->
                                     while (true) {
@@ -2585,9 +2607,11 @@ object AuraApiClient {
                                         if (read == -1) break
                                         if (!checkedPrefix) {
                                             checkedPrefix = true
-                                            val prefix = String(buf, 0, minOf(read, 48), Charsets.UTF_8).trimStart()
+                                            val prefix = String(buf, 0, minOf(read, 48), Charsets.UTF_8)
+                                                .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
                                             if (prefix.startsWith("#EXTM3U")) {
                                                 sniffedAsHls = true
+                                                initialPlaylistFinalUrl = resp.request.url.toString()
                                                 val rest = ins.readBytes()
                                                 val combined = ByteArray(read + rest.size)
                                                 System.arraycopy(buf, 0, combined, 0, read)
@@ -2603,12 +2627,14 @@ object AuraApiClient {
                                         downloaded += read
                                         val now = System.currentTimeMillis()
                                         val prevEmit = lastProgressEmitMs.get()
-                                        if (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now)) {
+                                        if (!emittedFirstChunk || (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now))) {
+                                            emittedFirstChunk = true
+                                            lastProgressEmitMs.set(now)
                                             val sessionBytes = (downloaded - sessionStartBaselineBytes).coerceAtLeast(0L)
                                             val speed = speedSampler.sample(sessionBytes, now)
                                             val pct = if (expectedTotal > 0L) {
                                                 ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
-                                            } else 50
+                                            } else 5
                                             onProgress(downloaded, maxOf(total, downloaded), pct, speed)
                                         }
                                     }
@@ -2670,8 +2696,15 @@ object AuraApiClient {
 
         // HLS download: resolve master -> media playlist, validate source signature, stream EXT-X-KEY + EXT-X-MAP + segments to disk, write local VOD index.m3u8
         clearMp4Artifacts(targetDir)
-        var mediaPlaylistUrl = streamUrl
-        var playlistText = initialPlaylistText ?: String(fetchBytesWithRetry(mediaPlaylistUrl, "playlist"), Charsets.UTF_8)
+        var mediaPlaylistUrl = initialPlaylistFinalUrl ?: streamUrl
+        var playlistText = if (initialPlaylistText != null) {
+            initialPlaylistText!!
+        } else {
+            val (fetchedBytes, finalUrl) = fetchBytesWithRetry(mediaPlaylistUrl, "playlist")
+            mediaPlaylistUrl = finalUrl
+            String(fetchedBytes, Charsets.UTF_8)
+        }
+        playlistText = playlistText.trimStart('\uFEFF')
         if (!playlistText.trimStart().startsWith("#EXTM3U")) {
             error("Upstream did not return a valid HLS playlist")
         }
@@ -2682,9 +2715,10 @@ object AuraApiClient {
             var lastVariantErr: Exception? = null
             for (variantUrl in variants) {
                 try {
-                    val text = String(fetchBytesWithRetry(variantUrl, "media playlist"), Charsets.UTF_8)
+                    val (variantBytes, finalVariantUrl) = fetchBytesWithRetry(variantUrl, "media playlist")
+                    val text = String(variantBytes, Charsets.UTF_8).trimStart('\uFEFF')
                     if (text.trimStart().startsWith("#EXTM3U")) {
-                        resolvedVariantUrl = variantUrl
+                        resolvedVariantUrl = finalVariantUrl
                         resolvedVariantText = text
                         break
                     }
@@ -2784,6 +2818,10 @@ object AuraApiClient {
                 val extracted = extractUriMatch(trimmed)
                 if (extracted != null) {
                     val (match, rawKeyUri) = extracted
+                    if (rawKeyUri.startsWith("data:", ignoreCase = true)) {
+                        rewrittenLines.add(rawLine)
+                        continue
+                    }
                     val keyUrl = resolveRelative(mediaPlaylistUrl, rawKeyUri)
                     val keyFile = File(targetDir, "key_${keyCount++}.key")
                     val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount", checkErrorPrefix = false)
@@ -2817,11 +2855,20 @@ object AuraApiClient {
                 if (extracted != null) {
                     val (match, rawMediaUri) = extracted
                     val mediaUrl = resolveRelative(mediaPlaylistUrl, rawMediaUri)
+                    if (mediaUrl.contains(".m3u8", ignoreCase = true)) {
+                        // Skip optional sub-playlist track references so offline VOD stays self-contained
+                        continue
+                    }
                     val mediaFile = File(targetDir, "media_${audioMediaCount++}.bin")
-                    val (bytes, fresh) = streamToFileWithRetry(mediaUrl, mediaFile, "aux media $audioMediaCount")
-                    totalDownloaded.addAndGet(bytes)
-                    if (fresh) newlyDownloaded.addAndGet(bytes)
-                    rewrittenLines.add(trimmed.replace(match.value, """URI="${mediaFile.name}""""))
+                    val auxRes = runCatching {
+                        streamToFileWithRetry(mediaUrl, mediaFile, "aux media $audioMediaCount")
+                    }.getOrNull()
+                    if (auxRes != null) {
+                        val (bytes, fresh) = auxRes
+                        totalDownloaded.addAndGet(bytes)
+                        if (fresh) newlyDownloaded.addAndGet(bytes)
+                        rewrittenLines.add(trimmed.replace(match.value, """URI="${mediaFile.name}""""))
+                    }
                     continue
                 }
             }
@@ -2881,6 +2928,9 @@ object AuraApiClient {
         }
         if (completedSegs.get() > 0 && pendingSegJobs.isNotEmpty()) {
             emitHlsProgress(force = true)
+        } else if (pendingSegJobs.isNotEmpty()) {
+            // Immediately move UI off 0% once playlist parsing succeeds and segment fetching starts
+            onProgress(totalDownloaded.get().coerceAtLeast(1L), maxOf(totalDownloaded.get(), 1L), 1, 0L)
         }
 
         if (pendingSegJobs.size >= 4) {

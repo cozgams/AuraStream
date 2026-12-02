@@ -48,7 +48,8 @@ data class PersistedVaultState(
     val subtitleSettings: SubtitleSettings = SubtitleSettings(),
     val userProfile: UserProfile? = null,
     val customBaseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
-    val pendingDownloads: List<PendingDownloadTask> = emptyList()
+    val pendingDownloads: List<PendingDownloadTask> = emptyList(),
+    val autoGenerateOfflineCc: Boolean = false
 )
 
 class AuraRepository internal constructor(
@@ -580,6 +581,7 @@ class AuraRepository internal constructor(
                         if (trimmed.contains("METHOD=NONE", ignoreCase = true)) continue
                         val uriRef = extractUriAttr(trimmed)
                         if (!uriRef.isNullOrBlank()) {
+                            if (uriRef.startsWith("data:", ignoreCase = true)) continue
                             val keyFile = resolveLocalEntry(uriRef) ?: return false
                             if (!keyFile.exists() || !keyFile.isFile || keyFile.length() <= 0L) return false
                         }
@@ -592,6 +594,11 @@ class AuraRepository internal constructor(
                     ) {
                         val uriRef = extractUriAttr(trimmed)
                         if (!uriRef.isNullOrBlank()) {
+                            if (trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true) &&
+                                uriRef.startsWith("data:", ignoreCase = true)
+                            ) {
+                                continue
+                            }
                             val auxFile = resolveLocalEntry(uriRef) ?: return false
                             if (!auxFile.exists() || !auxFile.isFile || auxFile.length() <= 0L) return false
                         } else if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)) {

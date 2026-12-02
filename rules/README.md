@@ -25,7 +25,7 @@ rule-providers:
     type: file
     behavior: classical
     format: text
-    path: ./rules/hghubx.list
+    path: ./rules/aurastream.list
 
 rules:
   - RULE-SET,aurastream,PROXY
@@ -43,7 +43,7 @@ Using ruleset source format (compatible with sing-box 1.10+):
         "type": "local",
         "tag": "aurastream",
         "format": "source",
-        "path": "./rules/hghubx.json"
+        "path": "./rules/aurastream.json"
       }
     ],
     "rules": [

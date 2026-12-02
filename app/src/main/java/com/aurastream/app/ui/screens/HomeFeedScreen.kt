@@ -227,6 +227,144 @@ private enum class ActivePlayerSheet {
     MORE
 }
 
+enum class VideoScaleMode(val label: String) {
+    SHORTS("Shorts"),
+    FILL("Fill"),
+    FIT("Fit")
+}
+
+private class VideoTextureHolder(
+    val textureView: TextureView,
+    var attachedPlayer: ExoPlayer? = null,
+    var videoAspectRatio: Float = 9f / 16f,
+    var scaleMode: VideoScaleMode = VideoScaleMode.SHORTS,
+    var bakedLetterboxZoom: Float = 1f
+)
+
+private fun applyVideoTextureTransform(
+    textureView: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    rawVideoAspectRatio: Float,
+    scaleMode: VideoScaleMode,
+    bakedLetterboxZoom: Float = 1f
+) {
+    if (viewWidth <= 0 || viewHeight <= 0) return
+    val videoAspect = if (rawVideoAspectRatio.isFinite() && rawVideoAspectRatio > 0.08f) {
+        rawVideoAspectRatio
+    } else {
+        9f / 16f
+    }
+    val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+
+    // Base matrix to restore unstretched native video aspect ratio inside the full-screen TextureView
+    val fitScaleX: Float
+    val fitScaleY: Float
+    if (videoAspect > viewAspect) {
+        fitScaleX = 1f
+        fitScaleY = viewAspect / videoAspect
+    } else {
+        fitScaleX = videoAspect / viewAspect
+        fitScaleY = 1f
+    }
+
+    val safeLetterboxZoom = bakedLetterboxZoom.coerceIn(1f, 1.85f)
+    val zoomMultiplier: Float = when (scaleMode) {
+        VideoScaleMode.FIT -> 1f
+        VideoScaleMode.FILL -> maxOf(1f / fitScaleX, 1f / fitScaleY) * safeLetterboxZoom
+        VideoScaleMode.SHORTS -> {
+            // YouTube Shorts intelligent vertical framing:
+            // - Portrait / near-portrait (<= 0.85 aspect): fill vertical viewport edge-to-edge + crop baked letterbox bars.
+            // - Square / 4:3 / 16:9 (> 0.85 aspect): punch in cleanly (up to 1.85x) inside ambient vertical Shorts frame
+            //   so horizontal/square dramas never look like a tiny thin band.
+            val fillMultiplier = maxOf(1f / fitScaleX, 1f / fitScaleY)
+            when {
+                videoAspect <= 0.85f -> fillMultiplier * safeLetterboxZoom
+                videoAspect <= 1.15f -> minOf(fillMultiplier, 1.85f) * safeLetterboxZoom
+                else -> minOf(fillMultiplier, 1.80f) * safeLetterboxZoom
+            }
+        }
+    }
+
+    val finalScaleX = fitScaleX * zoomMultiplier
+    val finalScaleY = fitScaleY * zoomMultiplier
+    val pivotX = viewWidth / 2f
+    val pivotY = viewHeight / 2f
+
+    val matrix = android.graphics.Matrix()
+    matrix.setScale(finalScaleX, finalScaleY, pivotX, pivotY)
+    textureView.setTransform(matrix)
+    textureView.invalidate()
+}
+
+internal fun detectBakedLetterboxZoom(bitmap: android.graphics.Bitmap): Float {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w < 16 || h < 32) return 1f
+
+    fun isRowBlack(y: Int): Boolean {
+        var darkPixels = 0
+        var totalSamples = 0
+        val startX = (w * 0.12f).toInt().coerceAtLeast(0)
+        val endX = (w * 0.88f).toInt().coerceAtMost(w - 1)
+        val stepX = ((endX - startX) / 10).coerceAtLeast(1)
+        var x = startX
+        while (x <= endX) {
+            val pixel = bitmap.getPixel(x, y)
+            val r = (pixel shr 16) and 0xFF
+            val g = (pixel shr 8) and 0xFF
+            val b = pixel and 0xFF
+            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+            val chroma = maxOf(r, g, b) - minOf(r, g, b)
+            // Tolerates MPEG/TV-range black (Y=16..28) and dark compression macroblocks
+            if (luma <= 28f && chroma <= 16) {
+                darkPixels++
+            }
+            totalSamples++
+            x += stepX
+        }
+        return totalSamples > 0 && darkPixels.toFloat() / totalSamples.toFloat() >= 0.78f
+    }
+
+    // Verify center of the frame actually has visible non-black content first
+    val midY = h / 2
+    if (isRowBlack(midY) && isRowBlack((h * 0.42f).toInt()) && isRowBlack((h * 0.58f).toInt())) {
+        return 1f
+    }
+
+    val maxScanRows = (h * 0.36f).toInt()
+    var topBlackRows = 0
+    for (y in 0 until maxScanRows) {
+        if (isRowBlack(y)) topBlackRows++ else break
+    }
+    var bottomBlackRows = 0
+    var skippedCaptionRows = 0
+    for (y in (h - 1) downTo (h - maxScanRows)) {
+        if (isRowBlack(y)) {
+            bottomBlackRows++
+        } else if (skippedCaptionRows < 2 && bottomBlackRows >= 2) {
+            // Tolerate a thin subtitle/watermark line inside the bottom black bar
+            skippedCaptionRows++
+        } else {
+            break
+        }
+    }
+
+    val topFrac = topBlackRows.toFloat() / h.toFloat()
+    val bottomFrac = bottomBlackRows.toFloat() / h.toFloat()
+    val hasSymmetricBars = topFrac >= 0.07f && bottomFrac >= 0.06f
+    val hasStrongTopWithDarkBottom = topFrac >= 0.16f && bottomFrac >= 0.03f
+    if (!hasSymmetricBars && !hasStrongTopWithDarkBottom) return 1f
+    val effectiveBarsFrac = if (hasSymmetricBars) {
+        topFrac + bottomFrac
+    } else {
+        minOf(topFrac, bottomFrac * 2f) * 2f
+    }
+    val activeHeightFrac = (1f - effectiveBarsFrac).coerceIn(0.45f, 0.88f)
+    // Cap automatic letterbox zoom at 1.65x so burned-in subtitles stay safely visible
+    return (1f / activeHeightFrac).coerceIn(1.08f, 1.65f)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeFeedScreen(
@@ -524,7 +662,7 @@ fun HomeFeedScreen(
     }
 
     var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
-    var fitVideoToScreen by remember { mutableStateOf(false) }
+    var videoScaleMode by remember { mutableStateOf(VideoScaleMode.SHORTS) }
 
     // Pressing Back when in Clean View / Lock restores normal player controls instead of exiting the screen
     BackHandler(enabled = uiState.playbackLocked) {
@@ -681,7 +819,7 @@ fun HomeFeedScreen(
                 .fillMaxSize()
                 .zIndex(0f)
                 .nestedScroll(pullGuardConnection),
-            userScrollEnabled = !isInPipMode && !uiState.playbackLocked
+            userScrollEnabled = !isInPipMode
         ) { pageIndex ->
             val video = feedItems[pageIndex]
             val isCurrentPage = pagerState.currentPage == pageIndex
@@ -778,7 +916,7 @@ fun HomeFeedScreen(
                 isPagerSettled = isPagerSettled,
                 isContextFeed = contextItems != null,
                 isOfflineOnlyFeed = isOfflineOnlyFeed,
-                fitVideoToScreen = fitVideoToScreen,
+                videoScaleMode = videoScaleMode,
                 isInPipMode = isInPipMode,
                 playerBundle = if (isCurrentPage) playerBundle else null,
                 sharedHeaders = sharedHeaders,
@@ -826,6 +964,12 @@ fun HomeFeedScreen(
                     viewModel.selectEpisode(currentVideo, targetEp)
                 }
             },
+            offlineSubtitles = uiState.offlineSubtitlesByKey[currentPlayKey]
+                ?.takeIf { it.isNotEmpty() }
+                ?: currentPlayInfo?.subtitles.orEmpty(),
+            subtitleSettings = uiState.subtitleSettings,
+            isGeneratingSubtitles = uiState.generatingSubtitleKeys.contains(currentPlayKey),
+            subtitleStatusText = uiState.subtitleStatusByKey[currentPlayKey],
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(2f)
@@ -935,8 +1079,16 @@ fun HomeFeedScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                         }
+                        val resolvedTopTitle = sequenceOf(
+                            currentDetail?.title,
+                            uiState.knownVideos[currentVideo.id]?.title,
+                            currentVideo.title,
+                            contextTitle
+                        ).firstOrNull { !it.isNullOrBlank() && !it.equals("Short Drama", ignoreCase = true) && !it.equals("Drama", ignoreCase = true) }
+                            ?: contextTitle
+                            ?: currentVideo.title
                         Text(
-                            text = contextTitle ?: currentVideo.title,
+                            text = resolvedTopTitle,
                             style = TextStyle(
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1017,7 +1169,7 @@ fun HomeFeedScreen(
                             )
                             Icon(
                                 imageVector = Icons.Default.VisibilityOff,
-                                contentDescription = "Clean View & Lock",
+                                contentDescription = "Clean View",
                                 tint = chromePillFg.copy(alpha = 0.92f),
                                 modifier = Modifier.size(20.dp)
                             )
@@ -1084,7 +1236,7 @@ fun HomeFeedScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Visibility,
-                                contentDescription = "Exit Clean View & Unlock",
+                                contentDescription = "Exit Clean View",
                                 tint = auraColors.accent,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1212,10 +1364,18 @@ fun HomeFeedScreen(
             ActivePlayerSheet.MORE -> {
                 MoreControlsSheet(
                     video = currentVideo,
-                    fitVideoToScreen = fitVideoToScreen,
-                    onSetFitVideoToScreen = { fit ->
-                        fitVideoToScreen = fit
-                        viewModel.showToast(if (fit) "Aspect: Fit frame" else "Aspect: Fill screen")
+                    epNum = currentEp,
+                    isOfflineDownloaded = currentOffline || activeBridge.isPlayingOfflineFile,
+                    hasRemoteCc = !currentPlayInfo?.subtitles.isNullOrEmpty(),
+                    videoScaleMode = videoScaleMode,
+                    onSetVideoScaleMode = { mode ->
+                        videoScaleMode = mode
+                        val toastText = when (mode) {
+                            VideoScaleMode.SHORTS -> "Screen Fit: Shorts (Vertical Frame)"
+                            VideoScaleMode.FILL -> "Screen Fit: Fill Full Screen"
+                            VideoScaleMode.FIT -> "Screen Fit: Original Fit"
+                        }
+                        viewModel.showToast(toastText)
                     },
                     onEnterCleanView = {
                         activeSheet = ActivePlayerSheet.NONE
@@ -1242,7 +1402,7 @@ private fun DramaPlayerPage(
     isPagerSettled: Boolean,
     isContextFeed: Boolean,
     isOfflineOnlyFeed: Boolean,
-    fitVideoToScreen: Boolean,
+    videoScaleMode: VideoScaleMode,
     isInPipMode: Boolean,
     playerBundle: AuraPlayerBundle?,
     sharedHeaders: AtomicReference<Map<String, String>>,
@@ -1286,6 +1446,8 @@ private fun DramaPlayerPage(
     var descExpanded by bridge.descExpandedState
     var firstFrameRendered by remember(video.id, epNum) { mutableStateOf(false) }
     var videoAspectRatio by remember(video.id, epNum) { mutableFloatStateOf(9f / 16f) }
+    var bakedLetterboxZoom by remember(video.id, epNum) { mutableFloatStateOf(1f) }
+    var activeTextureViewRef by remember(video.id) { mutableStateOf<TextureView?>(null) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
 
     // Isolated timeline holder so 500ms playback updates NEVER recompose DramaPlayerPage or AndroidView
@@ -2107,7 +2269,6 @@ private fun DramaPlayerPage(
             isPlaying = !latestIsPlaying
         }
     }
-    val latestPlaybackLocked by rememberUpdatedState(pageState.playbackLocked)
     val latestHandleCenterPlayPauseToggle by rememberUpdatedState(handleCenterPlayPauseToggle)
 
     Box(
@@ -2117,10 +2278,6 @@ private fun DramaPlayerPage(
             .pointerInput(bridge) {
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = true)
-                    if (latestPlaybackLocked) {
-                        waitForUpOrCancellation()
-                        return@awaitEachGesture
-                    }
 
                     val firstUp = withTimeoutOrNull(360L) {
                         waitForUpOrCancellation()
@@ -2129,7 +2286,7 @@ private fun DramaPlayerPage(
                         // Either pointer dragged (VerticalPager took over) or user is holding for 2.0x speed
                         val pointerStillDown = currentEvent.changes.any { it.id == firstDown.id && it.pressed }
                         val pointerConsumed = currentEvent.changes.any { it.id == firstDown.id && it.isConsumed }
-                        if (pointerStillDown && !pointerConsumed && !latestPlaybackLocked) {
+                        if (pointerStillDown && !pointerConsumed) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             isHolding2x = true
                             try {
@@ -2200,15 +2357,74 @@ private fun DramaPlayerPage(
     ) {
         // Clipped FrameLayout + centered AspectRatioFrameLayout + opaque TextureView prevents
         // AndroidViewHolder sizing/overflow/z-order glitches inside VerticalPager on Android 14+.
-        if (!isInPreviewOrRobolectric && exoPlayer != null && surfaceActivated) {
-            val targetResizeMode = if (fitVideoToScreen) {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT
-            } else {
-                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        // Ambient vertical cover backdrop for wide or letterboxed videos so the canvas always feels like YouTube Shorts
+        if (firstFrameRendered && (videoAspectRatio > 0.68f || videoScaleMode == VideoScaleMode.FIT)) {
+            DecryptingCoverImage(
+                coverUrl = video.cover,
+                title = video.title,
+                seedId = video.id,
+                showPlaceholderOverlay = false,
+                allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 0.34f }
+                    .zIndex(0f)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xA605070B))
+                    .zIndex(0f)
+            )
+        }
+
+        // Automatically inspect a tiny 48x96 frame sample from TextureView after playback starts
+        // to detect and crop out baked-in top/bottom black letterbox bars in vertical videos.
+        LaunchedEffect(firstFrameRendered, isActivePage, video.id, epNum, activeTextureViewRef) {
+            val tv = activeTextureViewRef
+            if (firstFrameRendered && isActivePage && tv != null && !isInPreviewOrRobolectric) {
+                val scanDelays = longArrayOf(280L, 950L, 2200L)
+                var zeroBarStreak = 0
+                for ((idx, waitMs) in scanDelays.withIndex()) {
+                    delay(waitMs)
+                    val detected = runCatching {
+                        if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                            val sample = tv.getBitmap(48, 96)
+                            if (sample != null) {
+                                try {
+                                    detectBakedLetterboxZoom(sample)
+                                } finally {
+                                    sample.recycle()
+                                }
+                            } else 1f
+                        } else 1f
+                    }.getOrDefault(1f)
+                    if (detected > 1.05f) {
+                        zeroBarStreak = 0
+                        val prevZoom = bakedLetterboxZoom
+                        if (kotlin.math.abs(detected - prevZoom) > 0.03f) {
+                            bakedLetterboxZoom = detected
+                        }
+                        if (idx >= 1 && prevZoom > 1.05f && kotlin.math.abs(detected - prevZoom) <= 0.06f) {
+                            break
+                        }
+                    } else if (idx >= 1 && bakedLetterboxZoom > 1.05f) {
+                        zeroBarStreak++
+                        if (zeroBarStreak >= 2) {
+                            bakedLetterboxZoom = 1f
+                            break
+                        }
+                    }
+                }
             }
-            LaunchedEffect(exoPlayer, fitVideoToScreen) {
+        }
+
+        // Direct GPU Matrix-scaled TextureView inside a full-screen FrameLayout guarantees
+        // YouTube Shorts vertical framing on every Android version without AspectRatioFrameLayout glitches.
+        if (!isInPreviewOrRobolectric && exoPlayer != null && surfaceActivated) {
+            LaunchedEffect(exoPlayer, videoScaleMode) {
                 runCatching {
-                    exoPlayer.videoScalingMode = if (fitVideoToScreen) {
+                    exoPlayer.videoScalingMode = if (videoScaleMode == VideoScaleMode.FIT) {
                         C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                     } else {
                         C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
@@ -2235,59 +2451,80 @@ private fun DramaPlayerPage(
                         isFocusable = false
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                    }
-                    val aspectLayout = AspectRatioFrameLayout(ctx).apply {
-                        isClickable = false
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        setOnTouchListener { _, _ -> false }
-                        setAspectRatio(videoAspectRatio)
-                        setResizeMode(targetResizeMode)
-                        addView(textureView)
-                        layoutParams = FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             Gravity.CENTER
                         )
-                        tag = textureView
                     }
-                    container.addView(aspectLayout)
-                    container.tag = aspectLayout
-                    textureView.tag = exoPlayer
+                    val holder = VideoTextureHolder(
+                        textureView = textureView,
+                        attachedPlayer = exoPlayer,
+                        videoAspectRatio = videoAspectRatio,
+                        scaleMode = videoScaleMode,
+                        bakedLetterboxZoom = bakedLetterboxZoom
+                    )
+                    textureView.addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+                        val w = right - left
+                        val h = bottom - top
+                        if (w > 0 && h > 0 && v is TextureView) {
+                            applyVideoTextureTransform(
+                                textureView = v,
+                                viewWidth = w,
+                                viewHeight = h,
+                                rawVideoAspectRatio = holder.videoAspectRatio,
+                                scaleMode = holder.scaleMode,
+                                bakedLetterboxZoom = holder.bakedLetterboxZoom
+                            )
+                        }
+                    }
+                    container.addView(textureView)
+                    container.tag = holder
                     exoPlayer.setVideoTextureView(textureView)
+                    activeTextureViewRef = textureView
                     container
                 },
                 update = { container ->
-                    val aspectLayout = container.tag as? AspectRatioFrameLayout ?: return@AndroidView
-                    val textureView = aspectLayout.tag as? TextureView
-                    if (textureView != null && textureView.tag !== exoPlayer) {
-                        textureView.tag = exoPlayer
+                    val holder = container.tag as? VideoTextureHolder ?: return@AndroidView
+                    val textureView = holder.textureView
+                    if (holder.attachedPlayer !== exoPlayer) {
+                        holder.attachedPlayer = exoPlayer
                         exoPlayer.setVideoTextureView(textureView)
                     }
-                    aspectLayout.setAspectRatio(videoAspectRatio)
-                    aspectLayout.setResizeMode(targetResizeMode)
+                    activeTextureViewRef = textureView
+                    holder.videoAspectRatio = videoAspectRatio
+                    holder.scaleMode = videoScaleMode
+                    holder.bakedLetterboxZoom = bakedLetterboxZoom
+                    applyVideoTextureTransform(
+                        textureView = textureView,
+                        viewWidth = textureView.width.takeIf { it > 0 } ?: container.width,
+                        viewHeight = textureView.height.takeIf { it > 0 } ?: container.height,
+                        rawVideoAspectRatio = videoAspectRatio,
+                        scaleMode = videoScaleMode,
+                        bakedLetterboxZoom = bakedLetterboxZoom
+                    )
                     val shouldKeepScreenOn = isActivePage && isPlaying
                     if (container.keepScreenOn != shouldKeepScreenOn) {
                         container.keepScreenOn = shouldKeepScreenOn
                     }
                 },
                 onReset = { container ->
-                    val aspectLayout = container.tag as? AspectRatioFrameLayout
-                    val textureView = aspectLayout?.tag as? TextureView
-                    if (textureView != null && textureView.tag === exoPlayer) {
-                        runCatching { exoPlayer.clearVideoTextureView(textureView) }
-                        textureView.tag = null
+                    val holder = container.tag as? VideoTextureHolder
+                    if (holder != null && holder.attachedPlayer === exoPlayer) {
+                        runCatching { exoPlayer.clearVideoTextureView(holder.textureView) }
+                        holder.attachedPlayer = null
+                    }
+                    if (activeTextureViewRef === holder?.textureView) {
+                        activeTextureViewRef = null
                     }
                     container.keepScreenOn = false
                 },
                 onRelease = { container ->
-                    val aspectLayout = container.tag as? AspectRatioFrameLayout
-                    val textureView = aspectLayout?.tag as? TextureView
-                    if (textureView != null && textureView.tag === exoPlayer) {
-                        runCatching { exoPlayer.clearVideoTextureView(textureView) }
-                        textureView.tag = null
+                    val holder = container.tag as? VideoTextureHolder
+                    if (holder != null && holder.attachedPlayer === exoPlayer) {
+                        runCatching { exoPlayer.clearVideoTextureView(holder.textureView) }
+                        holder.attachedPlayer = null
+                    }
+                    if (activeTextureViewRef === holder?.textureView) {
+                        activeTextureViewRef = null
                     }
                     container.keepScreenOn = false
                 },
@@ -2319,8 +2556,8 @@ private fun DramaPlayerPage(
             )
         }
 
-        // Narrow Left-Edge Brightness Gesture Strip (disabled in Clean View & Lock)
-        if (!isInPipMode && !pageState.playbackLocked && activity != null) {
+        // Narrow Left-Edge Brightness Gesture Strip
+        if (!isInPipMode && activity != null) {
             val readEffectiveBrightness: () -> Float = {
                 val winAttr = activity.window?.attributes?.screenBrightness ?: -1f
                 if (winAttr >= 0f) {
@@ -2375,11 +2612,11 @@ private fun DramaPlayerPage(
             )
         }
 
-        // Narrow Right-Edge Volume Gesture Strip (disabled in Clean View & Lock)
+        // Narrow Right-Edge Volume Gesture Strip
         val audioManager = remember(context) {
             context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         }
-        if (!isInPipMode && !pageState.playbackLocked && audioManager != null) {
+        if (!isInPipMode && audioManager != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -2452,6 +2689,10 @@ private fun ActivePlayerOverlayLayer(
     onOpenDownload: () -> Unit,
     onOpenMore: () -> Unit,
     onSelectEpisode: (Int) -> Unit,
+    offlineSubtitles: List<SubtitleCue> = emptyList(),
+    subtitleSettings: SubtitleSettings = SubtitleSettings(),
+    isGeneratingSubtitles: Boolean = false,
+    subtitleStatusText: String? = null,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
@@ -2883,7 +3124,7 @@ private fun ActivePlayerOverlayLayer(
         }
 
         AnimatedVisibility(
-            visible = !hasFatalStreamError && !isPlaying && !playbackLocked && !isInPipMode && !isInPreviewOrRobolectric,
+            visible = !hasFatalStreamError && !isPlaying && !isInPipMode && !isInPreviewOrRobolectric,
             enter = fadeIn(tween(140)) + scaleIn(
                 initialScale = 0.86f,
                 animationSpec = spring(dampingRatio = 0.72f, stiffness = 500f)
@@ -2902,13 +3143,99 @@ private fun ActivePlayerOverlayLayer(
         val chromeIdleAlpha by animateFloatAsState(
             targetValue = when {
                 isActivelyScrubbing -> 0.10f
-                isOverlayAutoDimmed && isPlaying -> 0.65f
+                isOverlayAutoDimmed && isPlaying -> 0.38f
                 else -> 1f
             },
             animationSpec = tween(durationMillis = if (isActivelyScrubbing) 140 else 380),
             label = "player_chrome_idle_alpha"
         )
         val effectiveChromeAlpha = (chromeIdleAlpha * pagerOverlayAlpha).coerceIn(0f, 1f)
+
+        // Offline Voice-Generated English CC Subtitle Overlay (shown above bottom chrome without colliding with titles)
+        val activeSubtitleCue = remember(offlineSubtitles, timelineState.positionMs, subtitleSettings.enabled) {
+            if (!subtitleSettings.enabled || offlineSubtitles.isEmpty()) {
+                null
+            } else {
+                val posMs = timelineState.positionMs
+                offlineSubtitles.firstOrNull { cue -> posMs in cue.startMs..cue.endMs }
+            }
+        }
+        val subtitleBottomDp = if (playbackLocked || cleanViewMode) {
+            bottomDockOffset + 36.dp
+        } else {
+            bottomDockOffset + 148.dp
+        }
+        if (!isInPipMode && (activeSubtitleCue != null || isGeneratingSubtitles)) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 20.dp, end = 64.dp, bottom = subtitleBottomDp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (activeSubtitleCue != null) {
+                    val fontSizeSp = subtitleSettings.fontSizeSp.coerceIn(12, 22).sp
+                    val colorOption = runCatching { SubtitleColorOption.valueOf(subtitleSettings.colorName) }
+                        .getOrDefault(SubtitleColorOption.WHITE)
+                    val textColor = Color(colorOption.hex)
+                    val bgStyle = runCatching { SubtitleBgStyle.valueOf(subtitleSettings.bgStyleName) }
+                        .getOrDefault(SubtitleBgStyle.PILL)
+                    val bgColor = when (bgStyle) {
+                        SubtitleBgStyle.SOLID -> Color(0xCC060911)
+                        SubtitleBgStyle.PILL -> Color(0x88060911)
+                        SubtitleBgStyle.SHADOW_ONLY -> Color.Transparent
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(bgColor)
+                            .then(
+                                if (bgStyle != SubtitleBgStyle.SHADOW_ONLY) {
+                                    Modifier.border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                } else Modifier
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("offline_cc_caption_box")
+                    ) {
+                        Text(
+                            text = activeSubtitleCue.text,
+                            style = TextStyle(
+                                fontSize = fontSizeSp,
+                                lineHeight = (fontSizeSp.value + 4f).sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = textColor,
+                                shadow = cinemaShadow,
+                                textAlign = TextAlign.Center
+                            )
+                        )
+                    }
+                } else if (isGeneratingSubtitles) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xCC060911))
+                            .border(0.7.dp, auraColors.accent.copy(alpha = 0.55f), RoundedCornerShape(50))
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .testTag("offline_cc_generating_pill")
+                    ) {
+                        CircularProgressIndicator(
+                            color = auraColors.accent,
+                            strokeWidth = 1.8.dp,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = subtitleStatusText ?: "Generating English CC...",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
 
         if (!playbackLocked && !cleanViewMode) {
             // Minimal Borderless Right Action Rail (Fav, Comments, Download, More)
@@ -2963,6 +3290,7 @@ private fun ActivePlayerOverlayLayer(
                     isOfflineSaved -> "Saved"
                     isDownloadFailed -> "Retry"
                     activeEpisodeDownload != null && (activeEpisodeDownload.paused || isDownloadQueuePaused) -> "Paused"
+                    activeEpisodeDownload != null && activeEpisodeDownload.progressPercent <= 0 && !activeEpisodeDownload.isActivelyDownloading -> "Queued"
                     activeEpisodeDownload != null -> "${activeEpisodeDownload.progressPercent}%"
                     else -> "Save"
                 }
@@ -3194,7 +3522,7 @@ private fun ActivePlayerOverlayLayer(
                     timelineState = timelineState,
                     isPaused = !isPlaying,
                     isBuffering = isBuffering,
-                    interactive = !playbackLocked,
+                    interactive = !isInPipMode,
                     accentColor = auraColors.accent,
                     onSeekTo = { targetSec -> bridge.onSeekTo(targetSec) },
                     modifier = Modifier
@@ -4246,6 +4574,15 @@ private fun CommentsBottomSheet(
                             .padding(12.dp),
                         verticalAlignment = Alignment.Top
                     ) {
+                        val displayNickname = remember(item.nickname) {
+                            DramaTranslator.formatDramaAuthor(item.nickname).ifBlank { "Viewer" }
+                        }
+                        val displayTime = remember(item.time) {
+                            DramaTranslator.formatRelativeTime(item.time)
+                        }
+                        val displayCommentText = remember(item.text) {
+                            DramaTranslator.formatCommentText(item.text).ifBlank { item.text }
+                        }
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
@@ -4254,7 +4591,7 @@ private fun CommentsBottomSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = item.nickname.take(2).uppercase(),
+                                text = displayNickname.take(2).uppercase(),
                                 fontFamily = JetBrainsMono,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
@@ -4268,19 +4605,19 @@ private fun CommentsBottomSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = item.nickname,
+                                    text = displayNickname,
                                     style = MaterialTheme.typography.labelLarge,
                                     color = auraColors.textPrimary
                                 )
                                 Text(
-                                    text = "· ${item.time}",
+                                    text = "· $displayTime",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = auraColors.textMuted
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = item.text,
+                                text = displayCommentText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = auraColors.textSecondary
                             )
@@ -4644,8 +4981,11 @@ fun DownloadAndBatchSheet(
 @Composable
 private fun MoreControlsSheet(
     video: VideoCard,
-    fitVideoToScreen: Boolean,
-    onSetFitVideoToScreen: (Boolean) -> Unit,
+    epNum: Int,
+    isOfflineDownloaded: Boolean,
+    hasRemoteCc: Boolean = false,
+    videoScaleMode: VideoScaleMode,
+    onSetVideoScaleMode: (VideoScaleMode) -> Unit,
     onEnterCleanView: () -> Unit,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
@@ -4714,7 +5054,7 @@ private fun MoreControlsSheet(
             ) {
                 MoreQuickActionTile(
                     icon = if (uiState.playbackLocked) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                    label = if (uiState.playbackLocked) "Unlock View" else "Clean View & Lock",
+                    label = if (uiState.playbackLocked) "Exit Clean View" else "Clean View",
                     highlighted = uiState.playbackLocked,
                     testTag = "clean_mode_toggle_button",
                     onClick = onEnterCleanView,
@@ -4846,11 +5186,15 @@ private fun MoreControlsSheet(
                         color = auraColors.textPrimary
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(false to "Fill", true to "Fit").forEach { (fit, label) ->
-                            val selected = fitVideoToScreen == fit
+                        listOf(
+                            Triple(VideoScaleMode.SHORTS, "Shorts", "aspect_shorts_chip"),
+                            Triple(VideoScaleMode.FILL, "Fill", "aspect_fill_chip"),
+                            Triple(VideoScaleMode.FIT, "Fit", "aspect_fit_chip")
+                        ).forEach { (mode, label, tag) ->
+                            val selected = videoScaleMode == mode
                             FilterChip(
                                 selected = selected,
-                                onClick = { onSetFitVideoToScreen(fit) },
+                                onClick = { onSetVideoScaleMode(mode) },
                                 label = { Text(label, fontSize = 11.sp) },
                                 colors = sheetChipColors,
                                 border = FilterChipDefaults.filterChipBorder(
@@ -4859,8 +5203,105 @@ private fun MoreControlsSheet(
                                     borderColor = auraColors.borderSubtle,
                                     selectedBorderColor = auraColors.accent
                                 ),
-                                modifier = Modifier.testTag(if (fit) "aspect_fit_chip" else "aspect_fill_chip")
+                                modifier = Modifier.testTag(tag)
                             )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
+
+                // Offline Voice-to-English Closed Captions & Stream CC Visibility
+                val ccKey = "${video.id}:$epNum"
+                val hasGeneratedCc = !uiState.offlineSubtitlesByKey[ccKey].isNullOrEmpty()
+                val hasAnyCc = hasGeneratedCc || hasRemoteCc
+                val isGeneratingCc = uiState.generatingSubtitleKeys.contains(ccKey)
+                val ccStatusText = uiState.subtitleStatusByKey[ccKey]
+                val ccErrorText = uiState.subtitleErrorByKey[ccKey]
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (hasRemoteCc && !hasGeneratedCc && !isOfflineDownloaded) {
+                                    "English Closed Captions"
+                                } else {
+                                    "Offline English CC (Voice AI)"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = when {
+                                    isGeneratingCc -> ccStatusText ?: "Transcribing voice to English CC..."
+                                    !ccErrorText.isNullOrBlank() -> ccErrorText
+                                    hasGeneratedCc -> "Generated (${uiState.offlineSubtitlesByKey[ccKey]?.size ?: 0} lines) · ${if (uiState.subtitleSettings.enabled) "Showing" else "Hidden"}"
+                                    hasRemoteCc -> "Stream captions ready · ${if (uiState.subtitleSettings.enabled) "Showing" else "Hidden"}"
+                                    isOfflineDownloaded -> "Generate English subtitles from voice when video lacks English CC"
+                                    else -> "Available after downloading this episode (not used on live stream)"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontSize = 11.sp,
+                                color = if (!ccErrorText.isNullOrBlank()) auraColors.danger else auraColors.textMuted
+                            )
+                        }
+                        if (hasAnyCc) {
+                            Switch(
+                                checked = uiState.subtitleSettings.enabled,
+                                onCheckedChange = { enabled ->
+                                    viewModel.updateSubtitleSettings { it.copy(enabled = enabled) }
+                                },
+                                modifier = Modifier.testTag("more_offline_cc_toggle")
+                            )
+                        }
+                    }
+
+                    if (isOfflineDownloaded) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    viewModel.generateOfflineEnglishSubtitles(
+                                        videoId = video.id,
+                                        epNum = epNum,
+                                        forceRegenerate = hasGeneratedCc
+                                    )
+                                },
+                                enabled = !isGeneratingCc,
+                                colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .testTag("more_generate_offline_cc_button")
+                            ) {
+                                if (isGeneratingCc) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Generating English CC...", fontSize = 12.sp)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Subtitles,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (hasGeneratedCc) "Regenerate English CC" else "Generate English CC",
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
                         }
                     }
                 }

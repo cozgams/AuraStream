@@ -82,7 +82,16 @@ data class SubtitleCue(
     val startSec: Float,
     val endSec: Float,
     val text: String
-)
+) {
+    val startMs: Long get() = (startSec * 1000f).toLong()
+    val endMs: Long get() = (endSec * 1000f).toLong()
+
+    constructor(startMs: Long, endMs: Long, text: String) : this(
+        startSec = startMs / 1000f,
+        endSec = endMs / 1000f,
+        text = text
+    )
+}
 
 @Serializable
 data class RankItem(

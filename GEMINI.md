@@ -1,4 +1,4 @@
-# Agent Rules & Instructions for AuraStream (HGhubX)
+# Agent Rules & Instructions for AuraStream
 
 ## 1. MANDATORY GitHub APK Release Rule
 Whenever ANY UI improvements, new features, bug fixes, or design adjustments are made to the app:
@@ -20,7 +20,7 @@ Whenever ANY UI improvements, new features, bug fixes, or design adjustments are
      GH_TOKEN="<token>" gh release create v<version> \
        --title "v<version>" \
        --generate-notes \
-       /data/home/Project/A/HGhubX/downloads/*.apk
+       /data/home/Project/A/AuraStream/downloads/*.apk
      ```
    - Always ensure the `.apk` files are attached directly as downloadable assets to the GitHub Release.
 5. **Surface Release Link**:

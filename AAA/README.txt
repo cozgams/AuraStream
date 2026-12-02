@@ -1,19 +1,15 @@
-AuraStream v0.1.95 Release Package
+AuraStream v0.1.99 Release Bundle
+================================
 
-Package Contents:
-- AuraStream_v0.1.95_release.apk (21,729,868 bytes)
-- SHA256SUMS.txt
-- README.txt
+Package: com.aurastream.app
+Version: 0.1.99 (versionCode 199)
+APK File: AuraStream_v0.1.99_release.apk
+APK Size: 86,791,498 bytes (82.77 MB)
+SHA-256: 84820345765ffbef95b4e96fd4f21d5b3c5f83ae01db72c12e05813b99d8f0ba
 
-SHA-256:
-863dee36ce516fce61c27d913f9970892e624b0882804ac0c9c1618f22818ccb
-
-Highlights in v0.1.95:
-- Fixed channel detail sort mismatch and unexpected reload when reopening a sorted channel.
-- Fixed media downloader wasting retries on permanent HTTP 401/404/410 responses for HLS and MP4 streams.
-- Fixed custom http:// mirror visibility when Strict HTTPS is off, oversized parallel part byte clamping, and 0 MB formatting.
-- Replaced fabricated 4 GB free-storage fallbacks in Settings and the batch download sheet with live storage measurement states.
-- Prevented late pagination scroll jumps in preserved lists when saved scroll indexes exceed current item counts.
-- Upgraded touch targets to at least 48dp on Profile sync and Downloads controls, persisted Queue tab on batch downloads, and added stable keys to the episode grid.
+Highlights in v0.1.99:
+- Reactive Translation Sync & Cache Refresh: Cleared stale translated catalog memory cache when async ML Kit or Gemini updates arrive without dropping network sessions, patched cached playback titles and subtitle cues reactively, and normalized restored downloads, merged vaults, and cloud watch history titles into English.
+- Remote Subtitle Parsing & Visibility Control: Added millisecond timestamp (startMs/endMs) and caption/line field support with automatic CJK-to-English subtitle translation in playback payloads, and enabled the English Closed Captions toggle inside More Options whenever stream captions are present.
+- Steadier Shorts Baked Letterbox Detection: Refined the multi-stage letterbox bar scan so partial opening fade-ins are confirmed cleanly across passes and false-positive crops automatically reset when the video becomes full-bleed.
 
 This App Created by AAA. All rights reserved.

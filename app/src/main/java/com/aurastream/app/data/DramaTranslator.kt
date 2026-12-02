@@ -1,11 +1,32 @@
 package com.aurastream.app.data
 
+import android.content.Context
+import android.os.Build
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+
 /**
- * AuraStream Intelligent Drama Title, Genre & Dialogue Transliterator.
+ * AuraStream Intelligent Drama Title, Genre & Dialogue Translator.
+ * Combines:
+ * - Tier 0: Persistent local disk + memory cache (instant O(1) hits)
+ * - Tier 1: Curated drama/tag/studio glossary
+ * - Tier 2: Firebase AI Logic (Gemini) batch translation for natural English
+ * - Tier 3: Google ML Kit On-Device Zh->En neural translation (offline/fast fallback)
+ * - Tier 4: Expanded phrase/character + Android ICU Pinyin transliteration fallback
+ *   so distinct dramas never collapse into duplicate "Short Drama" placeholders.
+ *
  * Guarantees zero untranslated Chinese characters in English mode and zero emojis.
  * Created by AAA.
  */
 object DramaTranslator {
+
+    val translationVersion: StateFlow<Long> get() = HybridDramaTranslator.translationVersion
+    val translationUpdates: SharedFlow<TranslationBatchDelta> get() = HybridDramaTranslator.translationUpdates
+    val lastAiError: StateFlow<String?> get() = HybridDramaTranslator.lastAiError
+
+    fun init(context: Context) {
+        HybridDramaTranslator.init(context)
+    }
 
     private val KNOWN_DRAMAS = mapOf(
         "都市" to "Urban Legends: Reborn",
@@ -82,13 +103,52 @@ object DramaTranslator {
         "任意门" to "The Dimension Door",
         "骨肉亲" to "Flesh and Blood",
         "性域猎手" to "Desire Realm Hunter",
-        "欢喜" to "Blissful Romance"
+        "欢喜" to "Blissful Romance",
+        "运动员湿身互攻" to "Rival Athletes: Wet Encounter",
+        "姐在囧途泰国篇" to "Sister Lost in Thailand",
+        "姐在囧途" to "Sister on a Wild Journey",
+        "妇科圣手" to "The Gynecology Master",
+        "榨干我吧！植物娘" to "Drain Me! Botanical Girl",
+        "榨干我吧!植物娘" to "Drain Me! Botanical Girl",
+        "植物娘" to "Botanical Girl",
+        "无奸道" to "Path of Deception",
+        "潘金莲" to "Golden Lotus Chronicles",
+        "黄瓜短剧" to "Emerald Short Drama",
+        "冬情" to "Winter Passion"
     )
 
     private val KEYWORD_MAP: List<Pair<Regex, String>> = listOf(
+        Regex("姐在囧途泰国篇") to "Sister Lost in Thailand ",
+        Regex("姐在囧途") to "Sister on a Wild Journey ",
+        Regex("妇科圣手") to "The Gynecology Master ",
+        Regex("榨干我吧[！!]?植物娘") to "Drain Me! Botanical Girl ",
+        Regex("无奸道") to "Path of Deception ",
+        Regex("潘金莲") to "Golden Lotus Chronicles ",
+        Regex("黄瓜短剧") to "Emerald Short Drama ",
+        Regex("冬情") to "Winter Passion ",
+        Regex("植物娘") to "Botanical Girl ",
+        Regex("植物") to "Botanical ",
+        Regex("榨干") to "Drain ",
+        Regex("妇科") to "Gynecology ",
+        Regex("圣手") to "Master Healer ",
+        Regex("囧途") to "Lost Journey ",
+        Regex("泰国篇") to "Thailand Chapter ",
+        Regex("泰国") to "Thailand ",
+        Regex("无间道|无奸道") to "Path of Deception ",
+        Regex("黄瓜") to "Emerald ",
+        Regex("短剧") to "Short Drama ",
+        Regex("第一季") to "Season 1 ",
+        Regex("第二季") to "Season 2 ",
+        Regex("第三季") to "Season 3 ",
+        Regex("大结局") to "Grand Finale ",
+        Regex("番外篇|番外") to "Special Chapter ",
         Regex("艳福风流传?") to "Charming Fortune: Romance Legend ",
         Regex("有五个姐姐的我") to "My Five Elder Sisters ",
         Regex("五个姐姐") to "Five Elder Sisters ",
+        Regex("运动员") to "Athlete ",
+        Regex("湿身") to "Wet ",
+        Regex("互攻") to "Rivals ",
+        Regex("霸道总裁|霸总") to "Domineering CEO ",
         Regex("姐姐|妹妹") to "Sister ",
         Regex("哥哥|弟弟") to "Brother ",
         Regex("秘密") to "Secret ",
@@ -111,7 +171,7 @@ object DramaTranslator {
         Regex("富豪|神豪") to "Tycoon ",
         Regex("千亿|万亿|百亿") to "Billion-Dollar ",
         Regex("复仇") to "Revenge ",
-        Regex("深爱") to "Deep Love ",
+        Regex("深爱|深情") to "Deep Love ",
         Regex("虐恋") to "Heartbreak ",
         Regex("独宠") to "Exclusive Love ",
         Regex("重生之?") to "Rebirth: ",
@@ -125,6 +185,7 @@ object DramaTranslator {
         Regex("总裁") to "CEO ",
         Regex("闪婚") to "Flash Marriage: ",
         Regex("替嫁") to "Substitute Bride: ",
+        Regex("契约") to "Contract ",
         Regex("修仙") to "Immortal ",
         Regex("逆袭") to "Comeback ",
         Regex("打脸") to " Payback ",
@@ -147,7 +208,6 @@ object DramaTranslator {
         Regex("欲望") to "Desire ",
         Regex("诱惑") to "Temptation ",
         Regex("禁忌") to "Forbidden ",
-        Regex("秘密") to "Secret ",
         Regex("真相") to "Truth ",
         Regex("背叛") to "Betrayal ",
         Regex("救赎") to "Redemption ",
@@ -156,13 +216,31 @@ object DramaTranslator {
         Regex("绝色") to "Peerless Beauty ",
         Regex("红颜") to "Beauty ",
         Regex("校花") to "Campus Belle ",
+        Regex("校草") to "Campus Prince ",
         Regex("女神") to "Goddess ",
+        Regex("男神") to "Heartthrob ",
         Regex("秘书") to "Secretary ",
         Regex("邻居") to "Neighbor ",
         Regex("房东") to "Landlord ",
+        Regex("医生") to "Doctor ",
+        Regex("护士") to "Nurse ",
+        Regex("老师") to "Teacher ",
+        Regex("教练") to "Coach ",
+        Regex("室友") to "Roommate ",
+        Regex("同桌") to "Classmate ",
         Regex("公主") to "Princess ",
         Regex("皇后") to "Empress ",
+        Regex("皇子|王子") to "Prince ",
         Regex("将军") to "General ",
+        Regex("影帝") to "Film Star ",
+        Regex("明星") to "Superstar ",
+        Regex("师尊") to "Grandmaster ",
+        Regex("魔尊") to "Demon Lord ",
+        Regex("反派") to "Villain ",
+        Regex("攻略") to "Conquest ",
+        Regex("穿越") to "Time Travel ",
+        Regex("黑化") to "Dark Turn ",
+        Regex("夜色") to "Nightfall ",
         Regex("传奇") to "Legend ",
         Regex("物语") to "Chronicles ",
         Regex("日记") to "Diary ",
@@ -170,7 +248,37 @@ object DramaTranslator {
         Regex("陷阱") to "Trap ",
         Regex("觉醒") to "Awakening ",
         Regex("崛起") to "Rising ",
-        Regex("巅峰") to "Pinnacle "
+        Regex("巅峰") to "Pinnacle ",
+        Regex("校园") to "Campus ",
+        Regex("宿舍") to "Dormitory ",
+        Regex("足球") to "Football ",
+        Regex("篮球") to "Basketball ",
+        Regex("游泳") to "Swimming ",
+        Regex("健身") to "Fitness ",
+        Regex("爱情") to "Love ",
+        Regex("故事") to "Story ",
+        Regex("秘密花园") to "Secret Garden ",
+        Regex("暗恋") to "Secret Crush ",
+        Regex("初恋") to "First Love ",
+        Regex("热恋") to "Passionate Love ",
+        Regex("离婚后") to "After Divorce: ",
+        Regex("离婚") to "Divorce ",
+        Regex("结婚") to "Marriage ",
+        Regex("怀孕") to "Secret Pregnancy ",
+        Regex("闺蜜") to "Best Friend ",
+        Regex("婆婆") to "Mother-in-Law ",
+        Regex("岳母") to "Mother-in-Law ",
+        Regex("保镖") to "Bodyguard ",
+        Regex("保安") to "Undercover Guard ",
+        Regex("女帝") to "Empress ",
+        Regex("皇上") to "Emperor ",
+        Regex("太子") to "Crown Prince ",
+        Regex("王爷") to "Royal Prince ",
+        Regex("神算") to "Grand Oracle ",
+        Regex("鉴宝") to "Treasure Appraiser ",
+        Regex("赌石") to "Jade Gamble ",
+        Regex("外卖") to "Delivery Hero ",
+        Regex("重生之") to "Rebirth: "
     )
 
     private val CHAR_MAP = mapOf(
@@ -181,7 +289,7 @@ object DramaTranslator {
         '刀' to "Blade", '宗' to "Sect", '门' to "Clan", '阁' to "Pavilion", '殿' to "Palace",
         '家' to "Family", '花' to "Flower", '月' to "Moon", '星' to "Star", '云' to "Cloud",
         '雨' to "Rain", '雪' to "Snow", '冰' to "Ice", '火' to "Fire", '雷' to "Thunder",
-        '金' to "Golden", '银' to "Silver", '玉' to "Jade", '宝' to "Treasure", '情' to "Love",
+        '金' to "Golden", '银' to "Silver", '玉' to "Jade", '宝' to "Treasure", '情' to "Passion",
         '爱' to "Beloved", '恨' to "Hatred", '仇' to "Revenge", '美' to "Beauty", '妻' to "Wife",
         '夫' to "Husband", '女' to "Lady", '男' to "Lord", '子' to "Child", '老' to "Elder",
         '少' to "Young", '大' to "Great", '小' to "Little", '极' to "Ultimate", '绝' to "Peerless",
@@ -192,7 +300,8 @@ object DramaTranslator {
         '爷' to "Master", '婚' to "Marriage", '嫁' to "Bride", '宠' to "Beloved", '恋' to "Romance",
         '归' to "Return", '逆' to "Counter", '袭' to "Strike", '婿' to "Son-in-Law",
         '山' to "Mountain", '海' to "Ocean", '江' to "River", '湖' to "Lake", '红' to "Crimson",
-        '紫' to "Violet", '青' to "Azure", '白' to "White", '黑' to "Dark",
+        '紫' to "Violet", '青' to "Azure", '白' to "White", '黑' to "Dark", '黄' to "Golden",
+        '绿' to "Emerald", '蓝' to "Sapphire",
         '一' to "One", '二' to "Two", '三' to "Three", '四' to "Four", '五' to "Five",
         '六' to "Six", '七' to "Seven", '八' to "Eight", '九' to "Nine", '十' to "Ten",
         '百' to "Hundred", '千' to "Thousand", '万' to "Ten Thousand", '亿' to "Billion",
@@ -200,7 +309,7 @@ object DramaTranslator {
         '亲' to "Kin", '骨' to "Bone", '肉' to "Flesh", '血' to "Blood", '泪' to "Tears",
         '心' to "Heart", '魂' to "Soul", '春' to "Spring", '夏' to "Summer", '秋' to "Autumn", '冬' to "Winter",
         '风' to "Wind", '流' to "Flow", '欢' to "Joy", '喜' to "Bliss", '欲' to "Desire",
-        '域' to "Realm", '猎' to "Hunter", '手' to "Hand", '秘' to "Secret", '密' to "Hidden",
+        '域' to "Realm", '猎' to "Hunter", '手' to "Master", '秘' to "Secret", '密' to "Hidden",
         '禁' to "Forbidden", '忌' to "Taboo", '深' to "Deep", '宫' to "Palace", '后' to "Empress",
         '妃' to "Consort", '主' to "Master", '将' to "General", '军' to "Army", '侠' to "Hero",
         '妖' to "Spirit", '狐' to "Fox", '魅' to "Charm", '惑' to "Tempt", '迷' to "Lost",
@@ -211,15 +320,24 @@ object DramaTranslator {
         '双' to "Twin", '娇' to "Graceful", '柔' to "Gentle", '冷' to "Cold", '暖' to "Warm",
         '傲' to "Proud", '孤' to "Lone", '独' to "Sole", '寂' to "Silent",
         '母' to "Mother", '父' to "Father", '兄' to "Brother", '弟' to "Brother", '姐' to "Sister",
-        '妹' to "Sister", '姑' to "Maiden", '娘' to "Lady", '嫂' to "Sister-in-Law", '姨' to "Aunt",
+        '妹' to "Sister", '姑' to "Maiden", '娘' to "Girl", '嫂' to "Sister-in-Law", '姨' to "Aunt",
         '师' to "Master", '徒' to "Disciple", '友' to "Friend", '敌' to "Rival", '客' to "Guest",
         '城' to "City", '国' to "Kingdom", '村' to "Village", '岛' to "Island", '楼' to "Tower",
         '院' to "Courtyard", '屋' to "House", '路' to "Road", '途' to "Journey",
         '胜' to "Victory", '败' to "Fall", '破' to "Break", '灭' to "Ruin",
         '死' to "Death", '醒' to "Awaken", '醉' to "Intoxicated", '笑' to "Smile",
         '哭' to "Weep", '追' to "Chase", '逃' to "Escape", '守' to "Guard", '护' to "Protect",
-        '抢' to "Seize", '夺' to "Claim", '换' to "Swap", '藏' to "Hidden", '现' to "Revealed"
+        '抢' to "Seize", '夺' to "Claim", '换' to "Swap", '藏' to "Hidden", '现' to "Revealed",
+        '身' to "Body", '湿' to "Wet", '攻' to "Strike", '互' to "Mutual", '运' to "Fate",
+        '动' to "Pulse", '员' to "Player", '热' to "Heat", '烈' to "Fierce", '甜' to "Sweet",
+        '苦' to "Bitter", '痛' to "Pain", '吻' to "Kiss", '拥' to "Embrace", '抱' to "Hold",
+        '剧' to "Drama", '场' to "Theater", '社' to "Studio", '馆' to "Hall", '室' to "Room",
+        '妇' to "Lady", '科' to "Clinic", '植' to "Botanical", '物' to "Spirit", '道' to "Path",
+        '奸' to "Deception", '囧' to "Lost", '泰' to "Thai", '篇' to "Chapter", '短' to "Short",
+        '莲' to "Lotus", '瓜' to "Melon", '榨' to "Drain", '干' to "Dry"
     )
+
+    private val STOPWORD_CHARS = setOf('在', '的', '了', '吧', '呢', '啊', '呀', '吗', '之', '与', '和', '是', '我', '你', '他', '她')
 
     private val KNOWN_TAGS = mapOf(
         "都市" to "Urban",
@@ -284,7 +402,12 @@ object DramaTranslator {
         "医疗" to "Medical",
         "破案" to "Detective",
         "军事" to "Action",
-        "后宫" to "Royal Court"
+        "后宫" to "Royal Court",
+        "纯爱" to "Pure Romance",
+        "双男主" to "Dual Male Leads",
+        "双女主" to "Dual Female Leads",
+        "暗黑" to "Dark Thriller",
+        "脑洞" to "Sci-Fi Twist"
     )
 
     private val KNOWN_AUTHORS = mapOf(
@@ -297,7 +420,8 @@ object DramaTranslator {
         "暴风影业" to "StormMedia",
         "追剧达人" to "DramaMaster",
         "番茄短剧" to "TomatoDramas",
-        "红果剧场" to "RedBerryShorts"
+        "红果剧场" to "RedBerryShorts",
+        "黄瓜短剧" to "EmeraldShorts"
     )
 
     private val COMMON_COMMENTS = mapOf(
@@ -314,7 +438,73 @@ object DramaTranslator {
         "太爽了" to "So satisfying!",
         "强烈推荐" to "Highly recommended!",
         "一口气看完" to "Binged the whole series in one go!",
-        "剧情反转太绝了" to "The plot twist was incredible!"
+        "剧情反转太绝了" to "The plot twist was incredible!",
+        "这剧情在好几个地方看过" to "I've seen this plot in several places",
+        "这剧情在好几个地方看过了" to "I've seen this plot in several places already",
+        "演技在线" to "The acting is really solid",
+        "终于等到更新了" to "Finally waited for the new update",
+        "不够看啊" to "Not enough episodes to watch",
+        "女主智商在线" to "The female lead is actually smart",
+        "男主太宠了" to "The male lead spoils her so much",
+        "笑死我了" to "This made me laugh so hard",
+        "太甜了吧" to "This is way too sweet",
+        "前面虐后面甜" to "Heartbreaking at first, sweet later",
+        "沙发" to "First comment!"
+    )
+
+    private val COMMENT_PHRASE_MAP: List<Pair<Regex, String>> = listOf(
+        Regex("这剧情在好几个地方看过了?") to "I've seen this plot in several places ",
+        Regex("好几个地方") to "several places ",
+        Regex("好几个") to "several ",
+        Regex("地方") to "places ",
+        Regex("看过") to "have seen ",
+        Regex("剧情") to "plot ",
+        Regex("演技") to "acting ",
+        Regex("在线") to "on point ",
+        Regex("男主") to "the male lead ",
+        Regex("女主") to "the female lead ",
+        Regex("配角") to "supporting cast ",
+        Regex("反派") to "the villain ",
+        Regex("更新") to "update ",
+        Regex("快点") to "faster ",
+        Regex("下一集") to "next episode ",
+        Regex("结局") to "ending ",
+        Regex("反转") to "plot twist ",
+        Regex("好看") to "great to watch ",
+        Regex("好帅") to "so handsome ",
+        Regex("好美|漂亮") to "so gorgeous ",
+        Regex("喜欢") to "love ",
+        Regex("推荐") to "recommend ",
+        Regex("支持") to "support ",
+        Regex("期待") to "looking forward to ",
+        Regex("一口气") to "in one sitting ",
+        Regex("看完") to "finished watching ",
+        Regex("不够看") to "not enough episodes ",
+        Regex("终于") to "finally ",
+        Regex("太甜了?") to "so sweet ",
+        Regex("太虐了?") to "so heartbreaking ",
+        Regex("太爽了?") to "so satisfying ",
+        Regex("太绝了?") to "so awesome ",
+        Regex("笑死") to "hilarious ",
+        Regex("感动") to "touching ",
+        Regex("心疼") to "feel sorry for ",
+        Regex("无语") to "speechless ",
+        Regex("厉害") to "impressive ",
+        Regex("神作") to "masterpiece ",
+        Regex("不错") to "pretty good ",
+        Regex("加油") to "keep it up ",
+        Regex("打卡") to "checking in ",
+        Regex("第一") to "first ",
+        Regex("求") to "please share ",
+        Regex("名字|剧名") to "drama title ",
+        Regex("背景音乐|BGM") to "background music ",
+        Regex("这个|这") to "this ",
+        Regex("那个|那") to "that ",
+        Regex("什么") to "what ",
+        Regex("怎么") to "how ",
+        Regex("为什么") to "why ",
+        Regex("真的") to "really ",
+        Regex("非常|特别") to "very "
     )
 
     private val CJK_REGEX = Regex("[\\u4E00-\\u9FFF]")
@@ -323,51 +513,47 @@ object DramaTranslator {
         if (rawTitle.isNullOrBlank()) return ""
         val title = stripEmojis(rawTitle).trim()
         if (title.isEmpty()) return ""
+        if (!CJK_REGEX.containsMatchIn(title)) return cleanPunctuation(title)
+
+        // Tier 0: Cached Gemini / ML Kit translation
+        HybridDramaTranslator.getCached(TranslationFieldKind.TITLE, title)?.let { cached ->
+            if (!isGenericPlaceholderTitle(cached, title)) return cached
+        }
+        // Tier 1: Curated glossary
         KNOWN_DRAMAS[title]?.let { return it }
 
-        var translated = title
-        if (CJK_REGEX.containsMatchIn(translated)) {
-            for ((pattern, replacement) in KEYWORD_MAP) {
-                translated = pattern.replace(translated, replacement)
-            }
-            if (CJK_REGEX.containsMatchIn(translated)) {
-                translated = CJK_REGEX.replace(translated) { matchResult ->
-                    val ch = matchResult.value.firstOrNull()
-                    val mapped = if (ch != null) CHAR_MAP[ch] else null
-                    if (mapped != null) " $mapped " else " "
-                }
-            }
-        }
-        val cleaned = cleanPunctuation(translated)
-        return cleaned.ifEmpty { "Short Drama" }
+        // Tier 4: Instant semantic English fallback (prioritizing meaning over Pinyin) while queueing Tier 2+3 async translation
+        val fallback = buildInstantTitleFallback(title)
+        HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, title, fallback)
+        return fallback
     }
 
     fun formatDramaTag(rawTag: String?): String {
         if (rawTag.isNullOrBlank()) return ""
         val tag = stripEmojis(rawTag).trim()
         if (tag.isEmpty()) return ""
-        KNOWN_TAGS[tag]?.let { return it }
         if (!CJK_REGEX.containsMatchIn(tag)) return cleanPunctuation(tag)
-        var translated = tag
-        for ((pattern, replacement) in KEYWORD_MAP) {
-            translated = pattern.replace(translated, replacement)
-        }
-        translated = CJK_REGEX.replace(translated) { m ->
-            val ch = m.value.firstOrNull()
-            val mapped = if (ch != null) CHAR_MAP[ch] else null
-            if (mapped != null) " $mapped " else " "
-        }
-        val cleaned = cleanPunctuation(translated)
-        return cleaned.ifBlank { "Drama" }
+
+        HybridDramaTranslator.getCached(TranslationFieldKind.TAG, tag)?.let { return it }
+        KNOWN_TAGS[tag]?.let { return it }
+
+        val fallback = buildInstantTagFallback(tag)
+        HybridDramaTranslator.enqueue(TranslationFieldKind.TAG, tag, fallback)
+        return fallback
     }
 
     fun formatDramaAuthor(rawAuthor: String?): String {
         if (rawAuthor.isNullOrBlank()) return ""
         val author = stripEmojis(rawAuthor).removePrefix("@").trim()
         if (author.isEmpty()) return ""
-        KNOWN_AUTHORS[author]?.let { return it }
         if (!CJK_REGEX.containsMatchIn(author)) return cleanPunctuation(author)
-        return formatDramaTitle(author).replace(" ", "")
+
+        HybridDramaTranslator.getCached(TranslationFieldKind.AUTHOR, author)?.let { return it }
+        KNOWN_AUTHORS[author]?.let { return it }
+
+        val base = buildInstantAuthorFallback(author)
+        HybridDramaTranslator.enqueue(TranslationFieldKind.AUTHOR, author, base)
+        return base
     }
 
     fun formatDramaDesc(rawDesc: String?): String {
@@ -375,28 +561,199 @@ object DramaTranslator {
         val desc = stripEmojis(rawDesc).trim()
         if (desc.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(desc)) return cleanPunctuation(desc)
+
+        HybridDramaTranslator.getCached(TranslationFieldKind.DESC, desc)?.let { return it }
         KNOWN_DRAMAS[desc]?.let { return it }
+
         var translated = desc
         for ((pattern, replacement) in KEYWORD_MAP) {
             translated = pattern.replace(translated, replacement)
         }
-        // Only keep meaningful keyword matches instead of emitting broken char-by-char gibberish
+        for ((pattern, replacement) in COMMENT_PHRASE_MAP) {
+            translated = pattern.replace(translated, replacement)
+        }
         val remainingCjk = CJK_REGEX.findAll(translated).count()
         val totalCjk = CJK_REGEX.findAll(desc).count().coerceAtLeast(1)
-        if (remainingCjk.toFloat() / totalCjk.toFloat() > 0.45f) {
-            return ""
+        val fallback = if (remainingCjk.toFloat() / totalCjk.toFloat() > 0.55f) {
+            buildInstantTitleFallback(translated)
+        } else {
+            cleanPunctuation(CJK_REGEX.replace(translated, " "))
         }
-        translated = CJK_REGEX.replace(translated, " ")
-        return cleanPunctuation(translated)
+        HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, desc, fallback)
+        return fallback
     }
 
     fun formatCommentText(rawText: String?): String {
         if (rawText.isNullOrBlank()) return ""
         val text = stripEmojis(rawText).trim()
         if (text.isEmpty()) return ""
-        COMMON_COMMENTS[text]?.let { return it }
         if (!CJK_REGEX.containsMatchIn(text)) return cleanPunctuation(text)
-        return formatDramaDesc(text)
+
+        HybridDramaTranslator.getCached(TranslationFieldKind.COMMENT, text)?.let { return it }
+        COMMON_COMMENTS[text]?.let { return it }
+
+        val fallback = buildInstantCommentFallback(text)
+        HybridDramaTranslator.enqueue(TranslationFieldKind.COMMENT, text, fallback)
+        return fallback
+    }
+
+    fun formatRelativeTime(rawTime: String?): String {
+        if (rawTime.isNullOrBlank()) return "Recently"
+        val clean = stripEmojis(rawTime).trim()
+        if (clean.isEmpty()) return "Recently"
+        if (!CJK_REGEX.containsMatchIn(clean)) return clean
+        return clean
+            .replace("刚刚", "Just now")
+            .replace("昨天", "Yesterday")
+            .replace("前天", "2d ago")
+            .replace(Regex("""(\d+)\s*秒前"""), "$1s ago")
+            .replace(Regex("""(\d+)\s*分钟前"""), "$1m ago")
+            .replace(Regex("""(\d+)\s*小时前"""), "$1h ago")
+            .replace(Regex("""(\d+)\s*天前"""), "$1d ago")
+            .replace(Regex("""(\d+)\s*周前"""), "$1w ago")
+            .replace(Regex("""(\d+)\s*个?月前"""), "$1mo ago")
+            .replace(Regex("""(\d+)\s*年前"""), "$1y ago")
+            .let { result ->
+                if (CJK_REGEX.containsMatchIn(result)) {
+                    cleanPunctuation(CJK_REGEX.replace(result, " ")).ifBlank { "Recently" }
+                } else {
+                    result
+                }
+            }
+    }
+
+    private fun buildInstantCommentFallback(text: String): String {
+        COMMON_COMMENTS[text]?.let { return it }
+        var phrasePass = text
+        for ((pattern, replacement) in COMMENT_PHRASE_MAP) {
+            phrasePass = pattern.replace(phrasePass, replacement)
+        }
+        for ((pattern, replacement) in KEYWORD_MAP) {
+            phrasePass = pattern.replace(phrasePass, replacement)
+        }
+        val mappedPass = CJK_REGEX.replace(phrasePass) { matchResult ->
+            val ch = matchResult.value.firstOrNull()
+            when {
+                ch == null -> ""
+                ch in STOPWORD_CHARS -> " "
+                CHAR_MAP.containsKey(ch) -> " ${CHAR_MAP[ch]} "
+                else -> " "
+            }
+        }
+        val cleaned = cleanPunctuation(mappedPass)
+        if (cleaned.length >= 3) {
+            return cleaned.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(java.util.Locale.US) else ch.toString()
+            }
+        }
+        val pinyin = transliterateHanToLatin(text)
+        return if (pinyin.isNotBlank()) pinyin else "Great episode!"
+    }
+
+    private fun isGenericPlaceholderTitle(candidate: String, rawTitle: String): Boolean {
+        val norm = candidate.trim()
+        return (norm.equals("Short Drama", ignoreCase = true) || norm.equals("Drama", ignoreCase = true)) &&
+            rawTitle.trim() != "短剧" && rawTitle.trim() != "剧"
+    }
+
+    private fun buildInstantTitleFallback(title: String): String {
+        val totalCjk = CJK_REGEX.findAll(title).count().coerceAtLeast(1)
+        var phrasePass = title
+        for ((pattern, replacement) in KEYWORD_MAP) {
+            phrasePass = pattern.replace(phrasePass, replacement)
+        }
+        var matchedChars = totalCjk - CJK_REGEX.findAll(phrasePass).count()
+        val mappedPass = CJK_REGEX.replace(phrasePass) { matchResult ->
+            val ch = matchResult.value.firstOrNull()
+            val mapped = if (ch != null) CHAR_MAP[ch] else null
+            when {
+                mapped != null -> {
+                    matchedChars++
+                    " $mapped "
+                }
+                ch != null && ch in STOPWORD_CHARS -> {
+                    matchedChars++
+                    " "
+                }
+                else -> matchResult.value
+            }
+        }
+        val coverage = matchedChars.toFloat() / totalCjk.toFloat()
+        if (coverage >= 0.38f) {
+            val cleaned = cleanPunctuation(CJK_REGEX.replace(mappedPass, " "))
+            if (cleaned.isNotEmpty() && !isGenericPlaceholderTitle(cleaned, title)) {
+                return cleaned
+            }
+        }
+
+        // Hybrid pass: translate known semantic words in English and only transliterate unknown proper-noun characters
+        val hybridPass = CJK_REGEX.replace(mappedPass) { matchResult ->
+            val piece = transliterateHanToLatin(matchResult.value)
+            if (piece.isNotBlank()) " $piece " else " "
+        }
+        val hybridCleaned = cleanPunctuation(hybridPass)
+        if (hybridCleaned.isNotEmpty() && !CJK_REGEX.containsMatchIn(hybridCleaned) && !isGenericPlaceholderTitle(hybridCleaned, title)) {
+            return hybridCleaned
+        }
+
+        val pinyin = transliterateHanToLatin(title)
+        if (pinyin.isNotEmpty() && !CJK_REGEX.containsMatchIn(pinyin)) {
+            return pinyin
+        }
+
+        val partial = cleanPunctuation(CJK_REGEX.replace(mappedPass, " "))
+        if (partial.isNotEmpty() && !isGenericPlaceholderTitle(partial, title)) return partial
+        val shortCode = (title.hashCode().toLong() and 0xFFFFL).toString(16).uppercase().padStart(4, '0')
+        return "Drama #$shortCode"
+    }
+
+    private fun buildInstantTagFallback(tag: String): String {
+        var translated = tag
+        for ((pattern, replacement) in KEYWORD_MAP) {
+            translated = pattern.replace(translated, replacement)
+        }
+        val mapped = CJK_REGEX.replace(translated) { m ->
+            val ch = m.value.firstOrNull()
+            val v = if (ch != null) CHAR_MAP[ch] else null
+            if (v != null) " $v " else " "
+        }
+        val cleaned = cleanPunctuation(mapped)
+        if (cleaned.isNotBlank()) return cleaned
+        val pinyin = transliterateHanToLatin(tag)
+        return if (pinyin.isNotBlank() && !CJK_REGEX.containsMatchIn(pinyin)) pinyin else "Drama"
+    }
+
+    private fun buildInstantAuthorFallback(author: String): String {
+        val pinyin = transliterateHanToLatin(author)
+            .replace(Regex("[^A-Za-z0-9]"), "")
+            .take(24)
+        if (pinyin.isNotBlank() && !CJK_REGEX.containsMatchIn(pinyin)) {
+            return pinyin
+        }
+        val titleFallback = buildInstantTitleFallback(author)
+            .replace(Regex("[^A-Za-z0-9]"), "")
+            .take(24)
+        if (titleFallback.isNotBlank() && !titleFallback.equals("ShortDrama", ignoreCase = true)) {
+            return titleFallback
+        }
+        val shortCode = (author.hashCode().toLong() and 0xFFFFL).toString(16).uppercase().padStart(4, '0')
+        return "Creator$shortCode"
+    }
+
+    internal fun transliterateHanToLatin(text: String): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ""
+        return runCatching {
+            val transliterator = android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII")
+            val raw = transliterator.transliterate(text).orEmpty()
+            val cleaned = cleanPunctuation(CJK_REGEX.replace(raw, " "))
+            cleaned.split(Regex("\\s+"))
+                .filter { it.isNotBlank() }
+                .joinToString(" ") { token ->
+                    token.replaceFirstChar { ch ->
+                        if (ch.isLowerCase()) ch.titlecase(java.util.Locale.US) else ch.toString()
+                    }
+                }
+        }.getOrDefault("")
     }
 
     fun localizeError(raw: Throwable?): String {
@@ -425,6 +782,8 @@ object DramaTranslator {
         val q = englishQuery.trim().lowercase()
         if (q.length < 2 || containsCjk(q)) return emptyList()
         val matches = linkedSetOf<String>()
+        // Include learned Gemini / ML Kit translations so searching any translated title works!
+        HybridDramaTranslator.reverseLookupChineseTerms(q, limit = 3).forEach { matches.add(it) }
         KNOWN_DRAMAS.forEach { (cn, en) ->
             if (en.lowercase().contains(q) || q.contains(en.lowercase())) {
                 matches.add(cn)

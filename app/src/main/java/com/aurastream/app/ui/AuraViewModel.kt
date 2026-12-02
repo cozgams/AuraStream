@@ -165,6 +165,11 @@ data class AuraUiState(
     val autoSkipIntroSec: Int = 0,
     val audioSyncOffsetMs: Int = 0,
     val subtitleSettings: SubtitleSettings = SubtitleSettings(),
+    val autoGenerateOfflineCc: Boolean = false,
+    val offlineSubtitlesByKey: Map<String, List<SubtitleCue>> = emptyMap(),
+    val generatingSubtitleKeys: Set<String> = emptySet(),
+    val subtitleStatusByKey: Map<String, String> = emptyMap(),
+    val subtitleErrorByKey: Map<String, String> = emptyMap(),
     val userProfile: UserProfile? = null,
     val authMode: AuthMode = AuthMode.GOOGLE,
     val accountEmail: String? = null,
@@ -218,6 +223,7 @@ class AuraViewModel(
     private val retryAttemptByKey = ConcurrentHashMap<String, Int>()
     private val retryCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val retryWakeJobs = ConcurrentHashMap<String, Job>()
+    private val subtitleGenJobs = ConcurrentHashMap<String, Job>()
     private val fetchingCoverMetaIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
     private val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     private var lastProgressSyncMs = 0L
@@ -293,8 +299,24 @@ class AuraViewModel(
         if (api.wifiTurboMode != vault.wifiTurboMode) {
             api.setWifiTurboEnabled(vault.wifiTurboMode)
         }
+        viewModelScope.launch {
+            DramaTranslator.translationUpdates.collect { delta ->
+                applyTranslationDelta(delta)
+            }
+        }
 
-        val validOffline = vault.offlineEpisodes.distinctBy { it.videoId to it.epNum }
+        val validOffline = vault.offlineEpisodes
+            .distinctBy { it.videoId to it.epNum }
+            .map { ep ->
+                val normalized = DramaTranslator.formatDramaTitle(ep.title).ifBlank { ep.title }
+                if (normalized == ep.title) ep else ep.copy(title = normalized)
+            }
+        val normalizedHistory = vault.history
+            .distinctBy { h -> h.id }
+            .map { h ->
+                val normalized = DramaTranslator.formatDramaTitle(h.title).ifBlank { h.title }
+                if (normalized == h.title) h else h.copy(title = normalized)
+            }
         val completedKeys = validOffline.map { "${it.videoId}:${it.epNum}" }.toSet()
         val restoredActive = LinkedHashMap<String, ActiveDownload>()
         vault.pendingDownloads.forEach { task ->
@@ -312,11 +334,12 @@ class AuraViewModel(
                     totalBytes = task.totalBytes,
                     reportedPercent = 0
                 )
+                val cleanTitle = DramaTranslator.formatDramaTitle(task.title).ifBlank { task.title }
                 val restoredItem = ActiveDownload(
                     key = taskKey,
                     videoId = task.videoId,
                     epNum = task.epNum,
-                    title = "${task.title} - EP ${task.epNum}",
+                    title = "$cleanTitle - EP ${task.epNum}",
                     cover = task.cover,
                     progressPercent = safePct,
                     speedBytesPerSec = 0L,
@@ -337,7 +360,7 @@ class AuraViewModel(
                 favs = vault.favs,
                 watchLater = vault.watchLater,
                 follows = vault.follows,
-                history = vault.history.distinctBy { h -> h.id },
+                history = normalizedHistory,
                 searchHist = vault.searchHist.distinctBy { q -> q.lowercase() },
                 offlineEpisodes = validOffline,
                 verifiedOfflineKeys = validOffline.map { ep -> ep.videoId to ep.epNum }.toSet(),
@@ -365,6 +388,7 @@ class AuraViewModel(
                 autoSkipIntroSec = vault.autoSkipIntroSec,
                 audioSyncOffsetMs = vault.audioSyncOffsetMs,
                 subtitleSettings = vault.subtitleSettings,
+                autoGenerateOfflineCc = vault.autoGenerateOfflineCc,
                 userProfile = initialProfile,
                 authMode = authMode,
                 accountEmail = accountEmail,
@@ -391,11 +415,19 @@ class AuraViewModel(
                 null
             }
             if (mergedVault != null) {
-                val mergedKeys = mergedVault.offlineEpisodes.map { it.videoId to it.epNum }.toSet()
+                val normalizedMergedOffline = mergedVault.offlineEpisodes.map { ep ->
+                    val normalized = DramaTranslator.formatDramaTitle(ep.title).ifBlank { ep.title }
+                    if (normalized == ep.title) ep else ep.copy(title = normalized)
+                }
+                val normalizedMergedHistory = mergedVault.history.map { h ->
+                    val normalized = DramaTranslator.formatDramaTitle(h.title).ifBlank { h.title }
+                    if (normalized == h.title) h else h.copy(title = normalized)
+                }
+                val mergedKeys = normalizedMergedOffline.map { it.videoId to it.epNum }.toSet()
                 _uiState.update { state ->
-                    val combinedOffline = (state.offlineEpisodes + mergedVault.offlineEpisodes)
+                    val combinedOffline = (state.offlineEpisodes + normalizedMergedOffline)
                         .distinctBy { it.videoId to it.epNum }
-                    val combinedHistory = (state.history + mergedVault.history)
+                    val combinedHistory = (state.history + normalizedMergedHistory)
                         .sortedByDescending { it.at }
                         .distinctBy { it.id }
                         .take(40)
@@ -416,8 +448,8 @@ class AuraViewModel(
                 }
                 if (cloudRepository != null && authMode == AuthMode.GOOGLE && currentUserId.isNotBlank()) {
                     pushVaultToCloud(immediate = false)
-                    if (mergedVault.history.isNotEmpty()) {
-                        runCatching { cloudRepository.syncWatchHistoryBatch(currentUserId, mergedVault.history) }
+                    if (normalizedMergedHistory.isNotEmpty()) {
+                        runCatching { cloudRepository.syncWatchHistoryBatch(currentUserId, normalizedMergedHistory) }
                     }
                 }
             }
@@ -505,6 +537,18 @@ class AuraViewModel(
                 }
                 if (prunedAny) {
                     saveLocalOnly()
+                }
+            }
+            val savedSubs = HashMap<String, List<SubtitleCue>>()
+            _uiState.value.offlineEpisodes.forEach { ep ->
+                val cues = OfflineSubtitleGenerator.loadSavedSubtitles(mediaRoot, ep.videoId, ep.epNum)
+                if (cues.isNotEmpty()) {
+                    savedSubs["${ep.videoId}:${ep.epNum}"] = cues
+                }
+            }
+            if (savedSubs.isNotEmpty()) {
+                _uiState.update { state ->
+                    state.copy(offlineSubtitlesByKey = state.offlineSubtitlesByKey + savedSubs)
                 }
             }
         }
@@ -722,15 +766,19 @@ class AuraViewModel(
                     }
                 }
                 .collect { remoteHistory ->
+                    val normalizedRemoteHistory = remoteHistory.map { h ->
+                        val normalized = DramaTranslator.formatDramaTitle(h.title).ifBlank { h.title }
+                        if (normalized == h.title) h else h.copy(title = normalized)
+                    }
                     val localHistory = _uiState.value.history
-                    val remoteIds = remoteHistory.map { it.id }.toSet()
+                    val remoteIds = normalizedRemoteHistory.map { it.id }.toSet()
                     val localOnlyEntries = if (!initialHistoryMerged) {
                         localHistory.filter { it.id !in remoteIds }
                     } else {
                         emptyList()
                     }
                     initialHistoryMerged = true
-                    val mergedHistory = (remoteHistory + localOnlyEntries)
+                    val mergedHistory = (normalizedRemoteHistory + localOnlyEntries)
                         .distinctBy { it.id }
                         .sortedByDescending { it.at }
                         .take(40)
@@ -773,6 +821,8 @@ class AuraViewModel(
             downloadJobs.values.toList().also { downloadJobs.clear() }
         }
         jobsToCancel.forEach { it.cancel() }
+        subtitleGenJobs.values.forEach { it.cancel() }
+        subtitleGenJobs.clear()
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()
         sleepTimerJob?.cancel()
@@ -847,7 +897,8 @@ class AuraViewModel(
             subtitleSettings = s.subtitleSettings,
             userProfile = s.userProfile,
             customBaseLineUrl = s.baseLineUrl,
-            pendingDownloads = pendingList
+            pendingDownloads = pendingList,
+            autoGenerateOfflineCc = s.autoGenerateOfflineCc
         )
     }
 
@@ -2699,12 +2750,18 @@ class AuraViewModel(
                 runCatching { File(baseDir, "${videoId}_ep${epNum}").deleteRecursively() }
             }
         }
+        val removedStrKeys = keys.map { (vId, ep) -> "$vId:$ep" }.toSet()
+        removedStrKeys.forEach { k -> subtitleGenJobs.remove(k)?.cancel() }
         _uiState.update { state ->
             state.copy(
                 offlineEpisodes = state.offlineEpisodes.filterNot {
                     keys.contains(it.videoId to it.epNum)
                 },
-                verifiedOfflineKeys = state.verifiedOfflineKeys - keys
+                verifiedOfflineKeys = state.verifiedOfflineKeys - keys,
+                offlineSubtitlesByKey = state.offlineSubtitlesByKey - removedStrKeys,
+                generatingSubtitleKeys = state.generatingSubtitleKeys - removedStrKeys,
+                subtitleStatusByKey = state.subtitleStatusByKey - removedStrKeys,
+                subtitleErrorByKey = state.subtitleErrorByKey - removedStrKeys
             )
         }
         saveLocalOnly()
@@ -3245,6 +3302,102 @@ class AuraViewModel(
         saveLocalOnly()
     }
 
+    fun setAutoGenerateOfflineCc(enabled: Boolean) {
+        _uiState.update { it.copy(autoGenerateOfflineCc = enabled) }
+        saveLocalOnly()
+        showToast(
+            if (enabled) "Auto-Generate English CC enabled for new downloads"
+            else "Auto-Generate English CC set to manual on-demand"
+        )
+    }
+
+    fun generateOfflineEnglishSubtitles(
+        videoId: Int,
+        epNum: Int,
+        forceRegenerate: Boolean = false,
+        silent: Boolean = false
+    ) {
+        val key = "$videoId:$epNum"
+        if (_uiState.value.generatingSubtitleKeys.contains(key)) {
+            if (!silent) showToast("English CC is already generating for Episode $epNum")
+            return
+        }
+        val isDownloaded = _uiState.value.offlineEpisodes.any { it.videoId == videoId && it.epNum == epNum } ||
+            _uiState.value.verifiedOfflineKeys.contains(videoId to epNum)
+        if (!isDownloaded) {
+            if (!silent) showToast("Download this episode first to generate voice English CC")
+            return
+        }
+
+        subtitleGenJobs.remove(key)?.cancel()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { st ->
+                st.copy(
+                    generatingSubtitleKeys = st.generatingSubtitleKeys + key,
+                    subtitleStatusByKey = st.subtitleStatusByKey + (key to "Extracting audio..."),
+                    subtitleErrorByKey = st.subtitleErrorByKey - key
+                )
+            }
+            if (!silent) {
+                showToast("Generating English CC from voice for EP $epNum...")
+            }
+            try {
+                val mediaRoot = repository.offlineMediaDir()
+                val res = OfflineSubtitleGenerator.generateEnglishSubtitlesForDownload(
+                    mediaDir = mediaRoot,
+                    videoId = videoId,
+                    epNum = epNum,
+                    forceRegenerate = forceRegenerate,
+                    onStatus = { statusText ->
+                        _uiState.update { st ->
+                            st.copy(subtitleStatusByKey = st.subtitleStatusByKey + (key to statusText))
+                        }
+                    }
+                )
+                res.fold(
+                    onSuccess = { cues ->
+                        _uiState.update { st ->
+                            st.copy(
+                                offlineSubtitlesByKey = st.offlineSubtitlesByKey + (key to cues),
+                                generatingSubtitleKeys = st.generatingSubtitleKeys - key,
+                                subtitleStatusByKey = st.subtitleStatusByKey + (key to "English CC ready (${cues.size} lines)"),
+                                subtitleErrorByKey = st.subtitleErrorByKey - key,
+                                subtitleSettings = st.subtitleSettings.copy(enabled = true)
+                            )
+                        }
+                        if (!silent) {
+                            showToast("English CC generated for EP $epNum (${cues.size} lines)")
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.localizedMessage ?: "Failed to generate English CC"
+                        _uiState.update { st ->
+                            st.copy(
+                                generatingSubtitleKeys = st.generatingSubtitleKeys - key,
+                                subtitleStatusByKey = st.subtitleStatusByKey - key,
+                                subtitleErrorByKey = st.subtitleErrorByKey + (key to msg)
+                            )
+                        }
+                        if (!silent) {
+                            showToast(msg)
+                        }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                _uiState.update { st ->
+                    st.copy(
+                        generatingSubtitleKeys = st.generatingSubtitleKeys - key,
+                        subtitleStatusByKey = st.subtitleStatusByKey - key
+                    )
+                }
+                throw ce
+            } finally {
+                subtitleGenJobs.remove(key)
+            }
+        }
+        subtitleGenJobs[key] = job
+    }
+
     fun toggleMute() {
         _uiState.update { it.copy(isMuted = !it.isMuted) }
     }
@@ -3261,7 +3414,154 @@ class AuraViewModel(
         if (_uiState.value.playbackLocked == locked) return
         _uiState.update { it.copy(playbackLocked = locked) }
         if (!silent) {
-            showToast(if (locked) "Clean View & Lock ON" else "Clean View & Lock OFF")
+            showToast(if (locked) "Clean View ON" else "Clean View OFF")
+        }
+    }
+
+    internal fun applyTranslationDelta(delta: TranslationBatchDelta) {
+        if (delta.fallbackToTranslated.isEmpty() && delta.rawToTranslated.isEmpty()) return
+        fun resolveText(current: String): String {
+            if (current.isBlank()) return current
+            delta.fallbackToTranslated[current]?.let { return it }
+            delta.rawToTranslated[current]?.let { return it }
+            return current
+        }
+        fun patchCard(card: VideoCard): VideoCard {
+            val newTitle = resolveText(card.title)
+            val newDesc = resolveText(card.description)
+            val newAuthorName = resolveText(card.author.name)
+            var tagsChanged = false
+            val newTags = card.tags.map { tag ->
+                val mapped = resolveText(tag)
+                if (mapped != tag) tagsChanged = true
+                mapped
+            }
+            if (newTitle == card.title && newDesc == card.description && newAuthorName == card.author.name && !tagsChanged) {
+                return card
+            }
+            return card.copy(
+                title = newTitle,
+                description = newDesc,
+                tags = if (tagsChanged) newTags else card.tags,
+                author = if (newAuthorName != card.author.name) card.author.copy(name = newAuthorName) else card.author
+            )
+        }
+        fun patchDetail(detail: Detail): Detail {
+            val newTitle = resolveText(detail.title)
+            val newDesc = resolveText(detail.description)
+            val newAuthorName = resolveText(detail.author.name)
+            var tagsChanged = false
+            val newTags = detail.tags.map { tag ->
+                val mapped = resolveText(tag)
+                if (mapped != tag) tagsChanged = true
+                mapped
+            }
+            if (newTitle == detail.title && newDesc == detail.description && newAuthorName == detail.author.name && !tagsChanged) {
+                return detail
+            }
+            return detail.copy(
+                title = newTitle,
+                description = newDesc,
+                tags = if (tagsChanged) newTags else detail.tags,
+                author = if (newAuthorName != detail.author.name) detail.author.copy(name = newAuthorName) else detail.author
+            )
+        }
+        _uiState.update { st ->
+            st.copy(
+                homeCatalog = st.homeCatalog.map(::patchCard),
+                shortDramas = st.shortDramas.map(::patchCard),
+                animeDramas = st.animeDramas.map(::patchCard),
+                knownVideos = st.knownVideos.mapValues { (_, c) -> patchCard(c) },
+                detailCache = st.detailCache.mapValues { (_, d) -> patchDetail(d) },
+                playInfoCache = st.playInfoCache.mapValues { (_, info) ->
+                    val newTitle = resolveText(info.title)
+                    var subsChanged = false
+                    val newSubs = info.subtitles.map { cue ->
+                        val mapped = resolveText(cue.text)
+                        if (mapped != cue.text) {
+                            subsChanged = true
+                            cue.copy(text = mapped)
+                        } else {
+                            cue
+                        }
+                    }
+                    if (newTitle == info.title && !subsChanged) info
+                    else info.copy(
+                        title = newTitle,
+                        subtitles = if (subsChanged) newSubs else info.subtitles
+                    )
+                },
+                channelVideos = st.channelVideos.mapValues { (_, list) -> list.map(::patchCard) },
+                tagVideos = st.tagVideos.mapValues { (_, list) -> list.map(::patchCard) },
+                topicVideos = st.topicVideos.mapValues { (_, list) -> list.map(::patchCard) },
+                searchResults = st.searchResults.map(::patchCard),
+                rankingItems = st.rankingItems.map { r ->
+                    val newTitle = resolveText(r.title)
+                    val newTags = r.tags.map(::resolveText)
+                    if (newTitle == r.title && newTags == r.tags) r else r.copy(title = newTitle, tags = newTags)
+                },
+                hotSearches = st.hotSearches.map { h ->
+                    val newTitle = resolveText(h.title)
+                    if (newTitle == h.title) h else h.copy(title = newTitle)
+                },
+                relatedByVideo = st.relatedByVideo.mapValues { (_, list) -> list.map(::patchCard) },
+                creatorVideos = st.creatorVideos.mapValues { (_, list) -> list.map(::patchCard) },
+                topics = st.topics.map { t ->
+                    val newTitle = resolveText(t.title)
+                    val newIntro = resolveText(t.intro)
+                    if (newTitle == t.title && newIntro == t.intro) t else t.copy(title = newTitle, intro = newIntro)
+                },
+                communityPosts = st.communityPosts.map { p ->
+                    val newTitle = resolveText(p.title)
+                    val newDesc = resolveText(p.desc)
+                    val newContent = resolveText(p.content)
+                    if (newTitle == p.title && newDesc == p.desc && newContent == p.content) p
+                    else p.copy(title = newTitle, desc = newDesc, content = newContent)
+                },
+                searchPostResults = st.searchPostResults.map { p ->
+                    val newTitle = resolveText(p.title)
+                    val newDesc = resolveText(p.desc)
+                    val newContent = resolveText(p.content)
+                    if (newTitle == p.title && newDesc == p.desc && newContent == p.content) p
+                    else p.copy(title = newTitle, desc = newDesc, content = newContent)
+                },
+                postDetailCache = st.postDetailCache.mapValues { (_, p) ->
+                    val newTitle = resolveText(p.title)
+                    val newDesc = resolveText(p.desc)
+                    val newContent = resolveText(p.content)
+                    if (newTitle == p.title && newDesc == p.desc && newContent == p.content) p
+                    else p.copy(title = newTitle, desc = newDesc, content = newContent)
+                },
+                commentsByVideo = st.commentsByVideo.mapValues { (_, list) ->
+                    list.map { c ->
+                        val newText = resolveText(c.text)
+                        val newNick = resolveText(c.nickname)
+                        if (newText == c.text && newNick == c.nickname) c else c.copy(text = newText, nickname = newNick)
+                    }
+                },
+                history = st.history.map { h ->
+                    val newTitle = resolveText(h.title)
+                    if (newTitle == h.title) h else h.copy(title = newTitle)
+                },
+                offlineEpisodes = st.offlineEpisodes.map { ep ->
+                    val newTitle = resolveText(ep.title)
+                    if (newTitle == ep.title) ep else ep.copy(title = newTitle)
+                },
+                activeDownloads = st.activeDownloads.mapValues { (_, dl) ->
+                    val base = dl.title.substringBefore(" - EP")
+                    val suffix = dl.title.removePrefix(base)
+                    val mappedBase = resolveText(base)
+                    if (mappedBase == base) dl else dl.copy(title = "$mappedBase$suffix")
+                },
+                subScreenStack = st.subScreenStack.map { sub ->
+                    if (sub is SubScreen.ContextFeed) {
+                        sub.copy(
+                            title = resolveText(sub.title),
+                            items = sub.items.map(::patchCard)
+                        )
+                    } else sub
+                }
+            )
         }
     }
 
@@ -3787,6 +4087,9 @@ class AuraViewModel(
                 waitingReason = null
             )
         }
+        _uiState.update { state ->
+            state.copy(playInfoCache = state.playInfoCache - key)
+        }
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
         if (!silentQueue) {
@@ -4188,6 +4491,14 @@ class AuraViewModel(
                         AesImageDecryptor.loadBitmap(finalCover, requestedMaxDimPx = 480)
                     }
                 }
+                if (_uiState.value.autoGenerateOfflineCc) {
+                    generateOfflineEnglishSubtitles(
+                        videoId = video.id,
+                        epNum = epNum,
+                        forceRegenerate = false,
+                        silent = true
+                    )
+                }
                 showToast("Downloaded $finalTitle EP $epNum (${api.formatBytes(totalBytes)})")
             } catch (_: AuraApiClient.DownloadSlotYieldedException) {
                 val isItemPaused = _uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)
@@ -4354,7 +4665,12 @@ class AuraViewModel(
                 waitingReason = netWait
             )
         }
-        _uiState.update { it.copy(isDownloadQueuePaused = false) }
+        _uiState.update {
+            it.copy(
+                isDownloadQueuePaused = false,
+                playInfoCache = it.playInfoCache - key
+            )
+        }
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
         scheduleDownloadWorkers()
@@ -4381,6 +4697,7 @@ class AuraViewModel(
         _uiState.update { state ->
             state.copy(
                 isDownloadQueuePaused = false,
+                playInfoCache = state.playInfoCache - retryableKeys.toSet(),
                 activeDownloads = state.activeDownloads.mapValues { (k, cur) ->
                     if (k in retryableKeys) {
                         val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
@@ -4781,7 +5098,9 @@ class AuraViewModel(
     }
 
     fun deleteOfflineEpisode(videoId: Int, epNum: Int, silent: Boolean = false) {
-        autoQueuedNextKeys.remove("$videoId:$epNum")
+        val strKey = "$videoId:$epNum"
+        autoQueuedNextKeys.remove(strKey)
+        subtitleGenJobs.remove(strKey)?.cancel()
         val targetDir = File(repository.offlineMediaDir(), "${videoId}_ep${epNum}")
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { targetDir.deleteRecursively() }
@@ -4791,7 +5110,11 @@ class AuraViewModel(
                 offlineEpisodes = state.offlineEpisodes.filterNot {
                     it.videoId == videoId && it.epNum == epNum
                 },
-                verifiedOfflineKeys = state.verifiedOfflineKeys - (videoId to epNum)
+                verifiedOfflineKeys = state.verifiedOfflineKeys - (videoId to epNum),
+                offlineSubtitlesByKey = state.offlineSubtitlesByKey - strKey,
+                generatingSubtitleKeys = state.generatingSubtitleKeys - strKey,
+                subtitleStatusByKey = state.subtitleStatusByKey - strKey,
+                subtitleErrorByKey = state.subtitleErrorByKey - strKey
             )
         }
         saveLocalOnly()
@@ -4819,8 +5142,10 @@ class AuraViewModel(
             _uiState.value.offlineEpisodes.filter { it.videoId == videoId }.map { it.epNum } +
                 _uiState.value.activeDownloads.values.filter { it.videoId == videoId }.map { it.epNum }
             ).distinct()
-        toDeleteEps.forEach { epNum ->
-            autoQueuedNextKeys.remove("$videoId:$epNum")
+        val toDeleteKeys = toDeleteEps.map { epNum -> "$videoId:$epNum" }.toSet()
+        toDeleteKeys.forEach { key ->
+            autoQueuedNextKeys.remove(key)
+            subtitleGenJobs.remove(key)?.cancel()
         }
         val baseDir = repository.offlineMediaDir()
         viewModelScope.launch(Dispatchers.IO) {
@@ -4835,7 +5160,11 @@ class AuraViewModel(
             state.copy(
                 activeDownloads = state.activeDownloads - matchingActiveKeys.toSet(),
                 offlineEpisodes = state.offlineEpisodes.filterNot { it.videoId == videoId },
-                verifiedOfflineKeys = state.verifiedOfflineKeys.filterNot { it.first == videoId }.toSet()
+                verifiedOfflineKeys = state.verifiedOfflineKeys.filterNot { it.first == videoId }.toSet(),
+                offlineSubtitlesByKey = state.offlineSubtitlesByKey - toDeleteKeys,
+                generatingSubtitleKeys = state.generatingSubtitleKeys - toDeleteKeys,
+                subtitleStatusByKey = state.subtitleStatusByKey - toDeleteKeys,
+                subtitleErrorByKey = state.subtitleErrorByKey - toDeleteKeys
             )
         }
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
@@ -4849,6 +5178,8 @@ class AuraViewModel(
             downloadJobs.values.toList().also { downloadJobs.clear() }
         }
         cancelledJobs.forEach { it.cancel() }
+        subtitleGenJobs.values.forEach { it.cancel() }
+        subtitleGenJobs.clear()
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
         autoQueuedNextKeys.clear()
@@ -4868,6 +5199,10 @@ class AuraViewModel(
                 activeDownloads = emptyMap(),
                 offlineEpisodes = emptyList(),
                 verifiedOfflineKeys = emptySet(),
+                offlineSubtitlesByKey = emptyMap(),
+                generatingSubtitleKeys = emptySet(),
+                subtitleStatusByKey = emptyMap(),
+                subtitleErrorByKey = emptyMap(),
                 isDownloadQueuePaused = false
             )
         }

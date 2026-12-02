@@ -75,6 +75,7 @@ import com.aurastream.app.data.AuraCloudSyncRepository
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
+import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.data.ThemePreference
@@ -109,6 +110,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // STEP 1: Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase call
+        configureAppCheck(this, intent)
+        DramaTranslator.init(applicationContext)
         val budget = DeviceMemoryProfile.detect(applicationContext)
         AesImageDecryptor.configureForMemory(budget, cacheRootDir = applicationContext.cacheDir)
         enableEdgeToEdge()
