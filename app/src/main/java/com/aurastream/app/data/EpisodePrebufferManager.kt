@@ -299,7 +299,7 @@ object EpisodePrebufferManager {
                 if (read == C.RESULT_END_OF_INPUT || read < 0) break
                 if (read > 0) {
                     total += read
-                    if (total > MAX_PLAYLIST_BYTES) break
+                    if (total > MAX_PLAYLIST_BYTES) return null
                     out.write(buf, 0, read)
                 }
             }

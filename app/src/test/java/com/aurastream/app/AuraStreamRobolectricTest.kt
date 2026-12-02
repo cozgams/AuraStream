@@ -131,6 +131,14 @@ class AuraStreamRobolectricTest {
         assertEquals("", AuraApiClient.resolveMediaUrl("NULL"))
         assertEquals("", AuraApiClient.resolveMediaUrl("undefined"))
         assertEquals("", AuraApiClient.resolveMediaUrl("   "))
+        assertEquals(
+            "https://cdn.example.com/my%20cover.jpg",
+            AuraApiClient.resolveMediaUrl("https:\\/\\/cdn.example.com\\/my cover.jpg")
+        )
+        assertEquals(
+            "data:image/png;base64,AAAA",
+            AuraApiClient.resolveMediaUrl("data:image/png;base64,AAAA")
+        )
     }
 
     @Test
@@ -149,6 +157,19 @@ class AuraStreamRobolectricTest {
         assertTrue(AesImageDecryptor.isStandardImageHeader(avifHeader))
         assertFalse(AesImageDecryptor.isStandardImageHeader(htmlError))
         assertArrayEquals(avifHeader, AesImageDecryptor.decryptIfNeeded(avifHeader))
+
+        // Base64-wrapped AES-128-CBC and trailing-newline AES payloads must also decrypt cleanly
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        val keySpec = SecretKeySpec("f5d965df75336270".toByteArray(Charsets.UTF_8), "AES")
+        val ivSpec = IvParameterSpec("97b60394abc2fbe1".toByteArray(Charsets.UTF_8))
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec)
+        val encrypted = cipher.doFinal(pngHeader)
+        val withNewline = encrypted + "\n".toByteArray(Charsets.US_ASCII)
+        assertArrayEquals(pngHeader, AesImageDecryptor.decryptIfNeeded(withNewline))
+
+        val base64Wrapped = java.util.Base64.getEncoder().encodeToString(encrypted)
+            .toByteArray(Charsets.US_ASCII)
+        assertArrayEquals(pngHeader, AesImageDecryptor.decryptIfNeeded(base64Wrapped))
     }
 
     @Test

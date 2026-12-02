@@ -401,17 +401,25 @@ class AuraRepository internal constructor(
         }
         runCatching {
             val encoded = json.encodeToString(state)
-            prefs.edit()
+            val editor = prefs.edit()
                 .putString(scopedKey, encoded)
                 .putString(backupKey, encoded)
-                .apply()
+            val onMainThread = runCatching {
+                android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
+            }.getOrDefault(false)
+            if (onMainThread) {
+                editor.apply()
+            } else {
+                editor.commit()
+            }
         }
     }
 
-    fun mergeFromAccount(sourceAccountKey: String) {
-        if (sourceAccountKey.isBlank() || sourceAccountKey == accountKey) return
-        val sourceRaw = prefs.getString("vault_json_v3_$sourceAccountKey", null) ?: return
-        val source = runCatching { json.decodeFromString<PersistedVaultState>(sourceRaw) }.getOrNull() ?: return
+    @Synchronized
+    fun mergeFromAccount(sourceAccountKey: String): PersistedVaultState? {
+        if (sourceAccountKey.isBlank() || sourceAccountKey == accountKey) return null
+        val sourceRaw = prefs.getString("vault_json_v3_$sourceAccountKey", null) ?: return null
+        val source = runCatching { json.decodeFromString<PersistedVaultState>(sourceRaw) }.getOrNull() ?: return null
         val target = loadVaultState()
         val mergedHistory = (target.history + source.history)
             .sortedByDescending { it.at }
@@ -434,6 +442,7 @@ class AuraRepository internal constructor(
             offlineEpisodes = mergedOffline
         )
         saveVaultState(merged)
+        return merged
     }
 
     fun syncDownloadNotification(activeDownloads: Map<String, ActiveDownload>) {
@@ -490,18 +499,49 @@ class AuraRepository internal constructor(
             return File(rawPath)
         }
 
+        internal fun isLikelyTextErrorBytes(buf: ByteArray, len: Int): Boolean {
+            val sampleLen = minOf(len, buf.size, 128)
+            if (sampleLen <= 0) return false
+            // Binary media & AES-128 ciphertext contain control bytes or invalid UTF-8 sequences;
+            // real HTML/XML/JSON/text error responses are printable text in their opening bytes.
+            for (i in 0 until sampleLen) {
+                val b = buf[i].toInt() and 0xFF
+                val isControl = b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D && b != 0x0C
+                if (isControl || b == 0x7F) return false
+            }
+            val raw = String(buf, 0, sampleLen, Charsets.UTF_8)
+            if (raw.indexOf('\uFFFD') >= 0) return false
+            val prefix = raw.trimStart().lowercase()
+            if (prefix.isEmpty()) return false
+            if (prefix.startsWith("<!doc") ||
+                prefix.startsWith("<html") ||
+                prefix.startsWith("<?xml")
+            ) {
+                return true
+            }
+            if (prefix.startsWith("error")) {
+                val next = prefix.getOrNull(5)
+                if (next == null || next == ':' || next == ' ' || next == '-' || next == '\n' || next == '\r') {
+                    return true
+                }
+            }
+            if (prefix.startsWith("{")) {
+                val after = prefix.drop(1).trimStart()
+                if (after.startsWith("\"") || after.startsWith("}")) return true
+            }
+            if (prefix.startsWith("[")) {
+                val after = prefix.drop(1).trimStart()
+                if (after.startsWith("{") || after.startsWith("\"") || after.startsWith("]")) return true
+            }
+            return false
+        }
+
         private fun looksLikeTextErrorPayload(file: File): Boolean {
             return runCatching {
                 val sample = ByteArray(128)
                 val read = file.inputStream().use { it.read(sample) }
                 if (read <= 0) return true
-                val prefix = String(sample, 0, read, Charsets.UTF_8).trimStart().lowercase()
-                prefix.startsWith("<!doc") ||
-                    prefix.startsWith("<html") ||
-                    prefix.startsWith("<?xml") ||
-                    prefix.startsWith("{") ||
-                    prefix.startsWith("[") ||
-                    prefix.startsWith("error")
+                isLikelyTextErrorBytes(sample, read)
             }.getOrDefault(true)
         }
 
@@ -514,7 +554,11 @@ class AuraRepository internal constructor(
                 val parent = file.parentFile ?: return false
                 val text = runCatching { file.readText() }.getOrNull().orEmpty()
                 if (!text.contains("#EXTM3U")) return false
-                val uriAttrRegex = Regex("""URI=["']([^"']+)["']""")
+                val uriAttrRegex = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
+                fun extractUriAttr(line: String): String? {
+                    val m = uriAttrRegex.find(line) ?: return null
+                    return (1..3).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }
+                }
                 fun resolveLocalEntry(ref: String): File? {
                     if (ref.startsWith("http://", ignoreCase = true) || ref.startsWith("https://", ignoreCase = true)) {
                         return null
@@ -529,21 +573,28 @@ class AuraRepository internal constructor(
                 for (rawLine in text.lineSequence()) {
                     val trimmed = rawLine.trim()
                     if (trimmed.isEmpty()) continue
-                    if (trimmed.startsWith("#EXT-X-KEY")) {
+                    if (trimmed.contains("http://", ignoreCase = true) || trimmed.contains("https://", ignoreCase = true)) {
+                        return false
+                    }
+                    if (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
                         if (trimmed.contains("METHOD=NONE", ignoreCase = true)) continue
-                        val uriRef = uriAttrRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                        val uriRef = extractUriAttr(trimmed)
                         if (!uriRef.isNullOrBlank()) {
                             val keyFile = resolveLocalEntry(uriRef) ?: return false
                             if (!keyFile.exists() || !keyFile.isFile || keyFile.length() <= 0L) return false
                         }
                         continue
                     }
-                    if (trimmed.startsWith("#EXT-X-MAP") || trimmed.startsWith("#EXT-X-MEDIA")) {
-                        val uriRef = uriAttrRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                    if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true) ||
+                        trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true) ||
+                        trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true) ||
+                        trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true)
+                    ) {
+                        val uriRef = extractUriAttr(trimmed)
                         if (!uriRef.isNullOrBlank()) {
                             val auxFile = resolveLocalEntry(uriRef) ?: return false
                             if (!auxFile.exists() || !auxFile.isFile || auxFile.length() <= 0L) return false
-                        } else if (trimmed.startsWith("#EXT-X-MAP")) {
+                        } else if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)) {
                             return false
                         }
                         continue

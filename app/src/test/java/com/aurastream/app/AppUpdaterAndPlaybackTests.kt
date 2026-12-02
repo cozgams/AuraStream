@@ -16,6 +16,7 @@ import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadForegroundService
+import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.PendingDownloadTask
 import com.aurastream.app.data.PersistedVaultState
@@ -1748,6 +1749,592 @@ class AppUpdaterAndPlaybackTests {
             mediaRoot.deleteRecursively()
         }
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun parallelDownloadSchedulerRunsStrictlyTwoAtOnceAndCompletesDramaSessionFirst() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val mp4Bytes = validTestMp4Bytes()
+        val activeMediaTransfers = AtomicInteger(0)
+        val maxConcurrentObserved = AtomicInteger(0)
+        val completionOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        executor.submit {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@use
+                        var contentLen = 0
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLen = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (contentLen > 0) {
+                            val buf = CharArray(contentLen)
+                            var r = 0
+                            while (r < contentLen) {
+                                val n = reader.read(buf, r, contentLen - r)
+                                if (n < 0) break
+                                r += n
+                            }
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        when {
+                            path.startsWith("/api/edge/request") || path.startsWith("/api/playback/request") -> {
+                                out.write(
+                                    ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .toByteArray(Charsets.US_ASCII)
+                                )
+                            }
+                            path.contains("/api/videos/") && path.contains("/episodes/") && path.contains("/playback") -> {
+                                val vid = path.substringAfter("/api/videos/").substringBefore("/").toIntOrNull() ?: 0
+                                val ep = path.substringAfter("/episodes/").substringBefore("/").toIntOrNull() ?: 1
+                                val json = """{"video_url":"http://127.0.0.1:$port/media/${vid}_${ep}.mp4"}""".toByteArray(Charsets.UTF_8)
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.size}\r\nConnection: close\r\n\r\n")
+                                        .toByteArray(Charsets.US_ASCII)
+                                )
+                                out.write(json)
+                            }
+                            path.startsWith("/media/") -> {
+                                val nowActive = activeMediaTransfers.incrementAndGet()
+                                while (true) {
+                                    val prev = maxConcurrentObserved.get()
+                                    if (nowActive <= prev || maxConcurrentObserved.compareAndSet(prev, nowActive)) break
+                                }
+                                try {
+                                    Thread.sleep(240)
+                                    val tag = path.removePrefix("/media/").substringBefore(".mp4")
+                                    completionOrder.add(tag)
+                                    out.write(
+                                        ("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${mp4Bytes.size}\r\nConnection: close\r\n\r\n")
+                                            .toByteArray(Charsets.US_ASCII)
+                                    )
+                                    out.write(mp4Bytes)
+                                } finally {
+                                    activeMediaTransfers.decrementAndGet()
+                                }
+                            }
+                            else -> {
+                                val emptyJson = """{"items":[]}""".toByteArray(Charsets.UTF_8)
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${emptyJson.size}\r\nConnection: close\r\n\r\n")
+                                        .toByteArray(Charsets.US_ASCII)
+                                )
+                                out.write(emptyJson)
+                            }
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val mediaRoot = Files.createTempDirectory("aura_parallel_two").toFile()
+        val prefs = TestMemoryPrefs()
+        val vmStore = ViewModelStore()
+        val prevLine = AuraApiClient.currentBase
+        try {
+            AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
+            AuraApiClient.clearApiCache()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "parallel_two")
+            repo.saveVaultState(PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port", autoLine = false))
+            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            vmStore.put("parallel_two_vm", vm)
+
+            val drama1 = VideoCard(id = 9201, title = "Session Drama One", cover = "", episodeCount = 3)
+            val drama2 = VideoCard(id = 9202, title = "Session Drama Two", cover = "", episodeCount = 3)
+            vm.batchDownloadEpisodes(drama1, listOf(1, 2, 3))
+            vm.batchDownloadEpisodes(drama2, listOf(1, 2, 3))
+
+            val start = System.currentTimeMillis()
+            while (System.currentTimeMillis() - start < 12_000L) {
+                if (vm.uiState.value.offlineEpisodes.size >= 6 && vm.uiState.value.activeDownloads.isEmpty()) break
+                delay(40)
+            }
+
+            assertEquals("All 6 episodes should finish downloading", 6, vm.uiState.value.offlineEpisodes.size)
+            assertTrue("Queue should be empty once done", vm.uiState.value.activeDownloads.isEmpty())
+            assertEquals("Parallel scheduler must run 2 episodes at once and never exceed 2", 2, maxConcurrentObserved.get())
+            assertEquals(
+                "Drama 1 must complete its 3-episode session before Drama 2 starts finishing",
+                listOf("9201", "9201", "9201"),
+                completionOrder.take(3).map { it.substringBefore("_") }
+            )
+        } finally {
+            AuraApiClient.setLine(prevLine, custom = false)
+            AuraApiClient.clearApiCache()
+            running.set(false)
+            runCatching { server.close() }
+            vmStore.clear()
+            delay(150)
+            executor.shutdownNow()
+            Dispatchers.resetMain()
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun togglePauseOnQueuedItemAndActiveItemPromotesNextWorkerCleanly() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val mp4Bytes = validTestMp4Bytes()
+        val holdEp1Gate = java.util.concurrent.CountDownLatch(1)
+
+        executor.submit {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@use
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        when {
+                            path.startsWith("/api/edge/request") || path.startsWith("/api/playback/request") -> {
+                                out.write(("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                            }
+                            path.contains("/api/videos/9301/episodes/") && path.contains("/playback") -> {
+                                val ep = path.substringAfter("/episodes/").substringBefore("/").toIntOrNull() ?: 1
+                                val json = """{"video_url":"http://127.0.0.1:$port/media/9301_${ep}.mp4"}""".toByteArray(Charsets.UTF_8)
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(json)
+                            }
+                            path.startsWith("/media/9301_1.mp4") -> {
+                                holdEp1Gate.await(4, java.util.concurrent.TimeUnit.SECONDS)
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${mp4Bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(mp4Bytes)
+                            }
+                            path.startsWith("/media/9301_") -> {
+                                Thread.sleep(120)
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${mp4Bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(mp4Bytes)
+                            }
+                            else -> {
+                                val emptyJson = """{"items":[]}""".toByteArray(Charsets.UTF_8)
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${emptyJson.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(emptyJson)
+                            }
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val mediaRoot = Files.createTempDirectory("aura_pause_queued").toFile()
+        val prefs = TestMemoryPrefs()
+        val vmStore = ViewModelStore()
+        val prevLine = AuraApiClient.currentBase
+        try {
+            AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
+            AuraApiClient.clearApiCache()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "pause_queued")
+            repo.saveVaultState(PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port", autoLine = false))
+            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            vmStore.put("pause_queued_vm", vm)
+
+            val drama = VideoCard(id = 9301, title = "Queue Control", cover = "", episodeCount = 3)
+            vm.batchDownloadEpisodes(drama, listOf(1, 2, 3))
+            delay(180)
+
+            // Episode 3 starts in waiting queue while 1 and 2 hold the 2 parallel slots -> togglePauseDownload must pause 9301:3 cleanly
+            vm.togglePauseDownload("9301:3")
+            assertTrue("Queued item 9301:3 should be marked paused", vm.uiState.value.activeDownloads["9301:3"]?.paused == true)
+
+            holdEp1Gate.countDown()
+            val waitStart = System.currentTimeMillis()
+            while (System.currentTimeMillis() - waitStart < 6_000L) {
+                if (vm.uiState.value.offlineEpisodes.size == 2) break
+                delay(40)
+            }
+            assertEquals("Only unpaused Ep 1 and Ep 2 should finish", setOf(1, 2), vm.uiState.value.offlineEpisodes.map { it.epNum }.toSet())
+            assertTrue("Paused Ep 3 must remain paused in queue", vm.uiState.value.activeDownloads["9301:3"]?.paused == true)
+
+            // Resuming Ep 3 completes the queue cleanly
+            vm.togglePauseDownload("9301:3")
+            val resumeStart = System.currentTimeMillis()
+            while (System.currentTimeMillis() - resumeStart < 6_000L) {
+                if (vm.uiState.value.offlineEpisodes.size == 3 && vm.uiState.value.activeDownloads.isEmpty()) break
+                delay(40)
+            }
+            assertEquals(setOf(1, 2, 3), vm.uiState.value.offlineEpisodes.map { it.epNum }.toSet())
+        } finally {
+            holdEp1Gate.countDown()
+            AuraApiClient.setLine(prevLine, custom = false)
+            AuraApiClient.clearApiCache()
+            running.set(false)
+            runCatching { server.close() }
+            vmStore.clear()
+            delay(150)
+            executor.shutdownNow()
+            Dispatchers.resetMain()
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun offlinePlaybackSkipsNetworkCallsAndRejectsPlaylistWithRemoteUrls() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = Files.createTempDirectory("aura_offline_zero_net").toFile()
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val video9401NetworkHits = AtomicInteger(0)
+
+        executor.submit {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@use
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        if (path.contains("9401")) {
+                            video9401NetworkHits.incrementAndGet()
+                        }
+                        val out = s.getOutputStream()
+                        val emptyJson = """{"items":[]}""".toByteArray(Charsets.UTF_8)
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${emptyJson.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        out.write(emptyJson)
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val prevLine = AuraApiClient.currentBase
+        val vmStore = ViewModelStore()
+        try {
+            // 1. Offline HLS validation must reject any playlist still referencing http(s):// URIs (e.g. I-FRAME-STREAM-INF / SESSION-KEY)
+            val leakyHlsDir = File(tempDir, "leaky_hls").apply { mkdirs() }
+            File(leakyHlsDir, "seg_0.ts").writeBytes(ByteArray(2048) { 0x47 })
+            val leakyIndex = File(leakyHlsDir, "index.m3u8").apply {
+                writeText(
+                    """
+                    #EXTM3U
+                    #EXT-X-PLAYLIST-TYPE:VOD
+                    #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=120000,URI="https://cdn.example.com/iframe.m3u8"
+                    #EXTINF:4.0,
+                    seg_0.ts
+                    #EXT-X-ENDLIST
+                    """.trimIndent()
+                )
+            }
+            assertFalse(
+                "Offline HLS playlist containing remote https:// URI must be rejected",
+                AuraRepository.isOfflineMediaPlayable("file://${leakyIndex.absolutePath}")
+            )
+
+            // 2. Verified offline episode playback must fire 0 network calls from ViewModel hooks
+            val localEp1 = File(tempDir, "9401_ep1.mp4").apply { writeBytes(validTestMp4Bytes()) }
+            AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
+            AuraApiClient.clearApiCache()
+            val prefs = TestMemoryPrefs()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "offline_zero_net")
+            repo.saveVaultState(
+                PersistedVaultState(
+                    customBaseLineUrl = "http://127.0.0.1:$port",
+                    autoLine = false,
+                    nextEpisodePreload = true,
+                    autoDownloadNext = true,
+                    offlineEpisodes = listOf(
+                        OfflineEpisode(
+                            videoId = 9401,
+                            epNum = 1,
+                            title = "Pure Offline Drama",
+                            epTitle = "Episode 1",
+                            cover = "",
+                            videoUrl = "file://${localEp1.absolutePath}",
+                            sizeBytes = localEp1.length()
+                        )
+                    )
+                )
+            )
+            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            vmStore.put("offline_zero_net_vm", vm)
+            delay(150)
+            video9401NetworkHits.set(0)
+
+            val card = VideoCard(id = 9401, title = "Pure Offline Drama", cover = "", episodeCount = 5)
+            vm.openDramaInFeed(card, epNum = 1)
+            vm.ensureVideoDetailLoaded(9401, epNum = 1, forceRefreshPlay = false)
+            vm.selectEpisode(card, epNum = 1)
+            vm.onPlaybackProgress(card, epNum = 1, positionSec = 85, durationSec = 100, isOfflinePlayback = true)
+            delay(250)
+
+            assertEquals("Offline verified episode playback must hit network 0 times", 0, video9401NetworkHits.get())
+            val savedHist = vm.uiState.value.history.firstOrNull { it.id == 9401 }
+            assertNotNull("Local watch progress must still be recorded during offline playback", savedHist)
+            assertEquals(85, savedHist?.t)
+        } finally {
+            AuraApiClient.setLine(prevLine, custom = false)
+            AuraApiClient.clearApiCache()
+            running.set(false)
+            runCatching { server.close() }
+            vmStore.clear()
+            delay(150)
+            executor.shutdownNow()
+            Dispatchers.resetMain()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedHlsSegmentsStartingWithBraceOrBracketBytesDownloadAndValidateCleanly() = runBlocking {
+        val tempDir = Files.createTempDirectory("aura_enc_hls_brace").toFile()
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+
+        // Simulate AES-128 ciphertext whose first byte happens to be '{' (0x7B), '[' (0x5B), or "error" + binary
+        val seg0Cipher = ByteArray(4096) { i -> ((i * 73 + 19) and 0xFF).toByte() }.apply {
+            this[0] = '{'.code.toByte()
+            this[1] = 0x00
+            this[2] = 0xFF.toByte()
+            this[3] = 0x81.toByte()
+        }
+        val seg1Cipher = ByteArray(4096) { i -> ((i * 41 + 7) and 0xFF).toByte() }.apply {
+            this[0] = '['.code.toByte()
+            this[1] = 0x02
+            this[2] = 0xFE.toByte()
+            this[3] = 0x00
+        }
+        val seg2Cipher = ByteArray(4096) { i -> ((i * 29 + 3) and 0xFF).toByte() }.apply {
+            "error".toByteArray(Charsets.US_ASCII).copyInto(this, 0)
+            this[5] = 0x00
+            this[6] = 0xD3.toByte()
+            this[7] = 0xFF.toByte()
+        }
+        val aesKeyBytes = ByteArray(16) { i -> (0xA0 + i).toByte() }
+
+        executor.submit {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@use
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        val (contentType, body) = when {
+                            path.endsWith("/index.m3u8") -> "application/vnd.apple.mpegurl" to """
+                                #EXTM3U
+                                #EXT-X-VERSION:3
+                                #EXT-X-TARGETDURATION:4
+                                #EXT-X-KEY:METHOD=AES-128,URI="enc.key"
+                                #EXTINF:4.0,
+                                seg_0.ts
+                                #EXTINF:4.0,
+                                seg_1.ts
+                                #EXTINF:4.0,
+                                seg_2.ts
+                                #EXT-X-ENDLIST
+                            """.trimIndent().toByteArray(Charsets.UTF_8)
+                            path.endsWith("/enc.key") -> "application/octet-stream" to aesKeyBytes
+                            path.endsWith("/seg_0.ts") -> "video/mp2t" to seg0Cipher
+                            path.endsWith("/seg_1.ts") -> "video/mp2t" to seg1Cipher
+                            path.endsWith("/seg_2.ts") -> "video/mp2t" to seg2Cipher
+                            else -> "text/plain" to "not found".toByteArray(Charsets.UTF_8)
+                        }
+                        val status = if (contentType == "text/plain") "404 Not Found" else "200 OK"
+                        out.write(("HTTP/1.1 $status\r\nContent-Type: $contentType\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        out.write(body)
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        try {
+            val targetDir = File(tempDir, "enc_ep").apply { mkdirs() }
+            val (savedFile, totalBytes) = AuraApiClient.downloadEpisodeMedia(
+                streamUrl = "http://127.0.0.1:$port/enc/index.m3u8",
+                headers = emptyMap(),
+                targetDir = targetDir,
+                onProgress = { _, _, _, _ -> }
+            )
+            assertTrue("Encrypted HLS download with '{' and '[' ciphertext prefixes must succeed", savedFile.exists())
+            assertTrue("Saved bytes should cover all 3 segments", totalBytes >= 12_000L)
+            assertTrue(
+                "Offline playback validator must accept encrypted HLS segments starting with '{' or '['",
+                AuraRepository.isOfflineMediaPlayable("file://${savedFile.absolutePath}")
+            )
+
+            // Real text/JSON/HTML soft errors must still be rejected
+            val realJsonErr = """{"code":403,"msg":"forbidden"}""".toByteArray(Charsets.UTF_8)
+            val realArrErr = """[{"error":"expired"}]""".toByteArray(Charsets.UTF_8)
+            val realHtmlErr = "<!DOCTYPE html><html><body>403</body></html>".toByteArray(Charsets.UTF_8)
+            val realTextErr = "error: link expired".toByteArray(Charsets.UTF_8)
+            assertTrue(AuraRepository.isLikelyTextErrorBytes(realJsonErr, realJsonErr.size))
+            assertTrue(AuraRepository.isLikelyTextErrorBytes(realArrErr, realArrErr.size))
+            assertTrue(AuraRepository.isLikelyTextErrorBytes(realHtmlErr, realHtmlErr.size))
+            assertTrue(AuraRepository.isLikelyTextErrorBytes(realTextErr, realTextErr.size))
+            assertFalse(AuraRepository.isLikelyTextErrorBytes(seg0Cipher, 128))
+            assertFalse(AuraRepository.isLikelyTextErrorBytes(seg1Cipher, 128))
+            assertFalse(AuraRepository.isLikelyTextErrorBytes(seg2Cipher, 128))
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hlsTokenRefreshInPathPreservesDownloadedSegmentsAndResumes() = runBlocking {
+        val tempDir = Files.createTempDirectory("aura_hls_token_resume").toFile()
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val segHits = Array(8) { AtomicInteger(0) }
+        val yieldAfterSeg0 = AtomicBoolean(false)
+        val validTsSegment = ByteArray(4096) { i -> if (i % 188 == 0) 0x47 else ((i * 17 + 5) and 0xFF).toByte() }
+
+        executor.submit {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@use
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        if (path.endsWith("/index.m3u8")) {
+                            val m3u8 = buildString {
+                                appendLine("#EXTM3U")
+                                appendLine("#EXT-X-VERSION:3")
+                                appendLine("#EXT-X-TARGETDURATION:4")
+                                for (i in 0 until 8) {
+                                    appendLine("#EXTINF:4.0,")
+                                    appendLine("seg_$i.ts")
+                                }
+                                appendLine("#EXT-X-ENDLIST")
+                            }.toByteArray(Charsets.UTF_8)
+                            out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${m3u8.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                            out.write(m3u8)
+                            out.flush()
+                        } else {
+                            val match = Regex("""seg_(\d+)\.ts""").find(path)
+                            val idx = match?.groupValues?.get(1)?.toIntOrNull()
+                            if (idx != null && idx in 0 until 8) {
+                                if (path.contains("/1733120000/") && idx >= 4) {
+                                    Thread.sleep(60L)
+                                }
+                                segHits[idx].incrementAndGet()
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${validTsSegment.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(validTsSegment)
+                                out.flush()
+                            } else {
+                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                                out.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            val targetDir = File(tempDir, "resume_ep").apply { mkdirs() }
+            // Pass 1: start with signed token path 1 and yield once seg_0.ts is committed on disk
+            var yielded = false
+            try {
+                AuraApiClient.downloadEpisodeMedia(
+                    streamUrl = "http://127.0.0.1:$port/1733120000/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6/ep/index.m3u8",
+                    headers = emptyMap(),
+                    targetDir = targetDir,
+                    shouldYieldSlot = {
+                        if (File(targetDir, "seg_0.ts").length() == validTsSegment.size.toLong()) {
+                            yieldAfterSeg0.set(true)
+                        }
+                        yieldAfterSeg0.get()
+                    },
+                    onProgress = { _, _, _, _ ->
+                        if (File(targetDir, "seg_0.ts").length() == validTsSegment.size.toLong()) {
+                            yieldAfterSeg0.set(true)
+                        }
+                    }
+                )
+            } catch (_: AuraApiClient.DownloadSlotYieldedException) {
+                yielded = true
+            }
+            assertTrue("First pass should yield after partial progress", yielded)
+            val seg0File = File(targetDir, "seg_0.ts")
+            assertTrue("seg_0.ts should remain saved on disk after yield", seg0File.exists() && seg0File.length() == validTsSegment.size.toLong())
+            val seg0HitsAfterPass1 = segHits[0].get()
+            assertEquals("seg_0.ts should have been fetched once in pass 1", 1, seg0HitsAfterPass1)
+
+            // Pass 2: resume with a completely new timestamp & hex token in the URL path
+            val (savedFile, _) = AuraApiClient.downloadEpisodeMedia(
+                streamUrl = "http://127.0.0.1:$port/1733129999/ffeeddccbbaa99887766554433221100/ep/index.m3u8",
+                headers = emptyMap(),
+                targetDir = targetDir,
+                shouldYieldSlot = { false },
+                onProgress = { _, _, _, _ -> }
+            )
+            assertTrue("Resumed download must finish cleanly", savedFile.exists())
+            assertTrue("Offline HLS must validate cleanly", AuraRepository.isOfflineMediaPlayable("file://${savedFile.absolutePath}"))
+            assertEquals("Already-downloaded seg_0.ts must be reused across path-token refresh, not re-downloaded", 1, segHits[0].get())
+            assertTrue("Remaining tail segment seg_7.ts must be fetched on resume", segHits[7].get() >= 1)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun dramaTranslatorAndFriendlyDownloadErrorFormatting() {
+        assertEquals("Flesh and Blood", DramaTranslator.translateTitle("骨肉亲"))
+        assertEquals("Desire Realm Hunter", DramaTranslator.translateTitle("性域猎手"))
+        val bliss = DramaTranslator.translateTitle("欢喜")
+        assertTrue("Translated title must not collapse to Short Drama", bliss.isNotBlank() && !bliss.equals("Short Drama", ignoreCase = true))
+
+        assertEquals("Link expired", AuraViewModel.formatFriendlyDownloadError("HTTP 403 Forbidden"))
+        assertEquals("Episode unavailable", AuraViewModel.formatFriendlyDownloadError("HTTP 404 Not Found"))
+        assertEquals("Server busy", AuraViewModel.formatFriendlyDownloadError("HTTP 429 Too Many Requests"))
+        assertEquals("Connection timed out", AuraViewModel.formatFriendlyDownloadError("SocketTimeoutException: connect timed out"))
+        assertEquals("Connection dropped", AuraViewModel.formatFriendlyDownloadError("Truncated MP4 stream: got 6100000 / 8800000 bytes"))
+        assertEquals("Low phone storage (12 MB free)", AuraViewModel.formatFriendlyDownloadError("Low phone storage (12 MB free)"))
+    }
 }
+
 
 

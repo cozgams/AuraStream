@@ -193,9 +193,6 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
                                 "APPLICATION_KEY missing from CreationExtras"
                             }
                             val repo = AuraRepository(app.applicationContext, accountKey = googleAccountKey)
-                            if (!mergeKey.isNullOrBlank()) {
-                                repo.mergeFromAccount(mergeKey)
-                            }
                             val databaseId = app.getString(R.string.firestore_database_id)
                             val db = AuraCloudSyncRepository.configureBoundedCache(
                                 FirebaseFirestore.getInstance(databaseId)
@@ -206,7 +203,8 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
                                 currentUserId = user.uid,
                                 authMode = AuthMode.GOOGLE,
                                 accountDisplayName = user.displayName.orEmpty(),
-                                accountEmail = user.email
+                                accountEmail = user.email,
+                                pendingMergeAccountKey = mergeKey
                             )
                         }
                     }
@@ -227,6 +225,7 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
         }
         currentLocal != null -> {
             key(currentLocal.accountKey) {
+                val latestLocal by rememberUpdatedState(currentLocal)
                 val vm: AuraViewModel = viewModel(
                     key = currentLocal.accountKey,
                     factory = viewModelFactory {
@@ -237,15 +236,15 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
                             AuraViewModel(
                                 repository = AuraRepository(
                                     app.applicationContext,
-                                    accountKey = currentLocal.accountKey
+                                    accountKey = latestLocal.accountKey
                                 ),
                                 cloudRepository = null,
                                 currentUserId = "",
-                                authMode = currentLocal.mode,
-                                accountDisplayName = currentLocal.displayName,
-                                accountEmail = currentLocal.email.ifBlank { null },
+                                authMode = latestLocal.mode,
+                                accountDisplayName = latestLocal.displayName,
+                                accountEmail = latestLocal.email.ifBlank { null },
                                 onLocalDisplayNameUpdated = { newName ->
-                                    val updated = accountStore.updateDisplayName(currentLocal, newName)
+                                    val updated = accountStore.updateDisplayName(latestLocal, newName)
                                     localSession = updated
                                 }
                             )

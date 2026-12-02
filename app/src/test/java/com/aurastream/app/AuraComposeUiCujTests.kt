@@ -19,10 +19,14 @@ import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.data.PostItem
+import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.screens.AuthScreen
+import com.aurastream.app.ui.screens.DownloadsStudioScreen
+import com.aurastream.app.ui.screens.HomeFeedScreen
 import com.aurastream.app.ui.screens.PostDetailScreen
+import com.aurastream.app.ui.screens.ProfileScreen
 import com.aurastream.app.ui.screens.SearchScreen
 import com.aurastream.app.ui.screens.SettingsScreen
 import com.aurastream.app.ui.theme.AuraStreamTheme
@@ -590,5 +594,112 @@ class AuraComposeUiCujTests {
             serverThread.join(1000)
             targetDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun homeFeedScreen_contextFeed_displaysPlayerOverlays_andTogglesCleanViewLockCleanly() {
+        val (_, viewModel) = createIsolatedViewModel()
+        val sampleVideo = VideoCard(
+            id = 9001,
+            title = "Rebirth: Empress City",
+            cover = "",
+            author = Author(id = 42, name = "Empress Studio"),
+            episodeCount = 60,
+            totalEpisodes = 60,
+            tags = listOf("Rebirth", "Drama")
+        )
+
+        composeRule.setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            AuraStreamTheme {
+                HomeFeedScreen(
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    contextItems = listOf(sampleVideo),
+                    contextTitle = sampleVideo.title,
+                    initialIndex = 0,
+                    onBackFromContext = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Clean View & Lock is OFF by default: top bar + all player overlays must be visible
+        composeRule.onNodeWithTag("context_feed_back_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("top_clean_lock_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("mute_toggle_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rail_save_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rail_comments_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rail_download_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("top_more_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("player_creator_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_episodes_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("player_seek_slider").assertIsDisplayed()
+
+        // Activate Clean View & Lock: action rail & bottom metadata hide cleanly
+        composeRule.onNodeWithTag("top_clean_lock_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("unlock_playback_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rail_save_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("open_episodes_bar").assertDoesNotExist()
+
+        // Unlock Clean View & Lock: all player overlays restore immediately
+        composeRule.onNodeWithTag("unlock_playback_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("rail_save_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rail_comments_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rail_download_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("top_more_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_episodes_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("player_seek_slider").assertIsDisplayed()
+    }
+
+    @Test
+    fun profileScreen_rendersRedesignedPhoneLayoutAndPrimaryControls() {
+        val (_, viewModel) = createIsolatedViewModel()
+
+        composeRule.setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            AuraStreamTheme {
+                ProfileScreen(
+                    uiState = uiState,
+                    viewModel = viewModel
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("profile_screen_root").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_settings_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_tab_history").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_tab_favorites").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_tab_watch_later").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_tab_downloads").assertIsDisplayed()
+    }
+
+    @Test
+    fun downloadsStudioScreen_rendersRedesignedPhoneLayoutAndSwitchesTabs() {
+        val (_, viewModel) = createIsolatedViewModel()
+
+        composeRule.setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            AuraStreamTheme {
+                DownloadsStudioScreen(
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    onBack = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("downloads_studio_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("downloads_back_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("downloads_search_toggle").assertIsDisplayed()
+        composeRule.onNodeWithTag("downloads_batch_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("downloads_tab_downloaded").assertIsDisplayed()
+        composeRule.onNodeWithTag("downloads_tab_queue").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("downloads_tab_queue").assertIsDisplayed()
     }
 }

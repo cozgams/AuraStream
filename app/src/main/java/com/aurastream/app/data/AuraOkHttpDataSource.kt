@@ -234,7 +234,7 @@ class AuraOkHttpDataSource private constructor(
 
         if (dataSpec.position != 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
             val rangeStart = dataSpec.position.coerceAtLeast(0L)
-            val rangeHeader = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+            val rangeHeader = if (dataSpec.length > 0L) {
                 val rangeEnd = rangeStart + dataSpec.length - 1L
                 "bytes=$rangeStart-$rangeEnd"
             } else {

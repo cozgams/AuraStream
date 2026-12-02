@@ -2,7 +2,9 @@ package com.aurastream.app.data
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -10,6 +12,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.Request
@@ -45,8 +53,9 @@ object AesImageDecryptor {
     private var maxDiskCacheBytes: Long = 24L * 1024L * 1024L
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val fetchDispatcher = Dispatchers.IO.limitedParallelism(6)
+    private val fetchDispatcher = Dispatchers.IO.limitedParallelism(8)
     private val fetchScope = CoroutineScope(SupervisorJob() + fetchDispatcher)
+    private val networkFetchSemaphore = Semaphore(permits = 8)
     private val decodeSemaphore = Semaphore(permits = 4)
     private val sha256Local = ThreadLocal<MessageDigest>()
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
@@ -55,6 +64,9 @@ object AesImageDecryptor {
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val failedUrlUntilMs = ConcurrentHashMap<String, Long>()
     private val diskWriteCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private val _retrySignal = MutableStateFlow(0)
+    val retrySignal: StateFlow<Int> = _retrySignal.asStateFlow()
 
     @Volatile
     private var cachedProxySignature: String = ""
@@ -71,7 +83,7 @@ object AesImageDecryptor {
             if (recheck != null && cachedProxySignature == signature) {
                 recheck
             } else {
-                AuraApiClient.buildHttpClient(10L).also {
+                AuraApiClient.buildHttpClient(8L).also {
                     sharedCoverClient = it
                     cachedProxySignature = signature
                 }
@@ -120,6 +132,7 @@ object AesImageDecryptor {
 
     fun clearFailedUrls() {
         failedUrlUntilMs.clear()
+        _retrySignal.value = _retrySignal.value + 1
     }
 
     fun clearCache(): Int {
@@ -171,11 +184,14 @@ object AesImageDecryptor {
         if (bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
             bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
         ) return true
+        // ICO (00 00 01 00)
+        if (bytes[0] == 0x00.toByte() && bytes[1] == 0x00.toByte() &&
+            bytes[2] == 0x01.toByte() && bytes[3] == 0x00.toByte()
+        ) return true
         return false
     }
 
-    fun decryptCoverBytes(raw: ByteArray): ByteArray {
-        if (raw.isEmpty() || isStandardImageHeader(raw)) return raw
+    private fun tryAesCbcDecrypt(raw: ByteArray): ByteArray? {
         val pkcs5Result = try {
             val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(IMG_KEY, "AES"), IvParameterSpec(IMG_IV))
@@ -199,7 +215,62 @@ object AesImageDecryptor {
         if (noPadResult != null && isStandardImageHeader(noPadResult)) {
             return noPadResult
         }
-        return pkcs5Result ?: noPadResult ?: raw
+        return pkcs5Result ?: noPadResult
+    }
+
+    fun decryptCoverBytes(raw: ByteArray): ByteArray {
+        if (raw.isEmpty() || isStandardImageHeader(raw)) return raw
+        val directDecrypted = tryAesCbcDecrypt(raw)
+        if (directDecrypted != null && isStandardImageHeader(directDecrypted)) {
+            return directDecrypted
+        }
+        // Fallback: handle trailing ASCII whitespace/newlines or Base64-wrapped payloads
+        val trimmedLen = run {
+            var end = raw.size
+            while (end > 0 && (raw[end - 1] == '\n'.code.toByte() || raw[end - 1] == '\r'.code.toByte() || raw[end - 1] == ' '.code.toByte())) {
+                end--
+            }
+            end
+        }
+        if (trimmedLen in 16 until raw.size) {
+            val trimmed = raw.copyOf(trimmedLen)
+            if (isStandardImageHeader(trimmed)) return trimmed
+            val trimmedDec = tryAesCbcDecrypt(trimmed)
+            if (trimmedDec != null && isStandardImageHeader(trimmedDec)) return trimmedDec
+        }
+        val looksAscii = raw.size <= 2 * 1024 * 1024 && (0 until minOf(raw.size, 8)).all { idx ->
+            val b = raw[idx].toInt() and 0xFF
+            b == '\n'.code || b == '\r'.code || b == ' '.code || (b in 0x2B..0x7A && b != '<'.code)
+        }
+        if (looksAscii) {
+            val text = runCatching { String(raw, Charsets.US_ASCII).trim() }.getOrNull()
+            if (!text.isNullOrEmpty() && !text.startsWith("<")) {
+                val b64Payload = if (text.startsWith("data:image/", ignoreCase = true)) {
+                    text.substringAfter("base64,", "")
+                } else if (text.length >= 16 && text.all { it.isLetterOrDigit() || it == '+' || it == '/' || it == '=' || it == '\r' || it == '\n' }) {
+                    text
+                } else {
+                    ""
+                }
+                if (b64Payload.isNotEmpty()) {
+                    val decoded = decodeBase64Compat(b64Payload)
+                    if (decoded != null && decoded.isNotEmpty()) {
+                        if (isStandardImageHeader(decoded)) return decoded
+                        val decB64 = tryAesCbcDecrypt(decoded)
+                        if (decB64 != null && isStandardImageHeader(decB64)) return decB64
+                    }
+                }
+            }
+        }
+        return directDecrypted ?: raw
+    }
+
+    private fun decodeBase64Compat(input: String): ByteArray? {
+        return runCatching {
+            Base64.decode(input, Base64.DEFAULT)?.takeIf { it.isNotEmpty() }
+        }.getOrNull() ?: runCatching {
+            java.util.Base64.getMimeDecoder().decode(input)?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 
     private fun stripPkcs7Padding(buf: ByteArray): ByteArray {
@@ -220,8 +291,11 @@ object AesImageDecryptor {
         requestedMaxDimPx: Int = maxDecodeDimensionPx
     ): Bitmap? {
         val resolved = AuraApiClient.resolveMediaUrl(url)
-        if (resolved.isBlank() || !resolved.startsWith("http")) return null
+        if (resolved.isBlank()) return null
         val targetDim = requestedMaxDimPx.coerceIn(120, maxDecodeDimensionPx)
+        val isDataUri = resolved.startsWith("data:image/", ignoreCase = true)
+        if (!isDataUri && !resolved.startsWith("http")) return null
+
         val cached = getCachedBitmap(resolved)
         if (cached != null) {
             val cachedMaxSide = maxOf(cached.width, cached.height)
@@ -231,13 +305,24 @@ object AesImageDecryptor {
             // Only re-decode if disk bytes exist; otherwise keep cached to avoid redundant network hits on tiny images
             val diskBytes = readDiskCache(resolved)
             if (diskBytes != null) {
-                val upgraded = decodeScaledBitmap(diskBytes, targetDim)
+                val upgraded = decodeSemaphore.withPermit {
+                    decodeScaledBitmap(diskBytes, targetDim)
+                }
                 if (upgraded != null && maxOf(upgraded.width, upgraded.height) > cachedMaxSide) {
                     putInMemoryCache(resolved, upgraded)
                     return upgraded
                 }
             }
             return cached
+        }
+
+        if (isDataUri) {
+            val b64 = resolved.substringAfter("base64,", "")
+            if (b64.isBlank()) return null
+            val decodedBytes = decodeBase64Compat(b64) ?: return null
+            val bitmap = decodeSemaphore.withPermit { decodeScaledBitmap(decodedBytes, targetDim) } ?: return null
+            putInMemoryCache(resolved, bitmap)
+            return bitmap
         }
 
         val existingDeferred = inFlight[resolved]
@@ -248,46 +333,54 @@ object AesImageDecryptor {
         // Run shared decode/download on a supervised scope so scrolling one card off-screen
         // never cancels cover loading for other visible cards awaiting the same URL.
         val candidate = fetchScope.async(start = CoroutineStart.LAZY) {
-            decodeSemaphore.withPermit {
-                try {
-                    // 1. Fast local disk cache hit
-                    readDiskCache(resolved)?.let { diskBytes ->
-                        val decoded = decodeScaledBitmap(diskBytes, targetDim)
-                        if (decoded != null) {
-                            putInMemoryCache(resolved, decoded)
-                            return@async decoded
-                        }
+            try {
+                // 1. Fast local disk cache hit without waiting on network fetch permits
+                readDiskCache(resolved)?.let { diskBytes ->
+                    val decoded = decodeSemaphore.withPermit {
+                        decodeScaledBitmap(diskBytes, targetDim)
                     }
-
-                    // Skip repeating failing HTTP mirror probes for 45 seconds during rapid scrolling
-                    val now = System.currentTimeMillis()
-                    val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
-                    if (blockedUntil > now) {
-                        return@async null
+                    if (decoded != null) {
+                        putInMemoryCache(resolved, decoded)
+                        return@async decoded
                     }
-
-                    // 2. Network download with smart referer & mirror host failover
-                    val rawBytes = downloadWithFallback(resolved, refererBase)
-                    if (rawBytes == null) {
-                        failedUrlUntilMs[resolved] = now + 45_000L
-                        return@async null
-                    }
-                    val plain = decryptCoverBytes(rawBytes)
-                    val bitmap = decodeScaledBitmap(plain, targetDim)
-                        ?: if (plain !== rawBytes) decodeScaledBitmap(rawBytes, targetDim) else null
-
-                    if (bitmap != null) {
-                        failedUrlUntilMs.remove(resolved)
-                        putInMemoryCache(resolved, bitmap)
-                        val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
-                        writeDiskCache(resolved, bytesToStore)
-                    } else {
-                        failedUrlUntilMs[resolved] = now + 45_000L
-                    }
-                    bitmap
-                } catch (_: Exception) {
-                    null
                 }
+
+                // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling
+                val now = System.currentTimeMillis()
+                val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
+                if (blockedUntil > now) {
+                    return@async null
+                }
+
+                // 2. Bounded-concurrency network download (separated from decode semaphore)
+                val rawBytes = networkFetchSemaphore.withPermit {
+                    downloadWithFallback(resolved, refererBase)
+                }
+                if (rawBytes == null) {
+                    failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+                    return@async null
+                }
+
+                val (plain, bitmap) = decodeSemaphore.withPermit {
+                    val dec = decryptCoverBytes(rawBytes)
+                    val bmp = decodeScaledBitmap(dec, targetDim)
+                        ?: if (dec !== rawBytes) decodeScaledBitmap(rawBytes, targetDim) else null
+                    dec to bmp
+                }
+
+                if (bitmap != null) {
+                    failedUrlUntilMs.remove(resolved)
+                    putInMemoryCache(resolved, bitmap)
+                    val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
+                    writeDiskCache(resolved, bytesToStore)
+                } else {
+                    failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+                }
+                bitmap
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
             }
         }
 
@@ -309,14 +402,32 @@ object AesImageDecryptor {
         }
     }
 
-    private fun downloadWithFallback(resolvedUrl: String, refererBase: String): ByteArray? {
+    private suspend fun downloadWithFallback(resolvedUrl: String, refererBase: String): ByteArray? {
         val candidateUrls = buildCandidateCoverUrls(resolvedUrl)
+        val refHost = runCatching { URI(refererBase).host?.lowercase()?.removePrefix("www.") }.getOrNull().orEmpty()
         for (targetUrl in candidateUrls) {
-            val withRef = downloadBytes(targetUrl, refererBase)
-            if (withRef != null && withRef.size >= 32) return withRef
+            val targetParsed = runCatching { URI(targetUrl) }.getOrNull()
+            val targetHost = targetParsed?.host?.lowercase()?.removePrefix("www.").orEmpty()
+            val targetOrigin = if (targetParsed?.scheme != null && targetParsed.host != null) {
+                "${targetParsed.scheme}://${targetParsed.host}"
+            } else null
 
-            val withoutRef = downloadBytes(targetUrl, null)
-            if (withoutRef != null && withoutRef.size >= 32) return withoutRef
+            val firstAttempt = if (refHost.isNotEmpty() && targetHost != refHost) {
+                // External or alternate mirror CDN: try no referer / target origin before active line referer
+                downloadBytes(targetUrl, null)
+                    ?: (targetOrigin?.let { downloadBytes(targetUrl, it) })
+                    ?: downloadBytes(targetUrl, refererBase)
+            } else {
+                downloadBytes(targetUrl, refererBase)
+                    ?: downloadBytes(targetUrl, null)
+            }
+            if (firstAttempt != null && firstAttempt.size >= 32) return firstAttempt
+        }
+        // Single transient backoff retry on primary URL if startup burst saturated the CDN
+        if (currentCoroutineContext().isActive) {
+            delay(300L)
+            val retryBytes = downloadBytes(resolvedUrl, refererBase) ?: downloadBytes(resolvedUrl, null)
+            if (retryBytes != null && retryBytes.size >= 32) return retryBytes
         }
         return null
     }
@@ -325,12 +436,24 @@ object AesImageDecryptor {
         val out = linkedSetOf(resolvedUrl)
         val parsed = runCatching { URI(resolvedUrl) }.getOrNull() ?: return out.toList()
         val host = parsed.host?.lowercase().orEmpty()
+        val hostNoWww = host.removePrefix("www.")
         val path = parsed.rawPath.orEmpty() + (parsed.rawQuery?.let { "?$it" }.orEmpty())
-        val mirrorHosts = AuraApiClient.availableLines()
+        if (path.isBlank()) return out.toList()
+
+        val activeHost = runCatching { URI(AuraApiClient.currentBase).host?.lowercase() }.getOrNull()
+        val lineHosts = AuraApiClient.availableLines()
             .mapNotNull { runCatching { URI(it.url).host?.lowercase() }.getOrNull() }
             .distinct()
-        if (host in mirrorHosts && path.isNotBlank()) {
-            mirrorHosts.filter { it != host }.take(2).forEach { altHost ->
+        val normalizedLineHosts = lineHosts.map { it.removePrefix("www.") }.toSet()
+        val isKnownSiteHost = hostNoWww in normalizedLineHosts || hostNoWww.contains("huangguo")
+        if (isKnownSiteHost) {
+            val orderedAlternates = buildList {
+                if (!activeHost.isNullOrBlank()) add(activeHost)
+                addAll(lineHosts)
+            }.distinct()
+                .filter { it != host && it.removePrefix("www.") != hostNoWww }
+                .take(3)
+            orderedAlternates.forEach { altHost ->
                 out.add("https://$altHost$path")
             }
         }
@@ -351,7 +474,24 @@ object AesImageDecryptor {
             }
             client.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val bytes = resp.body?.bytes() ?: return null
+                val body = resp.body ?: return null
+                val maxCoverBytes = 8 * 1024 * 1024
+                val contentLength = body.contentLength()
+                if (contentLength > maxCoverBytes) return null
+                val initialCap = if (contentLength in 64L..maxCoverBytes.toLong()) contentLength.toInt() else 16 * 1024
+                val out = java.io.ByteArrayOutputStream(initialCap)
+                val buf = ByteArray(8192)
+                var total = 0
+                body.byteStream().use { ins ->
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxCoverBytes) return null
+                        out.write(buf, 0, n)
+                    }
+                }
+                val bytes = out.toByteArray()
                 // Guard against HTML error pages returned with 200 OK
                 if (bytes.size >= 15) {
                     val head = String(bytes, 0, minOf(bytes.size, 32), Charsets.US_ASCII).trimStart().lowercase()
@@ -476,4 +616,30 @@ object AesImageDecryptor {
         url: String,
         requestedMaxDimPx: Int = maxDecodeDimensionPx
     ): Bitmap? = fetchAndDecodeBitmap(url, requestedMaxDimPx = requestedMaxDimPx)
+
+    suspend fun loadBitmapFromCacheOnly(
+        url: String,
+        requestedMaxDimPx: Int = maxDecodeDimensionPx
+    ): Bitmap? {
+        val resolved = AuraApiClient.resolveMediaUrl(url)
+        if (resolved.isBlank()) return null
+        val targetDim = requestedMaxDimPx.coerceIn(120, maxDecodeDimensionPx)
+        getCachedBitmap(resolved)?.let { return it }
+        if (resolved.startsWith("data:image/", ignoreCase = true)) {
+            val b64 = resolved.substringAfter("base64,", "")
+            if (b64.isBlank()) return null
+            val decodedBytes = decodeBase64Compat(b64) ?: return null
+            val bitmap = decodeSemaphore.withPermit { decodeScaledBitmap(decodedBytes, targetDim) } ?: return null
+            putInMemoryCache(resolved, bitmap)
+            return bitmap
+        }
+        val diskBytes = readDiskCache(resolved) ?: return null
+        val decoded = decodeSemaphore.withPermit {
+            decodeScaledBitmap(diskBytes, targetDim)
+        }
+        if (decoded != null) {
+            putInMemoryCache(resolved, decoded)
+        }
+        return decoded
+    }
 }

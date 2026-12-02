@@ -222,7 +222,8 @@ data class ActiveDownload(
     val waitingReason: String? = null,
     val retryCount: Int = 0,
     val maxRetries: Int = 5,
-    val failedReason: String? = null
+    val failedReason: String? = null,
+    val isActivelyDownloading: Boolean = false
 )
 
 @Serializable
@@ -234,7 +235,9 @@ data class PendingDownloadTask(
     val qualityName: String = DownloadQuality.HEVC.name,
     val paused: Boolean = false,
     val userPaused: Boolean = paused,
-    val failedReason: String? = null
+    val failedReason: String? = null,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L
 )
 
 @Serializable

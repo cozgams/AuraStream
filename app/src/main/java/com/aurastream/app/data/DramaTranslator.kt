@@ -79,7 +79,10 @@ object DramaTranslator {
         "仙子攻略" to "Fairy Chronicles",
         "末雪禁城" to "Forbidden Snow City",
         "超能旅行团" to "Superpower Tour",
-        "任意门" to "The Dimension Door"
+        "任意门" to "The Dimension Door",
+        "骨肉亲" to "Flesh and Blood",
+        "性域猎手" to "Desire Realm Hunter",
+        "欢喜" to "Blissful Romance"
     )
 
     private val KEYWORD_MAP: List<Pair<Regex, String>> = listOf(
@@ -138,7 +141,36 @@ object DramaTranslator {
         Regex("继承") to "Inheriting ",
         Regex("系统") to "System ",
         Regex("签到") to "Daily Rewards ",
-        Regex("宗师") to "Grandmaster "
+        Regex("宗师") to "Grandmaster ",
+        Regex("骨肉") to "Bloodline ",
+        Regex("猎手") to "Hunter ",
+        Regex("欲望") to "Desire ",
+        Regex("诱惑") to "Temptation ",
+        Regex("禁忌") to "Forbidden ",
+        Regex("秘密") to "Secret ",
+        Regex("真相") to "Truth ",
+        Regex("背叛") to "Betrayal ",
+        Regex("救赎") to "Redemption ",
+        Regex("守护") to "Guardian ",
+        Regex("倾城") to "Breathtaking ",
+        Regex("绝色") to "Peerless Beauty ",
+        Regex("红颜") to "Beauty ",
+        Regex("校花") to "Campus Belle ",
+        Regex("女神") to "Goddess ",
+        Regex("秘书") to "Secretary ",
+        Regex("邻居") to "Neighbor ",
+        Regex("房东") to "Landlord ",
+        Regex("公主") to "Princess ",
+        Regex("皇后") to "Empress ",
+        Regex("将军") to "General ",
+        Regex("传奇") to "Legend ",
+        Regex("物语") to "Chronicles ",
+        Regex("日记") to "Diary ",
+        Regex("游戏") to "Game ",
+        Regex("陷阱") to "Trap ",
+        Regex("觉醒") to "Awakening ",
+        Regex("崛起") to "Rising ",
+        Regex("巅峰") to "Pinnacle "
     )
 
     private val CHAR_MAP = mapOf(
@@ -164,7 +196,29 @@ object DramaTranslator {
         '一' to "One", '二' to "Two", '三' to "Three", '四' to "Four", '五' to "Five",
         '六' to "Six", '七' to "Seven", '八' to "Eight", '九' to "Nine", '十' to "Ten",
         '百' to "Hundred", '千' to "Thousand", '万' to "Ten Thousand", '亿' to "Billion",
-        '第' to "Ep", '集' to "Episode", '季' to "Season", '录' to "Chronicles", '传' to "Legend"
+        '第' to "Ep", '集' to "Episode", '季' to "Season", '录' to "Chronicles", '传' to "Legend",
+        '亲' to "Kin", '骨' to "Bone", '肉' to "Flesh", '血' to "Blood", '泪' to "Tears",
+        '心' to "Heart", '魂' to "Soul", '春' to "Spring", '夏' to "Summer", '秋' to "Autumn", '冬' to "Winter",
+        '风' to "Wind", '流' to "Flow", '欢' to "Joy", '喜' to "Bliss", '欲' to "Desire",
+        '域' to "Realm", '猎' to "Hunter", '手' to "Hand", '秘' to "Secret", '密' to "Hidden",
+        '禁' to "Forbidden", '忌' to "Taboo", '深' to "Deep", '宫' to "Palace", '后' to "Empress",
+        '妃' to "Consort", '主' to "Master", '将' to "General", '军' to "Army", '侠' to "Hero",
+        '妖' to "Spirit", '狐' to "Fox", '魅' to "Charm", '惑' to "Tempt", '迷' to "Lost",
+        '失' to "Fallen", '错' to "Wrong", '乱' to "Chaos", '罪' to "Sin", '真' to "True",
+        '假' to "Fake", '谎' to "Lie", '言' to "Words", '誓' to "Vow", '约' to "Pact",
+        '缘' to "Fate", '宿' to "Destiny", '时' to "Time", '岁' to "Years", '记' to "Tale",
+        '忆' to "Memory", '奇' to "Wonder", '遇' to "Encounter", '境' to "Horizon", '无' to "Boundless",
+        '双' to "Twin", '娇' to "Graceful", '柔' to "Gentle", '冷' to "Cold", '暖' to "Warm",
+        '狂' to "Fierce", '傲' to "Proud", '孤' to "Lone", '独' to "Sole", '寂' to "Silent",
+        '母' to "Mother", '父' to "Father", '兄' to "Brother", '弟' to "Brother", '姐' to "Sister",
+        '妹' to "Sister", '姑' to "Maiden", '娘' to "Lady", '嫂' to "Sister-in-Law", '姨' to "Aunt",
+        '师' to "Master", '徒' to "Disciple", '友' to "Friend", '敌' to "Rival", '客' to "Guest",
+        '城' to "City", '国' to "Kingdom", '村' to "Village", '岛' to "Island", '楼' to "Tower",
+        '院' to "Courtyard", '屋' to "House", '门' to "Gate", '路' to "Road", '途' to "Journey",
+        '战' to "War", '胜' to "Victory", '败' to "Fall", '破' to "Break", '灭' to "Ruin",
+        '生' to "Life", '死' to "Death", '醒' to "Awaken", '醉' to "Intoxicated", '笑' to "Smile",
+        '哭' to "Weep", '追' to "Chase", '逃' to "Escape", '守' to "Guard", '护' to "Protect",
+        '抢' to "Seize", '夺' to "Claim", '换' to "Swap", '藏' to "Hidden", '现' to "Revealed"
     )
 
     private val KNOWN_TAGS = mapOf(

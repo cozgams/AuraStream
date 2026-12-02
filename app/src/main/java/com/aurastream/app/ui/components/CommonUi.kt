@@ -78,22 +78,34 @@ fun DecryptingCoverImage(
     modifier: Modifier = Modifier,
     seedId: Int = title.hashCode(),
     maxDecodeDimensionPx: Int = 480,
-    showPlaceholderOverlay: Boolean = true
+    showPlaceholderOverlay: Boolean = true,
+    allowNetwork: Boolean = true
 ) {
     val resolvedUrl = remember(coverUrl, AuraApiClient.currentBase) {
         AuraApiClient.resolveMediaUrl(coverUrl)
     }
+    val retryEpoch by AesImageDecryptor.retrySignal.collectAsState()
+    val isLoadableUrl = resolvedUrl.startsWith("http") || resolvedUrl.startsWith("data:image/", ignoreCase = true)
     var bitmap by remember(resolvedUrl) {
         mutableStateOf(AesImageDecryptor.getCachedBitmap(resolvedUrl))
     }
     var isLoading by remember(resolvedUrl) {
-        mutableStateOf(bitmap == null && resolvedUrl.startsWith("http"))
+        mutableStateOf(bitmap == null && isLoadableUrl)
     }
 
-    LaunchedEffect(resolvedUrl, maxDecodeDimensionPx) {
-        if (bitmap == null && resolvedUrl.startsWith("http")) {
+    LaunchedEffect(resolvedUrl, maxDecodeDimensionPx, retryEpoch, allowNetwork) {
+        if (bitmap == null && isLoadableUrl) {
             isLoading = true
-            bitmap = AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
+            var loaded = if (allowNetwork) {
+                AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
+            } else {
+                AesImageDecryptor.loadBitmapFromCacheOnly(resolvedUrl, maxDecodeDimensionPx)
+            }
+            if (loaded == null && allowNetwork && resolvedUrl.startsWith("http")) {
+                delay(2_200L)
+                loaded = AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
+            }
+            bitmap = loaded
             isLoading = false
         } else {
             isLoading = false
