@@ -121,9 +121,23 @@ object AppUpdater {
         return nums.takeIf { it.isNotEmpty() }
     }
 
-    internal fun selectBestApkAsset(assets: JsonArray): SelectedApkAsset? {
+    private fun detectApkAbiTag(lowerName: String): String? {
+        return when {
+            lowerName.contains("arm64-v8a") || lowerName.contains("arm64") || lowerName.contains("aarch64") -> "arm64-v8a"
+            lowerName.contains("armeabi-v7a") || lowerName.contains("armeabi") || lowerName.contains("armv7") -> "armeabi-v7a"
+            lowerName.contains("x86_64") || lowerName.contains("amd64") -> "x86_64"
+            Regex("""(^|[^a-z0-9])x86([^_0-9]|$)""").containsMatchIn(lowerName) -> "x86"
+            else -> null
+        }
+    }
+
+    internal fun selectBestApkAsset(
+        assets: JsonArray,
+        supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS ?: emptyArray() }.getOrDefault(emptyArray())
+    ): SelectedApkAsset? {
         var bestAsset: SelectedApkAsset? = null
         var bestScore = Int.MIN_VALUE
+        val normalizedAbis = supportedAbis.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
 
         for (element in assets) {
             val obj = element as? JsonObject ?: continue
@@ -135,13 +149,28 @@ object AppUpdater {
             }
             val lower = name.lowercase()
             val isDebug = lower.contains("debug")
-            val score = when {
-                !isDebug && (lower.contains("release") || lower.contains("universal")) -> 100
+            val isUniversal = lower.contains("universal")
+            val abiTag = if (isUniversal) null else detectApkAbiTag(lower)
+            val baseScore = when {
+                !isDebug && (lower.contains("release") || isUniversal) -> 100
                 !isDebug && lower.startsWith("aurastream_v") -> 95
                 !isDebug && lower.contains("latest") -> 90
                 !isDebug -> 80
                 else -> 10
             }
+            val abiAdjustment = when {
+                abiTag == null -> 0
+                normalizedAbis.isEmpty() -> -25
+                else -> {
+                    val abiRank = normalizedAbis.indexOf(abiTag)
+                    when {
+                        abiRank == 0 -> 15
+                        abiRank > 0 -> (10 - abiRank).coerceAtLeast(2)
+                        else -> -75
+                    }
+                }
+            }
+            val score = baseScore + abiAdjustment
             if (score > bestScore) {
                 bestScore = score
                 bestAsset = SelectedApkAsset(name = name, downloadUrl = url, sizeBytes = size)
@@ -310,11 +339,12 @@ object AppUpdater {
         runCatching { tempMetaFile.writeText(expectedPartSig) }
 
         val maxAttempts = 3
+        var attempt = 0
         var lastError: Throwable? = null
         var rangeResetUsed = false
         val downloadClient = client(60L)
 
-        for (attempt in 0 until maxAttempts) {
+        while (attempt < maxAttempts) {
             currentCoroutineContext().ensureActive()
             var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
             val reqBuilder = Request.Builder()
@@ -405,6 +435,7 @@ object AppUpdater {
                     return@withContext Result.success(finalFile)
                 }
                 if (retryImmediately) continue
+                attempt++
             } catch (ce: CancellationException) {
                 call.cancel()
                 tempFile.delete()
@@ -414,8 +445,9 @@ object AppUpdater {
                 call.cancel()
                 currentCoroutineContext().ensureActive()
                 lastError = t
-                if (attempt < maxAttempts - 1) {
-                    kotlinx.coroutines.delay(500L * (attempt + 1))
+                attempt++
+                if (attempt < maxAttempts) {
+                    kotlinx.coroutines.delay(500L * attempt)
                 }
             } finally {
                 cancelHandle?.dispose()

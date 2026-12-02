@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -54,7 +55,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -396,14 +399,30 @@ fun AuraStreamApp(
             val isVideoSceneHidden = isOverVideo && (uiState.playbackLocked || isCleanViewMode)
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+            val activeDownloads = uiState.activeDownloads.values
+            val hasFailedDownloads = activeDownloads.any { it.failedReason != null }
+            val hasRunningDownloads = activeDownloads.any {
+                !uiState.isDownloadQueuePaused &&
+                    it.isActivelyDownloading &&
+                    it.failedReason == null &&
+                    !it.paused &&
+                    it.waitingReason == null
+            }
+            val profileBadgeColor: Color? = when {
+                activeDownloads.isEmpty() -> null
+                hasFailedDownloads && !hasRunningDownloads -> auraColors.danger
+                uiState.isDownloadQueuePaused -> auraColors.warning
+                else -> auraColors.accent
+            }
 
             Row(modifier = Modifier.fillMaxSize()) {
                 // Wide-Screen Sidebar for tablet/foldable layouts
                 if (isWideScreen && !isInPipMode && !isVideoSceneHidden) {
                     AuraWideSidebar(
-                        activeTab = uiState.activeTab,
+                        activeTab = if (activeSubScreen is SubScreen.Downloads) PrimaryTab.PROFILE else uiState.activeTab,
                         isRankingsActive = activeSubScreen is SubScreen.Rankings,
                         userNickname = uiState.userProfile?.nickname ?: "AuraStream",
+                        profileBadgeColor = profileBadgeColor,
                         onSelectTab = { tab -> viewModel.selectTab(tab) },
                         onOpenRankings = { viewModel.pushSubScreen(SubScreen.Rankings("hot")) }
                     )
@@ -625,7 +644,7 @@ fun AuraStreamApp(
                     }
                     }
 
-                    // Floating Capsule Bottom Navigation Bar matching AuraStream v0.1.71
+                    // Floating Capsule Bottom Navigation Bar with ambient download queue status
                     if (showMobileBottomBar) {
                         val highlightedTab = if (activeSubScreen is SubScreen.Downloads) {
                             PrimaryTab.PROFILE
@@ -635,6 +654,7 @@ fun AuraStreamApp(
                         AuraBottomNavBar(
                             activeTab = highlightedTab,
                             isVideoOverlay = isOverVideo,
+                            profileBadgeColor = profileBadgeColor,
                             onSelectTab = { tab -> viewModel.selectTab(tab) },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -643,6 +663,7 @@ fun AuraStreamApp(
                                         Modifier.fillMaxWidth()
                                     } else {
                                         Modifier
+                                            .widthIn(max = 520.dp)
                                             .navigationBarsPadding()
                                             .padding(horizontal = 14.dp, vertical = 10.dp)
                                     }
@@ -678,10 +699,12 @@ private data class NavTabItem(
 private fun AuraBottomNavBar(
     activeTab: PrimaryTab,
     isVideoOverlay: Boolean,
+    profileBadgeColor: Color? = null,
     onSelectTab: (PrimaryTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
+    val haptic = LocalHapticFeedback.current
     val navItems = listOf(
         NavTabItem(PrimaryTab.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
         NavTabItem(PrimaryTab.SEARCH, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
@@ -712,22 +735,41 @@ private fun AuraBottomNavBar(
             ) {
                 navItems.forEach { item ->
                     val selected = activeTab == item.tab
-                    val contentTint = if (selected) Color.White else Color.White.copy(alpha = 0.56f)
+                    val contentTint by animateColorAsState(
+                        targetValue = if (selected) Color.White else Color.White.copy(alpha = 0.56f),
+                        animationSpec = tween(160),
+                        label = "video_nav_tint"
+                    )
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clickable { onSelectTab(item.tab) }
+                            .clickable {
+                                if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectTab(item.tab)
+                            }
                             .testTag(item.testTag),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Icon(
-                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                            contentDescription = item.label,
-                            tint = contentTint,
-                            modifier = Modifier.size(22.dp)
-                        )
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                contentDescription = item.label,
+                                tint = contentTint,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            if (item.tab == PrimaryTab.PROFILE && profileBadgeColor != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = 3.dp, y = (-1).dp)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(profileBadgeColor)
+                                        .border(1.dp, Color(0xEB05070B), CircleShape)
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = item.label,
@@ -764,17 +806,25 @@ private fun AuraBottomNavBar(
         ) {
             navItems.forEach { item ->
                 val selected = activeTab == item.tab
-                val pillBg = when {
-                    !selected -> Color.Transparent
-                    useDarkDock -> auraColors.accent.copy(alpha = 0.24f)
-                    else -> auraColors.accentSoft
-                }
-                val contentTint = when {
-                    selected && useDarkDock -> Color.White
-                    selected -> auraColors.accent
-                    useDarkDock -> Color.White.copy(alpha = 0.68f)
-                    else -> auraColors.textSecondary
-                }
+                val pillBg by animateColorAsState(
+                    targetValue = when {
+                        !selected -> Color.Transparent
+                        useDarkDock -> auraColors.accent.copy(alpha = 0.24f)
+                        else -> auraColors.accentSoft
+                    },
+                    animationSpec = tween(180),
+                    label = "dock_pill_bg"
+                )
+                val contentTint by animateColorAsState(
+                    targetValue = when {
+                        selected && useDarkDock -> Color.White
+                        selected -> auraColors.accent
+                        useDarkDock -> Color.White.copy(alpha = 0.68f)
+                        else -> auraColors.textSecondary
+                    },
+                    animationSpec = tween(180),
+                    label = "dock_pill_tint"
+                )
 
                 Column(
                     modifier = Modifier
@@ -782,18 +832,33 @@ private fun AuraBottomNavBar(
                         .heightIn(min = 50.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(pillBg)
-                        .clickable { onSelectTab(item.tab) }
+                        .clickable {
+                            if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectTab(item.tab)
+                        }
                         .padding(vertical = 7.dp)
                         .testTag(item.testTag),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Icon(
-                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                        contentDescription = item.label,
-                        tint = contentTint,
-                        modifier = Modifier.size(21.dp)
-                    )
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Icon(
+                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                            contentDescription = item.label,
+                            tint = contentTint,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        if (item.tab == PrimaryTab.PROFILE && profileBadgeColor != null) {
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = 3.dp, y = (-1).dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(profileBadgeColor)
+                                    .border(1.dp, capsuleBg, CircleShape)
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = item.label,
@@ -814,6 +879,7 @@ private fun AuraWideSidebar(
     activeTab: PrimaryTab,
     isRankingsActive: Boolean,
     userNickname: String,
+    profileBadgeColor: Color? = null,
     onSelectTab: (PrimaryTab) -> Unit,
     onOpenRankings: () -> Unit
 ) {
@@ -898,6 +964,7 @@ private fun AuraWideSidebar(
             icon = Icons.Default.Person,
             label = "Profile",
             selected = !isRankingsActive && activeTab == PrimaryTab.PROFILE,
+            badgeColor = profileBadgeColor,
             testTag = "nav_tab_profile",
             onClick = { onSelectTab(PrimaryTab.PROFILE) }
         )
@@ -957,6 +1024,7 @@ private fun SidebarNavRow(
     icon: ImageVector,
     label: String,
     selected: Boolean,
+    badgeColor: Color? = null,
     testTag: String,
     onClick: () -> Unit
 ) {
@@ -978,12 +1046,23 @@ private fun SidebarNavRow(
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) auraColors.accent else auraColors.textMuted,
-            modifier = Modifier.size(19.dp)
-        )
+        Box(contentAlignment = Alignment.TopEnd) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) auraColors.accent else auraColors.textMuted,
+                modifier = Modifier.size(19.dp)
+            )
+            if (badgeColor != null) {
+                Box(
+                    modifier = Modifier
+                        .offset(x = 3.dp, y = (-1).dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                )
+            }
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = label,

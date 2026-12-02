@@ -209,14 +209,14 @@ object DramaTranslator {
         '缘' to "Fate", '宿' to "Destiny", '时' to "Time", '岁' to "Years", '记' to "Tale",
         '忆' to "Memory", '奇' to "Wonder", '遇' to "Encounter", '境' to "Horizon", '无' to "Boundless",
         '双' to "Twin", '娇' to "Graceful", '柔' to "Gentle", '冷' to "Cold", '暖' to "Warm",
-        '狂' to "Fierce", '傲' to "Proud", '孤' to "Lone", '独' to "Sole", '寂' to "Silent",
+        '傲' to "Proud", '孤' to "Lone", '独' to "Sole", '寂' to "Silent",
         '母' to "Mother", '父' to "Father", '兄' to "Brother", '弟' to "Brother", '姐' to "Sister",
         '妹' to "Sister", '姑' to "Maiden", '娘' to "Lady", '嫂' to "Sister-in-Law", '姨' to "Aunt",
         '师' to "Master", '徒' to "Disciple", '友' to "Friend", '敌' to "Rival", '客' to "Guest",
         '城' to "City", '国' to "Kingdom", '村' to "Village", '岛' to "Island", '楼' to "Tower",
-        '院' to "Courtyard", '屋' to "House", '门' to "Gate", '路' to "Road", '途' to "Journey",
-        '战' to "War", '胜' to "Victory", '败' to "Fall", '破' to "Break", '灭' to "Ruin",
-        '生' to "Life", '死' to "Death", '醒' to "Awaken", '醉' to "Intoxicated", '笑' to "Smile",
+        '院' to "Courtyard", '屋' to "House", '路' to "Road", '途' to "Journey",
+        '胜' to "Victory", '败' to "Fall", '破' to "Break", '灭' to "Ruin",
+        '死' to "Death", '醒' to "Awaken", '醉' to "Intoxicated", '笑' to "Smile",
         '哭' to "Weep", '追' to "Chase", '逃' to "Escape", '守' to "Guard", '护' to "Protect",
         '抢' to "Seize", '夺' to "Claim", '换' to "Swap", '藏' to "Hidden", '现' to "Revealed"
     )
@@ -450,7 +450,7 @@ object DramaTranslator {
     fun stripEmojis(text: String): String {
         return text
             .replace(Regex("[\\uD83C-\\uDBFF\\uDC00-\\uDFFF]+"), "")
-            .replace(Regex("[\\u2600-\\u27BF]+"), "")
+            .replace(Regex("[\\u2600-\\u27BF\\uFE0F\\u200D]+"), "")
             .trim()
     }
 

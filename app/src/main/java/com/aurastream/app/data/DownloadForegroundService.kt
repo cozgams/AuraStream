@@ -50,6 +50,10 @@ class DownloadForegroundService : Service() {
                 releaseLocks()
                 val shouldStop = synchronized(stateLock) { !isServiceRunning && lastActiveCount == 0 }
                 if (shouldStop) {
+                    runCatching {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        nm?.cancel(NOTIFICATION_ID)
+                    }
                     stopSelf(startId)
                 }
                 return START_NOT_STICKY
@@ -83,6 +87,10 @@ class DownloadForegroundService : Service() {
                 }
                 releaseLocks()
                 stopForegroundCompat()
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIFICATION_ID)
+                }
                 stopSelf(startId)
                 return START_NOT_STICKY
             }

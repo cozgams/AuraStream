@@ -34,6 +34,8 @@ class AuraOkHttpDataSource private constructor(
 
     private val requestProperties = HttpDataSource.RequestProperties()
     private var dataSpec: DataSpec? = null
+    @Volatile
+    private var activeCall: Call? = null
     private var response: Response? = null
     private var responseByteStream: InputStream? = null
     private var opened = false
@@ -95,20 +97,36 @@ class AuraOkHttpDataSource private constructor(
 
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun open(dataSpec: DataSpec): Long {
+        closeConnectionQuietly()
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L
         transferInitializing(dataSpec)
 
-        val request = buildRequest(dataSpec)
+        val request = try {
+            buildRequest(dataSpec)
+        } catch (e: IllegalArgumentException) {
+            throw HttpDataSource.HttpDataSourceException(
+                IOException("Invalid stream URL: ${dataSpec.uri}", e),
+                dataSpec,
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
+        val call = callFactory.newCall(request)
+        activeCall = call
         val executedResponse = try {
-            callFactory.newCall(request).execute()
+            call.execute()
         } catch (e: IOException) {
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 e,
                 dataSpec,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
             )
+        } finally {
+            if (activeCall === call) {
+                activeCall = null
+            }
         }
         response = executedResponse
         val body = executedResponse.body
@@ -311,6 +329,9 @@ class AuraOkHttpDataSource private constructor(
     }
 
     private fun closeConnectionQuietly() {
+        val callToCancel = activeCall
+        activeCall = null
+        runCatching { callToCancel?.cancel() }
         runCatching { responseByteStream?.close() }
         runCatching { response?.close() }
         responseByteStream = null

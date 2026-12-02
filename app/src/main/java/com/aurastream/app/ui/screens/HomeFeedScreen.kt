@@ -814,6 +814,18 @@ fun HomeFeedScreen(
             onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
             onOpenDownload = { activeSheet = ActivePlayerSheet.DOWNLOAD },
             onOpenMore = { activeSheet = ActivePlayerSheet.MORE },
+            onSelectEpisode = { targetEp ->
+                if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
+                    val targetIdx = contextEpisodeNumbers.indexOf(targetEp)
+                    if (targetIdx in feedItems.indices) {
+                        coroutineScope.launch { pagerState.animateScrollToPage(targetIdx) }
+                    } else {
+                        viewModel.selectEpisode(currentVideo, targetEp)
+                    }
+                } else {
+                    viewModel.selectEpisode(currentVideo, targetEp)
+                }
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(2f)
@@ -1861,10 +1873,16 @@ private fun DramaPlayerPage(
         }
     }
 
+    var handledSleepTriggerCount by remember(video.id, epNum) {
+        mutableIntStateOf(pageState.sleepTimerTriggeredCount)
+    }
     LaunchedEffect(pageState.sleepTimerTriggeredCount) {
-        if (pageState.sleepTimerTriggeredCount > 0 && isActivePage) {
-            isPlaying = false
-            runCatching { exoPlayer?.pause() }
+        if (pageState.sleepTimerTriggeredCount > handledSleepTriggerCount) {
+            handledSleepTriggerCount = pageState.sleepTimerTriggeredCount
+            if (isActivePage) {
+                isPlaying = false
+                runCatching { exoPlayer?.pause() }
+            }
         }
     }
 
@@ -2433,6 +2451,7 @@ private fun ActivePlayerOverlayLayer(
     onOpenComments: () -> Unit,
     onOpenDownload: () -> Unit,
     onOpenMore: () -> Unit,
+    onSelectEpisode: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
@@ -2802,7 +2821,7 @@ private fun ActivePlayerOverlayLayer(
                                     .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.accent)
-                                    .clickable { viewModel.selectEpisode(video, fallbackOfflineEp) }
+                                    .clickable { onSelectEpisode(fallbackOfflineEp) }
                                     .padding(horizontal = 14.dp, vertical = 10.dp)
                                     .testTag("player_fallback_offline_ep_button"),
                                 contentAlignment = Alignment.Center
@@ -2864,7 +2883,7 @@ private fun ActivePlayerOverlayLayer(
         }
 
         AnimatedVisibility(
-            visible = !hasFatalStreamError && !isPlaying && !isInPipMode && !isInPreviewOrRobolectric,
+            visible = !hasFatalStreamError && !isPlaying && !playbackLocked && !isInPipMode && !isInPreviewOrRobolectric,
             enter = fadeIn(tween(140)) + scaleIn(
                 initialScale = 0.86f,
                 animationSpec = spring(dampingRatio = 0.72f, stiffness = 500f)
@@ -4370,20 +4389,23 @@ fun DownloadAndBatchSheet(
         selectedEpisodes.filter { it in downloadableEpisodes }.toSet()
     }
 
-    var freeBytes by remember { mutableLongStateOf(4L * 1024L * 1024L * 1024L) }
+    var freeBytes by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(context, offlineEpisodes.size, activeDownloads.size) {
         freeBytes = withContext(Dispatchers.IO) {
             runCatching {
                 val usable = context.filesDir.usableSpace
                 if (usable > 0L) usable else StatFs(Environment.getDataDirectory().path).availableBytes
-            }.getOrDefault(4L * 1024L * 1024L * 1024L)
+            }.getOrDefault(-1L)
         }
     }
-    val capacityCount = remember(freeBytes, offlineEpisodes, selectedQuality) {
-        AuraRepository.calculateDownloadableEpisodeCount(freeBytes, selectedQuality, offlineEpisodes)
+    val measuredFreeBytes = freeBytes?.takeIf { it >= 0L }
+    val capacityCount = remember(measuredFreeBytes, offlineEpisodes, selectedQuality) {
+        measuredFreeBytes?.let {
+            AuraRepository.calculateDownloadableEpisodeCount(it, selectedQuality, offlineEpisodes)
+        }
     }
-    val isLowStorage = capacityCount <= 0
-    val exceedsCapacity = validSelected.size > capacityCount && capacityCount >= 0
+    val isLowStorage = capacityCount != null && capacityCount <= 0
+    val exceedsCapacity = capacityCount != null && validSelected.size > capacityCount && capacityCount > 0
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val safeCurrentEp = currentEp.coerceIn(1, total)
@@ -4462,16 +4484,21 @@ fun DownloadAndBatchSheet(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "Phone free: ${formatBytes(freeBytes)} · Fits ~$capacityCount episodes",
+                    text = when {
+                        freeBytes == null -> "Checking phone storage..."
+                        measuredFreeBytes == null -> "Phone free: unavailable"
+                        else -> "Phone free: ${formatBytes(measuredFreeBytes)} · Fits ~${capacityCount ?: 0} episodes"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = if (isLowStorage) auraColors.danger else auraColors.textPrimary
                 )
                 Text(
                     text = when {
+                        freeBytes == null -> "$qualityShortLabel active · Measuring available phone space"
                         isLowStorage -> "Storage critically low (<50 MB reserve) · Free space to download"
-                        exceedsCapacity -> "Selection (${validSelected.size}) exceeds free space · Up to $capacityCount eps will queue"
-                        validSelected.isNotEmpty() -> "$qualityShortLabel active · ${validSelected.size} selected fits within free phone storage"
+                        exceedsCapacity -> "Selection (${validSelected.size}) exceeds free space · Up to ${capacityCount ?: 0} eps will queue"
+                        validSelected.isNotEmpty() -> "$qualityShortLabel active · ${validSelected.size} selected ready to download"
                         else -> "$qualityShortLabel active · ${downloadableEpisodes.size} remaining episodes ready to download"
                     },
                     fontFamily = JetBrainsMono,
@@ -4493,9 +4520,10 @@ fun DownloadAndBatchSheet(
                     color = auraColors.textPrimary
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (downloadableEpisodes.size > capacityCount && capacityCount > 0) {
-                        TextButton(onClick = { selectedEpisodes = downloadableEpisodes.take(capacityCount).toSet() }) {
-                            Text("Fits ($capacityCount)")
+                    val fitCount = capacityCount ?: 0
+                    if (fitCount > 0 && downloadableEpisodes.size > fitCount) {
+                        TextButton(onClick = { selectedEpisodes = downloadableEpisodes.take(fitCount).toSet() }) {
+                            Text("Fits ($fitCount)")
                         }
                     }
                     TextButton(
@@ -4521,7 +4549,7 @@ fun DownloadAndBatchSheet(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(initialRange) { ep ->
+                items(initialRange, key = { it }) { ep ->
                     val alreadySaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == ep }
                     val inProgress = activeDownloads.containsKey("${video.id}:$ep")
                     val chosen = validSelected.contains(ep)

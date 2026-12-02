@@ -126,9 +126,14 @@ fun SettingsScreen(
 
         HorizontalDivider(color = auraColors.borderSubtle, thickness = 0.6.dp)
 
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .widthIn(max = 640.dp)
                 .testTag("settings_list"),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -398,17 +403,17 @@ fun SettingsScreen(
             // Section 3: Storage & Cache Manager
             item {
                 val breakdown = uiState.cacheBreakdown
-                val freePhoneBytes = if (breakdown.freeStorageBytes > 0L) {
-                    breakdown.freeStorageBytes
-                } else {
-                    4L * 1024L * 1024L * 1024L
-                }
-                val estCapacityEps = remember(freePhoneBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
-                    AuraRepository.calculateDownloadableEpisodeCount(
-                        freeBytes = freePhoneBytes,
-                        quality = uiState.downloadQuality,
-                        existingEpisodes = uiState.offlineEpisodes
-                    )
+                val hasMeasuredStorage = breakdown.freeStorageBytes >= 0L
+                val estCapacityEps = remember(breakdown.freeStorageBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
+                    if (breakdown.freeStorageBytes >= 0L) {
+                        AuraRepository.calculateDownloadableEpisodeCount(
+                            freeBytes = breakdown.freeStorageBytes,
+                            quality = uiState.downloadQuality,
+                            existingEpisodes = uiState.offlineEpisodes
+                        )
+                    } else {
+                        null
+                    }
                 }
                 val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.coverImageBytes
 
@@ -435,9 +440,14 @@ fun SettingsScreen(
                         }
                     )
                     GroupDivider()
+                    val capacitySuffix = if (hasMeasuredStorage && estCapacityEps != null) {
+                        "~$estCapacityEps free"
+                    } else {
+                        "Checking..."
+                    }
                     SettingsDisclosureRow(
                         title = "Download Folder (Protected)",
-                        value = "${formatBytes(breakdown.offlineDownloadsBytes)} · ${uiState.offlineEpisodes.size} eps · ~$estCapacityEps free",
+                        value = "${formatBytes(breakdown.offlineDownloadsBytes)} · ${uiState.offlineEpisodes.size} eps · $capacitySuffix",
                         testTag = "settings_storage_capacity_button",
                         onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
                     )
@@ -562,6 +572,7 @@ fun SettingsScreen(
                         .padding(top = 6.dp)
                 )
             }
+        }
         }
     }
 

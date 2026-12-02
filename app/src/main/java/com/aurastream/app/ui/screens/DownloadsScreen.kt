@@ -590,7 +590,7 @@ fun DownloadsStudioScreen(
                                         color = auraColors.surface2,
                                         border = BorderStroke(0.75.dp, auraColors.borderSubtle),
                                         modifier = Modifier
-                                            .heightIn(min = 40.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("storage_manage_button")
                                     ) {
                                         Box(
@@ -690,7 +690,7 @@ fun DownloadsStudioScreen(
                                 shape = RoundedCornerShape(50),
                                 color = auraColors.surface1,
                                 border = BorderStroke(0.8.dp, auraColors.borderSubtle),
-                                modifier = Modifier.heightIn(min = 42.dp)
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1342,6 +1342,7 @@ fun DownloadsStudioScreen(
                 viewModel.batchDownloadEpisodes(targetVideo, eps, q)
                 batchTargetVideo = null
                 selectedTab = 1
+                scrollStore.saveString("sub:downloads:tab", "1")
             },
             onDismiss = { batchTargetVideo = null }
         )
@@ -1984,7 +1985,7 @@ private fun FilterPillChip(
             width = 0.8.dp,
             color = if (selected) auraColors.accent else auraColors.borderSubtle
         ),
-        modifier = Modifier.heightIn(min = 42.dp)
+        modifier = Modifier.heightIn(min = 48.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

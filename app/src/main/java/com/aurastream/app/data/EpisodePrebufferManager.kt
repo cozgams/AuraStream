@@ -415,9 +415,9 @@ object EpisodePrebufferManager {
         // 1. Detect master playlist (#EXT-X-STREAM-INF)
         val variants = mutableListOf<Pair<Long, String>>()
         var pendingBandwidth: Long? = null
-        val bwRegex = Regex("""BANDWIDTH=(\d+)""")
+        val bwRegex = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
         for (line in lines) {
-            if (line.startsWith("#EXT-X-STREAM-INF")) {
+            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
                 pendingBandwidth = bwRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
             } else if (!line.startsWith("#") && pendingBandwidth != null) {
                 val resolved = resolveUrl(playlistUrl, line)
@@ -440,23 +440,27 @@ object EpisodePrebufferManager {
 
         // 2. Media playlist: collect key URI, init map URI, and opening N segments
         val assets = LinkedHashSet<String>()
-        val uriAttrRegex = Regex("""URI=["']([^"']+)["']""")
+        val uriAttrRegex = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
+        fun extractUriAttr(line: String): String? {
+            val match = uriAttrRegex.find(line) ?: return null
+            return match.groupValues.drop(1).firstOrNull { it.isNotBlank() }
+        }
         var segmentsAdded = 0
         val limit = maxSegments.coerceIn(1, 3)
 
         for (line in lines) {
             when {
-                line.startsWith("#EXT-X-KEY") -> {
+                line.startsWith("#EXT-X-KEY", ignoreCase = true) -> {
                     if (!line.contains("METHOD=NONE", ignoreCase = true)) {
-                        val ref = uriAttrRegex.find(line)?.groupValues?.getOrNull(1)
+                        val ref = extractUriAttr(line)
                         if (!ref.isNullOrBlank()) {
                             val resolved = resolveUrl(playlistUrl, ref)
                             if (resolved.startsWith("http")) assets.add(resolved)
                         }
                     }
                 }
-                line.startsWith("#EXT-X-MAP") -> {
-                    val ref = uriAttrRegex.find(line)?.groupValues?.getOrNull(1)
+                line.startsWith("#EXT-X-MAP", ignoreCase = true) -> {
+                    val ref = extractUriAttr(line)
                     if (!ref.isNullOrBlank()) {
                         val resolved = resolveUrl(playlistUrl, ref)
                         if (resolved.startsWith("http")) assets.add(resolved)

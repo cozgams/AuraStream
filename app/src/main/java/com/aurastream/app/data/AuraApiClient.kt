@@ -195,7 +195,7 @@ object AuraApiClient {
 
     fun availableLines(): List<LineItem> {
         val merged = linkedMapOf<String, LineItem>()
-        if (isCustomLine && currentBase.startsWith("https://")) {
+        if (isCustomLine && (currentBase.startsWith("https://") || (!strictSecurity && currentBase.startsWith("http://")))) {
             val host = runCatching { URI(currentBase).host ?: currentBase }.getOrDefault(currentBase)
             merged[currentBase] = LineItem("Custom Line", currentBase, host, "custom")
         }
@@ -1907,6 +1907,14 @@ object AuraApiClient {
             return code in 400..499 && code != 408 && code != 429 && code != 416
         }
 
+        fun isPermanentHttpErrorMessage(msg: String, stillHasOriginFallback: Boolean): Boolean {
+            if (!msg.startsWith("HTTP 4")) return false
+            val code = msg.removePrefix("HTTP ").takeWhile { it.isDigit() }.toIntOrNull() ?: return false
+            if (!isNonRetryableHttpCode(code)) return false
+            if ((code == 400 || code == 403) && stillHasOriginFallback) return false
+            return true
+        }
+
         suspend fun backoffOrAwaitNetwork(attempt: Int, rateLimited: Boolean = false, retryAfterMs: Long = 0L) {
             if (isPaused() || !canUseNetwork()) {
                 waitIfPaused()
@@ -1971,7 +1979,7 @@ object AuraApiClient {
                     lastErr = e
                     val msg = e.message.orEmpty()
                     if (msg.startsWith("Unexpected ") || msg.startsWith("Upstream returned") ||
-                        (msg.startsWith("HTTP 4") && !msg.contains("HTTP 408") && !msg.contains("HTTP 429") && !includeOriginHeaders)
+                        isPermanentHttpErrorMessage(msg, includeOriginHeaders)
                     ) {
                         throw e
                     }
@@ -2124,7 +2132,7 @@ object AuraApiClient {
                     lastErr = e
                     val msg = e.message.orEmpty()
                     if (msg.startsWith("Unexpected ") || msg.startsWith("Upstream returned") ||
-                        (msg.startsWith("HTTP 4") && !msg.contains("HTTP 408") && !msg.contains("HTTP 429") && !includeOriginHeaders)
+                        isPermanentHttpErrorMessage(msg, includeOriginHeaders)
                     ) {
                         throw e
                     }
@@ -2149,7 +2157,7 @@ object AuraApiClient {
             var pendingBandwidth = 0L
             for (line in lines) {
                 if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                    val bwMatch = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE).find(line)
+                    val bwMatch = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE).find(line)
                     pendingBandwidth = bwMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                 } else if (line.isNotEmpty() && !line.startsWith("#")) {
                     val resolved = resolveRelative(masterUrl, line)
@@ -2327,7 +2335,7 @@ object AuraApiClient {
                             if (part.file.exists() && part.file.length() > expectedPartLen) {
                                 val overBytes = part.file.length()
                                 part.file.delete()
-                                totalDownloadedParts.addAndGet(-overBytes)
+                                totalDownloadedParts.updateAndGet { (it - overBytes).coerceAtLeast(0L) }
                             }
                             partDone = if (part.file.exists()) part.file.length() else 0L
                             if (partDone == expectedPartLen) {
@@ -2620,11 +2628,7 @@ object AuraApiClient {
                     lastMp4Err = e
                     val msg = e.message.orEmpty()
                     val isPermanentClientErr = msg.startsWith("Upstream returned") ||
-                        (msg.startsWith("HTTP 4") &&
-                            !msg.contains("HTTP 408") &&
-                            !msg.contains("HTTP 429") &&
-                            !msg.contains("HTTP 416") &&
-                            !includeOriginHeaders)
+                        isPermanentHttpErrorMessage(msg, includeOriginHeaders)
                     if (isPermanentClientErr) {
                         throw e
                     }
@@ -3128,6 +3132,7 @@ object AuraApiClient {
     }
 
     fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 MB"
         val mb = bytes.toDouble() / (1024.0 * 1024.0)
         return if (mb >= 1024.0) {
             String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)

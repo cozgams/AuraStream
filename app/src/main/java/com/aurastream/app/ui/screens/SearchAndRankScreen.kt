@@ -1,5 +1,6 @@
 package com.aurastream.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -60,6 +61,14 @@ fun SearchScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     var searchTab by remember { mutableStateOf("dramas") }
 
+    val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+    BackHandler(enabled = uiState.searchQuery.isNotBlank()) {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        viewModel.updateSearchQuery("")
+    }
+
     LaunchedEffect(Unit) {
         if (uiState.hotSearches.isEmpty() && uiState.tagGroups.isEmpty() && !uiState.isRefreshingCatalog) {
             viewModel.refreshTrendingSearches(silent = true)
@@ -70,12 +79,18 @@ fun SearchScreen(
         listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
     )
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(bgBrush)
             .statusBarsPadding()
-            .testTag("search_screen_root")
+            .testTag("search_screen_root"),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .widthIn(max = 640.dp)
     ) {
         // Large editorial header ("Search")
         Text(
@@ -191,7 +206,7 @@ fun SearchScreen(
                 LazyColumn(
                     state = exploreListState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = navBottomPadding + 108.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                 // Recent Searches (shown only when non-empty)
@@ -708,7 +723,7 @@ fun SearchScreen(
                             LazyColumn(
                                 state = resultListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 108.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(rows, key = { row -> row.first().id }) { rowCards ->
@@ -798,7 +813,7 @@ fun SearchScreen(
                             LazyColumn(
                                 state = postListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 108.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(uiState.searchPostResults, key = { it.id }) { post ->
@@ -902,6 +917,7 @@ fun SearchScreen(
                 }
             }
         }
+    }
     }
 }
 

@@ -191,7 +191,7 @@ data class CacheBreakdown(
     val coverImageBytes: Long = 0L,
     val apiCacheEntries: Int = 0,
     val offlineDownloadsBytes: Long = 0L,
-    val freeStorageBytes: Long = 0L
+    val freeStorageBytes: Long = -1L
 )
 
 class AuraViewModel(
@@ -1016,9 +1016,9 @@ class AuraViewModel(
         when (screen) {
             is SubScreen.Channel -> {
                 val cur = _uiState.value
-                val loadedSort = cur.channelSortByCate[screen.cate]
-                if (cur.channelVideos[screen.cate].isNullOrEmpty() || loadedSort != "hot") {
-                    loadChannelVideos(screen.cate, sort = "hot")
+                val targetSort = cur.channelSortByCate[screen.cate] ?: "hot"
+                if (cur.channelVideos[screen.cate].isNullOrEmpty()) {
+                    loadChannelVideos(screen.cate, sort = targetSort)
                 }
             }
             is SubScreen.TopicDetail -> loadTopicVideos(screen.topic.slug)
@@ -2987,32 +2987,41 @@ class AuraViewModel(
         }
         if (!online) return
         searchJob = viewModelScope.launch {
-            delay(260)
-            val (videoResults, postResults) = executeUpstreamSearch(trimmed, page = 1)
-            indexVideos(videoResults)
-            _uiState.update { cur ->
-                if (cur.searchQuery.trim() != trimmed) return@update cur
-                val refreshedLocal = filterLocalPoolForQuery(cur, trimmed)
-                val refreshedLocalPosts = filterLocalPostsForQuery(cur, trimmed)
-                val mergedVideos = if (videoResults.isNotEmpty()) {
-                    videoResults.distinctBy { it.id }
-                } else {
-                    refreshedLocal.distinctBy { it.id }
+            try {
+                delay(260)
+                val (videoResults, postResults) = executeUpstreamSearch(trimmed, page = 1)
+                indexVideos(videoResults)
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() != trimmed) return@update cur
+                    val refreshedLocal = filterLocalPoolForQuery(cur, trimmed)
+                    val refreshedLocalPosts = filterLocalPostsForQuery(cur, trimmed)
+                    val mergedVideos = if (videoResults.isNotEmpty()) {
+                        videoResults.distinctBy { it.id }
+                    } else {
+                        refreshedLocal.distinctBy { it.id }
+                    }
+                    val mergedPosts = if (postResults.isNotEmpty()) {
+                        postResults.distinctBy { it.id }
+                    } else {
+                        refreshedLocalPosts.distinctBy { it.id }
+                    }
+                    cur.copy(
+                        searchResults = mergedVideos,
+                        searchPostResults = mergedPosts,
+                        isSearching = false,
+                        searchVideoPage = 1,
+                        hasMoreSearchVideos = videoResults.size >= 10,
+                        searchPostPage = 1,
+                        hasMoreSearchPosts = postResults.size >= 10
+                    )
                 }
-                val mergedPosts = if (postResults.isNotEmpty()) {
-                    postResults.distinctBy { it.id }
-                } else {
-                    refreshedLocalPosts.distinctBy { it.id }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() == trimmed) cur.copy(isSearching = false) else cur
                 }
-                cur.copy(
-                    searchResults = mergedVideos,
-                    searchPostResults = mergedPosts,
-                    isSearching = false,
-                    searchVideoPage = 1,
-                    hasMoreSearchVideos = videoResults.size >= 10,
-                    searchPostPage = 1,
-                    hasMoreSearchPosts = postResults.size >= 10
-                )
             }
         }
     }
@@ -3875,12 +3884,13 @@ class AuraViewModel(
                         val job = launchByKey[k]
                         if (job != null && !job.isCancelled && !pausedDownloadKeys.contains(k) && !cur.paused) {
                             val retryAttempt = retryAttemptByKey[k] ?: 0
+                            val retryMax = cur.maxRetries.coerceAtLeast(1)
                             cur.copy(
                                 isActivelyDownloading = true,
                                 paused = false,
                                 failedReason = null,
                                 retryCount = retryAttempt,
-                                waitingReason = if (retryAttempt > 0) "Retry $retryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES" else null
+                                waitingReason = if (retryAttempt > 0) "Retry $retryAttempt/$retryMax" else null
                             )
                         } else cur
                     }
@@ -4192,10 +4202,16 @@ class AuraViewModel(
                 repository.syncDownloadNotification(_uiState.value.activeDownloads)
                 saveLocalOnly()
             } catch (e: CancellationException) {
-                updateActiveDownloadItem(key) { cur ->
-                    cur.copy(isActivelyDownloading = false, speedBytesPerSec = 0L)
+                val supersededByNewerJob = synchronized(downloadSchedulerLock) {
+                    val active = downloadJobs[key]
+                    active != null && active !== selfJob
                 }
-                repository.syncDownloadNotification(_uiState.value.activeDownloads)
+                if (!supersededByNewerJob) {
+                    updateActiveDownloadItem(key) { cur ->
+                        cur.copy(isActivelyDownloading = false, speedBytesPerSec = 0L)
+                    }
+                    repository.syncDownloadNotification(_uiState.value.activeDownloads)
+                }
                 throw e
             } catch (e: Exception) {
                 val targetDir = File(repository.offlineMediaDir(), "${video.id}_ep${epNum}")
@@ -4228,6 +4244,7 @@ class AuraViewModel(
                                 paused = false,
                                 failedReason = null,
                                 retryCount = nextAttempt,
+                                maxRetries = allowedRetries,
                                 downloadedBytes = safeDown,
                                 totalBytes = safeTotal,
                                 progressPercent = safePct,
@@ -4258,11 +4275,12 @@ class AuraViewModel(
                                 paused = false,
                                 failedReason = null,
                                 retryCount = nextAttempt,
+                                maxRetries = allowedRetries,
                                 downloadedBytes = safeDown,
                                 totalBytes = safeTotal,
                                 progressPercent = safePct,
                                 speedBytesPerSec = 0L,
-                                waitingReason = "Retry $nextAttempt/$MAX_AUTO_DOWNLOAD_RETRIES in ${backoffSec}s"
+                                waitingReason = "Retry $nextAttempt/$allowedRetries in ${backoffSec}s"
                             )
                         }
                         repository.syncDownloadNotification(_uiState.value.activeDownloads)
@@ -4285,15 +4303,20 @@ class AuraViewModel(
                     markDownloadFailed(key, partialBytes, reason, silentQueue, selfJob)
                 }
             } finally {
-                synchronized(downloadSchedulerLock) {
+                val supersededByNewerJob = synchronized(downloadSchedulerLock) {
+                    val active = downloadJobs[key]
                     if (selfJob != null) {
                         downloadJobs.remove(key, selfJob)
+                        active != null && active !== selfJob
                     } else {
                         downloadJobs.remove(key)
+                        false
                     }
                 }
-                updateActiveDownloadItem(key) { cur ->
-                    if (cur.isActivelyDownloading) cur.copy(isActivelyDownloading = false, speedBytesPerSec = 0L) else cur
+                if (!supersededByNewerJob) {
+                    updateActiveDownloadItem(key) { cur ->
+                        if (cur.isActivelyDownloading) cur.copy(isActivelyDownloading = false, speedBytesPerSec = 0L) else cur
+                    }
                 }
                 scheduleDownloadWorkers()
             }
@@ -4889,11 +4912,11 @@ class AuraViewModel(
 
     fun setWifiTurboMode(enabled: Boolean) {
         api.setWifiTurboEnabled(enabled)
+        if (!enabled) {
+            WifiTurboController.release()
+        }
         _uiState.update { it.copy(wifiTurboMode = enabled) }
         viewModelScope.launch(Dispatchers.IO) {
-            if (!enabled) {
-                WifiTurboController.release()
-            }
             val metrics = repository.readWifiLinkMetrics()
             _uiState.update { it.copy(wifiMetrics = metrics) }
         }

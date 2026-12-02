@@ -4,11 +4,15 @@ import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -34,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -86,11 +91,10 @@ fun DecryptingCoverImage(
     }
     val retryEpoch by AesImageDecryptor.retrySignal.collectAsState()
     val isLoadableUrl = resolvedUrl.startsWith("http") || resolvedUrl.startsWith("data:image/", ignoreCase = true)
-    var bitmap by remember(resolvedUrl) {
-        mutableStateOf(AesImageDecryptor.getCachedBitmap(resolvedUrl))
-    }
+    val cachedInitial = remember(resolvedUrl) { AesImageDecryptor.getCachedBitmap(resolvedUrl) }
+    var bitmap by remember(resolvedUrl) { mutableStateOf(cachedInitial) }
     var isLoading by remember(resolvedUrl) {
-        mutableStateOf(bitmap == null && isLoadableUrl)
+        mutableStateOf(cachedInitial == null && isLoadableUrl)
     }
 
     LaunchedEffect(resolvedUrl, maxDecodeDimensionPx, retryEpoch, allowNetwork) {
@@ -113,6 +117,11 @@ fun DecryptingCoverImage(
     }
 
     val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
+    val imageAlpha by animateFloatAsState(
+        targetValue = if (imageBitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = if (cachedInitial != null) 0 else 180),
+        label = "cover_fade_in"
+    )
     val auraColors = LocalAuraColors.current
     val gradientPool = if (auraColors.isDark) POSTER_GRADIENTS_DARK else POSTER_GRADIENTS_LIGHT
     val palette = gradientPool[abs(seedId) % gradientPool.size]
@@ -125,7 +134,9 @@ fun DecryptingCoverImage(
                 bitmap = imageBitmap,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = imageAlpha }
             )
         } else if (showPlaceholderOverlay) {
             // Lightweight static cinema placeholder (avoids running N concurrent infinite animations during fast scrolling)
@@ -471,14 +482,16 @@ fun DramaPosterCard(
             .clickable(onClick = onClick)
             .testTag("poster_card_${video.id}")
     ) {
-        Box(
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = auraColors.surface1,
+            shadowElevation = if (auraColors.isDark) 0.dp else 2.5.dp,
+            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.72f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(auraColors.surface1)
-                .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
         ) {
+            Box(modifier = Modifier.fillMaxSize()) {
             DecryptingCoverImage(
                 coverUrl = video.cover,
                 title = video.title,
@@ -531,7 +544,7 @@ fun DramaPosterCard(
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             ) {
                 Text(
-                    text = "${video.episodeCount} Eps",
+                    text = "${video.episodeCount.coerceAtLeast(1)} Eps",
                     fontFamily = JetBrainsMono,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -603,6 +616,7 @@ fun DramaPosterCard(
                     modifier = Modifier.size(15.dp)
                 )
             }
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -653,12 +667,19 @@ fun RankRowItem(
         else -> auraColors.textSecondary
     }
 
+    val cardBorder = when (item.rank) {
+        1 -> Color(0x55F59E0B)
+        2 -> Color(0x4594A3B8)
+        3 -> Color(0x48D97706)
+        else -> auraColors.borderSubtle
+    }
+
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = auraColors.surface1,
         shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
-        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+        border = BorderStroke(if (item.rank in 1..3) 1.dp else 0.8.dp, cardBorder),
         modifier = modifier
             .fillMaxWidth()
             .testTag("rank_row_${item.videoId}")
@@ -706,7 +727,7 @@ fun RankRowItem(
             )
             Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = "${item.cateName} · ${item.episodeCount} Episodes",
+                text = "${item.cateName} · ${item.episodeCount.coerceAtLeast(1)} Episodes",
                 style = MaterialTheme.typography.bodySmall,
                 color = auraColors.textSecondary
             )
@@ -867,22 +888,24 @@ fun EmptyStateBox(
     ) {
         Box(
             modifier = Modifier
-                .size(56.dp)
+                .size(62.dp)
                 .clip(CircleShape)
-                .background(auraColors.surface2),
+                .background(auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.45f else 0.72f))
+                .border(1.dp, auraColors.accent.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = auraColors.textMuted,
-                modifier = Modifier.size(26.dp)
+                tint = auraColors.accent,
+                modifier = Modifier.size(28.dp)
             )
         }
         Spacer(modifier = Modifier.height(14.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
             color = auraColors.textPrimary,
             textAlign = TextAlign.Center
         )
@@ -898,9 +921,9 @@ fun EmptyStateBox(
             Button(
                 onClick = onCtaClick,
                 shape = RoundedCornerShape(50),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 11.dp)
             ) {
-                Text(ctaLabel)
+                Text(ctaLabel, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -914,25 +937,28 @@ fun ToastOverlay(
     val auraColors = LocalAuraColors.current
     AnimatedVisibility(
         visible = !message.isNullOrBlank(),
-        enter = fadeIn(),
-        exit = fadeOut(),
+        enter = fadeIn(tween(150)) + slideInVertically(tween(170)) { it / 3 } + scaleIn(tween(150), initialScale = 0.94f),
+        exit = fadeOut(tween(160)) + slideOutVertically(tween(160)) { it / 4 },
         modifier = modifier
     ) {
-        val toastBg = if (auraColors.isDark) Color(0xEB10141E) else Color(0xFAFFFFFF)
+        val toastBg = if (auraColors.isDark) Color(0xF210141E) else Color(0xFCFFFFFF)
         val toastBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.18f) else auraColors.accent.copy(alpha = 0.28f)
         val toastFg = if (auraColors.isDark) Color.White else auraColors.textPrimary
-        Box(
-            modifier = Modifier
-                .padding(horizontal = 24.dp, vertical = 18.dp)
-                .clip(RoundedCornerShape(50))
-                .background(toastBg)
-                .border(0.9.dp, toastBorder, RoundedCornerShape(50))
-                .padding(horizontal = 18.dp, vertical = 9.dp)
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = toastBg,
+            shadowElevation = if (auraColors.isDark) 4.dp else 8.dp,
+            border = BorderStroke(0.9.dp, toastBorder),
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
         ) {
             Text(
                 text = message.orEmpty(),
                 style = MaterialTheme.typography.labelLarge,
-                color = toastFg
+                fontWeight = FontWeight.SemiBold,
+                color = toastFg,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
             )
         }
     }
@@ -1030,13 +1056,17 @@ fun rememberPreservedLazyListState(key: String): LazyListState {
         if (restorationComplete) return@LaunchedEffect
         try {
             snapshotFlow {
-                Triple(
-                    state.layoutInfo.totalItemsCount,
-                    state.isScrollInProgress,
-                    state.firstVisibleItemIndex == initialIndex && state.firstVisibleItemScrollOffset == initialOffset
-                )
+                if (restorationComplete) {
+                    Triple(-1, true, true)
+                } else {
+                    Triple(
+                        state.layoutInfo.totalItemsCount,
+                        state.isScrollInProgress,
+                        state.firstVisibleItemIndex == initialIndex && state.firstVisibleItemScrollOffset == initialOffset
+                    )
+                }
             }.collect { (total, userScrolling, alreadyAtTarget) ->
-                if (userScrolling || alreadyAtTarget) {
+                if (restorationComplete || userScrolling || alreadyAtTarget) {
                     restorationComplete = true
                     throw kotlinx.coroutines.CancellationException("Scroll position settled")
                 }
@@ -1049,6 +1079,21 @@ fun rememberPreservedLazyListState(key: String): LazyListState {
         } catch (_: kotlinx.coroutines.CancellationException) {
             // Expected once restoration completes or user manually scrolls
         }
+    }
+
+    // If the list populates with fewer items than the stale saved index (e.g. after filter or delete),
+    // finalize restoration after a brief settle window so new scroll positions save and later pagination never yanks.
+    LaunchedEffect(key, state, restorationComplete) {
+        if (restorationComplete) return@LaunchedEffect
+        snapshotFlow { state.layoutInfo.totalItemsCount }
+            .collect { total ->
+                if (total in 1..initialIndex) {
+                    kotlinx.coroutines.delay(1_200L)
+                    if (!restorationComplete && state.layoutInfo.totalItemsCount <= initialIndex) {
+                        restorationComplete = true
+                    }
+                }
+            }
     }
 
     // Persist scroll offsets only AFTER initial restoration completes and list has items

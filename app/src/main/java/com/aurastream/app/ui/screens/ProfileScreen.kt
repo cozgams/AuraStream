@@ -621,13 +621,13 @@ fun ProfileScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Box(
                                         modifier = Modifier
-                                            .heightIn(min = 36.dp)
+                                            .heightIn(min = 48.dp)
                                             .clip(RoundedCornerShape(50))
                                             .background(auraColors.accentSoft)
                                             .clickable(enabled = !uiState.isSyncingCloud) {
                                                 viewModel.forceCloudSyncNow()
                                             }
-                                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                                            .padding(horizontal = 14.dp, vertical = 10.dp)
                                             .testTag("profile_sync_now_button"),
                                         contentAlignment = Alignment.Center
                                     ) {

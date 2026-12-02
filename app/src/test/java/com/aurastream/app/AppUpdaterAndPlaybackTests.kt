@@ -2334,7 +2334,227 @@ class AppUpdaterAndPlaybackTests {
         assertEquals("Connection dropped", AuraViewModel.formatFriendlyDownloadError("Truncated MP4 stream: got 6100000 / 8800000 bytes"))
         assertEquals("Low phone storage (12 MB free)", AuraViewModel.formatFriendlyDownloadError("Low phone storage (12 MB free)"))
     }
+
+    @Test
+    fun hlsPrebufferIgnoresAverageBandwidthAndParsesCaseInsensitiveUris() {
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9000000,BANDWIDTH=600000
+            low/index.m3u8
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1200000,BANDWIDTH=2400000
+            mid/index.m3u8
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3500000,BANDWIDTH=5000000
+            high/index.m3u8
+        """.trimIndent()
+
+        val lowPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            playlistUrl = "https://cdn.example.com/drama/master.m3u8",
+            playlistText = masterPlaylist,
+            preferLowerBandwidth = true
+        )
+        assertEquals("https://cdn.example.com/drama/low/index.m3u8", lowPlan.variantPlaylistUrl)
+
+        val balancedPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            playlistUrl = "https://cdn.example.com/drama/master.m3u8",
+            playlistText = masterPlaylist,
+            preferLowerBandwidth = false
+        )
+        assertEquals("https://cdn.example.com/drama/mid/index.m3u8", balancedPlan.variantPlaylistUrl)
+
+        val mediaPlaylist = """
+            #EXTM3U
+            #ext-x-key:METHOD=AES-128,uri=keys/enc.key
+            #ext-x-map:uri='init/header.mp4'
+            #EXTINF:4.0,
+            seg_001.ts
+            #EXTINF:4.0,
+            seg_002.ts
+        """.trimIndent()
+
+        val mediaPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            playlistUrl = "https://cdn.example.com/drama/mid/index.m3u8",
+            playlistText = mediaPlaylist,
+            maxSegments = 2
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/drama/mid/keys/enc.key",
+                "https://cdn.example.com/drama/mid/init/header.mp4",
+                "https://cdn.example.com/drama/mid/seg_001.ts",
+                "https://cdn.example.com/drama/mid/seg_002.ts"
+            ),
+            mediaPlan.assetUrls
+        )
+    }
+
+    @Test
+    fun appUpdaterSelectsMatchingAbiAssetAndFallsBackToUniversal() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val abiAssets = json.parseToJsonElement(
+            """
+            [
+              {"name":"AuraStream_v0.1.94_x86_64_release.apk","browser_download_url":"https://github.com/cozgams/AuraStream/releases/download/v0.1.94/AuraStream_v0.1.94_x86_64_release.apk","size":22000000},
+              {"name":"AuraStream_v0.1.94_arm64-v8a_release.apk","browser_download_url":"https://github.com/cozgams/AuraStream/releases/download/v0.1.94/AuraStream_v0.1.94_arm64-v8a_release.apk","size":21000000},
+              {"name":"AuraStream_v0.1.94_universal_release.apk","browser_download_url":"https://github.com/cozgams/AuraStream/releases/download/v0.1.94/AuraStream_v0.1.94_universal_release.apk","size":28000000}
+            ]
+            """.trimIndent()
+        ) as kotlinx.serialization.json.JsonArray
+
+        val pickedArm64 = AppUpdater.selectBestApkAsset(abiAssets, supportedAbis = arrayOf("arm64-v8a", "armeabi-v7a"))
+        assertEquals("AuraStream_v0.1.94_arm64-v8a_release.apk", pickedArm64?.name)
+
+        val pickedUniversalWhenUnknownAbi = AppUpdater.selectBestApkAsset(abiAssets, supportedAbis = arrayOf("mips64"))
+        assertEquals("AuraStream_v0.1.94_universal_release.apk", pickedUniversalWhenUnknownAbi?.name)
+
+        val pickedUniversalWhenEmptyAbi = AppUpdater.selectBestApkAsset(abiAssets, supportedAbis = emptyArray())
+        assertEquals("AuraStream_v0.1.94_universal_release.apk", pickedUniversalWhenEmptyAbi?.name)
+    }
+
+    @Test
+    fun dramaTranslatorStripsVariationSelectorsAndZwjAndOkHttpDataSourceGuardsBadUrl() {
+        val dirty = "Hero\uFE0F\u200DTitle\u2605"
+        assertEquals("HeroTitle", DramaTranslator.stripEmojis(dirty))
+
+        val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(okhttp3.OkHttpClient()).createDataSource()
+        val badSpec = androidx.media3.datasource.DataSpec(android.net.Uri.parse("not-a-valid-scheme://bad url"))
+        val thrown = runCatching { ds.open(badSpec) }.exceptionOrNull()
+        assertTrue(
+            "Malformed stream URL must throw HttpDataSourceException instead of crashing loader thread",
+            thrown is androidx.media3.datasource.HttpDataSource.HttpDataSourceException
+        )
+    }
+
+    @Test
+    fun customHttpLineListedWhenStrictSecurityOffAndFormatBytesHandlesZero() {
+        val originalBase = AuraApiClient.currentBase
+        val originalCustom = AuraApiClient.isCustomLine
+        val originalStrict = AuraApiClient.strictSecurity
+        try {
+            assertEquals("0 MB", AuraApiClient.formatBytes(0L))
+            assertEquals("0 MB", AuraApiClient.formatBytes(-512L))
+
+            AuraApiClient.strictSecurity = false
+            AuraApiClient.setLine("http://custom.lan.mirror:8080", custom = true)
+            assertTrue(
+                "Custom http:// line should appear in availableLines when strictSecurity is disabled",
+                AuraApiClient.availableLines().any { it.url == "http://custom.lan.mirror:8080" && it.tier == "custom" }
+            )
+
+            AuraApiClient.strictSecurity = true
+            assertFalse(
+                "Custom http:// line must be hidden when strictSecurity is enabled",
+                AuraApiClient.availableLines().any { it.url == "http://custom.lan.mirror:8080" }
+            )
+        } finally {
+            AuraApiClient.strictSecurity = originalStrict
+            AuraApiClient.setLine(originalBase, custom = originalCustom)
+        }
+    }
+
+    @Test
+    fun downloaderFailsFastOnHttp404WithoutWastingRetries() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(ctx.cacheDir, "test_404_fail_fast").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val hits = AtomicInteger(0)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val running = AtomicBoolean(true)
+        val serverThread = Thread {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        hits.incrementAndGet()
+                        val body = "Not Found".toByteArray(Charsets.UTF_8)
+                        val resp = (
+                            "HTTP/1.1 404 Not Found\r\n" +
+                                "Content-Type: text/plain\r\n" +
+                                "Content-Length: ${body.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            ).toByteArray(Charsets.US_ASCII)
+                        s.getOutputStream().apply {
+                            write(resp)
+                            write(body)
+                            flush()
+                        }
+                    }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            // HLS playlist 404 must fail on first request (1 hit, 0 retries)
+            val hlsDir = File(tempDir, "hls_404").apply { mkdirs() }
+            val hlsResult = runCatching {
+                runBlocking {
+                    AuraApiClient.downloadEpisodeMedia(
+                        streamUrl = "http://127.0.0.1:$port/stream/missing.m3u8",
+                        headers = emptyMap(),
+                        targetDir = hlsDir,
+                        onProgress = { _, _, _, _ -> }
+                    )
+                }
+            }
+            assertTrue("HLS 404 must fail", hlsResult.isFailure)
+            assertEquals("HLS 404 must fail fast on the first attempt without retrying", 1, hits.get())
+
+            // MP4 404 must not enter multi-attempt retry loop (at most 1 range probe + 1 GET = 2 hits)
+            hits.set(0)
+            val mp4Dir = File(tempDir, "mp4_404").apply { mkdirs() }
+            val mp4Result = runCatching {
+                runBlocking {
+                    AuraApiClient.downloadEpisodeMedia(
+                        streamUrl = "http://127.0.0.1:$port/stream/missing.mp4",
+                        headers = emptyMap(),
+                        targetDir = mp4Dir,
+                        onProgress = { _, _, _, _ -> }
+                    )
+                }
+            }
+            assertTrue("MP4 404 must fail", mp4Result.isFailure)
+            assertTrue("MP4 404 must fail fast without retrying (got ${hits.get()} hits)", hits.get() <= 2)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cacheBreakdownDefaultsToUnmeasuredSentinelAndPushChannelPreservesLoadedSort() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(ctx, accountKey = "channel_sort_preserve_test")
+        val vm = AuraViewModel(repo)
+
+        assertEquals(-1L, vm.uiState.value.cacheBreakdown.freeStorageBytes)
+
+        // Seed channelVideos and non-hot sort via reflection-free state verification:
+        // pushing Channel with no videos keeps default targetSort = "hot", and if channelSortByCate
+        // already has a custom sort + loaded videos, pushSubScreen must not clobber it back to "hot".
+        val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+        mutableState.value = mutableState.value.copy(
+            channelVideos = mapOf("ai-duanju" to listOf(VideoCard(id = 42, title = "Sample", cover = ""))),
+            channelSortByCate = mapOf("ai-duanju" to "score")
+        )
+
+        vm.pushSubScreen(com.aurastream.app.ui.SubScreen.Channel("ai-duanju", "AI Drama"))
+        assertEquals("score", vm.uiState.value.channelSortByCate["ai-duanju"])
+        assertEquals(listOf(42), vm.uiState.value.channelVideos["ai-duanju"]?.map { it.id })
+    }
 }
+
 
 
 

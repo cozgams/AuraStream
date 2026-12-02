@@ -43,6 +43,8 @@ import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -59,6 +61,7 @@ import com.aurastream.app.ui.components.ShimmerPosterSkeletonRow
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,6 +100,7 @@ fun CategoriesScreen(
     )
 
     val listState = rememberPreservedLazyListState("tab:categories")
+    val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     PullToRefreshBox(
         isRefreshing = uiState.isRefreshingCatalog,
@@ -107,10 +111,16 @@ fun CategoriesScreen(
             .statusBarsPadding()
             .testTag("categories_screen_root")
     ) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 112.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 640.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 108.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // Large Editorial Header ("Categories" + "Updated weekly with new series")
@@ -474,6 +484,7 @@ fun CategoriesScreen(
                 }
             }
         }
+        }
     }
 }
 
@@ -486,6 +497,17 @@ private fun FeaturedHeroCarousel(
 ) {
     val auraColors = LocalAuraColors.current
     val pagerState = rememberPagerState(pageCount = { items.size })
+
+    LaunchedEffect(pagerState, items.size) {
+        if (items.size <= 1) return@LaunchedEffect
+        while (true) {
+            delay(5500L)
+            if (!pagerState.isScrollInProgress && items.size > 1) {
+                val nextPage = (pagerState.currentPage + 1) % items.size
+                runCatching { pagerState.animateScrollToPage(nextPage) }
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -621,10 +643,15 @@ private fun FeaturedHeroCarousel(
             ) {
                 items.indices.forEach { dotIdx ->
                     val selected = pagerState.currentPage == dotIdx
+                    val dotWidth by animateDpAsState(
+                        targetValue = if (selected) 20.dp else 6.dp,
+                        animationSpec = tween(durationMillis = 220),
+                        label = "heroDotWidth"
+                    )
                     Box(
                         modifier = Modifier
                             .padding(horizontal = 3.dp)
-                            .width(if (selected) 18.dp else 6.dp)
+                            .width(dotWidth)
                             .height(5.dp)
                             .clip(RoundedCornerShape(50))
                             .background(if (selected) auraColors.accent else auraColors.textMuted.copy(alpha = 0.35f))
@@ -661,7 +688,7 @@ private fun HeroBadgesRow(
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         )
         Text(
-            text = "${card.episodeCount} Eps",
+            text = "${card.episodeCount.coerceAtLeast(1)} Eps",
             fontFamily = JetBrainsMono,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.SemiBold,
@@ -983,7 +1010,14 @@ fun ChannelDetailScreen(
     val sortStoreKey = "sub:channel:$cate:sort"
     val statusStoreKey = "sub:channel:$cate:status"
     var sortMode by remember(cate) {
-        mutableStateOf(scrollStore.getString(sortStoreKey, uiState.channelSortByCate[cate] ?: "latest"))
+        mutableStateOf(scrollStore.getString(sortStoreKey, uiState.channelSortByCate[cate] ?: "hot"))
+    }
+    LaunchedEffect(cate, uiState.channelSortByCate[cate]) {
+        val activeSort = uiState.channelSortByCate[cate]
+        if (!activeSort.isNullOrBlank() && activeSort != sortMode) {
+            sortMode = activeSort
+            scrollStore.saveString(sortStoreKey, activeSort)
+        }
     }
     var statusFilter by remember(cate) { mutableStateOf(scrollStore.getString(statusStoreKey, "all")) }
     val listState = rememberPreservedLazyListState("sub:channel:$cate")

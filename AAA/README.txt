@@ -1,12 +1,19 @@
-AuraStream Android Release Bundle (v0.1.92)
-This App Created by AAA. All rights reserved.
+AuraStream v0.1.95 Release Package
 
-Contents:
-- AuraStream_v0.1.92_release.apk (21,713,480 bytes)
+Package Contents:
+- AuraStream_v0.1.95_release.apk (21,729,868 bytes)
 - SHA256SUMS.txt
 - README.txt
 
-Install Instructions:
-1. Download and unzip AuraStream_v0.1.92_release.zip on your Android device.
-2. Open AuraStream_v0.1.92_release.apk to install.
-3. Allow Install Unknown Apps for your file manager if prompted.
+SHA-256:
+863dee36ce516fce61c27d913f9970892e624b0882804ac0c9c1618f22818ccb
+
+Highlights in v0.1.95:
+- Fixed channel detail sort mismatch and unexpected reload when reopening a sorted channel.
+- Fixed media downloader wasting retries on permanent HTTP 401/404/410 responses for HLS and MP4 streams.
+- Fixed custom http:// mirror visibility when Strict HTTPS is off, oversized parallel part byte clamping, and 0 MB formatting.
+- Replaced fabricated 4 GB free-storage fallbacks in Settings and the batch download sheet with live storage measurement states.
+- Prevented late pagination scroll jumps in preserved lists when saved scroll indexes exceed current item counts.
+- Upgraded touch targets to at least 48dp on Profile sync and Downloads controls, persisted Queue tab on batch downloads, and added stable keys to the episode grid.
+
+This App Created by AAA. All rights reserved.
