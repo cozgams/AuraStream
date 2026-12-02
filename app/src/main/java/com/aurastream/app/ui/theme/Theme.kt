@@ -51,14 +51,14 @@ data class AuraExtendedColors(
 val LocalAuraColors = staticCompositionLocalOf {
     AuraExtendedColors(
         isDark = false,
-        canvas = Color(0xFFF6F8FC),
-        background = Color(0xFFF6F8FC),
-        topGlow = Color(0xFFEAF1FF),
+        canvas = Color(0xFFEFF3F9),
+        background = Color(0xFFEFF3F9),
+        topGlow = Color(0xFFE4EDFF),
         surface1 = Color(0xFFFFFFFF),
-        surface2 = Color(0xFFEDF1F7),
-        surface3 = Color(0xFFE0E6F0),
+        surface2 = Color(0xFFE7EDF6),
+        surface3 = Color(0xFFD9E2EF),
         glassBar = Color(0xFAFFFFFF),
-        borderSubtle = Color(0x180F172A),
+        borderSubtle = Color(0x280F172A),
         textPrimary = Color(0xFF0E131F),
         textSecondary = Color(0xFF424B5E),
         textMuted = Color(0xFF6B7487),
@@ -163,7 +163,7 @@ fun AuraStreamTheme(
     }
 
     val darkBg = Color(0xFF080B10)
-    val lightBg = Color(0xFFF6F8FC)
+    val lightBg = Color(0xFFEFF3F9)
 
     val topGlowColor = if (useDark) {
         Color(
@@ -191,7 +191,7 @@ fun AuraStreamTheme(
             surface2 = Color(0xFF171D29),
             surface3 = Color(0xFF212838),
             glassBar = Color(0xE80C0F16),
-            borderSubtle = Color(0x1CFFFFFF),
+            borderSubtle = Color(0x22FFFFFF),
             textPrimary = Color(0xFFF5F7FA),
             textSecondary = Color(0xFFB3BCCB),
             textMuted = Color(0xFF7A8396),
@@ -209,10 +209,10 @@ fun AuraStreamTheme(
             background = lightBg,
             topGlow = topGlowColor,
             surface1 = Color(0xFFFFFFFF),
-            surface2 = Color(0xFFEDF1F7),
-            surface3 = Color(0xFFE0E6F0),
+            surface2 = Color(0xFFE7EDF6),
+            surface3 = Color(0xFFD9E2EF),
             glassBar = Color(0xFAFFFFFF),
-            borderSubtle = Color(0x180F172A),
+            borderSubtle = Color(0x280F172A),
             textPrimary = Color(0xFF0E131F),
             textSecondary = Color(0xFF424B5E),
             textMuted = Color(0xFF6B7487),

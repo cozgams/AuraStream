@@ -71,6 +71,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -240,31 +241,45 @@ fun AuthScreen(
         errorMessage = null
         infoMessage = null
         isEmailLoading = true
-        val result = when (emailTab) {
-            EmailAuthTab.SIGN_IN -> {
-                accountStore.signInEmailAccount(email = email, password = password)
+        val activeTab = emailTab
+        val submittedDisplayName = displayName
+        val submittedEmail = email
+        val submittedPassword = password
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    when (activeTab) {
+                        EmailAuthTab.SIGN_IN -> {
+                            accountStore.signInEmailAccount(
+                                email = submittedEmail,
+                                password = submittedPassword
+                            )
+                        }
+                        EmailAuthTab.CREATE -> {
+                            accountStore.registerEmailAccount(
+                                displayName = submittedDisplayName,
+                                email = submittedEmail,
+                                password = submittedPassword
+                            )
+                        }
+                        EmailAuthTab.RESET -> {
+                            accountStore.resetPasswordWithDisplayName(
+                                email = submittedEmail,
+                                displayName = submittedDisplayName,
+                                newPassword = submittedPassword
+                            )
+                        }
+                    }
+                }
+                savedAccounts = accountStore.listSavedEmailAccounts()
+                result.onSuccess { session ->
+                    onLocalSessionStarted(session)
+                }.onFailure { err ->
+                    errorMessage = err.message ?: "Unable to complete sign-in."
+                }
+            } finally {
+                isEmailLoading = false
             }
-            EmailAuthTab.CREATE -> {
-                accountStore.registerEmailAccount(
-                    displayName = displayName,
-                    email = email,
-                    password = password
-                )
-            }
-            EmailAuthTab.RESET -> {
-                accountStore.resetPasswordWithDisplayName(
-                    email = email,
-                    displayName = displayName,
-                    newPassword = password
-                )
-            }
-        }
-        isEmailLoading = false
-        savedAccounts = accountStore.listSavedEmailAccounts()
-        result.onSuccess { session ->
-            onLocalSessionStarted(session)
-        }.onFailure { err ->
-            errorMessage = err.message ?: "Unable to complete sign-in."
         }
     }
 

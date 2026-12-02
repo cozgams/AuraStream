@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -67,22 +69,31 @@ data class AuraUiState(
     val subScreenStack: List<SubScreen> = emptyList(),
     val homeFilter: HomeFeedFilter = HomeFeedFilter.RECOMMEND,
     val isLoadingFeed: Boolean = true,
+    val isRefreshingHome: Boolean = false,
     val isLoadingMoreFeed: Boolean = false,
     val homePage: Int = 1,
     val hasMoreHome: Boolean = true,
+    val homeRefreshNonce: Int = 0,
     val feedError: String? = null,
+    val homeLoadMoreError: String? = null,
     val homeCatalog: List<VideoCard> = emptyList(),
     val shortDramas: List<VideoCard> = emptyList(),
     val animeDramas: List<VideoCard> = emptyList(),
     val channelVideos: Map<String, List<VideoCard>> = emptyMap(),
+    val channelSortByCate: Map<String, String> = emptyMap(),
     val channelPageByCate: Map<String, Int> = emptyMap(),
     val channelHasMoreByCate: Map<String, Boolean> = emptyMap(),
+    val isLoadingChannel: Boolean = false,
     val isLoadingMoreChannel: Boolean = false,
     val topicVideos: Map<String, List<VideoCard>> = emptyMap(),
     val tagVideos: Map<String, List<VideoCard>> = emptyMap(),
+    val tagPageBySlug: Map<String, Int> = emptyMap(),
+    val tagHasMoreBySlug: Map<String, Boolean> = emptyMap(),
+    val isLoadingMoreTag: Boolean = false,
     val creatorVideos: Map<String, List<VideoCard>> = emptyMap(),
     val creatorPosts: Map<String, List<PostItem>> = emptyMap(),
     val isLoadingCreator: Boolean = false,
+    val isRefreshingSubScreen: Boolean = false,
     val knownVideos: Map<Int, VideoCard> = emptyMap(),
     val currentHomeIndex: Int = 0,
     val activeEpisodeByVideo: Map<Int, Int> = emptyMap(),
@@ -98,6 +109,12 @@ data class AuraUiState(
     val searchResults: List<VideoCard> = emptyList(),
     val searchPostResults: List<PostItem> = emptyList(),
     val isSearching: Boolean = false,
+    val searchVideoPage: Int = 1,
+    val hasMoreSearchVideos: Boolean = false,
+    val isLoadingMoreSearchVideos: Boolean = false,
+    val searchPostPage: Int = 1,
+    val hasMoreSearchPosts: Boolean = false,
+    val isLoadingMoreSearchPosts: Boolean = false,
     val rankingType: String = "hot",
     val rankingItems: List<RankItem> = emptyList(),
     val topics: List<TopicCard> = emptyList(),
@@ -136,6 +153,8 @@ data class AuraUiState(
     val downloadQuality: DownloadQuality = DownloadQuality.AUTO,
     val streamQualityMode: StreamQualityMode = StreamQualityMode.AUTO,
     val isRefreshingCatalog: Boolean = false,
+    val isLoadingShortDramas: Boolean = false,
+    val isLoadingAnimeDramas: Boolean = false,
     val wifiOnlyDownload: Boolean = false,
     val autoDownloadNext: Boolean = false,
     val autoDeleteWatched: Boolean = false,
@@ -195,6 +214,7 @@ class AuraViewModel(
     private val autoQueuedNextKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     private var lastProgressSyncMs = 0L
+    private var lastProgressSyncKey = ""
     private var sleepTimerJob: Job? = null
     private var toastJob: Job? = null
     private var cloudVaultJob: Job? = null
@@ -202,6 +222,16 @@ class AuraViewModel(
     private var cloudSyncPushJob: Job? = null
     private var localSaveJob: Job? = null
     private var searchJob: Job? = null
+    private var searchLoadMoreJob: Job? = null
+    private var searchPostLoadMoreJob: Job? = null
+    private var channelLoadJob: Job? = null
+    private var channelLoadMoreJob: Job? = null
+    private var tagLoadJob: Job? = null
+    private var tagLoadMoreJob: Job? = null
+    private var topicLoadJob: Job? = null
+    private var creatorLoadJob: Job? = null
+    private var communityRefreshJob: Job? = null
+    private var rankingJob: Job? = null
     private var homeFeedJob: Job? = null
     private var homeLoadMoreJob: Job? = null
     private var appUpdateCheckJob: Job? = null
@@ -209,9 +239,17 @@ class AuraViewModel(
     private var prebufferJob: Job? = null
     private var networkObserverJob: Job? = null
     private var userExplicitlyChangedThemeInSession: Boolean = false
+    private val recentlyShownHomeIds = LinkedHashSet<Int>()
+    private var homeConsecutiveEmptyPages = 0
+    private var homeFallbackCursor = 0
+    private val channelConsecutiveEmptyByCate = ConcurrentHashMap<String, Int>()
+    private var communityConsecutiveEmpty = 0
+    private val tagConsecutiveEmptyBySlug = ConcurrentHashMap<String, Int>()
+    private var lastRandomDiscoveryPage = 1
+    private val sessionRng = kotlin.random.Random(System.currentTimeMillis())
 
     init {
-        val vault = repository.loadVaultState()
+        val vault = repository.loadVaultState(verifyOfflineFiles = false)
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> "AuraStream Viewer"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
@@ -259,17 +297,6 @@ class AuraViewModel(
             if (!completedKeys.contains(taskKey) && !restoredActive.containsKey(taskKey)) {
                 val quality = runCatching { DownloadQuality.valueOf(task.qualityName) }.getOrDefault(DownloadQuality.AUTO)
                 pendingQualityByKey[taskKey] = quality
-                val partialBytes = repository.measureDirectoryBytes(File(mediaRoot, "${task.videoId}_ep${task.epNum}"))
-                val estTotal = if (partialBytes > 0L) {
-                    maxOf(partialBytes + 1024L * 1024L, AuraRepository.DEFAULT_HEVC_EPISODE_BYTES)
-                } else {
-                    0L
-                }
-                val pct = if (partialBytes > 0L && estTotal > 0L) {
-                    ((partialBytes * 100L) / estTotal).toInt().coerceIn(1, 95)
-                } else {
-                    0
-                }
                 val isFailedTask = !task.failedReason.isNullOrBlank()
                 val isUserPausedTask = !isFailedTask && task.userPaused
                 if (isUserPausedTask) {
@@ -281,10 +308,10 @@ class AuraViewModel(
                     epNum = task.epNum,
                     title = "${task.title} - EP ${task.epNum}",
                     cover = task.cover,
-                    progressPercent = pct,
+                    progressPercent = 0,
                     speedBytesPerSec = 0L,
-                    totalBytes = estTotal,
-                    downloadedBytes = partialBytes,
+                    totalBytes = 0L,
+                    downloadedBytes = 0L,
                     paused = isUserPausedTask,
                     waitingReason = when {
                         isFailedTask -> "Failed · Tap Retry"
@@ -321,7 +348,6 @@ class AuraViewModel(
                 preferHevc = vault.preferHevc,
                 autoLine = vault.autoLine,
                 wifiTurboMode = vault.wifiTurboMode,
-                wifiMetrics = repository.readWifiLinkMetrics(),
                 strictSecurity = vault.strictSecurity,
                 proxyMode = runCatching { ProxyMode.valueOf(vault.proxyMode) }.getOrDefault(ProxyMode.SYSTEM),
                 customProxyUrl = vault.customProxyUrl,
@@ -349,9 +375,47 @@ class AuraViewModel(
         observeNetworkChanges()
         autoResumeItems.forEach { startJobForPendingItem(it) }
 
-        // Sweep orphaned partial/corrupted episode directories AND verify offline playability off the main thread
+        // Measure restored partial downloads, read Wi-Fi link metrics, sweep orphaned dirs & verify offline files off Main Thread
         val initialActiveKeys = completedKeys + restoredActive.keys
+        val pendingSnapshot = vault.pendingDownloads
         viewModelScope.launch(Dispatchers.IO) {
+            val initialWifiMetrics = repository.readWifiLinkMetrics()
+            val measuredPartialByKey = HashMap<String, Triple<Long, Long, Int>>()
+            if (restoredActive.isNotEmpty()) {
+                pendingSnapshot.forEach { task ->
+                    val k = "${task.videoId}:${task.epNum}"
+                    if (restoredActive.containsKey(k)) {
+                        val partialBytes = repository.measureDirectoryBytes(File(mediaRoot, "${task.videoId}_ep${task.epNum}"))
+                        if (partialBytes > 0L) {
+                            val estTotal = maxOf(partialBytes + 1024L * 1024L, AuraRepository.DEFAULT_HEVC_EPISODE_BYTES)
+                            val pct = ((partialBytes * 100L) / estTotal).toInt().coerceIn(1, 95)
+                            measuredPartialByKey[k] = Triple(partialBytes, estTotal, pct)
+                        }
+                    }
+                }
+            }
+            _uiState.update { state ->
+                val hydratedDownloads = if (measuredPartialByKey.isEmpty()) {
+                    state.activeDownloads
+                } else {
+                    state.activeDownloads.mapValues { (k, item) ->
+                        val measured = measuredPartialByKey[k]
+                        if (measured != null && item.downloadedBytes == 0L) {
+                            item.copy(
+                                downloadedBytes = measured.first,
+                                totalBytes = measured.second,
+                                progressPercent = measured.third
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+                state.copy(
+                    wifiMetrics = initialWifiMetrics,
+                    activeDownloads = hydratedDownloads
+                )
+            }
             runCatching {
                 val regex = Regex("""^(\d+)_ep(\d+)$""")
                 val liveState = _uiState.value
@@ -373,13 +437,29 @@ class AuraViewModel(
                     .filter { ep -> AuraRepository.isOfflineMediaPlayable(ep.videoUrl) }
                     .map { ep -> ep.videoId to ep.epNum }
                     .toSet()
+                val startupKeys = validOffline.map { ep -> ep.videoId to ep.epNum }.toSet()
+                val prunedAny = verified.size < startupKeys.size
                 _uiState.update { state ->
                     // Preserve any episodes newly completed since startup while pruning broken ones
                     val newlyAdded = state.offlineEpisodes
-                        .filter { ep -> validOffline.none { it.videoId == ep.videoId && it.epNum == ep.epNum } }
+                        .filter { ep -> (ep.videoId to ep.epNum) !in startupKeys }
                         .map { ep -> ep.videoId to ep.epNum }
                         .toSet()
-                    state.copy(verifiedOfflineKeys = verified + newlyAdded)
+                    val keptEpisodes = if (prunedAny) {
+                        state.offlineEpisodes.filter { ep ->
+                            val k = ep.videoId to ep.epNum
+                            k in verified || k in newlyAdded
+                        }
+                    } else {
+                        state.offlineEpisodes
+                    }
+                    state.copy(
+                        offlineEpisodes = keptEpisodes,
+                        verifiedOfflineKeys = verified + newlyAdded
+                    )
+                }
+                if (prunedAny) {
+                    saveLocalOnly()
                 }
             }
         }
@@ -392,11 +472,12 @@ class AuraViewModel(
 
     private fun observeNetworkChanges() {
         networkObserverJob?.cancel()
-        networkObserverJob = viewModelScope.launch {
+        networkObserverJob = viewModelScope.launch(Dispatchers.IO) {
             var previous: AuraRepository.NetworkStatus? = null
             repository.observeNetworkConnectivity().collect { current ->
                 networkWakeFlow.tryEmit(Unit)
-                _uiState.update { it.copy(wifiMetrics = repository.readWifiLinkMetrics()) }
+                val metrics = repository.readWifiLinkMetrics()
+                _uiState.update { it.copy(wifiMetrics = metrics) }
                 val prev = previous
                 previous = current
                 if (prev != null) {
@@ -406,6 +487,7 @@ class AuraViewModel(
                         autoRetryFailedDownloadsOnNetworkRestore()
                     }
                     if (internetReturned) {
+                        AesImageDecryptor.clearFailedUrls()
                         val snap = _uiState.value
                         if (snap.playErrorByKey.isNotEmpty()) {
                             _uiState.update { it.copy(playErrorByKey = emptyMap()) }
@@ -444,12 +526,11 @@ class AuraViewModel(
     }
 
     private fun bootstrapUpstreamData() {
-        // Start Home feed immediately so first video loads without waiting on mirror discovery
+        // Start Home feed and discovery metadata immediately so carousels never swap cards after startup
         refreshHomeFeed()
+        loadDiscoveryMetadata()
         viewModelScope.launch {
             launch { api.discoverMirrors() }
-            delay(700)
-            loadDiscoveryMetadata()
             delay(2000)
             if (repository.isNetworkAvailable()) {
                 checkForAppUpdate(manual = false)
@@ -648,6 +729,16 @@ class AuraViewModel(
         sleepTimerJob?.cancel()
         toastJob?.cancel()
         searchJob?.cancel()
+        searchLoadMoreJob?.cancel()
+        searchPostLoadMoreJob?.cancel()
+        channelLoadJob?.cancel()
+        channelLoadMoreJob?.cancel()
+        tagLoadJob?.cancel()
+        tagLoadMoreJob?.cancel()
+        topicLoadJob?.cancel()
+        creatorLoadJob?.cancel()
+        communityRefreshJob?.cancel()
+        rankingJob?.cancel()
         homeFeedJob?.cancel()
         homeLoadMoreJob?.cancel()
         appUpdateCheckJob?.cancel()
@@ -729,7 +820,7 @@ class AuraViewModel(
         val cloud = cloudRepository ?: return
         if (currentUserId.isBlank()) return
         cloudSyncPushJob?.cancel()
-        cloudSyncPushJob = viewModelScope.launch {
+        cloudSyncPushJob = viewModelScope.launch(Dispatchers.IO) {
             if (!immediate) delay(350)
             val s = _uiState.value
             val result = cloud.saveUserVault(
@@ -762,7 +853,7 @@ class AuraViewModel(
         }
         if (_uiState.value.isSyncingCloud) return
         _uiState.update { it.copy(isSyncingCloud = true, cloudSyncError = null) }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val s = _uiState.value
             val vaultRes = cloud.saveUserVault(
                 userId = currentUserId,
@@ -867,7 +958,13 @@ class AuraViewModel(
             it.copy(subScreenStack = it.subScreenStack + screen)
         }
         when (screen) {
-            is SubScreen.Channel -> loadChannelVideos(screen.cate)
+            is SubScreen.Channel -> {
+                val cur = _uiState.value
+                val loadedSort = cur.channelSortByCate[screen.cate]
+                if (cur.channelVideos[screen.cate].isNullOrEmpty() || loadedSort != "hot") {
+                    loadChannelVideos(screen.cate, sort = "hot")
+                }
+            }
             is SubScreen.TopicDetail -> loadTopicVideos(screen.topic.slug)
             is SubScreen.TagDetail -> loadTagVideos(screen.tag.slug)
             is SubScreen.Rankings -> setRankingType(screen.initialType)
@@ -888,25 +985,19 @@ class AuraViewModel(
     fun openDramaInFeed(card: VideoCard, listContext: List<VideoCard> = listOf(card), epNum: Int = 1) {
         val safeEp = epNum.coerceAtLeast(1)
         indexVideos(listContext + card)
-        val dedupedContext = listContext.distinctBy { it.id }
-        val targetList = if (dedupedContext.any { it.id == card.id }) {
-            dedupedContext
-        } else {
-            (listOf(card) + dedupedContext).distinctBy { it.id }
-        }
-        val index = targetList.indexOfFirst { it.id == card.id }.coerceAtLeast(0)
+        val enrichedCard = _uiState.value.knownVideos[card.id] ?: card
         _uiState.update { state ->
             state.copy(
-                activeEpisodeByVideo = state.activeEpisodeByVideo + (card.id to safeEp),
+                activeEpisodeByVideo = state.activeEpisodeByVideo + (enrichedCard.id to safeEp),
                 subScreenStack = state.subScreenStack + SubScreen.ContextFeed(
-                    title = card.title,
-                    items = targetList,
-                    initialIndex = index,
+                    title = enrichedCard.title,
+                    items = listOf(enrichedCard),
+                    initialIndex = 0,
                     initialEpisode = safeEp
                 )
             )
         }
-        ensureVideoDetailLoaded(card.id, safeEp)
+        ensureVideoDetailLoaded(enrichedCard.id, safeEp)
     }
 
     /**
@@ -964,60 +1055,164 @@ class AuraViewModel(
     fun setHomeFilter(filter: HomeFeedFilter) {
         if (_uiState.value.homeFilter == filter && _uiState.value.homeCatalog.isNotEmpty()) return
         _uiState.update { it.copy(homeFilter = filter, currentHomeIndex = 0) }
-        refreshHomeFeed()
+        refreshHomeFeed(randomized = (filter == HomeFeedFilter.RECOMMEND), userInitiatedRefresh = true)
     }
 
-    private suspend fun fetchHomePageItems(filter: HomeFeedFilter, page: Int): List<VideoCard> {
+    private suspend fun fetchHomePageItems(
+        filter: HomeFeedFilter,
+        page: Int,
+        forceRefresh: Boolean = false
+    ): List<VideoCard> {
         return when (filter) {
-            HomeFeedFilter.RECOMMEND -> api.fetchFeedList(page = page, size = 20)
-            HomeFeedFilter.ORIGINAL -> api.fetchFeedList(page = page, size = 20, isOriginal = 1)
-            HomeFeedFilter.HOT -> api.fetchFeedList(page = page, size = 20, sort = "hot_window")
+            HomeFeedFilter.RECOMMEND -> api.fetchFeedList(page = page, size = 20, forceRefresh = forceRefresh)
+            HomeFeedFilter.ORIGINAL -> api.fetchFeedList(page = page, size = 20, isOriginal = 1, forceRefresh = forceRefresh)
+            HomeFeedFilter.HOT -> api.fetchFeedList(page = page, size = 20, sort = "hot_window", forceRefresh = forceRefresh)
         }
     }
 
-    fun refreshHomeFeed() {
+    private fun mixHomeDiscoveryOrder(
+        candidates: List<VideoCard>,
+        snap: AuraUiState,
+        filter: HomeFeedFilter,
+        shufflePool: Boolean
+    ): List<VideoCard> {
+        val unique = candidates.distinctBy { it.id }
+        if (unique.isEmpty()) return emptyList()
+        val hasPersonalHistory = snap.favs.isNotEmpty() || snap.likes.isNotEmpty() || snap.history.isNotEmpty()
+        val ranked = if (filter == HomeFeedFilter.RECOMMEND && hasPersonalHistory) {
+            LocalTasteRanker.rankForYou(
+                catalog = unique,
+                favIds = snap.favs,
+                likeIds = snap.likes,
+                history = snap.history,
+                knownVideos = snap.knownVideos
+            )
+        } else {
+            unique
+        }
+        val (alreadyFeatured, freshPool) = ranked.partition { recentlyShownHomeIds.contains(it.id) }
+        val combinedPool = if (freshPool.size >= 4) freshPool + alreadyFeatured else ranked
+        if (!shufflePool || combinedPool.size <= 2) {
+            return combinedPool
+        }
+        // Keep personalized or freshly rotated items varied every session & pull-to-refresh
+        val topSlice = combinedPool.take(14).toMutableList()
+        val restSlice = combinedPool.drop(14).toMutableList()
+        if (filter == HomeFeedFilter.RECOMMEND && hasPersonalHistory) {
+            // Keep #1 personal pick at index 0 half the time, otherwise randomize across top tier so Feed feels alive
+            val anchor = if (topSlice.size > 4 && sessionRng.nextBoolean()) topSlice.removeAt(0) else null
+            topSlice.shuffle(sessionRng)
+            if (anchor != null) topSlice.add(0, anchor)
+        } else {
+            topSlice.shuffle(sessionRng)
+        }
+        restSlice.shuffle(sessionRng)
+        return (topSlice + restSlice).distinctBy { it.id }
+    }
+
+    fun refreshHomeFeed(randomized: Boolean = true, userInitiatedRefresh: Boolean = false) {
         homeLoadMoreJob?.cancel()
         homeFeedJob?.cancel()
         val filter = _uiState.value.homeFilter
+        val previousLeadId = _uiState.value.homeCatalog.firstOrNull()?.id
+        homeConsecutiveEmptyPages = 0
         homeFeedJob = viewModelScope.launch {
+            val isPullRefresh = userInitiatedRefresh && _uiState.value.homeCatalog.isNotEmpty()
             _uiState.update {
                 it.copy(
-                    isLoadingFeed = true,
+                    isLoadingFeed = !isPullRefresh,
+                    isRefreshingHome = isPullRefresh,
                     isLoadingMoreFeed = false,
                     homePage = 1,
                     hasMoreHome = true,
-                    feedError = null
+                    feedError = null,
+                    homeLoadMoreError = null,
+                    currentHomeIndex = if (userInitiatedRefresh) 0 else it.currentHomeIndex
                 )
             }
-            var rawItems = fetchHomePageItems(filter, page = 1)
+            var rawItems = fetchHomePageItems(filter, page = 1, forceRefresh = userInitiatedRefresh)
             if (rawItems.isEmpty() && api.lastNetworkError != null && repository.isNetworkAvailable()) {
                 delay(650)
-                rawItems = fetchHomePageItems(filter, page = 1)
+                rawItems = fetchHomePageItems(filter, page = 1, forceRefresh = true)
             }
             if (_uiState.value.homeFilter != filter) return@launch
-            indexVideos(rawItems)
-            val snap = _uiState.value
-            val ranked = if (filter == HomeFeedFilter.RECOMMEND) {
-                LocalTasteRanker.rankForYou(
-                    catalog = rawItems,
-                    favIds = snap.favs,
-                    likeIds = snap.likes,
-                    history = snap.history,
-                    knownVideos = snap.knownVideos
-                )
-            } else {
-                rawItems.distinctBy { it.id }
+
+            val candidatePool = ArrayList<VideoCard>(rawItems.size * 2)
+            candidatePool.addAll(rawItems)
+
+            // Opportunistically blend a varied discovery page on boot/pull-to-refresh so Home stays fresh & randomized
+            if (randomized && rawItems.isNotEmpty() && repository.isNetworkAvailable()) {
+                val previousError = api.lastNetworkError
+                val pageChoices = (2..6).filter { it != lastRandomDiscoveryPage }
+                val randomPage = pageChoices.randomOrNull(sessionRng) ?: 2
+                lastRandomDiscoveryPage = randomPage
+                val extraDeferred = async {
+                    runCatching {
+                        fetchHomePageItems(filter, page = randomPage, forceRefresh = userInitiatedRefresh)
+                    }.getOrDefault(emptyList())
+                }
+                val bonusDeferred = async {
+                    if (filter == HomeFeedFilter.RECOMMEND && rawItems.size >= 10) {
+                        val altCate = if (sessionRng.nextBoolean()) "ai-duanju" else "ai-manju"
+                        val altPage = sessionRng.nextInt(1, 4)
+                        runCatching {
+                            api.fetchCategory(altCate, sort = if (sessionRng.nextBoolean()) "hot" else "latest", page = altPage)
+                        }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                }
+                val extraItems = extraDeferred.await()
+                val bonusItems = bonusDeferred.await()
+                if (extraItems.isNotEmpty()) candidatePool.addAll(extraItems)
+                if (bonusItems.isNotEmpty()) candidatePool.addAll(bonusItems)
+                if (candidatePool.isNotEmpty() && previousError == null) {
+                    api.clearLastNetworkError()
+                }
             }
-            val items = dedupeHomeFeedSeries(ranked)
+
+            indexVideos(candidatePool)
+            val snap = _uiState.value
+            val mixed = mixHomeDiscoveryOrder(
+                candidates = candidatePool,
+                snap = snap,
+                filter = filter,
+                shufflePool = randomized
+            )
+            val dedupedItems = dedupeHomeFeedSeries(mixed)
+            val items = if (randomized && previousLeadId != null && dedupedItems.size > 1 && dedupedItems.first().id == previousLeadId) {
+                val swapIdx = dedupedItems.indexOfFirst { it.id != previousLeadId }
+                if (swapIdx > 0) {
+                    val mutable = dedupedItems.toMutableList()
+                    val picked = mutable.removeAt(swapIdx)
+                    mutable.add(0, picked)
+                    mutable
+                } else {
+                    dedupedItems
+                }
+            } else {
+                dedupedItems
+            }
+            if (items.isNotEmpty()) {
+                if (recentlyShownHomeIds.size > 120) {
+                    val keepRecent = recentlyShownHomeIds.toList().takeLast(40)
+                    recentlyShownHomeIds.clear()
+                    recentlyShownHomeIds.addAll(keepRecent)
+                }
+                items.take(8).forEach { recentlyShownHomeIds.add(it.id) }
+            }
             _uiState.update {
+                val keepExistingOnFailedPull = isPullRefresh && items.isEmpty() && it.homeCatalog.isNotEmpty()
                 it.copy(
-                    homeCatalog = items,
+                    homeCatalog = if (keepExistingOnFailedPull) it.homeCatalog else items,
                     homePage = 1,
-                    hasMoreHome = rawItems.size >= 10,
+                    hasMoreHome = if (keepExistingOnFailedPull) it.hasMoreHome else rawItems.isNotEmpty() || items.size >= 10,
+                    homeRefreshNonce = if (userInitiatedRefresh) it.homeRefreshNonce + 1 else it.homeRefreshNonce,
                     isLoadingMoreFeed = false,
+                    isRefreshingHome = false,
                     baseLineUrl = api.currentBase,
                     isLoadingFeed = false,
-                    feedError = if (items.isEmpty()) {
+                    feedError = if (items.isEmpty() && !keepExistingOnFailedPull) {
                         if (snap.offlineEpisodes.isNotEmpty()) {
                             "Offline mode or catalog unavailable · ${snap.offlineEpisodes.size} downloaded episodes ready in Download Folder."
                         } else {
@@ -1025,6 +1220,11 @@ class AuraViewModel(
                         }
                     } else null
                 )
+            }
+            if (isPullRefresh && items.isEmpty()) {
+                showToast("Unable to refresh right now. Keeping current feed.")
+            } else if (isPullRefresh) {
+                showToast("Loaded fresh dramas")
             }
             items.firstOrNull()?.let { first ->
                 ensureVideoDetailLoaded(first.id, getActiveEpisode(first.id))
@@ -1037,45 +1237,107 @@ class AuraViewModel(
         }
     }
 
+    private suspend fun fetchFallbackHomeDiscovery(filter: HomeFeedFilter, existingIds: Set<Int>): List<VideoCard> {
+        val probes = listOf(
+            suspend { api.fetchFeedList(page = (homeFallbackCursor / 4) + 1, size = 20, sort = "hot_window") },
+            suspend { api.fetchCategory("ai-duanju", "latest", page = (homeFallbackCursor / 4) + 1) },
+            suspend { api.fetchCategory("ai-manju", "latest", page = (homeFallbackCursor / 4) + 1) },
+            suspend { api.fetchFeedList(page = (homeFallbackCursor / 4) + 1, size = 20, isOriginal = 1) }
+        )
+        repeat(2) {
+            val probe = probes[homeFallbackCursor % probes.size]
+            homeFallbackCursor++
+            val batch = runCatching { probe() }.getOrDefault(emptyList())
+            val fresh = batch.filterNot { existingIds.contains(it.id) }
+            if (fresh.isNotEmpty()) return fresh
+        }
+        return emptyList()
+    }
+
     fun loadMoreHomeFeed() {
         val state = _uiState.value
-        if (state.isLoadingFeed || state.isLoadingMoreFeed || !state.hasMoreHome || !repository.isNetworkAvailable()) {
+        if (state.isLoadingFeed || state.isRefreshingHome || state.isLoadingMoreFeed || !state.hasMoreHome) {
+            return
+        }
+        if (!repository.isNetworkAvailable()) {
+            _uiState.update { it.copy(homeLoadMoreError = "Offline · Connect to load more dramas") }
             return
         }
         val filter = state.homeFilter
-        val nextPage = state.homePage + 1
+        homeLoadMoreJob?.cancel()
         homeLoadMoreJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingMoreFeed = true) }
-            val rawItems = fetchHomePageItems(filter, page = nextPage)
-            if (_uiState.value.homeFilter != filter) {
+            _uiState.update { it.copy(isLoadingMoreFeed = true, homeLoadMoreError = null) }
+            try {
+                val existingIds = _uiState.value.homeCatalog.map { it.id }.toSet()
+                var currentProbePage = state.homePage + 1
+                var rawItems = fetchHomePageItems(filter, page = currentProbePage)
+                if (rawItems.isEmpty() && api.lastNetworkError != null && repository.isNetworkAvailable()) {
+                    delay(450)
+                    rawItems = fetchHomePageItems(filter, page = currentProbePage, forceRefresh = true)
+                }
+                if (_uiState.value.homeFilter != filter) {
+                    return@launch
+                }
+                var unseenRaw = rawItems.filterNot { existingIds.contains(it.id) }
+
+                // If the probe page returned series already in catalog, probe forward up to 2 pages
+                var probeAttempts = 0
+                while (unseenRaw.isEmpty() && probeAttempts < 2 && rawItems.isNotEmpty()) {
+                    currentProbePage++
+                    probeAttempts++
+                    val nextBatch = fetchHomePageItems(filter, page = currentProbePage)
+                    if (nextBatch.isEmpty()) break
+                    rawItems = nextBatch
+                    unseenRaw = rawItems.filterNot { existingIds.contains(it.id) }
+                }
+
+                if (unseenRaw.isEmpty() && repository.isNetworkAvailable()) {
+                    val fallback = fetchFallbackHomeDiscovery(filter, existingIds)
+                    if (fallback.isNotEmpty()) {
+                        unseenRaw = fallback
+                    }
+                }
+                indexVideos(rawItems + unseenRaw)
+                val snap = _uiState.value
+                val rankedAdditions = if (filter == HomeFeedFilter.RECOMMEND) {
+                    LocalTasteRanker.rankForYou(
+                        catalog = unseenRaw,
+                        favIds = snap.favs,
+                        likeIds = snap.likes,
+                        history = snap.history,
+                        knownVideos = snap.knownVideos
+                    )
+                } else {
+                    unseenRaw.distinctBy { it.id }
+                }
+                _uiState.update { cur ->
+                    val uniqueAdditions = dedupeHomeFeedSeries(rankedAdditions, existing = cur.homeCatalog)
+                    if (uniqueAdditions.isEmpty()) {
+                        homeConsecutiveEmptyPages++
+                    } else {
+                        homeConsecutiveEmptyPages = 0
+                    }
+                    val merged = (cur.homeCatalog + uniqueAdditions).distinctBy { it.id }
+                    val advancedPage = if (rawItems.isNotEmpty()) currentProbePage else cur.homePage
+                    val canContinue = (rawItems.isNotEmpty() || uniqueAdditions.isNotEmpty() || repository.isNetworkAvailable()) && homeConsecutiveEmptyPages < 8
+                    val errMsg = if (uniqueAdditions.isEmpty() && rawItems.isEmpty() && !canContinue && api.lastNetworkError != null) {
+                        "Couldn't load more right now · Tap to retry"
+                    } else null
+                    cur.copy(
+                        homeCatalog = merged,
+                        homePage = advancedPage,
+                        hasMoreHome = canContinue,
+                        homeLoadMoreError = errMsg,
+                        isLoadingMoreFeed = false,
+                        baseLineUrl = api.currentBase
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _uiState.update { it.copy(homeLoadMoreError = "Couldn't load more right now · Tap to retry") }
+            } finally {
                 _uiState.update { it.copy(isLoadingMoreFeed = false) }
-                return@launch
-            }
-            indexVideos(rawItems)
-            val snap = _uiState.value
-            val existingIds = snap.homeCatalog.map { it.id }.toSet()
-            val unseenRaw = rawItems.filterNot { existingIds.contains(it.id) }
-            val rankedAdditions = if (filter == HomeFeedFilter.RECOMMEND) {
-                LocalTasteRanker.rankForYou(
-                    catalog = unseenRaw,
-                    favIds = snap.favs,
-                    likeIds = snap.likes,
-                    history = snap.history,
-                    knownVideos = snap.knownVideos
-                )
-            } else {
-                unseenRaw.distinctBy { it.id }
-            }
-            _uiState.update { cur ->
-                val uniqueAdditions = dedupeHomeFeedSeries(rankedAdditions, existing = cur.homeCatalog)
-                val merged = (cur.homeCatalog + uniqueAdditions).distinctBy { it.id }
-                cur.copy(
-                    homeCatalog = merged,
-                    homePage = if (unseenRaw.isNotEmpty()) nextPage else cur.homePage,
-                    hasMoreHome = rawItems.size >= 10 && unseenRaw.isNotEmpty(),
-                    isLoadingMoreFeed = false,
-                    baseLineUrl = api.currentBase
-                )
             }
         }
     }
@@ -1084,80 +1346,116 @@ class AuraViewModel(
         if (_uiState.value.isRefreshingCatalog) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshingCatalog = true) }
-            val shortJob = async { api.fetchCategory("ai-duanju", "latest") }
-            val animeJob = async { api.fetchCategory("ai-manju", "latest") }
-            val topicsJob = async { api.fetchTopics() }
-            val ranksJob = async { api.fetchRankings(_uiState.value.rankingType) }
-            val hotJob = async { api.fetchHotSearches() }
-            val tagsJob = async { api.fetchTagGroups() }
-            val shortList = shortJob.await()
-            val animeList = animeJob.await()
-            val topics = topicsJob.await()
-            val ranks = ranksJob.await()
-            val hot = hotJob.await()
-            val tagGroups = tagsJob.await()
-            val keywords = tagGroups.flatMap { it.tags }
-                .map { it.name.trim() }
-                .filter { it.isNotEmpty() }
-                .distinctBy { it.lowercase() }
-                .take(12)
-            indexVideos(shortList)
-            indexVideos(animeList)
-            _uiState.update { state ->
-                state.copy(
-                    shortDramas = shortList.ifEmpty { state.shortDramas },
-                    animeDramas = animeList.ifEmpty { state.animeDramas },
-                    topics = topics.ifEmpty { state.topics },
-                    rankingItems = ranks.ifEmpty { state.rankingItems },
-                    hotSearches = hot.ifEmpty { state.hotSearches },
-                    tagGroups = tagGroups.ifEmpty { state.tagGroups },
-                    searchKeywords = keywords.ifEmpty { state.searchKeywords },
-                    channelVideos = state.channelVideos +
-                        (if (shortList.isNotEmpty()) mapOf("ai-duanju" to shortList) else emptyMap()) +
-                        (if (animeList.isNotEmpty()) mapOf("ai-manju" to animeList) else emptyMap()),
-                    baseLineUrl = api.currentBase,
-                    isRefreshingCatalog = false
-                )
+            try {
+                val shortJob = async { api.fetchCategory("ai-duanju", "latest") }
+                val animeJob = async { api.fetchCategory("ai-manju", "latest") }
+                val topicsJob = async { api.fetchTopics() }
+                val ranksJob = async { api.fetchRankings(_uiState.value.rankingType) }
+                val hotJob = async { api.fetchHotSearches() }
+                val tagsJob = async { api.fetchTagGroups() }
+                val shortList = shortJob.await()
+                val animeList = animeJob.await()
+                val topics = topicsJob.await()
+                val ranks = ranksJob.await()
+                val hot = hotJob.await()
+                val tagGroups = tagsJob.await()
+                val keywords = tagGroups.flatMap { it.tags }
+                    .map { it.name.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                    .take(12)
+                indexVideos(shortList)
+                indexVideos(animeList)
+                _uiState.update { state ->
+                    val seedShort = shortList.isNotEmpty() && state.channelVideos["ai-duanju"].isNullOrEmpty()
+                    val seedAnime = animeList.isNotEmpty() && state.channelVideos["ai-manju"].isNullOrEmpty()
+                    state.copy(
+                        shortDramas = shortList.ifEmpty { state.shortDramas },
+                        animeDramas = animeList.ifEmpty { state.animeDramas },
+                        topics = topics.ifEmpty { state.topics },
+                        rankingItems = ranks.ifEmpty { state.rankingItems },
+                        hotSearches = hot.ifEmpty { state.hotSearches },
+                        tagGroups = tagGroups.ifEmpty { state.tagGroups },
+                        searchKeywords = keywords.ifEmpty { state.searchKeywords },
+                        channelVideos = state.channelVideos +
+                            (if (seedShort) mapOf("ai-duanju" to shortList) else emptyMap()) +
+                            (if (seedAnime) mapOf("ai-manju" to animeList) else emptyMap()),
+                        channelSortByCate = state.channelSortByCate +
+                            (if (seedShort) mapOf("ai-duanju" to "latest") else emptyMap()) +
+                            (if (seedAnime) mapOf("ai-manju" to "latest") else emptyMap()),
+                        channelPageByCate = state.channelPageByCate +
+                            (if (seedShort) mapOf("ai-duanju" to 1) else emptyMap()) +
+                            (if (seedAnime) mapOf("ai-manju" to 1) else emptyMap()),
+                        channelHasMoreByCate = state.channelHasMoreByCate +
+                            (if (seedShort) mapOf("ai-duanju" to (shortList.size >= 8)) else emptyMap()) +
+                            (if (seedAnime) mapOf("ai-manju" to (animeList.size >= 8)) else emptyMap()),
+                        baseLineUrl = api.currentBase,
+                        isRefreshingCatalog = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isRefreshingCatalog = false) }
             }
         }
     }
 
     fun refreshTrendingSearches(silent: Boolean = false) {
         viewModelScope.launch {
-            val hotJob = async { api.fetchHotSearches() }
-            val tagsJob = async { api.fetchTagGroups() }
-            val hot = hotJob.await()
-            val tagGroups = tagsJob.await()
-            val keywords = tagGroups.flatMap { it.tags }
-                .map { it.name.trim() }
-                .filter { it.isNotEmpty() }
-                .distinctBy { it.lowercase() }
-                .take(12)
-            _uiState.update { state ->
-                state.copy(
-                    hotSearches = hot.ifEmpty { state.hotSearches },
-                    tagGroups = tagGroups.ifEmpty { state.tagGroups },
-                    searchKeywords = keywords.ifEmpty { state.searchKeywords }
-                )
-            }
-            if (!silent) {
-                showToast(if (hot.isNotEmpty() || keywords.isNotEmpty()) "Trending searches refreshed" else "Unable to refresh trending searches")
+            try {
+                val hotJob = async { api.fetchHotSearches() }
+                val tagsJob = async { api.fetchTagGroups() }
+                val hot = hotJob.await()
+                val tagGroups = tagsJob.await()
+                val keywords = tagGroups.flatMap { it.tags }
+                    .map { it.name.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                    .take(12)
+                _uiState.update { state ->
+                    state.copy(
+                        hotSearches = hot.ifEmpty { state.hotSearches },
+                        tagGroups = tagGroups.ifEmpty { state.tagGroups },
+                        searchKeywords = keywords.ifEmpty { state.searchKeywords }
+                    )
+                }
+                if (!silent) {
+                    showToast(if (hot.isNotEmpty() || keywords.isNotEmpty()) "Trending searches refreshed" else "Unable to refresh trending searches")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (!silent) {
+                    showToast("Unable to refresh trending searches")
+                }
             }
         }
     }
 
     private fun loadDiscoveryMetadata() {
-        viewModelScope.launch {
-            val hot = api.fetchHotSearches()
-            _uiState.update { it.copy(hotSearches = hot, baseLineUrl = api.currentBase) }
+        _uiState.update {
+            it.copy(
+                isLoadingShortDramas = it.shortDramas.isEmpty(),
+                isLoadingAnimeDramas = it.animeDramas.isEmpty()
+            )
         }
         viewModelScope.launch {
             val shortList = api.fetchCategory("ai-duanju", "latest")
             indexVideos(shortList)
             _uiState.update {
+                val shouldSeed = it.channelVideos["ai-duanju"].isNullOrEmpty() &&
+                    it.channelSortByCate["ai-duanju"] == null &&
+                    !it.isLoadingChannel &&
+                    shortList.isNotEmpty()
                 it.copy(
                     shortDramas = shortList,
-                    channelVideos = it.channelVideos + ("ai-duanju" to shortList),
+                    isLoadingShortDramas = false,
+                    channelVideos = if (shouldSeed) it.channelVideos + ("ai-duanju" to shortList) else it.channelVideos,
+                    channelSortByCate = if (shouldSeed) it.channelSortByCate + ("ai-duanju" to "latest") else it.channelSortByCate,
+                    channelPageByCate = if (shouldSeed) it.channelPageByCate + ("ai-duanju" to 1) else it.channelPageByCate,
+                    channelHasMoreByCate = if (shouldSeed) it.channelHasMoreByCate + ("ai-duanju" to (shortList.size >= 8)) else it.channelHasMoreByCate,
                     baseLineUrl = api.currentBase
                 )
             }
@@ -1171,9 +1469,17 @@ class AuraViewModel(
             val animeList = api.fetchCategory("ai-manju", "latest")
             indexVideos(animeList)
             _uiState.update {
+                val shouldSeed = it.channelVideos["ai-manju"].isNullOrEmpty() &&
+                    it.channelSortByCate["ai-manju"] == null &&
+                    !it.isLoadingChannel &&
+                    animeList.isNotEmpty()
                 it.copy(
                     animeDramas = animeList,
-                    channelVideos = it.channelVideos + ("ai-manju" to animeList),
+                    isLoadingAnimeDramas = false,
+                    channelVideos = if (shouldSeed) it.channelVideos + ("ai-manju" to animeList) else it.channelVideos,
+                    channelSortByCate = if (shouldSeed) it.channelSortByCate + ("ai-manju" to "latest") else it.channelSortByCate,
+                    channelPageByCate = if (shouldSeed) it.channelPageByCate + ("ai-manju" to 1) else it.channelPageByCate,
+                    channelHasMoreByCate = if (shouldSeed) it.channelHasMoreByCate + ("ai-manju" to (animeList.size >= 8)) else it.channelHasMoreByCate,
                     baseLineUrl = api.currentBase
                 )
             }
@@ -1183,32 +1489,65 @@ class AuraViewModel(
                 }
             }
         }
+        // Coalesce secondary discovery fetches concurrently and commit in a single state update to avoid recomposition storms
         viewModelScope.launch {
-            val topics = api.fetchTopics()
-            _uiState.update { it.copy(topics = topics) }
-        }
-        viewModelScope.launch {
-            val tagGroups = api.fetchTagGroups()
-            val keywords = tagGroups.flatMap { it.tags }
-                .map { it.name.trim() }
-                .filter { it.isNotEmpty() }
-                .distinctBy { it.lowercase() }
-                .take(12)
-            _uiState.update { it.copy(tagGroups = tagGroups, searchKeywords = keywords) }
-        }
-        viewModelScope.launch {
-            val posts = api.fetchCommunityPosts(page = 1)
-            _uiState.update {
-                it.copy(
-                    communityPosts = posts,
-                    communityPage = 1,
-                    hasMoreCommunity = posts.size >= 10
-                )
+            coroutineScope {
+                val rankType = _uiState.value.rankingType
+                val hotDef = async { api.fetchHotSearches() }
+                val topicsDef = async { api.fetchTopics() }
+                val tagsDef = async { api.fetchTagGroups() }
+                val postsDef = async { api.fetchCommunityPosts(page = 1) }
+                val ranksDef = async { api.fetchRankings(rankType) }
+
+                val hot = hotDef.await()
+                val topics = topicsDef.await()
+                val tagGroups = tagsDef.await()
+                val posts = postsDef.await()
+                val ranks = ranksDef.await()
+                val keywords = tagGroups.flatMap { it.tags }
+                    .map { it.name.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                    .take(12)
+
+                _uiState.update {
+                    it.copy(
+                        hotSearches = hot,
+                        topics = topics,
+                        tagGroups = tagGroups,
+                        searchKeywords = keywords,
+                        communityPosts = posts,
+                        communityPage = 1,
+                        hasMoreCommunity = posts.size >= 10,
+                        rankingItems = ranks,
+                        baseLineUrl = api.currentBase
+                    )
+                }
             }
         }
-        viewModelScope.launch {
-            val ranks = api.fetchRankings(_uiState.value.rankingType)
-            _uiState.update { it.copy(rankingItems = ranks) }
+    }
+
+    fun refreshCommunityPosts() {
+        communityRefreshJob?.cancel()
+        communityRefreshJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshingSubScreen = true) }
+            try {
+                communityConsecutiveEmpty = 0
+                val posts = api.fetchCommunityPosts(page = 1, forceRefresh = true)
+                _uiState.update {
+                    it.copy(
+                        communityPosts = if (posts.isNotEmpty()) posts else it.communityPosts,
+                        communityPage = 1,
+                        hasMoreCommunity = posts.size >= 10,
+                        isRefreshingSubScreen = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isRefreshingSubScreen = false) }
+            }
         }
     }
 
@@ -1218,75 +1557,240 @@ class AuraViewModel(
         val nextPage = state.communityPage + 1
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreCommunity = true) }
-            val nextPosts = api.fetchCommunityPosts(page = nextPage)
-            _uiState.update { cur ->
-                val existingIds = cur.communityPosts.map { it.id }.toSet()
-                val fresh = nextPosts.filterNot { existingIds.contains(it.id) }
-                cur.copy(
-                    communityPosts = (cur.communityPosts + fresh).distinctBy { it.id },
-                    communityPage = if (fresh.isNotEmpty()) nextPage else cur.communityPage,
-                    hasMoreCommunity = nextPosts.size >= 10 && fresh.isNotEmpty(),
-                    isLoadingMoreCommunity = false
-                )
+            try {
+                val nextPosts = api.fetchCommunityPosts(page = nextPage)
+                _uiState.update { cur ->
+                    val existingIds = cur.communityPosts.map { it.id }.toSet()
+                    val fresh = nextPosts.filterNot { existingIds.contains(it.id) }
+                    if (fresh.isEmpty()) {
+                        communityConsecutiveEmpty++
+                    } else {
+                        communityConsecutiveEmpty = 0
+                    }
+                    cur.copy(
+                        communityPosts = (cur.communityPosts + fresh).distinctBy { it.id },
+                        communityPage = if (nextPosts.isNotEmpty()) nextPage else cur.communityPage,
+                        hasMoreCommunity = nextPosts.isNotEmpty() && communityConsecutiveEmpty < 2,
+                        isLoadingMoreCommunity = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingMoreCommunity = false) }
             }
         }
     }
 
-    fun loadChannelVideos(cate: String, sort: String = "latest") {
-        viewModelScope.launch {
-            val apiCate = if (cate == "originals") "original" else cate
-            val items = api.fetchCategory(apiCate, sort, page = 1)
-            indexVideos(items)
-            _uiState.update {
-                it.copy(
-                    channelVideos = it.channelVideos + (cate to items),
-                    channelPageByCate = it.channelPageByCate + (cate to 1),
-                    channelHasMoreByCate = it.channelHasMoreByCate + (cate to (items.size >= 12))
+    private fun mapChannelSortToApi(sort: String): String = when (sort) {
+        "episodes", "latest" -> "latest"
+        "score" -> "score"
+        "hot" -> "hot"
+        else -> sort
+    }
+
+    private fun orderChannelPageChunk(items: List<VideoCard>, sort: String): List<VideoCard> = when (sort) {
+        "episodes" -> items.sortedByDescending { it.episodeCount }
+        else -> items
+    }
+
+    fun loadChannelVideos(cate: String, sort: String = "latest", forceRefresh: Boolean = false) {
+        channelLoadJob?.cancel()
+        channelLoadMoreJob?.cancel()
+        channelLoadJob = viewModelScope.launch {
+            val switchingSort = _uiState.value.channelSortByCate[cate] != sort
+            _uiState.update { cur ->
+                cur.copy(
+                    channelVideos = if (switchingSort && !forceRefresh) cur.channelVideos - cate else cur.channelVideos,
+                    channelSortByCate = cur.channelSortByCate + (cate to sort),
+                    isLoadingChannel = true,
+                    isLoadingMoreChannel = false,
+                    isRefreshingSubScreen = forceRefresh
                 )
+            }
+            try {
+                channelConsecutiveEmptyByCate[cate] = 0
+                val apiCate = if (cate == "originals") "original" else cate
+                val apiSort = mapChannelSortToApi(sort)
+                val rawItems = api.fetchCategory(apiCate, apiSort, page = 1, forceRefresh = forceRefresh)
+                val orderedItems = orderChannelPageChunk(rawItems.distinctBy { it.id }, sort)
+                indexVideos(orderedItems)
+                _uiState.update { cur ->
+                    if (cur.channelSortByCate[cate] != sort) {
+                        return@update cur.copy(isLoadingChannel = false, isRefreshingSubScreen = false)
+                    }
+                    cur.copy(
+                        channelVideos = if (orderedItems.isNotEmpty() || !forceRefresh) {
+                            cur.channelVideos + (cate to orderedItems)
+                        } else {
+                            cur.channelVideos
+                        },
+                        channelSortByCate = cur.channelSortByCate + (cate to sort),
+                        channelPageByCate = cur.channelPageByCate + (cate to 1),
+                        channelHasMoreByCate = cur.channelHasMoreByCate + (cate to (orderedItems.size >= 8)),
+                        isLoadingChannel = false,
+                        isRefreshingSubScreen = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingChannel = false, isRefreshingSubScreen = false) }
             }
         }
     }
 
     fun loadMoreChannelVideos(cate: String, sort: String = "latest") {
         val state = _uiState.value
+        val activeSort = state.channelSortByCate[cate]
+        if (activeSort != null && activeSort != sort) {
+            loadChannelVideos(cate, sort = sort, forceRefresh = false)
+            return
+        }
         val hasMore = state.channelHasMoreByCate[cate] ?: true
-        if (state.isLoadingMoreChannel || !hasMore || !repository.isNetworkAvailable()) return
+        if (state.isLoadingChannel || state.isLoadingMoreChannel || !hasMore || !repository.isNetworkAvailable()) return
         val nextPage = (state.channelPageByCate[cate] ?: 1) + 1
-        viewModelScope.launch {
+        channelLoadMoreJob?.cancel()
+        channelLoadMoreJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreChannel = true) }
-            val apiCate = if (cate == "originals") "original" else cate
-            val nextItems = api.fetchCategory(apiCate, sort, page = nextPage)
-            indexVideos(nextItems)
-            _uiState.update { cur ->
-                val existing = cur.channelVideos[cate].orEmpty()
-                val existingIds = existing.map { it.id }.toSet()
-                val fresh = nextItems.filterNot { existingIds.contains(it.id) }
-                cur.copy(
-                    channelVideos = cur.channelVideos + (cate to (existing + fresh).distinctBy { it.id }),
-                    channelPageByCate = cur.channelPageByCate + (cate to if (fresh.isNotEmpty()) nextPage else (cur.channelPageByCate[cate] ?: 1)),
-                    channelHasMoreByCate = cur.channelHasMoreByCate + (cate to (nextItems.size >= 12 && fresh.isNotEmpty())),
-                    isLoadingMoreChannel = false
-                )
+            try {
+                val apiCate = if (cate == "originals") "original" else cate
+                val apiSort = mapChannelSortToApi(sort)
+                val nextItems = api.fetchCategory(apiCate, apiSort, page = nextPage)
+                indexVideos(nextItems)
+                _uiState.update { cur ->
+                    val committedSort = cur.channelSortByCate[cate]
+                    if (committedSort != null && committedSort != sort) {
+                        return@update cur.copy(isLoadingMoreChannel = false)
+                    }
+                    val existing = cur.channelVideos[cate].orEmpty()
+                    val existingIds = existing.map { it.id }.toSet()
+                    val fresh = orderChannelPageChunk(
+                        nextItems.filterNot { existingIds.contains(it.id) }.distinctBy { it.id },
+                        sort
+                    )
+                    val emptyCount = if (fresh.isEmpty()) {
+                        (channelConsecutiveEmptyByCate[cate] ?: 0) + 1
+                    } else {
+                        0
+                    }
+                    channelConsecutiveEmptyByCate[cate] = emptyCount
+                    cur.copy(
+                        channelVideos = cur.channelVideos + (cate to (existing + fresh)),
+                        channelPageByCate = cur.channelPageByCate + (cate to if (nextItems.isNotEmpty()) nextPage else (cur.channelPageByCate[cate] ?: 1)),
+                        channelHasMoreByCate = cur.channelHasMoreByCate + (cate to (nextItems.isNotEmpty() && emptyCount < 2)),
+                        isLoadingMoreChannel = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingMoreChannel = false) }
             }
         }
     }
 
-    fun loadTopicVideos(slug: String) {
-        viewModelScope.launch {
-            val items = api.fetchTopicVideos(slug)
-            indexVideos(items)
-            _uiState.update {
-                it.copy(topicVideos = it.topicVideos + (slug to items))
+    fun loadTopicVideos(slug: String, pullRefresh: Boolean = false) {
+        topicLoadJob?.cancel()
+        topicLoadJob = viewModelScope.launch {
+            if (pullRefresh) {
+                _uiState.update { it.copy(isRefreshingSubScreen = true) }
+            }
+            try {
+                val items = api.fetchTopicVideos(slug)
+                indexVideos(items)
+                _uiState.update {
+                    it.copy(
+                        topicVideos = it.topicVideos + (slug to items),
+                        isRefreshingSubScreen = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _uiState.update { cur ->
+                    if (cur.topicVideos[slug] == null) {
+                        cur.copy(topicVideos = cur.topicVideos + (slug to emptyList()))
+                    } else cur
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshingSubScreen = false) }
             }
         }
     }
 
-    fun loadTagVideos(slug: String) {
-        viewModelScope.launch {
-            val items = api.fetchTagVideos(slug)
-            indexVideos(items)
-            _uiState.update {
-                it.copy(tagVideos = it.tagVideos + (slug to items))
+    fun loadTagVideos(slug: String, pullRefresh: Boolean = false) {
+        tagLoadJob?.cancel()
+        tagLoadMoreJob?.cancel()
+        tagLoadJob = viewModelScope.launch {
+            if (pullRefresh) {
+                _uiState.update { it.copy(isRefreshingSubScreen = true) }
+            }
+            try {
+                tagConsecutiveEmptyBySlug[slug] = 0
+                val items = api.fetchTagVideos(slug, page = 1)
+                indexVideos(items)
+                _uiState.update {
+                    it.copy(
+                        tagVideos = it.tagVideos + (slug to items),
+                        tagPageBySlug = it.tagPageBySlug + (slug to 1),
+                        tagHasMoreBySlug = it.tagHasMoreBySlug + (slug to (items.size >= 8)),
+                        isRefreshingSubScreen = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _uiState.update { cur ->
+                    if (cur.tagVideos[slug] == null) {
+                        cur.copy(
+                            tagVideos = cur.tagVideos + (slug to emptyList()),
+                            tagHasMoreBySlug = cur.tagHasMoreBySlug + (slug to false)
+                        )
+                    } else cur
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshingSubScreen = false) }
+            }
+        }
+    }
+
+    fun loadMoreTagVideos(slug: String) {
+        val state = _uiState.value
+        val hasMore = state.tagHasMoreBySlug[slug] ?: true
+        if (state.isLoadingMoreTag || !hasMore || !repository.isNetworkAvailable()) return
+        val nextPage = (state.tagPageBySlug[slug] ?: 1) + 1
+        tagLoadMoreJob?.cancel()
+        tagLoadMoreJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMoreTag = true) }
+            try {
+                val nextItems = api.fetchTagVideos(slug, page = nextPage)
+                indexVideos(nextItems)
+                _uiState.update { cur ->
+                    val existing = cur.tagVideos[slug].orEmpty()
+                    val existingIds = existing.map { it.id }.toSet()
+                    val fresh = nextItems.filterNot { existingIds.contains(it.id) }
+                    val emptyCount = if (fresh.isEmpty()) {
+                        (tagConsecutiveEmptyBySlug[slug] ?: 0) + 1
+                    } else {
+                        0
+                    }
+                    tagConsecutiveEmptyBySlug[slug] = emptyCount
+                    cur.copy(
+                        tagVideos = cur.tagVideos + (slug to (existing + fresh).distinctBy { it.id }),
+                        tagPageBySlug = cur.tagPageBySlug + (slug to if (nextItems.isNotEmpty()) nextPage else (cur.tagPageBySlug[slug] ?: 1)),
+                        tagHasMoreBySlug = cur.tagHasMoreBySlug + (slug to (nextItems.isNotEmpty() && emptyCount < 2)),
+                        isLoadingMoreTag = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingMoreTag = false) }
             }
         }
     }
@@ -1434,10 +1938,25 @@ class AuraViewModel(
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
             }
             viewModelScope.launch {
-                var playInfo = api.fetchPlayInfo(videoId, epNum, forceRefresh = forceRefreshPlay)
-                if (playInfo == null && api.lastNetworkError != null && repository.isNetworkAvailable()) {
+                var thrownErr: String? = null
+                var playInfo: PlayInfo? = try {
+                    api.fetchPlayInfo(videoId, epNum, forceRefresh = forceRefreshPlay)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    thrownErr = t.message
+                    null
+                }
+                if (playInfo == null && (api.lastNetworkError != null || thrownErr != null) && repository.isNetworkAvailable()) {
                     delay(600)
-                    playInfo = api.fetchPlayInfo(videoId, epNum, forceRefresh = true)
+                    playInfo = try {
+                        api.fetchPlayInfo(videoId, epNum, forceRefresh = true)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        thrownErr = t.message ?: thrownErr
+                        null
+                    }
                 }
                 _uiState.update { state ->
                     if (playInfo != null) {
@@ -1452,7 +1971,7 @@ class AuraViewModel(
                         } else {
                             state.copy(
                                 playErrorByKey = state.playErrorByKey + (
-                                    playKey to (api.lastNetworkError ?: "No playable stream returned for Episode $epNum")
+                                    playKey to (api.lastNetworkError ?: thrownErr ?: "No playable stream returned for Episode $epNum")
                                 )
                             )
                         }
@@ -1616,10 +2135,11 @@ class AuraViewModel(
                         loadingRelatedVideoIds = state.loadingRelatedVideoIds - video.id
                     )
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 _uiState.update { state ->
                     state.copy(loadingRelatedVideoIds = state.loadingRelatedVideoIds - video.id)
                 }
+                if (t is CancellationException) throw t
             }
         }
     }
@@ -1635,7 +2155,8 @@ class AuraViewModel(
         return next
     }
 
-    fun selectEpisode(video: VideoCard, epNum: Int) {
+    fun selectEpisode(video: VideoCard, epNum: Int, completedPreviousEp: Boolean = false) {
+        val prevActiveEp = _uiState.value.activeEpisodeByVideo[video.id]
         val detail = _uiState.value.detailCache[video.id]
         val detailTotal = maxOf(detail?.episodeCount ?: 0, detail?.episodes?.size ?: 0)
         val knownTotal = _uiState.value.knownVideos[video.id]?.episodeCount ?: 0
@@ -1656,11 +2177,16 @@ class AuraViewModel(
         if (_uiState.value.nextEpisodePreload && clamped < total) {
             ensureVideoDetailLoaded(video.id, clamped + 1)
         }
-        if (_uiState.value.autoDeleteWatched && clamped > 1) {
-            val previousEp = clamped - 1
-            val existed = _uiState.value.offlineEpisodes.any { it.videoId == video.id && it.epNum == previousEp }
-            if (existed) {
-                deleteOfflineEpisode(video.id, previousEp, silent = true)
+        if (_uiState.value.autoDeleteWatched && prevActiveEp != null && prevActiveEp != clamped) {
+            val prevHist = _uiState.value.history.firstOrNull { it.id == video.id && it.ep == prevActiveEp }
+            val watchedPrevNearEnd = prevHist != null && prevHist.dur > 0 &&
+                (prevHist.t.toFloat() / prevHist.dur.toFloat()) >= 0.85f
+            val shouldDeletePrev = completedPreviousEp || (clamped == prevActiveEp + 1 && watchedPrevNearEnd)
+            if (shouldDeletePrev) {
+                val existed = _uiState.value.offlineEpisodes.any { it.videoId == video.id && it.epNum == prevActiveEp }
+                if (existed) {
+                    deleteOfflineEpisode(video.id, prevActiveEp, silent = true)
+                }
             }
         }
     }
@@ -1693,9 +2219,12 @@ class AuraViewModel(
     fun onPlaybackProgress(video: VideoCard, epNum: Int, positionSec: Int, durationSec: Int) {
         if (durationSec <= 0 || positionSec < 0) return
         val now = System.currentTimeMillis()
+        val progressKey = "${video.id}:$epNum"
+        val keyChanged = progressKey != lastProgressSyncKey
         val nearEnd = positionSec >= durationSec - 3
-        if (now - lastProgressSyncMs >= 15_000L || (nearEnd && now - lastProgressSyncMs >= 3_500L)) {
+        if (keyChanged || now - lastProgressSyncMs >= 15_000L || (nearEnd && now - lastProgressSyncMs >= 3_500L)) {
             lastProgressSyncMs = now
+            lastProgressSyncKey = progressKey
             recordWatchProgress(video, epNum, positionSec, durationSec)
         }
         val state = _uiState.value
@@ -1709,21 +2238,25 @@ class AuraViewModel(
             preloadEpisodeStream(video, nextEp)
         }
 
-        // Smart Wi-Fi Auto-Download queue for upcoming episodes
-        if (state.autoDownloadNext && repository.isOnWifi() && ratio >= 0.45f) {
-            fun maybeAutoQueue(targetEp: Int) {
-                if (targetEp > maxEp) return
+        // Smart Wi-Fi Auto-Download queue for upcoming episodes (check eligibility before querying connectivity)
+        if (state.autoDownloadNext && ratio >= 0.45f && nextEp <= maxEp) {
+            fun needsAutoQueue(targetEp: Int): Boolean {
+                if (targetEp > maxEp) return false
                 val autoKey = "${video.id}:$targetEp"
-                if (autoQueuedNextKeys.add(autoKey) &&
+                return !autoQueuedNextKeys.contains(autoKey) &&
                     state.offlineEpisodes.none { it.videoId == video.id && it.epNum == targetEp } &&
                     !state.activeDownloads.containsKey(autoKey)
-                ) {
-                    downloadEpisodeOffline(video, targetEp, silentQueue = true)
-                }
             }
-            maybeAutoQueue(nextEp)
-            if (ratio >= 0.75f && !DeviceMemoryProfile.current().isLowRamDevice) {
-                maybeAutoQueue(epNum + 2)
+            val needsNext1 = needsAutoQueue(nextEp)
+            val ep2 = epNum + 2
+            val needsNext2 = ratio >= 0.75f && !DeviceMemoryProfile.current().isLowRamDevice && needsAutoQueue(ep2)
+            if ((needsNext1 || needsNext2) && repository.isOnWifi()) {
+                if (needsNext1 && enqueueEpisodeDownload(video, nextEp, silentQueue = true)) {
+                    autoQueuedNextKeys.add("${video.id}:$nextEp")
+                }
+                if (needsNext2 && enqueueEpisodeDownload(video, ep2, silentQueue = true)) {
+                    autoQueuedNextKeys.add("${video.id}:$ep2")
+                }
             }
         }
     }
@@ -1949,72 +2482,81 @@ class AuraViewModel(
         return "${resolveAuthorId(author)}:$cleanName"
     }
 
-    fun loadCreatorContent(author: Author) {
+    fun loadCreatorContent(author: Author, pullRefresh: Boolean = false) {
         val key = creatorKey(author)
         val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }
         val resolvedId = resolveAuthorId(author)
         val snap = _uiState.value
         val pool = buildKnownAndOfflinePool(snap)
 
+        fun matchesAuthor(candidateAuthor: Author, detailAuthor: Author? = null): Boolean {
+            if (author.id > 0 && (candidateAuthor.id == author.id || detailAuthor?.id == author.id)) {
+                return true
+            }
+            if (resolveAuthorId(candidateAuthor) == resolvedId) return true
+            if (detailAuthor != null && resolveAuthorId(detailAuthor) == resolvedId) return true
+            return candidateAuthor.name.equals(cleanName, ignoreCase = true) ||
+                detailAuthor?.name?.equals(cleanName, ignoreCase = true) == true
+        }
+
         val matchedPostsLocal = snap.communityPosts.filter { post ->
-            (author.id > 0 && post.author.id == author.id) ||
-                resolveAuthorId(post.author) == resolvedId ||
-                post.author.name.equals(cleanName, ignoreCase = true) ||
-                post.title.contains(cleanName, ignoreCase = true)
+            matchesAuthor(post.author)
         }
         val postLinkedVideos = matchedPostsLocal.mapNotNull { post ->
             if (post.videoId > 0) pool.firstOrNull { it.id == post.videoId } else null
         }
 
         val matchedVideosLocal = (pool.filter { card ->
-            val detailAuthor = snap.detailCache[card.id]?.author
-            (author.id > 0 && (card.author.id == author.id || detailAuthor?.id == author.id)) ||
-                card.author.name.equals(cleanName, ignoreCase = true) ||
-                detailAuthor?.name?.equals(cleanName, ignoreCase = true) == true ||
-                card.title.contains(cleanName, ignoreCase = true)
+            matchesAuthor(card.author, snap.detailCache[card.id]?.author)
         } + postLinkedVideos).distinctBy { it.id }
 
-        val initialVideos = if (matchedVideosLocal.isNotEmpty()) {
-            matchedVideosLocal
-        } else {
-            pool.take(6)
-        }
-
+        val online = repository.isNetworkAvailable()
+        creatorLoadJob?.cancel()
         _uiState.update { state ->
             state.copy(
-                creatorVideos = state.creatorVideos + (key to initialVideos),
+                creatorVideos = state.creatorVideos + (key to matchedVideosLocal),
                 creatorPosts = state.creatorPosts + (key to matchedPostsLocal),
-                isLoadingCreator = repository.isNetworkAvailable()
+                isLoadingCreator = online && !pullRefresh,
+                isRefreshingSubScreen = pullRefresh && online
             )
         }
 
-        if (!repository.isNetworkAvailable()) return
+        if (!online) return
 
-        viewModelScope.launch {
-            val remoteVideosDeferred = async { runCatching { api.searchVideos(cleanName) }.getOrDefault(emptyList()) }
-            val remotePostsDeferred = async { runCatching { api.searchPosts(cleanName) }.getOrDefault(emptyList()) }
-            val remoteVideos = remoteVideosDeferred.await()
-            val remotePosts = remotePostsDeferred.await()
-            if (remoteVideos.isNotEmpty()) {
-                indexVideos(remoteVideos)
-            }
-            _uiState.update { cur ->
-                val curPool = buildKnownAndOfflinePool(cur)
-                val mergedPosts = (matchedPostsLocal + remotePosts).distinctBy { it.id }
-                val linkedFromPosts = mergedPosts.mapNotNull { post ->
-                    if (post.videoId > 0) curPool.firstOrNull { it.id == post.videoId } else null
+        creatorLoadJob = viewModelScope.launch {
+            try {
+                val remoteVideosDeferred = async { runCatching { api.searchVideos(cleanName) }.getOrDefault(emptyList()) }
+                val remotePostsDeferred = async { runCatching { api.searchPosts(cleanName) }.getOrDefault(emptyList()) }
+                val remoteVideos = remoteVideosDeferred.await()
+                val remotePosts = remotePostsDeferred.await()
+                val matchingRemoteVideos = remoteVideos.filter { card ->
+                    matchesAuthor(card.author)
                 }
-                val strictVideos = (matchedVideosLocal + remoteVideos + linkedFromPosts).distinctBy { it.id }
-                val finalVideos = if (strictVideos.isNotEmpty()) {
-                    strictVideos
-                } else {
-                    cur.creatorVideos[key].orEmpty().ifEmpty { curPool.take(6) }
+                val matchingRemotePosts = remotePosts.filter { post ->
+                    matchesAuthor(post.author)
                 }
-                cur.copy(
-                    creatorVideos = cur.creatorVideos + (key to finalVideos),
-                    creatorPosts = cur.creatorPosts + (key to mergedPosts),
-                    isLoadingCreator = false
-                )
+                if (matchingRemoteVideos.isNotEmpty()) {
+                    indexVideos(matchingRemoteVideos)
+                }
+                _uiState.update { cur ->
+                    val curPool = buildKnownAndOfflinePool(cur)
+                    val mergedPosts = (matchedPostsLocal + matchingRemotePosts).distinctBy { it.id }
+                    val linkedFromPosts = mergedPosts.mapNotNull { post ->
+                        if (post.videoId > 0) curPool.firstOrNull { it.id == post.videoId } else null
+                    }
+                    val finalVideos = (matchedVideosLocal + matchingRemoteVideos + linkedFromPosts).distinctBy { it.id }
+                    cur.copy(
+                        creatorVideos = cur.creatorVideos + (key to finalVideos),
+                        creatorPosts = cur.creatorPosts + (key to mergedPosts),
+                        isLoadingCreator = false,
+                        isRefreshingSubScreen = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingCreator = false, isRefreshingSubScreen = false) }
             }
         }
     }
@@ -2116,16 +2658,16 @@ class AuraViewModel(
         }
     }
 
-    private suspend fun executeUpstreamSearch(cleaned: String): Pair<List<VideoCard>, List<PostItem>> = kotlinx.coroutines.coroutineScope {
-        val videoDeferred = async { api.searchVideos(cleaned) }
-        val postDeferred = async { api.searchPosts(cleaned) }
+    private suspend fun executeUpstreamSearch(cleaned: String, page: Int = 1): Pair<List<VideoCard>, List<PostItem>> = kotlinx.coroutines.coroutineScope {
+        val videoDeferred = async { api.searchVideos(cleaned, page = page) }
+        val postDeferred = async { api.searchPosts(cleaned, page = page) }
         var videoResults = videoDeferred.await()
         var postResults = postDeferred.await()
 
         val cnTerms = DramaTranslator.reverseSearchKeywords(cleaned)
         if (postResults.isEmpty() && cnTerms.isNotEmpty()) {
             for (cn in cnTerms) {
-                val extraPosts = api.searchPosts(cn)
+                val extraPosts = api.searchPosts(cn, page = page)
                 if (extraPosts.isNotEmpty()) {
                     postResults = extraPosts
                     break
@@ -2145,7 +2687,7 @@ class AuraViewModel(
                     it.name.contains(cleaned, ignoreCase = true)
             }
         val tagVideos = if (matchingTag != null) {
-            api.fetchTagVideos(matchingTag.slug)
+            api.fetchTagVideos(matchingTag.slug, page = page)
         } else {
             emptyList()
         }
@@ -2153,7 +2695,7 @@ class AuraViewModel(
             return@coroutineScope tagVideos to postResults
         }
         for (cn in cnTerms) {
-            val extraVideos = api.searchVideos(cn)
+            val extraVideos = api.searchVideos(cn, page = page)
             if (extraVideos.isNotEmpty()) {
                 videoResults = extraVideos
                 break
@@ -2165,6 +2707,8 @@ class AuraViewModel(
     // Search & Rankings
     fun updateSearchQuery(query: String) {
         searchJob?.cancel()
+        searchLoadMoreJob?.cancel()
+        searchPostLoadMoreJob?.cancel()
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
             _uiState.update {
@@ -2172,73 +2716,199 @@ class AuraViewModel(
                     searchQuery = query,
                     searchResults = emptyList(),
                     searchPostResults = emptyList(),
-                    isSearching = false
+                    isSearching = false,
+                    searchVideoPage = 1,
+                    hasMoreSearchVideos = false,
+                    isLoadingMoreSearchVideos = false,
+                    searchPostPage = 1,
+                    hasMoreSearchPosts = false,
+                    isLoadingMoreSearchPosts = false
                 )
             }
             return
         }
+        val online = repository.isNetworkAvailable()
         val snap = _uiState.value
-        val localPool = filterLocalPoolForQuery(snap, trimmed)
-        val localPosts = filterLocalPostsForQuery(snap, trimmed)
+        val localPool = if (!online) filterLocalPoolForQuery(snap, trimmed) else emptyList()
+        val localPosts = if (!online) filterLocalPostsForQuery(snap, trimmed) else emptyList()
         _uiState.update {
             it.copy(
                 searchQuery = query,
                 searchResults = localPool,
                 searchPostResults = localPosts,
-                isSearching = true
+                isSearching = online,
+                searchVideoPage = 1,
+                hasMoreSearchVideos = online,
+                isLoadingMoreSearchVideos = false,
+                searchPostPage = 1,
+                hasMoreSearchPosts = online,
+                isLoadingMoreSearchPosts = false
             )
         }
+        if (!online) return
         searchJob = viewModelScope.launch {
             delay(260)
-            val (videoResults, postResults) = executeUpstreamSearch(trimmed)
+            val (videoResults, postResults) = executeUpstreamSearch(trimmed, page = 1)
             indexVideos(videoResults)
-            val cur = _uiState.value
-            val refreshedLocal = filterLocalPoolForQuery(cur, trimmed)
-            val refreshedLocalPosts = filterLocalPostsForQuery(cur, trimmed)
-            val mergedVideos = (videoResults + refreshedLocal).distinctBy { it.id }
-            val mergedPosts = (postResults + refreshedLocalPosts).distinctBy { it.id }
-            _uiState.update {
-                it.copy(
+            _uiState.update { cur ->
+                if (cur.searchQuery.trim() != trimmed) return@update cur
+                val refreshedLocal = filterLocalPoolForQuery(cur, trimmed)
+                val refreshedLocalPosts = filterLocalPostsForQuery(cur, trimmed)
+                val mergedVideos = if (videoResults.isNotEmpty()) {
+                    videoResults.distinctBy { it.id }
+                } else {
+                    refreshedLocal.distinctBy { it.id }
+                }
+                val mergedPosts = if (postResults.isNotEmpty()) {
+                    postResults.distinctBy { it.id }
+                } else {
+                    refreshedLocalPosts.distinctBy { it.id }
+                }
+                cur.copy(
                     searchResults = mergedVideos,
                     searchPostResults = mergedPosts,
-                    isSearching = false
+                    isSearching = false,
+                    searchVideoPage = 1,
+                    hasMoreSearchVideos = videoResults.size >= 10,
+                    searchPostPage = 1,
+                    hasMoreSearchPosts = postResults.size >= 10
                 )
             }
         }
     }
 
-    fun submitSearch(query: String = _uiState.value.searchQuery) {
+    fun submitSearch(query: String = _uiState.value.searchQuery, forceRefresh: Boolean = false) {
         val cleaned = query.trim()
         if (cleaned.isEmpty()) return
         searchJob?.cancel()
+        searchLoadMoreJob?.cancel()
+        searchPostLoadMoreJob?.cancel()
+        val online = repository.isNetworkAvailable()
         val snap = _uiState.value
-        val localPool = filterLocalPoolForQuery(snap, cleaned)
-        val localPosts = filterLocalPostsForQuery(snap, cleaned)
+        val localPool = if (!online) filterLocalPoolForQuery(snap, cleaned) else emptyList()
+        val localPosts = if (!online) filterLocalPostsForQuery(snap, cleaned) else emptyList()
         _uiState.update { state ->
             val updatedHist = (listOf(cleaned) + state.searchHist.filterNot { it.equals(cleaned, ignoreCase = true) }).take(14)
             state.copy(
                 searchQuery = cleaned,
                 searchHist = updatedHist,
-                searchResults = localPool,
-                searchPostResults = localPosts,
-                isSearching = true
+                searchResults = if (forceRefresh && state.searchResults.isNotEmpty()) state.searchResults else localPool,
+                searchPostResults = if (forceRefresh && state.searchPostResults.isNotEmpty()) state.searchPostResults else localPosts,
+                isSearching = online,
+                searchVideoPage = 1,
+                hasMoreSearchVideos = online,
+                isLoadingMoreSearchVideos = false,
+                searchPostPage = 1,
+                hasMoreSearchPosts = online,
+                isLoadingMoreSearchPosts = false
             )
         }
         persistVault()
+        if (!online) return
         searchJob = viewModelScope.launch {
-            val (videoResults, postResults) = executeUpstreamSearch(cleaned)
-            indexVideos(videoResults)
-            val cur = _uiState.value
-            val refreshedLocal = filterLocalPoolForQuery(cur, cleaned)
-            val refreshedLocalPosts = filterLocalPostsForQuery(cur, cleaned)
-            val mergedVideos = (videoResults + refreshedLocal).distinctBy { it.id }
-            val mergedPosts = (postResults + refreshedLocalPosts).distinctBy { it.id }
-            _uiState.update {
-                it.copy(
-                    searchResults = mergedVideos,
-                    searchPostResults = mergedPosts,
-                    isSearching = false
-                )
+            try {
+                val (videoResults, postResults) = executeUpstreamSearch(cleaned, page = 1)
+                indexVideos(videoResults)
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() != cleaned) return@update cur
+                    val refreshedLocal = filterLocalPoolForQuery(cur, cleaned)
+                    val refreshedLocalPosts = filterLocalPostsForQuery(cur, cleaned)
+                    val mergedVideos = if (videoResults.isNotEmpty()) {
+                        videoResults.distinctBy { it.id }
+                    } else {
+                        refreshedLocal.distinctBy { it.id }
+                    }
+                    val mergedPosts = if (postResults.isNotEmpty()) {
+                        postResults.distinctBy { it.id }
+                    } else {
+                        refreshedLocalPosts.distinctBy { it.id }
+                    }
+                    cur.copy(
+                        searchResults = mergedVideos,
+                        searchPostResults = mergedPosts,
+                        isSearching = false,
+                        searchVideoPage = 1,
+                        hasMoreSearchVideos = videoResults.size >= 10,
+                        searchPostPage = 1,
+                        hasMoreSearchPosts = postResults.size >= 10
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isSearching = false) }
+            }
+        }
+    }
+
+    fun loadMoreSearchVideos() {
+        val state = _uiState.value
+        val q = state.searchQuery.trim()
+        if (q.isEmpty() || state.isSearching || state.isLoadingMoreSearchVideos || !state.hasMoreSearchVideos || !repository.isNetworkAvailable()) {
+            return
+        }
+        val nextPage = state.searchVideoPage + 1
+        searchLoadMoreJob?.cancel()
+        searchLoadMoreJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMoreSearchVideos = true) }
+            try {
+                val (videoResults, _) = executeUpstreamSearch(q, page = nextPage)
+                indexVideos(videoResults)
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() != q) {
+                        cur.copy(isLoadingMoreSearchVideos = false)
+                    } else {
+                        val existingIds = cur.searchResults.map { it.id }.toSet()
+                        val fresh = videoResults.filterNot { existingIds.contains(it.id) }
+                        cur.copy(
+                            searchResults = (cur.searchResults + fresh).distinctBy { it.id },
+                            searchVideoPage = if (fresh.isNotEmpty()) nextPage else cur.searchVideoPage,
+                            hasMoreSearchVideos = videoResults.isNotEmpty() && fresh.isNotEmpty(),
+                            isLoadingMoreSearchVideos = false
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingMoreSearchVideos = false) }
+            }
+        }
+    }
+
+    fun loadMoreSearchPosts() {
+        val state = _uiState.value
+        val q = state.searchQuery.trim()
+        if (q.isEmpty() || state.isSearching || state.isLoadingMoreSearchPosts || !state.hasMoreSearchPosts || !repository.isNetworkAvailable()) {
+            return
+        }
+        val nextPage = state.searchPostPage + 1
+        searchPostLoadMoreJob?.cancel()
+        searchPostLoadMoreJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMoreSearchPosts = true) }
+            try {
+                val (_, postResults) = executeUpstreamSearch(q, page = nextPage)
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() != q) {
+                        cur.copy(isLoadingMoreSearchPosts = false)
+                    } else {
+                        val existingIds = cur.searchPostResults.map { it.id }.toSet()
+                        val fresh = postResults.filterNot { existingIds.contains(it.id) }
+                        cur.copy(
+                            searchPostResults = (cur.searchPostResults + fresh).distinctBy { it.id },
+                            searchPostPage = if (fresh.isNotEmpty()) nextPage else cur.searchPostPage,
+                            hasMoreSearchPosts = postResults.isNotEmpty() && fresh.isNotEmpty(),
+                            isLoadingMoreSearchPosts = false
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                _uiState.update { it.copy(isLoadingMoreSearchPosts = false) }
             }
         }
     }
@@ -2302,10 +2972,19 @@ class AuraViewModel(
     }
 
     fun setRankingType(type: String) {
+        val switching = _uiState.value.rankingType != type
+        rankingJob?.cancel()
         _uiState.update { it.copy(rankingType = type) }
-        viewModelScope.launch {
+        rankingJob = viewModelScope.launch {
             val items = api.fetchRankings(type)
-            _uiState.update { it.copy(rankingItems = items) }
+            _uiState.update { cur ->
+                if (cur.rankingType != type) return@update cur
+                if (items.isNotEmpty() || switching) {
+                    cur.copy(rankingItems = items)
+                } else {
+                    cur
+                }
+            }
         }
     }
 
@@ -2326,9 +3005,15 @@ class AuraViewModel(
     }
 
     fun togglePlaybackLock() {
-        val next = !_uiState.value.playbackLocked
-        _uiState.update { it.copy(playbackLocked = next) }
-        showToast(if (next) "Screen controls locked" else "Screen unlocked")
+        setPlaybackLocked(!_uiState.value.playbackLocked, silent = false)
+    }
+
+    fun setPlaybackLocked(locked: Boolean, silent: Boolean = false) {
+        if (_uiState.value.playbackLocked == locked) return
+        _uiState.update { it.copy(playbackLocked = locked) }
+        if (!silent) {
+            showToast(if (locked) "Clean View & Lock ON" else "Clean View & Lock OFF")
+        }
     }
 
     fun toggleStopAfterOneEp() {
@@ -2484,29 +3169,26 @@ class AuraViewModel(
             val card = buildCommunityVideoCard(resolved, resolved.videoId)
             return card to null
         }
-        // 3. Fallback: check if post.id itself is playable on /api/videos/{id} or matches a drama by title
-        val directPlay = runCatching { api.fetchPlayInfo(resolved.id, 1) }.getOrNull()
-        if (directPlay != null && (directPlay.videoUrl.isNotBlank() || directPlay.videoUrlHevc.isNotBlank())) {
-            val card = buildCommunityVideoCard(resolved, resolved.id)
-            val updated = resolved.copy(videoId = resolved.id)
-            _uiState.update { state ->
-                state.copy(
-                    postDetailCache = state.postDetailCache + (post.id to updated),
-                    knownVideos = state.knownVideos + (resolved.id to card)
-                )
+        // 3. Fallback: strictly match a drama whose normalized title matches the post title (never use post.id as a videoId)
+        val cleanTitle = resolved.title.trim()
+        if (cleanTitle.length >= 2) {
+            val normalizedTarget = cleanTitle.lowercase()
+            val candidates = runCatching { api.searchVideos(cleanTitle) }.getOrDefault(emptyList())
+            val matched = candidates.firstOrNull { candidate ->
+                val candidateNorm = candidate.title.trim().lowercase()
+                candidateNorm == normalizedTarget ||
+                    (normalizedTarget.length >= 4 && (candidateNorm.contains(normalizedTarget) || normalizedTarget.contains(candidateNorm)))
             }
-            return card to directPlay
-        }
-        val matched = runCatching { api.searchVideos(resolved.title).firstOrNull() }.getOrNull()
-        if (matched != null) {
-            val updated = resolved.copy(videoId = matched.id)
-            _uiState.update { state ->
-                state.copy(
-                    postDetailCache = state.postDetailCache + (post.id to updated),
-                    knownVideos = state.knownVideos + (matched.id to matched)
-                )
+            if (matched != null) {
+                val updated = resolved.copy(videoId = matched.id)
+                _uiState.update { state ->
+                    state.copy(
+                        postDetailCache = state.postDetailCache + (post.id to updated),
+                        knownVideos = state.knownVideos + (matched.id to matched)
+                    )
+                }
+                return matched to null
             }
-            return matched to null
         }
         return null
     }
@@ -2620,12 +3302,21 @@ class AuraViewModel(
         qualityOverride: DownloadQuality? = null,
         silentQueue: Boolean = false
     ) {
+        enqueueEpisodeDownload(video = video, epNum = epNum, qualityOverride = qualityOverride, silentQueue = silentQueue)
+    }
+
+    private fun enqueueEpisodeDownload(
+        video: VideoCard,
+        epNum: Int,
+        qualityOverride: DownloadQuality? = null,
+        silentQueue: Boolean = false
+    ): Boolean {
         val key = "${video.id}:$epNum"
         val existingOffline = _uiState.value.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == epNum }
         if (existingOffline != null) {
             if (AuraRepository.isOfflineMediaPlayable(existingOffline.videoUrl)) {
                 if (!silentQueue) showToast("Episode $epNum is already saved offline")
-                return
+                return true
             } else {
                 // Drop corrupted/incomplete offline metadata before re-queueing
                 _uiState.update { state ->
@@ -2643,7 +3334,7 @@ class AuraViewModel(
         if (existingQueueItem != null) {
             if (existingQueueItem.failedReason != null) {
                 retryDownload(key, silent = silentQueue)
-                return
+                return true
             }
             val isPausedOrIdle = _uiState.value.isDownloadQueuePaused ||
                 pausedDownloadKeys.contains(key) ||
@@ -2652,15 +3343,15 @@ class AuraViewModel(
                 if (!silentQueue) {
                     togglePauseDownload(key)
                 }
-                return
+                return true
             }
             if (!silentQueue) showToast("Episode $epNum is already downloading")
-            return
+            return true
         }
         if (!repository.hasEnoughStorageForDownload()) {
             val freeText = api.formatBytes(repository.availableStorageBytes())
             if (!silentQueue) showToast("Low phone storage ($freeText free) · Free space to download")
-            return
+            return false
         }
         val initialWaitReason = downloadNetworkWaitReason()
         if (!silentQueue && initialWaitReason != null) {
@@ -2716,6 +3407,7 @@ class AuraViewModel(
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
         launchDownloadJob(video = video, epNum = epNum, chosenQuality = chosenQuality, silentQueue = silentQueue)
+        return true
     }
 
     private fun resolveDownloadStreamUrl(playInfo: PlayInfo?, chosenQuality: DownloadQuality): String {
@@ -2807,10 +3499,18 @@ class AuraViewModel(
         downloadJobs.remove(key)
         pausedDownloadKeys.remove(key)
         updateActiveDownloadItem(key) { cur ->
+            val mergedBytes = maxOf(cur.downloadedBytes, partialBytes)
+            val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
+                downloadedBytes = mergedBytes,
+                totalBytes = cur.totalBytes,
+                reportedPercent = cur.progressPercent
+            )
             cur.copy(
                 paused = false,
                 speedBytesPerSec = 0L,
-                downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
+                downloadedBytes = safeDown,
+                totalBytes = safeTotal,
+                progressPercent = safePct,
                 failedReason = reason,
                 waitingReason = "Failed · Tap Retry"
             )
@@ -2829,10 +3529,14 @@ class AuraViewModel(
         silentQueue: Boolean
     ) {
         val key = "${video.id}:$epNum"
-        val qualityLabel = "Auto HD"
+        val qualityLabel = when (chosenQuality) {
+            DownloadQuality.HEVC -> "HEVC HD"
+            DownloadQuality.STANDARD -> "Standard HD"
+            DownloadQuality.AUTO -> if (api.preferHevc) "Auto (HEVC)" else "Auto HD"
+        }
         downloadJobs[key]?.cancel()
 
-        val job = viewModelScope.launch {
+        val job = viewModelScope.launch(Dispatchers.IO) {
             var autoRetryAttempt = 0
             try {
                 while (true) {
@@ -2870,14 +3574,21 @@ class AuraViewModel(
                             }
                             _uiState.update { state ->
                                 val cur = state.activeDownloads[key] ?: return@update state
+                                val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
+                                    downloadedBytes = cur.downloadedBytes,
+                                    totalBytes = cur.totalBytes,
+                                    reportedPercent = cur.progressPercent.coerceAtLeast(1)
+                                )
                                 state.copy(
                                     activeDownloads = state.activeDownloads + (
                                         key to cur.copy(
-                                            progressPercent = cur.progressPercent.coerceAtLeast(1),
+                                            downloadedBytes = safeDown,
+                                            totalBytes = safeTotal,
+                                            progressPercent = safePct.coerceAtLeast(1),
                                             paused = false,
                                             failedReason = null,
                                             retryCount = autoRetryAttempt,
-                                            waitingReason = if (autoRetryAttempt > 0) "Retrying ($autoRetryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES)..." else null
+                                            waitingReason = if (autoRetryAttempt > 0) "Retry $autoRetryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES" else null
                                         )
                                         )
                                 )
@@ -2934,15 +3645,23 @@ class AuraViewModel(
                                     val isPausedNow = _uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)
                                     val now = System.currentTimeMillis()
                                     val shouldEmit = pct >= 100 ||
+                                        lastUiProgressEmitMs == 0L ||
                                         isPausedNow != lastEmittedPaused ||
-                                        (now - lastUiProgressEmitMs >= 400L)
+                                        (now - lastUiProgressEmitMs >= 350L)
                                     if (shouldEmit) {
                                         lastUiProgressEmitMs = now
                                         lastEmittedPaused = isPausedNow
+                                        val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
+                                            downloadedBytes = downloaded,
+                                            totalBytes = estTotal,
+                                            reportedPercent = pct
+                                        )
                                         _uiState.update { state ->
                                             val prev = state.activeDownloads[key]
                                             val preservedWait = prev?.waitingReason?.takeUnless { w ->
-                                                w.startsWith("Retrying", ignoreCase = true) || w == "Resuming..."
+                                                w.startsWith("Retry", ignoreCase = true) ||
+                                                    w.startsWith("Retrying", ignoreCase = true) ||
+                                                    w == "Resuming..."
                                             }
                                             state.copy(
                                                 activeDownloads = state.activeDownloads + (
@@ -2952,10 +3671,10 @@ class AuraViewModel(
                                                         epNum = epNum,
                                                         title = "${video.title} - EP $epNum",
                                                         cover = video.cover,
-                                                        progressPercent = pct.coerceIn(1, 100),
+                                                        progressPercent = safePct.coerceIn(1, 100),
                                                         speedBytesPerSec = if (isPausedNow) 0L else speed,
-                                                        totalBytes = estTotal,
-                                                        downloadedBytes = downloaded,
+                                                        totalBytes = safeTotal,
+                                                        downloadedBytes = safeDown,
                                                         paused = isPausedNow,
                                                         waitingReason = if (isPausedNow) null else preservedWait,
                                                         retryCount = autoRetryAttempt,
@@ -3090,11 +3809,19 @@ class AuraViewModel(
                             if (!canUseDownloadNetwork()) {
                                 val waitMsg = downloadNetworkWaitReason() ?: "Waiting for internet"
                                 updateActiveDownloadItem(key) { cur ->
+                                    val mergedBytes = if (partialBytes > 0L) partialBytes else cur.downloadedBytes
+                                    val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
+                                        downloadedBytes = mergedBytes,
+                                        totalBytes = cur.totalBytes,
+                                        reportedPercent = cur.progressPercent
+                                    )
                                     cur.copy(
                                         paused = false,
                                         failedReason = null,
                                         retryCount = autoRetryAttempt,
-                                        downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
+                                        downloadedBytes = safeDown,
+                                        totalBytes = safeTotal,
+                                        progressPercent = safePct,
                                         speedBytesPerSec = 0L,
                                         waitingReason = waitMsg
                                     )
@@ -3104,25 +3831,41 @@ class AuraViewModel(
                                 awaitDownloadNetworkOrPause(key)
                             } else {
                                 val backoffSec = when (autoRetryAttempt) {
-                                    1 -> 2
-                                    2 -> 4
-                                    3 -> 8
-                                    4 -> 15
+                                    1 -> 3
+                                    2 -> 6
+                                    3 -> 10
+                                    4 -> 16
                                     else -> 25
                                 }
                                 updateActiveDownloadItem(key) { cur ->
+                                    val mergedBytes = if (partialBytes > 0L) partialBytes else cur.downloadedBytes
+                                    val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
+                                        downloadedBytes = mergedBytes,
+                                        totalBytes = cur.totalBytes,
+                                        reportedPercent = cur.progressPercent
+                                    )
                                     cur.copy(
                                         paused = false,
                                         failedReason = null,
                                         retryCount = autoRetryAttempt,
-                                        downloadedBytes = maxOf(cur.downloadedBytes, partialBytes),
+                                        downloadedBytes = safeDown,
+                                        totalBytes = safeTotal,
+                                        progressPercent = safePct,
                                         speedBytesPerSec = 0L,
-                                        waitingReason = "Retrying ($autoRetryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES) in ${backoffSec}s..."
+                                        waitingReason = "Retry $autoRetryAttempt/$MAX_AUTO_DOWNLOAD_RETRIES in ${backoffSec}s"
                                     )
                                 }
                                 repository.syncDownloadNotification(_uiState.value.activeDownloads)
                                 saveLocalOnly()
                                 awaitBackoffOrSignal(key, backoffSec * 1000L)
+                                // Once backoff finishes, return cleanly to Queued while waiting for an active download slot
+                                updateActiveDownloadItem(key) { cur ->
+                                    if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
+                                        cur.copy(waitingReason = null)
+                                    } else {
+                                        cur
+                                    }
+                                }
                             }
                         } else {
                             val reason = e.message?.take(80)?.ifBlank { null } ?: "Stream unavailable"
@@ -3160,18 +3903,26 @@ class AuraViewModel(
 
     fun retryDownload(key: String, silent: Boolean = false) {
         val item = _uiState.value.activeDownloads[key] ?: return
-        if (!canUseDownloadNetwork()) {
-            val waitMsg = downloadNetworkWaitReason() ?: "Waiting for internet"
-            if (!silent) showToast("Queued EP ${item.epNum} · $waitMsg")
+        val netWait = downloadNetworkWaitReason()
+        if (netWait != null && !silent) {
+            showToast("Queued EP ${item.epNum} · $netWait")
         }
         pausedDownloadKeys.remove(key)
         updateActiveDownloadItem(key) { cur ->
+            val (safeDown, safeTotal, safePct) = reconcileDownloadProgress(
+                downloadedBytes = cur.downloadedBytes,
+                totalBytes = cur.totalBytes,
+                reportedPercent = cur.progressPercent
+            )
             cur.copy(
                 paused = false,
                 failedReason = null,
                 retryCount = 0,
+                downloadedBytes = safeDown,
+                totalBytes = safeTotal,
+                progressPercent = safePct,
                 speedBytesPerSec = 0L,
-                waitingReason = downloadNetworkWaitReason() ?: "Retrying..."
+                waitingReason = netWait
             )
         }
         _uiState.update { it.copy(isDownloadQueuePaused = false) }
@@ -3182,13 +3933,20 @@ class AuraViewModel(
     }
 
     fun retryAllFailedDownloads(silent: Boolean = false) {
-        val failedKeys = _uiState.value.activeDownloads.values
-            .filter { it.failedReason != null && !pausedDownloadKeys.contains(it.key) }
+        val retryableKeys = _uiState.value.activeDownloads.values
+            .filter { item ->
+                !pausedDownloadKeys.contains(item.key) && (
+                    item.failedReason != null ||
+                        item.waitingReason?.startsWith("Retry", ignoreCase = true) == true ||
+                        item.waitingReason?.startsWith("Retrying", ignoreCase = true) == true
+                    )
+            }
             .map { it.key }
-        if (failedKeys.isEmpty()) return
-        failedKeys.forEach { retryDownload(it, silent = true) }
+        if (retryableKeys.isEmpty()) return
+        retryableKeys.forEach { retryDownload(it, silent = true) }
+        networkWakeFlow.tryEmit(Unit)
         if (!silent) {
-            showToast("Retrying ${failedKeys.size} failed download${if (failedKeys.size > 1) "s" else ""}")
+            showToast("Retrying ${retryableKeys.size} download${if (retryableKeys.size > 1) "s" else ""}")
         }
     }
 
@@ -3424,7 +4182,7 @@ class AuraViewModel(
 
     fun cancelActiveDownload(key: String) {
         val activeItem = _uiState.value.activeDownloads[key]
-        downloadJobs.remove(key)?.cancel()
+        val cancelledJob = downloadJobs.remove(key)?.also { it.cancel() }
         pausedDownloadKeys.remove(key)
         pendingQualityByKey.remove(key)
         autoQueuedNextKeys.remove(key)
@@ -3440,6 +4198,7 @@ class AuraViewModel(
             if (!alreadySaved) {
                 val targetDir = File(repository.offlineMediaDir(), "${activeItem.videoId}_ep${activeItem.epNum}")
                 viewModelScope.launch(Dispatchers.IO) {
+                    withTimeoutOrNull(1_500L) { cancelledJob?.join() }
                     runCatching { targetDir.deleteRecursively() }
                 }
             }
@@ -3450,7 +4209,8 @@ class AuraViewModel(
     fun cancelAllActiveDownloads() {
         val activeItems = _uiState.value.activeDownloads.values.toList()
         val savedKeys = _uiState.value.offlineEpisodes.map { it.videoId to it.epNum }.toSet()
-        downloadJobs.values.forEach { it.cancel() }
+        val cancelledJobs = downloadJobs.values.toList()
+        cancelledJobs.forEach { it.cancel() }
         downloadJobs.clear()
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
@@ -3465,6 +4225,9 @@ class AuraViewModel(
         saveLocalOnly()
         val baseDir = repository.offlineMediaDir()
         viewModelScope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(1_500L) {
+                cancelledJobs.forEach { it.join() }
+            }
             activeItems.forEach { item ->
                 if (!savedKeys.contains(item.videoId to item.epNum)) {
                     runCatching {
@@ -3501,10 +4264,10 @@ class AuraViewModel(
             .filterValues { it.videoId == videoId }
             .keys
             .toList()
-        matchingActiveKeys.forEach { key ->
-            downloadJobs.remove(key)?.cancel()
+        val cancelledJobs = matchingActiveKeys.mapNotNull { key ->
             pausedDownloadKeys.remove(key)
             pendingQualityByKey.remove(key)
+            downloadJobs.remove(key)?.also { it.cancel() }
         }
         val toDeleteEps = (
             _uiState.value.offlineEpisodes.filter { it.videoId == videoId }.map { it.epNum } +
@@ -3515,6 +4278,9 @@ class AuraViewModel(
         }
         val baseDir = repository.offlineMediaDir()
         viewModelScope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(1_500L) {
+                cancelledJobs.forEach { it.join() }
+            }
             toDeleteEps.forEach { epNum ->
                 runCatching { File(baseDir, "${videoId}_ep$epNum").deleteRecursively() }
             }
@@ -3532,13 +4298,17 @@ class AuraViewModel(
     }
 
     fun clearAllOfflineDownloads() {
-        downloadJobs.values.forEach { it.cancel() }
+        val cancelledJobs = downloadJobs.values.toList()
+        cancelledJobs.forEach { it.cancel() }
         downloadJobs.clear()
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
         autoQueuedNextKeys.clear()
         val baseDir = repository.offlineMediaDir()
         viewModelScope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(1_500L) {
+                cancelledJobs.forEach { it.join() }
+            }
             runCatching { baseDir.listFiles()?.forEach { it.deleteRecursively() } }
         }
         _uiState.update {
@@ -3590,14 +4360,13 @@ class AuraViewModel(
 
     fun setWifiTurboMode(enabled: Boolean) {
         api.setWifiTurboEnabled(enabled)
-        if (!enabled) {
-            WifiTurboController.release()
-        }
-        _uiState.update {
-            it.copy(
-                wifiTurboMode = enabled,
-                wifiMetrics = repository.readWifiLinkMetrics()
-            )
+        _uiState.update { it.copy(wifiTurboMode = enabled) }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!enabled) {
+                WifiTurboController.release()
+            }
+            val metrics = repository.readWifiLinkMetrics()
+            _uiState.update { it.copy(wifiMetrics = metrics) }
         }
         saveLocalOnly()
         showToast(
@@ -3607,7 +4376,10 @@ class AuraViewModel(
     }
 
     fun refreshWifiLinkMetrics() {
-        _uiState.update { it.copy(wifiMetrics = repository.readWifiLinkMetrics()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val metrics = repository.readWifiLinkMetrics()
+            _uiState.update { it.copy(wifiMetrics = metrics) }
+        }
     }
 
     fun setStrictSecurity(enabled: Boolean) {
@@ -3708,9 +4480,9 @@ class AuraViewModel(
     }
 
     // In-App GitHub Release APK Auto-Updater
-    fun checkForAppUpdate(manual: Boolean = true) {
+    fun checkForAppUpdate(manual: Boolean = true): Boolean {
         if (_uiState.value.appUpdateState.isChecking || _uiState.value.appUpdateState.isDownloading) {
-            return
+            return false
         }
         if (!repository.isNetworkAvailable()) {
             if (manual) {
@@ -3724,7 +4496,7 @@ class AuraViewModel(
                 }
                 showToast("Connect to the internet to check for updates")
             }
-            return
+            return false
         }
         appUpdateCheckJob?.cancel()
         appUpdateCheckJob = viewModelScope.launch {
@@ -3737,47 +4509,56 @@ class AuraViewModel(
                     )
                 )
             }
-            val result = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
-            result.onSuccess { update ->
-                _uiState.update { state ->
-                    val prev = state.appUpdateState
-                    val sameVersion = prev.availableUpdate?.versionName == update?.versionName
-                    state.copy(
-                        appUpdateState = prev.copy(
-                            isChecking = false,
-                            availableUpdate = update,
-                            isUpToDate = update == null,
-                            dismissedBanner = if (manual) false else (sameVersion && prev.dismissedBanner),
-                            downloadedApkPath = if (sameVersion) prev.downloadedApkPath else null,
-                            needsInstallPermission = if (sameVersion) prev.needsInstallPermission else false,
-                            errorMessage = null,
-                            lastCheckedAtMs = System.currentTimeMillis()
+            try {
+                val result = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
+                result.onSuccess { update ->
+                    _uiState.update { state ->
+                        val prev = state.appUpdateState
+                        val sameVersion = prev.availableUpdate?.versionName == update?.versionName
+                        state.copy(
+                            appUpdateState = prev.copy(
+                                isChecking = false,
+                                availableUpdate = update,
+                                isUpToDate = update == null,
+                                dismissedBanner = if (manual) false else (sameVersion && prev.dismissedBanner),
+                                downloadedApkPath = if (sameVersion) prev.downloadedApkPath else null,
+                                needsInstallPermission = if (sameVersion) prev.needsInstallPermission else false,
+                                errorMessage = null,
+                                lastCheckedAtMs = System.currentTimeMillis()
+                            )
                         )
-                    )
-                }
-                if (manual) {
-                    if (update != null) {
-                        showToast("Update v${update.versionName} is available")
-                    } else {
-                        showToast("AuraStream v${BuildConfig.VERSION_NAME} is up to date")
+                    }
+                    if (manual) {
+                        if (update != null) {
+                            showToast("Update v${update.versionName} is available")
+                        } else {
+                            showToast("AuraStream v${BuildConfig.VERSION_NAME} is up to date")
+                        }
+                    }
+                }.onFailure { err ->
+                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not check for updates"
+                    _uiState.update { state ->
+                        state.copy(
+                            appUpdateState = state.appUpdateState.copy(
+                                isChecking = false,
+                                errorMessage = if (manual) msg else null,
+                                lastCheckedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    if (manual) {
+                        showToast(msg)
                     }
                 }
-            }.onFailure { err ->
-                val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not check for updates"
+            } finally {
                 _uiState.update { state ->
-                    state.copy(
-                        appUpdateState = state.appUpdateState.copy(
-                            isChecking = false,
-                            errorMessage = if (manual) msg else null,
-                            lastCheckedAtMs = System.currentTimeMillis()
-                        )
-                    )
-                }
-                if (manual) {
-                    showToast(msg)
+                    if (state.appUpdateState.isChecking) {
+                        state.copy(appUpdateState = state.appUpdateState.copy(isChecking = false))
+                    } else state
                 }
             }
         }
+        return true
     }
 
     fun downloadAndInstallAppUpdate(context: Context) {
@@ -4083,49 +4864,65 @@ class AuraViewModel(
     fun probeStreamingLines() {
         viewModelScope.launch {
             _uiState.update { it.copy(isProbingLines = true) }
-            val results = api.probeAllLines()
-            _uiState.update {
-                it.copy(
-                    lineProbes = results,
-                    isProbingLines = false
-                )
-            }
-            if (_uiState.value.autoLine) {
-                val fastest = results.filter { it.ok }.minByOrNull { it.ms }
-                if (fastest != null) {
-                    selectBaseLine(fastest.url, silent = true)
+            try {
+                val results = api.probeAllLines()
+                _uiState.update {
+                    it.copy(
+                        lineProbes = results,
+                        isProbingLines = false
+                    )
                 }
+                if (_uiState.value.autoLine) {
+                    val fastest = results.filter { it.ok }.minByOrNull { it.ms }
+                    if (fastest != null) {
+                        selectBaseLine(fastest.url, silent = true)
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isProbingLines = false) }
             }
         }
     }
 
     fun switchToFastestMirror() {
+        switchToFastestMirrorAndRetry(videoId = 0, epNum = 0)
+    }
+
+    fun switchToFastestMirrorAndRetry(videoId: Int, epNum: Int) {
         if (_uiState.value.isProbingLines) return
         viewModelScope.launch {
             _uiState.update { it.copy(isProbingLines = true) }
-            val results = api.probeAllLines()
-            val fastest = results.filter { it.ok }.minByOrNull { it.ms }
-            if (fastest != null) {
-                api.baseLineUrl = fastest.url
-                _uiState.update {
-                    it.copy(
-                        lineProbes = results,
-                        baseLineUrl = fastest.url,
-                        isProbingLines = false,
-                        wifiMetrics = repository.readWifiLinkMetrics()
-                    )
+            try {
+                val results = api.probeAllLines()
+                val fastest = results.filter { it.ok }.minByOrNull { it.ms }
+                val metrics = withContext(Dispatchers.IO) { repository.readWifiLinkMetrics() }
+                if (fastest != null) {
+                    api.baseLineUrl = fastest.url
+                    _uiState.update {
+                        it.copy(
+                            lineProbes = results,
+                            baseLineUrl = fastest.url,
+                            isProbingLines = false,
+                            wifiMetrics = metrics
+                        )
+                    }
+                    saveLocalOnly()
+                    showToast("Switched to fastest mirror (${fastest.name}, ${fastest.ms} ms)")
+                    if (videoId > 0 && epNum > 0) {
+                        ensureVideoDetailLoaded(videoId, epNum, forceRefreshPlay = true)
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            lineProbes = results,
+                            isProbingLines = false,
+                            wifiMetrics = metrics
+                        )
+                    }
+                    showToast("Could not reach any mirror right now")
                 }
-                saveLocalOnly()
-                showToast("Switched to fastest mirror (${fastest.name}, ${fastest.ms} ms)")
-            } else {
-                _uiState.update {
-                    it.copy(
-                        lineProbes = results,
-                        isProbingLines = false,
-                        wifiMetrics = repository.readWifiLinkMetrics()
-                    )
-                }
-                showToast("Could not reach any mirror right now")
+            } finally {
+                _uiState.update { it.copy(isProbingLines = false) }
             }
         }
     }
@@ -4147,12 +4944,16 @@ class AuraViewModel(
     fun runNetworkDiagnostics() {
         viewModelScope.launch {
             _uiState.update { it.copy(isRunningDiag = true) }
-            val report = api.runNetworkDiagnostics()
-            _uiState.update {
-                it.copy(
-                    netDiagReport = report,
-                    isRunningDiag = false
-                )
+            try {
+                val report = api.runNetworkDiagnostics()
+                _uiState.update {
+                    it.copy(
+                        netDiagReport = report,
+                        isRunningDiag = false
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isRunningDiag = false) }
             }
         }
     }
@@ -4195,6 +4996,27 @@ class AuraViewModel(
                 return candidates.distinctBy { it.id }
             }
             return result
+        }
+
+        /**
+         * Ensures downloadedBytes, totalBytes, and progressPercent are always mathematically consistent
+         * across active ticks, HLS/MP4 resumes, retries, and failures so the UI never displays
+         * mismatched percentages (e.g. 24.8 MB / 70.1 MB showing 3%).
+         */
+        fun reconcileDownloadProgress(
+            downloadedBytes: Long,
+            totalBytes: Long,
+            reportedPercent: Int
+        ): Triple<Long, Long, Int> {
+            val safeDownloaded = downloadedBytes.coerceAtLeast(0L)
+            val safeTotal = if (totalBytes > 0L) maxOf(totalBytes, safeDownloaded) else 0L
+            val safePercent = when {
+                reportedPercent >= 100 && (safeTotal == 0L || safeDownloaded >= safeTotal) -> 100
+                safeTotal > 0L && safeDownloaded >= safeTotal -> 99
+                safeTotal > 0L && safeDownloaded > 0L -> ((safeDownloaded * 100L) / safeTotal).toInt().coerceIn(1, 99)
+                else -> reportedPercent.coerceIn(0, 99)
+            }
+            return Triple(safeDownloaded, safeTotal, safePercent)
         }
     }
 }

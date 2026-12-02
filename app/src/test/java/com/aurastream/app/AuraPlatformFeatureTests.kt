@@ -7,6 +7,7 @@ import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.HomeFeedFilter
 import com.aurastream.app.ui.PrimaryTab
 import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.AuraScrollStateStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -361,6 +362,12 @@ class AuraPlatformFeatureTests {
             assertEquals(42, vm.getResumePositionSec(8801, 2))
             assertEquals(0, vm.getResumePositionSec(8801, 1))
 
+            // Jumping forward from Ep 1 before watching >=85% or jumping backward must NOT delete offline files
+            vm.selectEpisode(drama, epNum = 3)
+            assertTrue("Ep 1 must stay if skipped before finishing", vm.uiState.value.verifiedOfflineKeys.contains(8801 to 1))
+            vm.selectEpisode(drama, epNum = 1)
+            assertTrue("Ep 2 must stay when jumping backward to Ep 1", vm.uiState.value.verifiedOfflineKeys.contains(8801 to 2))
+
             // Watching >=95% of Ep 1 must keep the active file playable until advancing to the next episode
             vm.onPlaybackProgress(drama, epNum = 1, positionSec = 58, durationSec = 60)
             assertEquals(2, vm.uiState.value.offlineEpisodes.size)
@@ -595,6 +602,231 @@ class AuraPlatformFeatureTests {
             delay(200)
             Dispatchers.resetMain()
             mediaRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scrollStateStore_preserves_and_cleans_subscreen_offsets() {
+        val store = AuraScrollStateStore()
+        assertEquals(0 to 0, store.get("tab:categories"))
+
+        store.save("tab:categories", 14, 52)
+        store.save("sub:channel:ai-duanju", 8, 120)
+        store.save("sub:topics", 4, 30)
+
+        assertEquals(14 to 52, store.get("tab:categories"))
+        assertEquals(8 to 120, store.get("sub:channel:ai-duanju"))
+        assertEquals(4 to 30, store.get("sub:topics"))
+
+        // When subscreen pops, retainSubKeys retains active keys and purges popped subs while preserving tabs
+        store.retainSubKeys(setOf("sub:channel:ai-duanju"))
+        assertEquals(14 to 52, store.get("tab:categories")) // tab preserved
+        assertEquals(8 to 120, store.get("sub:channel:ai-duanju")) // active sub preserved
+        assertEquals(0 to 0, store.get("sub:topics")) // popped sub cleaned
+    }
+
+    @Test
+    fun playerFeatureSettings_updateAndPersistCorrectly() {
+        val tempDir = Files.createTempDirectory("test_player_features").toFile()
+        try {
+            val prefs = InMemorySharedPreferences()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "test_player")
+            val vm = AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = AuthMode.GUEST,
+                accountDisplayName = "Viewer"
+            )
+
+            // Subtitles toggle and font sizing
+            assertTrue(vm.uiState.value.subtitleSettings.enabled)
+            vm.updateSubtitleSettings { it.copy(enabled = false, fontSizeSp = 18, colorName = "YELLOW") }
+            assertFalse(vm.uiState.value.subtitleSettings.enabled)
+            assertEquals(18, vm.uiState.value.subtitleSettings.fontSizeSp)
+            assertEquals("YELLOW", vm.uiState.value.subtitleSettings.colorName)
+
+            // Audio sync offset clamping
+            vm.setAudioSyncOffset(125)
+            assertEquals(125, vm.uiState.value.audioSyncOffsetMs)
+            vm.setAudioSyncOffset(-650)
+            assertEquals(-500, vm.uiState.value.audioSyncOffsetMs)
+
+            // Stream quality mode
+            vm.setStreamQualityMode(com.aurastream.app.data.StreamQualityMode.HIGH)
+            assertEquals(com.aurastream.app.data.StreamQualityMode.HIGH, vm.uiState.value.streamQualityMode)
+            assertTrue(vm.uiState.value.preferHevc)
+
+            // Mute toggle
+            assertFalse(vm.uiState.value.isMuted)
+            vm.toggleMute()
+            assertTrue(vm.uiState.value.isMuted)
+            vm.toggleMute()
+            assertFalse(vm.uiState.value.isMuted)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun reconcileDownloadProgress_alignsPercentWithDownloadedBytes() {
+        val mb = 1024L * 1024L
+
+        val (d1, t1, p1) = com.aurastream.app.ui.AuraViewModel.reconcileDownloadProgress(
+            downloadedBytes = (15.2 * mb).toLong(),
+            totalBytes = (135.0 * mb).toLong(),
+            reportedPercent = 2
+        )
+        assertEquals((15.2 * mb).toLong(), d1)
+        assertEquals((135.0 * mb).toLong(), t1)
+        assertEquals(11, p1)
+
+        val (_, _, p2) = com.aurastream.app.ui.AuraViewModel.reconcileDownloadProgress(
+            downloadedBytes = (24.8 * mb).toLong(),
+            totalBytes = (70.1 * mb).toLong(),
+            reportedPercent = 3
+        )
+        assertEquals(35, p2)
+
+        val (_, _, p3) = com.aurastream.app.ui.AuraViewModel.reconcileDownloadProgress(
+            downloadedBytes = (16.7 * mb).toLong(),
+            totalBytes = (66.0 * mb).toLong(),
+            reportedPercent = 3
+        )
+        assertEquals(25, p3)
+
+        val (_, _, pDone) = com.aurastream.app.ui.AuraViewModel.reconcileDownloadProgress(
+            downloadedBytes = 50L * mb,
+            totalBytes = 50L * mb,
+            reportedPercent = 100
+        )
+        assertEquals(100, pDone)
+    }
+
+    @Test
+    fun scrollStateStore_preservesAndRetainsChannelScrollAndFilterKeys() {
+        val store = com.aurastream.app.ui.components.AuraScrollStateStore()
+        store.save("sub:channel:ai-duanju", 18, 240)
+        store.saveString("sub:channel:ai-duanju:sort", "score")
+        store.saveString("sub:channel:ai-duanju:status", "finished")
+        store.save("sub:rankings:recommend", 12, 95)
+        store.save("sub:downloads:saved", 5, 110)
+        store.save("sub:downloads:queue", 9, 64)
+        store.saveString("sub:downloads:tab", "queue")
+        store.save("sub:tag:romance", 7, 120)
+        store.save("tab:categories", 4, 80)
+
+        // Retaining parent subscreen prefixes keeps both offsets and string subkeys while purging popped subscreens
+        store.retainSubKeys(setOf("sub:channel:ai-duanju", "sub:rankings", "sub:downloads"))
+        assertEquals(18 to 240, store.get("sub:channel:ai-duanju"))
+        assertEquals("score", store.getString("sub:channel:ai-duanju:sort", "hot"))
+        assertEquals("finished", store.getString("sub:channel:ai-duanju:status", "all"))
+        assertEquals(12 to 95, store.get("sub:rankings:recommend"))
+        assertEquals(5 to 110, store.get("sub:downloads:saved"))
+        assertEquals(9 to 64, store.get("sub:downloads:queue"))
+        assertEquals("queue", store.getString("sub:downloads:tab", "saved"))
+        assertEquals(0 to 0, store.get("sub:tag:romance"))
+        assertEquals(4 to 80, store.get("tab:categories"))
+
+        // Popping all subscreens clears their offsets and string keys while preserving tab offsets
+        store.retainSubKeys(emptySet())
+        assertEquals(0 to 0, store.get("sub:channel:ai-duanju"))
+        assertEquals(0 to 0, store.get("sub:rankings:recommend"))
+        assertEquals(0 to 0, store.get("sub:downloads:saved"))
+        assertEquals("hot", store.getString("sub:channel:ai-duanju:sort", "hot"))
+        assertEquals("saved", store.getString("sub:downloads:tab", "saved"))
+        assertEquals(4 to 80, store.get("tab:categories"))
+    }
+
+    @Test
+    fun mergeFromAccount_deduplicatesSearchHistoryCaseInsensitivelyAndTrims() {
+        val tempDir = Files.createTempDirectory("test_merge_hist").toFile()
+        try {
+            val prefs = InMemorySharedPreferences()
+            val guestRepo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "guest")
+            val userRepo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "user_1")
+
+            guestRepo.saveVaultState(
+                PersistedVaultState(
+                    searchHist = listOf("  Revenge ", "  ", "CEO Romance", "ceo romance")
+                )
+            )
+            userRepo.saveVaultState(
+                PersistedVaultState(
+                    searchHist = listOf("revenge", "Billionaire")
+                )
+            )
+
+            userRepo.mergeFromAccount("guest")
+            val merged = userRepo.loadVaultState(verifyOfflineFiles = false)
+            assertEquals(listOf("revenge", "Billionaire", "CEO Romance"), merged.searchHist)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun loadMoreAndProbeGuards_resetFlagsWhenUpstreamFails() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val closedSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val closedPort = closedSocket.localPort
+        closedSocket.close()
+
+        val tempDir = Files.createTempDirectory("test_guards").toFile()
+        val vmStore = ViewModelStore()
+        try {
+            AuraApiClient.strictSecurity = false
+            AuraApiClient.autoLineFailover = false
+            AuraApiClient.baseLineUrl = "http://127.0.0.1:$closedPort"
+
+            val prefs = InMemorySharedPreferences()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "guard_test")
+            val vm = AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = AuthMode.GUEST,
+                accountDisplayName = "GuardTester"
+            )
+            vmStore.put("guard_vm", vm)
+
+            suspend fun awaitUntil(timeoutMs: Long = 4000L, predicate: () -> Boolean) {
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (System.currentTimeMillis() < deadline && !predicate()) {
+                    delay(20)
+                }
+                assertTrue("Timed out waiting for guard flag reset", predicate())
+            }
+
+            awaitUntil {
+                !vm.uiState.value.isLoadingFeed &&
+                    !vm.uiState.value.isRefreshingHome &&
+                    !vm.uiState.value.isLoadingMoreFeed
+            }
+
+            vm.probeStreamingLines()
+            awaitUntil { !vm.uiState.value.isProbingLines }
+
+            vm.loadChannelVideos("ai-duanju", "latest", forceRefresh = true)
+            awaitUntil { !vm.uiState.value.isLoadingChannel && !vm.uiState.value.isRefreshingSubScreen }
+
+            vm.loadMoreCommunityPosts()
+            awaitUntil { !vm.uiState.value.isLoadingMoreCommunity }
+
+            vm.runNetworkDiagnostics()
+            awaitUntil { !vm.uiState.value.isRunningDiag }
+
+            assertFalse(vm.uiState.value.isProbingLines)
+            assertFalse(vm.uiState.value.isLoadingChannel)
+            assertFalse(vm.uiState.value.isLoadingMoreCommunity)
+            assertFalse(vm.uiState.value.isRunningDiag)
+            assertFalse(vm.uiState.value.isRefreshingCatalog)
+        } finally {
+            vmStore.clear()
+            delay(150)
+            Dispatchers.resetMain()
+            tempDir.deleteRecursively()
         }
     }
 

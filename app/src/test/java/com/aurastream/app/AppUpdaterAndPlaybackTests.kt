@@ -1639,6 +1639,115 @@ class AppUpdaterAndPlaybackTests {
             }
         }
     }
+
+    @Test
+    fun channelPagination_strictlyAppendsNewPagesAtBottom() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val server = ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val mediaRoot = Files.createTempDirectory("channel_append_robo").toFile()
+        val vmStore = androidx.lifecycle.ViewModelStore()
+
+        executor.submit {
+            while (running.get()) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                executor.submit {
+                    socket.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@use
+                        val rawPath = reqLine.split(" ").getOrNull(1) ?: "/"
+                        while (true) {
+                            val h = reader.readLine() ?: break
+                            if (h.isEmpty()) break
+                        }
+                        val status = if (rawPath.startsWith("/api/edge/request") || rawPath.startsWith("/api/playback/request")) {
+                            "404 Not Found"
+                        } else {
+                            "200 OK"
+                        }
+                        val body = when {
+                            rawPath.contains("/api/videos/category/ai-duanju") && rawPath.contains("page=1") -> {
+                                val arr = (1..8).joinToString(",") { i ->
+                                    """{"id":${100 + i},"title":"Page1_$i","cover":"","cate":"ai-duanju","episode_count":4,"hot":${500 - i * 10},"score":7.5,"tags":["Drama","Drama"]}"""
+                                }
+                                """{"items":[$arr]}"""
+                            }
+                            rawPath.contains("/api/videos/category/ai-duanju") && rawPath.contains("page=2") -> {
+                                // Page 2 has MUCH HIGHER hot/score values — must still append BELOW Page 1!
+                                val arr = (1..8).joinToString(",") { i ->
+                                    """{"id":${200 + i},"title":"Page2_$i","cover":"","cate":"ai-duanju","episode_count":12,"hot":${9999 - i},"score":9.8,"tags":["Urban"]}"""
+                                }
+                                """{"items":[$arr]}"""
+                            }
+                            else -> """{"items":[]}"""
+                        }
+                        val bytes = if (status.startsWith("200")) body.toByteArray(Charsets.UTF_8) else ByteArray(0)
+                        val resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                        s.getOutputStream().write(bytes)
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+        }
+
+        suspend fun awaitUntil(timeoutMs: Long = 5000L, predicate: () -> Boolean) {
+            val start = System.currentTimeMillis()
+            while (!predicate() && System.currentTimeMillis() - start < timeoutMs) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                delay(25)
+            }
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue("Timed out waiting for channel pagination state", predicate())
+        }
+
+        val prevLine = AuraApiClient.currentBase
+        try {
+            AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
+            AuraApiClient.clearApiCache()
+            val prefs = ctx.getSharedPreferences("channel_append_robo_prefs", android.content.Context.MODE_PRIVATE)
+            prefs.edit().clear().commit()
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "append_robo")
+            repo.saveVaultState(com.aurastream.app.data.PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port"))
+            val vm = com.aurastream.app.ui.AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = com.aurastream.app.data.AuthMode.GUEST,
+                accountDisplayName = "Tester"
+            )
+            vmStore.put("append_robo_vm", vm)
+
+            vm.loadChannelVideos("ai-duanju", sort = "hot", forceRefresh = true)
+            awaitUntil {
+                !vm.uiState.value.isLoadingChannel &&
+                    vm.uiState.value.channelVideos["ai-duanju"]?.size == 8
+            }
+            assertEquals((101..108).toList(), vm.uiState.value.channelVideos["ai-duanju"].orEmpty().map { it.id })
+
+            vm.loadMoreChannelVideos("ai-duanju", sort = "hot")
+            awaitUntil {
+                !vm.uiState.value.isLoadingMoreChannel &&
+                    vm.uiState.value.channelVideos["ai-duanju"]?.size == 16
+            }
+            val combinedIds = vm.uiState.value.channelVideos["ai-duanju"].orEmpty().map { it.id }
+            // Page 1 IDs MUST stay at indices 0..7; Page 2 IDs MUST append strictly at indices 8..15 (never upside!)
+            assertEquals((101..108).toList() + (201..208).toList(), combinedIds)
+            assertEquals("hot", vm.uiState.value.channelSortByCate["ai-duanju"])
+            assertEquals(2, vm.uiState.value.channelPageByCate["ai-duanju"])
+        } finally {
+            AuraApiClient.setLine(prevLine, custom = false)
+            AuraApiClient.clearApiCache()
+            running.set(false)
+            runCatching { server.close() }
+            executor.shutdownNow()
+            vmStore.clear()
+            delay(150)
+            mediaRoot.deleteRecursively()
+        }
+    }
 }
 
 

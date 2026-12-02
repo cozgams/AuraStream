@@ -282,6 +282,7 @@ class AuraComposeUiCujTests {
         composeRule.onNodeWithTag("email_auth_email_input").performScrollTo().performTextInput("alex.cuj@aurastream.test")
         composeRule.onNodeWithTag("email_auth_password_input").performScrollTo().performTextInput("AuraPass2026!")
         composeRule.onNodeWithTag("email_auth_submit_button").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) { startedSession != null }
         composeRule.waitForIdle()
 
         assertNotNull("Email registration should emit a LocalSession", startedSession)

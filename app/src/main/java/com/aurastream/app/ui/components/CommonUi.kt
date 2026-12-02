@@ -9,15 +9,19 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
@@ -41,6 +45,9 @@ import androidx.compose.ui.unit.sp
 import com.aurastream.app.data.AesImageDecryptor
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.RankItem
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.ui.theme.JetBrainsMono
@@ -268,6 +275,177 @@ fun ShimmerRankSkeletonList(
 }
 
 @Composable
+fun ShimmerPosterGridSkeleton(
+    rows: Int = 3,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    val transition = rememberInfiniteTransition(label = "poster_grid_shimmer")
+    val alpha by transition.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0.88f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 820),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "poster_grid_shimmer_alpha"
+    )
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        repeat(rows) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                repeat(2) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(0.72f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(auraColors.surface2.copy(alpha = alpha))
+                                .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.76f)
+                                .height(13.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(auraColors.surface2.copy(alpha = alpha))
+                        )
+                        Spacer(modifier = Modifier.height(5.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.52f)
+                                .height(10.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(auraColors.surface2.copy(alpha = alpha * 0.82f))
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PaginatedListFooter(
+    keyToken: Any,
+    itemCount: Int,
+    hasMore: Boolean,
+    isLoading: Boolean,
+    loadingLabel: String = "Loading more series...",
+    loadMoreLabel: String = "Load More Series",
+    endLabel: String = "All $itemCount titles loaded",
+    buttonTestTag: String? = null,
+    onLoadMore: () -> Unit,
+    onBackToTop: (() -> Unit)? = null
+) {
+    val auraColors = LocalAuraColors.current
+    var lastAutoTriggeredCount by remember(keyToken) { mutableIntStateOf(-1) }
+    if (hasMore) {
+        LaunchedEffect(keyToken, itemCount, isLoading) {
+            if (!isLoading && lastAutoTriggeredCount != itemCount) {
+                // Short settle delay so newly appended rows push this footer off-screen before re-triggering
+                delay(280L)
+                lastAutoTriggeredCount = itemCount
+                onLoadMore()
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (isLoading) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(auraColors.surface1)
+                        .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = auraColors.accent,
+                        strokeWidth = 2.2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = loadingLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textSecondary
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onLoadMore,
+                    shape = RoundedCornerShape(50),
+                    modifier = if (buttonTestTag != null) Modifier.testTag(buttonTestTag) else Modifier
+                ) {
+                    Text(loadMoreLabel)
+                }
+            }
+        }
+    } else if (itemCount > 0) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 20.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(auraColors.surface1)
+                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                    .let { base ->
+                        if (onBackToTop != null) base.heightIn(min = 48.dp).clickable(onClick = onBackToTop) else base
+                    }
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = endLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = auraColors.textMuted
+                )
+                if (onBackToTop != null) {
+                    Text(
+                        text = "·",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = auraColors.textMuted
+                    )
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowUp,
+                        contentDescription = "Back to top",
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "Top",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.accent
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun DramaPosterCard(
     video: VideoCard,
     isSaved: Boolean,
@@ -296,31 +474,35 @@ fun DramaPosterCard(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Cinema top & bottom depth scrims only in Dark Theme; Light Theme keeps posters bright and unshadowed
-            if (auraColors.isDark) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(46.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.42f), Color.Transparent)
+            // Subtle protective edge scrims so episode, rating, and play badges remain legible on any artwork
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Black.copy(alpha = if (auraColors.isDark) 0.46f else 0.20f),
+                                Color.Transparent
                             )
                         )
-                )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(64.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(58.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = if (auraColors.isDark) 0.64f else 0.28f)
                             )
                         )
-                )
-            }
+                    )
+            )
 
             val badgeBg = if (auraColors.isDark) Color(0xB8090C12) else Color(0xF2FFFFFF)
             val badgeBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.18f) else auraColors.borderSubtle
@@ -345,38 +527,45 @@ fun DramaPosterCard(
                 )
             }
 
-            // Top-right frosted pill: Save star + real Score (only shown when upstream supplies score > 0)
-            Row(
+            // Top-right frosted pill inside a 48dp accessible touch hitbox
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(7.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(if (isSaved) auraColors.accent else badgeBg)
-                    .border(
-                        0.6.dp,
-                        if (isSaved) auraColors.accent else badgeBorder,
-                        RoundedCornerShape(50)
-                    )
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable(enabled = onToggleSave != null) { onToggleSave?.invoke() }
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
                     .testTag("save_poster_${video.id}"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                contentAlignment = Alignment.TopEnd
             ) {
-                Icon(
-                    imageVector = if (isSaved) Icons.Default.Star else Icons.Outlined.StarBorder,
-                    contentDescription = if (isSaved) "Saved" else "Save",
-                    tint = if (isSaved) Color(0xFFFFE57F) else Color(0xFFD97706),
-                    modifier = Modifier.size(12.dp)
-                )
-                if (video.score > 0.0) {
-                    Text(
-                        text = String.format(Locale.US, "%.1f", video.score),
-                        fontFamily = JetBrainsMono,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isSaved) Color.White else badgeFg
+                Row(
+                    modifier = Modifier
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (isSaved) auraColors.accent else badgeBg)
+                        .border(
+                            0.6.dp,
+                            if (isSaved) auraColors.accent else badgeBorder,
+                            RoundedCornerShape(50)
+                        )
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isSaved) Icons.Default.Star else Icons.Outlined.StarBorder,
+                        contentDescription = if (isSaved) "Saved" else "Save",
+                        tint = if (isSaved) Color(0xFFFFE57F) else Color(0xFFD97706),
+                        modifier = Modifier.size(12.dp)
                     )
+                    if (video.score > 0.0) {
+                        Text(
+                            text = String.format(Locale.US, "%.1f", video.score),
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSaved) Color.White else badgeFg
+                        )
+                    }
                 }
             }
 
@@ -415,8 +604,15 @@ fun DramaPosterCard(
             overflow = TextOverflow.Ellipsis
         )
         Spacer(modifier = Modifier.height(2.dp))
+        val cleanTags = remember(video.tags) {
+            video.tags
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+                .take(2)
+        }
         Text(
-            text = video.tags.take(2).joinToString(" · ").ifBlank { "Short Drama" },
+            text = cleanTags.joinToString(" · ").ifBlank { "Short Drama" },
             style = MaterialTheme.typography.bodySmall,
             color = auraColors.textMuted,
             maxLines = 1,
@@ -445,17 +641,22 @@ fun RankRowItem(
         else -> auraColors.textSecondary
     }
 
-    Row(
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = auraColors.surface1,
+        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(auraColors.surface1)
-            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .padding(10.dp)
-            .testTag("rank_row_${item.videoId}"),
-        verticalAlignment = Alignment.CenterVertically
+            .testTag("rank_row_${item.videoId}")
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
         Box(
             modifier = Modifier
                 .size(26.dp)
@@ -476,6 +677,7 @@ fun RankRowItem(
             coverUrl = item.cover,
             title = item.title,
             seedId = item.videoId,
+            maxDecodeDimensionPx = 240,
             modifier = Modifier
                 .width(54.dp)
                 .height(72.dp)
@@ -550,6 +752,7 @@ fun RankRowItem(
                 color = auraColors.textMuted
             )
         }
+        }
     }
 }
 
@@ -564,21 +767,27 @@ fun ContinueWatchingBar(
     val auraColors = LocalAuraColors.current
     val pct = ((latest.t.toFloat() / latest.dur.coerceAtLeast(1).toFloat()) * 100f).toInt().coerceIn(5, 98)
 
-    Row(
+    Surface(
+        onClick = { onResume(latest) },
+        shape = RoundedCornerShape(14.dp),
+        color = auraColors.surface1,
+        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(auraColors.surface1)
-            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
-            .clickable { onResume(latest) }
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-            .testTag("continue_watching_bar"),
-        verticalAlignment = Alignment.CenterVertically
+            .testTag("continue_watching_bar")
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
         DecryptingCoverImage(
             coverUrl = latest.cover,
             title = latest.title,
             seedId = latest.id,
+            maxDecodeDimensionPx = 180,
             modifier = Modifier
                 .size(44.dp)
                 .clip(RoundedCornerShape(9.dp))
@@ -623,6 +832,7 @@ fun ContinueWatchingBar(
                 tint = Color.White,
                 modifier = Modifier.size(20.dp)
             )
+        }
         }
     }
 }
@@ -732,3 +942,158 @@ fun formatDurationSec(seconds: Int): String {
     val secs = clean % 60
     return String.format(Locale.US, "%02d:%02d", mins, secs)
 }
+
+@Stable
+class AuraScrollStateStore {
+    private val offsets = HashMap<String, Pair<Int, Int>>()
+    private val stringValues = HashMap<String, String>()
+
+    fun get(key: String): Pair<Int, Int> = offsets[key] ?: (0 to 0)
+
+    fun save(key: String, index: Int, scrollOffset: Int) {
+        offsets[key] = index.coerceAtLeast(0) to scrollOffset.coerceAtLeast(0)
+    }
+
+    fun getString(key: String, default: String): String = stringValues[key] ?: default
+
+    fun saveString(key: String, value: String) {
+        stringValues[key] = value
+    }
+
+    fun clear(key: String) {
+        offsets.remove(key)
+    }
+
+    fun clearPrefix(prefix: String) {
+        val it = offsets.keys.iterator()
+        while (it.hasNext()) {
+            if (it.next().startsWith(prefix)) {
+                it.remove()
+            }
+        }
+        val sit = stringValues.keys.iterator()
+        while (sit.hasNext()) {
+            if (sit.next().startsWith(prefix)) {
+                sit.remove()
+            }
+        }
+    }
+
+    fun retainSubKeys(activeKeys: Set<String>) {
+        val it = offsets.keys.iterator()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (k.startsWith("sub:") && activeKeys.none { ak -> k == ak || k.startsWith("$ak:") }) {
+                it.remove()
+            }
+        }
+        val sit = stringValues.keys.iterator()
+        while (sit.hasNext()) {
+            val k = sit.next()
+            if (k.startsWith("sub:") && activeKeys.none { ak -> k == ak || k.startsWith("$ak:") }) {
+                sit.remove()
+            }
+        }
+    }
+}
+
+val LocalAuraScrollStates = staticCompositionLocalOf { AuraScrollStateStore() }
+
+@Composable
+fun rememberPreservedLazyListState(key: String): LazyListState {
+    val store = LocalAuraScrollStates.current
+    val initialSaved = remember(key) { store.get(key) }
+    val initialIndex = initialSaved.first
+    val initialOffset = initialSaved.second
+    val state = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialIndex,
+        initialFirstVisibleItemScrollOffset = initialOffset
+    )
+    var restorationComplete by remember(key, state) {
+        mutableStateOf(initialIndex == 0 && initialOffset == 0)
+    }
+
+    // Restore saved position at most ONCE when items populate (never yank user back on later pagination)
+    LaunchedEffect(key, state) {
+        if (restorationComplete) return@LaunchedEffect
+        try {
+            snapshotFlow {
+                Triple(
+                    state.layoutInfo.totalItemsCount,
+                    state.isScrollInProgress,
+                    state.firstVisibleItemIndex == initialIndex && state.firstVisibleItemScrollOffset == initialOffset
+                )
+            }.collect { (total, userScrolling, alreadyAtTarget) ->
+                if (userScrolling || alreadyAtTarget) {
+                    restorationComplete = true
+                    throw kotlinx.coroutines.CancellationException("Scroll position settled")
+                }
+                if (total > initialIndex) {
+                    state.scrollToItem(initialIndex, initialOffset)
+                    restorationComplete = true
+                    throw kotlinx.coroutines.CancellationException("Scroll position restored")
+                }
+            }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // Expected once restoration completes or user manually scrolls
+        }
+    }
+
+    // Persist scroll offsets only AFTER initial restoration completes and list has items
+    LaunchedEffect(key, state) {
+        snapshotFlow {
+            if (!restorationComplete) {
+                null
+            } else {
+                val count = state.layoutInfo.totalItemsCount
+                if (count > 0) {
+                    state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset
+                } else {
+                    null
+                }
+            }
+        }.filterNotNull()
+            .distinctUntilChanged()
+            .collect { (idx, off) ->
+                store.save(key, idx, off)
+            }
+    }
+    return state
+}
+
+@Composable
+fun InfiniteScrollTrigger(
+    listState: LazyListState,
+    bufferItems: Int = 4,
+    enabled: Boolean,
+    isLoading: Boolean,
+    itemCount: Int,
+    onLoadMore: () -> Unit
+) {
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestLoading by rememberUpdatedState(isLoading)
+    val latestOnLoadMore by rememberUpdatedState(onLoadMore)
+    var lastTriggerMs by remember(listState) { mutableLongStateOf(0L) }
+
+    LaunchedEffect(listState, enabled, isLoading, itemCount) {
+        if (!enabled || isLoading) return@LaunchedEffect
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            total > 0 && lastVisible >= (total - 1 - bufferItems).coerceAtLeast(0)
+        }
+            .distinctUntilChanged()
+            .collect { nearEnd ->
+                if (nearEnd && latestEnabled && !latestLoading) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTriggerMs >= 350L) {
+                        lastTriggerMs = now
+                        latestOnLoadMore()
+                    }
+                }
+            }
+    }
+}
+
+

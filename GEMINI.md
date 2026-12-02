@@ -43,7 +43,17 @@ Whenever ANY UI improvements, new features, bug fixes, or design adjustments are
 
 ## 5. MANDATORY AAA Folder APK & ZIP Bundle Rule
 Whenever ANY code, UI, feature, or bug-fix change is completed for the AuraStream Android app:
-1. Verify unit tests (`gradle :app:testDebugUnitTest`) and applet compilation (`compile_applet`).
-2. Build the signed release APK with `gradle :app:assembleRelease` (`app/build/outputs/apk/release/app-release.apk`) using `versionName` from `app/build.gradle.kts` (named `AuraStream_v<versionName>_release.apk`).
-3. Generate `SHA256SUMS.txt` and `README.txt` (including exact APK byte size, `"This App Created by AAA. All rights reserved."`, and zero emojis).
-4. Bundle `AuraStream_v<versionName>_release.apk`, `SHA256SUMS.txt`, and `README.txt` into `AAA/AuraStream_v<versionName>_release.zip`, update `AAA/SHA256SUMS.txt` and `AAA/README.txt`, and verify archive integrity (`unzip -t`).
+1. Bump `versionCode` (+1) and `versionName` (next patch version, e.g. `0.1.77`) in `app/build.gradle.kts` so every build produces a fresh, clearly identifiable versioned artifact.
+2. Verify applet compilation (`compile_applet`) and unit tests (`gradle :app:testDebugUnitTest`).
+3. Build the signed release APK with `gradle :app:assembleRelease` (`app/build/outputs/apk/release/app-release.apk`) using `versionName` from `app/build.gradle.kts` (named `AuraStream_v<versionName>_release.apk`).
+4. Generate `AAA/SHA256SUMS.txt` and `AAA/README.txt` (including exact comma-formatted APK byte size, `"This App Created by AAA. All rights reserved."`, and zero emojis).
+5. Bundle `AuraStream_v<versionName>_release.apk`, `SHA256SUMS.txt`, and `README.txt` into `AAA/AuraStream_v<versionName>_release.zip`, remove stale previous-version ZIP files from `AAA/`, verify archive integrity (`unzip -t AAA/AuraStream_v<versionName>_release.zip`), and explicitly mention the updated `AAA/AuraStream_v<versionName>_release.zip` bundle in the final response.
+
+## 6. MANDATORY Minimalist Video Player Policy
+- Keep the video player overlay strictly clean, minimal, and professional (TikTok / YouTube Shorts / DramaBox style).
+- NEVER add cluttered inline setting pills (`1 EP`, speed `1.25x`, `Fill/Fit`, `CC`, quality `Auto/1080p`, `Next Ep`), redundant top episode/refresh/clean-view capsules, or multi-button center transport clusters (`Prev`, `-10s`, `+10s`, `Next`) onto the video canvas.
+- Keep the player canvas strictly limited to: single clean top row (typographic feed tabs or back + title on context feed, with the subtle Clean View & Lock icon alongside the Mute icon on the top-right), single centered Play icon when paused, clean borderless right-side action icons (Fav, Comment, Save, More), clean bottom-left creator/title + single Episodes bar, and an ultra-slim hairline scrubber that reveals timecodes only while paused or scrubbing.
+- Keep all secondary playback controls (Speed, Quality, Aspect Fill/Fit, 1-EP Mode, merged Clean View & Lock, Skip Intro, Sleep Timer, CDN Mirror) inside the `More` bottom sheet, and do not include non-existent CC/Subtitle or Audio Sync controls.
+
+
+

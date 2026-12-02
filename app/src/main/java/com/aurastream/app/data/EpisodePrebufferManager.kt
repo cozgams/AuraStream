@@ -440,7 +440,7 @@ object EpisodePrebufferManager {
 
         // 2. Media playlist: collect key URI, init map URI, and opening N segments
         val assets = LinkedHashSet<String>()
-        val uriAttrRegex = Regex("""URI="([^"]+)"""")
+        val uriAttrRegex = Regex("""URI=["']([^"']+)["']""")
         var segmentsAdded = 0
         val limit = maxSegments.coerceIn(1, 3)
 

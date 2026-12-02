@@ -1,5 +1,9 @@
 package com.aurastream.app.ui.screens
 
+import android.content.Context
+import android.os.Environment
+import android.os.StatFs
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,8 +16,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,7 +37,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
+import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.DownloadQuality
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
@@ -41,9 +49,91 @@ import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
 import com.aurastream.app.ui.components.formatBytes
+import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private data class ProfileDeviceStorageStats(
+    val totalBytes: Long,
+    val freeBytes: Long,
+    val usedBytes: Long
+)
+
+private fun readProfileDeviceStorage(context: Context): ProfileDeviceStorageStats? {
+    return runCatching {
+        val targetPath = context.filesDir?.path ?: Environment.getDataDirectory().path
+        val stat = StatFs(targetPath)
+        val total = stat.totalBytes.coerceAtLeast(1L)
+        val free = stat.availableBytes.coerceIn(0L, total)
+        ProfileDeviceStorageStats(
+            totalBytes = total,
+            freeBytes = free,
+            usedBytes = (total - free).coerceAtLeast(0L)
+        )
+    }.getOrNull()
+}
+
+private fun resolveProfileKnownCards(uiState: AuraUiState): List<VideoCard> {
+    val histCards = uiState.history.map { prog ->
+        VideoCard(
+            id = prog.id,
+            title = prog.title,
+            cover = prog.cover,
+            tags = prog.tags,
+            episodeCount = prog.episodeCount.coerceAtLeast(prog.ep),
+            totalEpisodes = prog.episodeCount.coerceAtLeast(prog.ep),
+            isFinished = prog.isFinished
+        )
+    }
+    val offlineCards = uiState.offlineEpisodes.groupBy { it.videoId }.mapNotNull { (vid, eps) ->
+        val first = eps.firstOrNull() ?: return@mapNotNull null
+        val maxEp = eps.maxOf { it.epNum }.coerceAtLeast(1)
+        val catalogMatch = uiState.knownVideos[vid]
+            ?: uiState.homeCatalog.firstOrNull { it.id == vid }
+            ?: uiState.shortDramas.firstOrNull { it.id == vid }
+            ?: uiState.animeDramas.firstOrNull { it.id == vid }
+        val bestCover = sequenceOf(
+            eps.firstOrNull { it.cover.isNotBlank() }?.cover,
+            catalogMatch?.cover
+        ).filterNotNull().firstOrNull { it.isNotBlank() }.orEmpty()
+        val bestTitle = sequenceOf(
+            catalogMatch?.title,
+            eps.firstOrNull { t ->
+                val l = t.title.trim().lowercase()
+                l.isNotEmpty() && l != "short drama" && l != "short dramas" && l != "untitled"
+            }?.title,
+            first.title
+        ).filterNotNull().firstOrNull { t ->
+            val l = t.trim().lowercase()
+            l.isNotEmpty() && l != "short drama" && l != "short dramas" && l != "untitled"
+        } ?: first.title.ifBlank { "Drama #$vid" }
+        VideoCard(
+            id = vid,
+            title = bestTitle,
+            cover = bestCover,
+            episodeCount = maxOf(catalogMatch?.episodeCount ?: 0, maxEp),
+            totalEpisodes = maxOf(catalogMatch?.totalEpisodes ?: 0, maxEp)
+        )
+    }
+    return (uiState.knownVideos.values + uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + histCards + offlineCards)
+        .distinctBy { it.id }
+}
+
+private fun findFirstCoverForIds(uiState: AuraUiState, ids: Set<Int>): String? {
+    if (ids.isEmpty()) return null
+    for (id in ids) {
+        uiState.knownVideos[id]?.cover?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    uiState.homeCatalog.firstOrNull { ids.contains(it.id) && it.cover.isNotBlank() }?.cover?.let { return it }
+    uiState.shortDramas.firstOrNull { ids.contains(it.id) && it.cover.isNotBlank() }?.cover?.let { return it }
+    uiState.animeDramas.firstOrNull { ids.contains(it.id) && it.cover.isNotBlank() }?.cover?.let { return it }
+    uiState.history.firstOrNull { ids.contains(it.id) && it.cover.isNotBlank() }?.cover?.let { return it }
+    uiState.offlineEpisodes.firstOrNull { ids.contains(it.videoId) && it.cover.isNotBlank() }?.cover?.let { return it }
+    return null
+}
 
 enum class ProfileCollectionTab(val label: String) {
     FAVORITES("Favorites"),
@@ -52,6 +142,7 @@ enum class ProfileCollectionTab(val label: String) {
     DOWNLOADS("Downloads")
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     uiState: AuraUiState,
@@ -95,7 +186,45 @@ fun ProfileScreen(
     }
     val activeList = remember(uiState.activeDownloads) { uiState.activeDownloads.values.toList() }
 
-    val allKnownCards = remember(
+    var deviceStorage by remember { mutableStateOf<ProfileDeviceStorageStats?>(null) }
+    LaunchedEffect(context, uiState.offlineEpisodes.size) {
+        deviceStorage = withContext(Dispatchers.IO) { readProfileDeviceStorage(context) }
+    }
+    val freeDeviceBytes = deviceStorage?.freeBytes ?: 0L
+    val totalDeviceBytes = deviceStorage?.totalBytes ?: 0L
+    val capacityHevc = remember(freeDeviceBytes, uiState.offlineEpisodes) {
+        AuraRepository.calculateDownloadableEpisodeCount(freeDeviceBytes, DownloadQuality.HEVC, uiState.offlineEpisodes)
+    }
+    val downloadedSeriesPreviews = remember(
+        uiState.offlineEpisodes,
+        uiState.knownVideos,
+        uiState.homeCatalog,
+        uiState.shortDramas,
+        uiState.animeDramas
+    ) {
+        uiState.offlineEpisodes
+            .groupBy { it.videoId }
+            .entries
+            .sortedByDescending { (_, eps) -> eps.maxOfOrNull { it.downloadedAt } ?: 0L }
+            .take(3)
+            .map { (vid, eps) ->
+                val catalogMatch = uiState.knownVideos[vid]
+                    ?: uiState.homeCatalog.firstOrNull { it.id == vid }
+                    ?: uiState.shortDramas.firstOrNull { it.id == vid }
+                    ?: uiState.animeDramas.firstOrNull { it.id == vid }
+                val cover = sequenceOf(
+                    eps.firstOrNull { it.cover.isNotBlank() }?.cover,
+                    catalogMatch?.cover
+                ).filterNotNull().firstOrNull { it.isNotBlank() }.orEmpty()
+                val title = catalogMatch?.title?.takeIf { it.isNotBlank() }
+                    ?: eps.firstOrNull { it.title.isNotBlank() }?.title
+                    ?: "Drama #$vid"
+                Triple(vid, title, cover)
+            }
+    }
+
+    val favPreviewCover = remember(
+        uiState.favs,
         uiState.knownVideos,
         uiState.homeCatalog,
         uiState.shortDramas,
@@ -103,41 +232,18 @@ fun ProfileScreen(
         uiState.history,
         uiState.offlineEpisodes
     ) {
-        val histCards = uiState.history.map { prog ->
-            VideoCard(
-                id = prog.id,
-                title = prog.title,
-                cover = prog.cover,
-                tags = prog.tags,
-                episodeCount = prog.episodeCount.coerceAtLeast(prog.ep),
-                totalEpisodes = prog.episodeCount.coerceAtLeast(prog.ep),
-                isFinished = prog.isFinished
-            )
-        }
-        val offlineCards = uiState.offlineEpisodes.groupBy { it.videoId }.mapNotNull { (vid, eps) ->
-            val first = eps.firstOrNull() ?: return@mapNotNull null
-            val maxEp = eps.maxOf { it.epNum }.coerceAtLeast(1)
-            val bestCover = eps.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
-            val bestTitle = eps.firstOrNull { t ->
-                val l = t.title.trim().lowercase()
-                l.isNotEmpty() && l != "short drama" && l != "short dramas"
-            }?.title ?: first.title
-            VideoCard(
-                id = vid,
-                title = bestTitle,
-                cover = bestCover,
-                episodeCount = maxEp,
-                totalEpisodes = maxEp
-            )
-        }
-        (uiState.knownVideos.values + uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + histCards + offlineCards)
-            .distinctBy { it.id }
+        findFirstCoverForIds(uiState, uiState.favs)
     }
-    val favPreviewCover = remember(uiState.favs, allKnownCards) {
-        allKnownCards.firstOrNull { uiState.favs.contains(it.id) }?.cover
-    }
-    val watchLaterPreviewCover = remember(uiState.watchLater, allKnownCards) {
-        allKnownCards.firstOrNull { uiState.watchLater.contains(it.id) }?.cover
+    val watchLaterPreviewCover = remember(
+        uiState.watchLater,
+        uiState.knownVideos,
+        uiState.homeCatalog,
+        uiState.shortDramas,
+        uiState.animeDramas,
+        uiState.history,
+        uiState.offlineEpisodes
+    ) {
+        findFirstCoverForIds(uiState, uiState.watchLater)
     }
 
     val backgroundBrush = Brush.verticalGradient(
@@ -145,12 +251,24 @@ fun ProfileScreen(
     )
 
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    LazyColumn(
+    val profileListState = rememberPreservedLazyListState("tab:profile")
+    PullToRefreshBox(
+        isRefreshing = uiState.isRefreshingCatalog || uiState.isSyncingCloud,
+        onRefresh = {
+            viewModel.refreshDiscoveryCatalog()
+            if (uiState.authMode == AuthMode.GOOGLE) {
+                viewModel.forceCloudSyncNow()
+            }
+        },
         modifier = Modifier
             .fillMaxSize()
             .background(backgroundBrush)
             .statusBarsPadding()
-            .testTag("profile_screen_root"),
+            .testTag("profile_screen_root")
+    ) {
+    LazyColumn(
+        state = profileListState,
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 98.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -169,18 +287,19 @@ fun ProfileScreen(
                         painter = painterResource(id = R.drawable.aura_logo),
                         contentDescription = "AuraStream Official Logo",
                         modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(11.dp))
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
                     )
                     Column {
                         Text(
                             text = "Profile",
-                            style = MaterialTheme.typography.headlineLarge,
+                            style = MaterialTheme.typography.headlineMedium,
                             fontWeight = FontWeight.ExtraBold,
                             color = auraColors.textPrimary
                         )
                         Text(
-                            text = "My Library & Downloads",
+                            text = "Account & Personal Library",
                             style = MaterialTheme.typography.bodySmall,
                             color = auraColors.textMuted
                         )
@@ -191,10 +310,10 @@ fun ProfileScreen(
                     onClick = { viewModel.pushSubScreen(SubScreen.Settings) },
                     shape = CircleShape,
                     color = auraColors.surface1,
-                    shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                    shadowElevation = if (auraColors.isDark) 0.dp else 1.dp,
                     modifier = Modifier
                         .size(48.dp)
-                        .border(0.8.dp, auraColors.borderSubtle, CircleShape)
+                        .border(0.85.dp, auraColors.borderSubtle, CircleShape)
                         .testTag("open_settings_button")
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -209,7 +328,7 @@ fun ProfileScreen(
             }
         }
 
-        // Elevated Identity Hero Card
+        // Executive Identity, Metrics & Cloud Sync Card
         item {
             val profile = uiState.userProfile
             val displayName = profile?.nickname?.ifBlank { null } ?: when (uiState.authMode) {
@@ -218,12 +337,12 @@ fun ProfileScreen(
                 AuthMode.GUEST -> "Guest Viewer"
             }
             val avatarGradient = when (uiState.authMode) {
-                AuthMode.GOOGLE -> listOf(auraColors.accent, Color(0xFF3E6FE0))
+                AuthMode.GOOGLE -> listOf(auraColors.accent, Color(0xFF1D4ED8))
                 AuthMode.EMAIL -> listOf(Color(0xFF1F9D6B), Color(0xFF146C4B))
                 AuthMode.GUEST -> if (auraColors.isDark) {
-                    listOf(Color(0xFF4B556B), Color(0xFF2F3646))
+                    listOf(Color(0xFF334155), Color(0xFF1E293B))
                 } else {
-                    listOf(auraColors.accent, auraColors.accent.copy(alpha = 0.72f))
+                    listOf(Color(0xFF1E293B), Color(0xFF334155))
                 }
             }
             val statusColor = when (uiState.authMode) {
@@ -250,64 +369,39 @@ fun ProfileScreen(
                     }
                 }
             }
-            val statusLabel = when (uiState.authMode) {
-                AuthMode.GOOGLE -> when {
-                    uiState.cloudSyncError != null -> "Sync paused · Tap to manage"
-                    uiState.cloudSynced -> "Cloud Sync Active$syncRecency"
-                    else -> "Connecting Cloud Sync..."
-                }
-                AuthMode.EMAIL -> "Local Email Account"
-                AuthMode.GUEST -> "Local Guest Session"
-            }
             val subtitleText = customBio ?: when (uiState.authMode) {
-                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google"
+                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google$syncRecency"
                 AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
-                AuthMode.GUEST -> "Tap to edit profile or connect Google Sync"
+                AuthMode.GUEST -> "Local session · Tap to customize profile"
             }
 
-            val heroSurfaceBrush = if (auraColors.isDark) {
-                Brush.linearGradient(
-                    listOf(
-                        Color(0xFF151E30),
-                        Color(0xFF101624),
-                        auraColors.surface1
-                    )
-                )
-            } else {
-                Brush.linearGradient(
-                    listOf(
-                        Color(0xFFFFFFFF),
-                        Color(0xFFF4F8FF)
-                    )
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Surface(
+                    onClick = { showLoginDialog = true },
+                    shape = RoundedCornerShape(22.dp),
+                    color = auraColors.surface1,
+                    shadowElevation = if (auraColors.isDark) 0.dp else 2.5.dp,
+                    border = BorderStroke(1.dp, auraColors.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("open_login_button")
+                ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(heroSurfaceBrush)
-                        .border(
-                            width = 0.9.dp,
-                            color = if (auraColors.isDark) Color.White.copy(alpha = 0.10f) else auraColors.borderSubtle,
-                            shape = RoundedCornerShape(24.dp)
-                        )
-                        .clickable { showLoginDialog = true }
                         .padding(16.dp)
-                        .testTag("open_login_button")
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(modifier = Modifier.size(60.dp)) {
+                        Box(modifier = Modifier.size(54.dp)) {
                             Box(
                                 modifier = Modifier
-                                    .size(58.dp)
+                                    .size(52.dp)
                                     .clip(CircleShape)
                                     .background(Brush.linearGradient(avatarGradient))
-                                    .border(1.5.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                                    .border(1.2.dp, Color.White.copy(alpha = 0.22f), CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (uiState.authMode == AuthMode.GUEST) {
@@ -315,12 +409,12 @@ fun ProfileScreen(
                                         imageVector = Icons.Default.PersonOutline,
                                         contentDescription = "Guest avatar",
                                         tint = Color.White,
-                                        modifier = Modifier.size(28.dp)
+                                        modifier = Modifier.size(25.dp)
                                     )
                                 } else {
                                     Text(
                                         text = displayName.take(1).uppercase(),
-                                        style = MaterialTheme.typography.headlineSmall,
+                                        style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = Color.White
                                     )
@@ -329,9 +423,9 @@ fun ProfileScreen(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .size(16.dp)
+                                    .size(15.dp)
                                     .clip(CircleShape)
-                                    .background(if (auraColors.isDark) Color(0xFF111827) else Color.White)
+                                    .background(auraColors.surface1)
                                     .padding(2.5.dp)
                             ) {
                                 Box(
@@ -352,7 +446,7 @@ fun ProfileScreen(
                             ) {
                                 Text(
                                     text = displayName,
-                                    style = MaterialTheme.typography.titleLarge,
+                                    style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = auraColors.textPrimary,
                                     maxLines = 1,
@@ -361,16 +455,25 @@ fun ProfileScreen(
                                 )
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(auraColors.accent.copy(alpha = 0.16f))
-                                        .border(0.6.dp, auraColors.accent.copy(alpha = 0.35f), RoundedCornerShape(50))
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(
+                                            if (uiState.authMode == AuthMode.GOOGLE) auraColors.accentSoft
+                                            else auraColors.surface2
+                                        )
+                                        .border(
+                                            0.6.dp,
+                                            if (uiState.authMode == AuthMode.GOOGLE) auraColors.accent.copy(alpha = 0.35f)
+                                            else auraColors.borderSubtle,
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
                                 ) {
                                     Text(
-                                        text = uiState.authMode.label,
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = uiState.authMode.label.uppercase(),
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 9.5.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = auraColors.accent
+                                        color = if (uiState.authMode == AuthMode.GOOGLE) auraColors.accent else auraColors.textSecondary
                                     )
                                 }
                             }
@@ -382,60 +485,50 @@ fun ProfileScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.5.dp)
-                                        .clip(CircleShape)
-                                        .background(statusColor)
-                                )
-                                Text(
-                                    text = statusLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = statusColor
-                                )
-                            }
                         }
 
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
 
-                        Box(
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
                                 .background(auraColors.surface2)
-                                .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                                .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(50))
                                 .padding(horizontal = 11.dp, vertical = 6.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = null,
+                                tint = auraColors.textSecondary,
+                                modifier = Modifier.size(12.dp)
+                            )
                             Text(
                                 text = "Edit",
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                                 color = auraColors.textPrimary
                             )
                         }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
-                    HorizontalDivider(
-                        color = if (auraColors.isDark) Color.White.copy(alpha = 0.08f) else auraColors.borderSubtle,
-                        thickness = 0.7.dp
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
 
-                    // Unified Precision Metrics Dock inside the Hero Card
+                    // Contained 4-Column Precision Metrics Bar
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(auraColors.surface2.copy(alpha = if (auraColors.isDark) 0.55f else 0.72f))
+                            .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         HeroMetricItem(
                             count = watchedCount,
                             label = "Watched",
-                            accent = auraColors.textPrimary,
+                            dotColor = auraColors.accent,
                             onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("history")) },
                             modifier = Modifier
                                 .weight(1f)
@@ -445,7 +538,7 @@ fun ProfileScreen(
                         HeroMetricItem(
                             count = favoriteCount,
                             label = "Favorites",
-                            accent = Color(0xFFF5A623),
+                            dotColor = Color(0xFFD97706),
                             onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("favorites")) },
                             modifier = Modifier
                                 .weight(1f)
@@ -454,8 +547,8 @@ fun ProfileScreen(
                         MetricVerticalDivider()
                         HeroMetricItem(
                             count = watchLaterCount,
-                            label = "Later",
-                            accent = auraColors.accent,
+                            label = "Watch Later",
+                            dotColor = auraColors.accent,
                             onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("watch_later")) },
                             modifier = Modifier
                                 .weight(1f)
@@ -465,13 +558,14 @@ fun ProfileScreen(
                         HeroMetricItem(
                             count = downloadsCount,
                             label = "Offline",
-                            accent = auraColors.success,
+                            dotColor = auraColors.success,
                             onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("vault_tab_downloads")
                         )
                     }
+                }
                 }
 
                 // In-App One-Tap APK Update Banner (only displayed when a newer GitHub Release exists)
@@ -541,7 +635,7 @@ fun ProfileScreen(
                                 IconButton(
                                     onClick = { viewModel.dismissAppUpdateBanner() },
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(48.dp)
                                         .testTag("profile_update_dismiss_button")
                                 ) {
                                     Icon(
@@ -577,7 +671,7 @@ fun ProfileScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 42.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("profile_update_cancel_button")
                                 ) {
                                     Text("Cancel Download", fontWeight = FontWeight.SemiBold)
@@ -598,7 +692,7 @@ fun ProfileScreen(
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 44.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("profile_update_download_button")
                                 ) {
                                     Icon(
@@ -617,21 +711,25 @@ fun ProfileScreen(
                     }
                 }
 
-                // Firebase Cloud Sync Status & Manual Sync Strip (Google users) or 1-Tap Upgrade Banner (Guest/Email users)
+                // Sleek Single-Row Cloud Sync Bar (subtle surface card instead of a bulky multi-line banner)
                 if (uiState.authMode == AuthMode.GOOGLE) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = auraColors.surface1,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                        border = BorderStroke(1.dp, auraColors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(auraColors.surface1)
-                            .border(0.85.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(11.dp))
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(auraColors.accentSoft),
                             contentAlignment = Alignment.Center
                         ) {
@@ -639,7 +737,7 @@ fun ProfileScreen(
                                 imageVector = Icons.Default.CloudDone,
                                 contentDescription = "Firebase Cloud Sync",
                                 tint = auraColors.accent,
-                                modifier = Modifier.size(19.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
@@ -648,66 +746,72 @@ fun ProfileScreen(
                                 text = when {
                                     uiState.isSyncingCloud -> "Syncing to Cloud..."
                                     uiState.cloudSyncError != null -> "Cloud Sync Attention"
-                                    uiState.cloudSynced -> "Cloud Sync Active"
+                                    uiState.cloudSynced -> "Google Cloud Sync Active$syncRecency"
                                     else -> "Connecting Cloud Sync..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = auraColors.textPrimary
+                                color = auraColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = uiState.cloudSyncError
-                                    ?: "$favoriteCount favorites · $watchLaterCount later · $watchedCount history synced",
+                                    ?: "$favoriteCount favorites · $watchLaterCount later · $watchedCount history backed up",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (uiState.cloudSyncError != null) auraColors.warning else auraColors.textSecondary,
+                                color = if (uiState.cloudSyncError != null) auraColors.warning else auraColors.textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        Box(
                             modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(auraColors.accentSoft)
-                                .border(0.75.dp, auraColors.accent.copy(alpha = 0.35f), RoundedCornerShape(50))
                                 .clickable(enabled = !uiState.isSyncingCloud) {
                                     viewModel.forceCloudSyncNow()
                                 }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                                .testTag("profile_sync_now_button")
+                                .testTag("profile_sync_now_button"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            if (uiState.isSyncingCloud) {
-                                CircularProgressIndicator(
-                                    color = auraColors.accent,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Sync,
-                                    contentDescription = "Sync Now",
-                                    tint = auraColors.accent,
-                                    modifier = Modifier.size(14.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(auraColors.accentSoft)
+                                    .border(0.75.dp, auraColors.accent.copy(alpha = 0.35f), RoundedCornerShape(50))
+                                    .padding(horizontal = 11.dp, vertical = 6.dp)
+                            ) {
+                                if (uiState.isSyncingCloud) {
+                                    CircularProgressIndicator(
+                                        color = auraColors.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Sync,
+                                        contentDescription = "Sync Now",
+                                        tint = auraColors.accent,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (uiState.isSyncingCloud) "Syncing" else "Sync",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.accent
                                 )
                             }
-                            Text(
-                                text = if (uiState.isSyncingCloud) "Syncing" else "Sync Now",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = auraColors.accent
-                            )
                         }
                     }
+                    }
                 } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(auraColors.accentSoft)
-                            .border(0.8.dp, auraColors.accent.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
-                            .clickable(enabled = !isLinkingGoogle) {
+                    Surface(
+                        onClick = {
+                            if (!isLinkingGoogle) {
                                 isLinkingGoogle = true
                                 scope.launch {
                                     val err = performInteractiveGoogleSignIn(context)
@@ -717,175 +821,81 @@ fun ProfileScreen(
                                     }
                                 }
                             }
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .testTag("upgrade_google_sync_banner"),
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        color = auraColors.surface1,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                        border = BorderStroke(1.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("upgrade_google_sync_banner")
+                    ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(auraColors.accent),
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(auraColors.accentSoft)
+                                .border(0.6.dp, auraColors.accent.copy(alpha = 0.28f), RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             if (isLinkingGoogle) {
                                 CircularProgressIndicator(
-                                    color = Color.White,
+                                    color = auraColors.accent,
                                     strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             } else {
                                 Icon(
                                     imageVector = Icons.Default.CloudDone,
                                     contentDescription = "Connect Google Cloud Sync",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(19.dp)
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Enable Google Cloud Sync",
+                                text = "Google Cloud Sync",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = auraColors.textPrimary
                             )
                             Text(
-                                text = "Back up your favorites, watch history, and preferences across devices",
+                                text = "Back up favorites & watch history across devices",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textSecondary
+                                color = auraColors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = null,
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Offline Vault / Download Folder Quick Card (Clean, no noisy progress bar when idle)
-        item {
-            val activeFirst = activeList.firstOrNull()
-            val totalSpeed = activeList.sumOf { if (it.paused) 0L else it.speedBytesPerSec }
-            val activePercent = if (activeList.isNotEmpty()) {
-                (activeList.sumOf { it.progressPercent } / activeList.size).coerceIn(0, 100)
-            } else 0
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(auraColors.surface1)
-                    .border(
-                        width = 0.85.dp,
-                        color = if (activeFirst != null) auraColors.accent.copy(alpha = 0.45f) else auraColors.borderSubtle,
-                        shape = RoundedCornerShape(22.dp)
-                    )
-                    .clickable { viewModel.pushSubScreen(SubScreen.Downloads(if (activeFirst != null && downloadsCount == 0) 1 else 0)) }
-                    .padding(16.dp)
-                    .testTag("profile_downloads_card")
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(
-                                        auraColors.accent.copy(alpha = 0.22f),
-                                        auraColors.accent.copy(alpha = 0.08f)
-                                    )
-                                )
-                            )
-                            .border(0.7.dp, auraColors.accent.copy(alpha = 0.28f), RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderCopy,
-                            contentDescription = "Download Folder",
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(auraColors.accent)
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
                         ) {
                             Text(
-                                text = "Download Folder",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = if (isLinkingGoogle) "Linking..." else "Connect",
+                                style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = auraColors.textPrimary
+                                color = Color.White
                             )
-                            if (totalOfflineBytes > 0L) {
-                                Text(
-                                    text = formatBytes(totalOfflineBytes),
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = auraColors.accent,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(auraColors.accentSoft)
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                                )
-                            }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = when {
-                                activeFirst != null && uiState.isDownloadQueuePaused ->
-                                    "Queue paused · ${activeList.size} pending"
-                                activeFirst != null ->
-                                    "Downloading ${activeList.size} · ${formatBytes(totalSpeed)}/s · $activePercent%"
-                                downloadsCount > 0 ->
-                                    "$downloadedSeriesCount series · $downloadsCount ${if (downloadsCount == 1) "episode" else "episodes"} ready offline"
-                                else ->
-                                    "Manage saved dramas, batch downloads & storage"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (activeFirst != null) auraColors.accent else auraColors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Icon(
-                        imageVector = Icons.Default.ChevronRight,
-                        contentDescription = "Open Download Folder",
-                        tint = auraColors.textMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                // Show live linear progress bar ONLY when a download is actively in progress
-                if (activeFirst != null) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    LinearProgressIndicator(
-                        progress = { (activePercent / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(50)),
-                        color = auraColors.accent,
-                        trackColor = auraColors.surface2
-                    )
+                    }
                 }
             }
         }
 
-        // Continue Watching / History Rail with real progress bar overlay
+        // Continue Watching / History Rail with Cinema Progress Overlay
         item {
             Column {
                 ProfileSectionHeader(
@@ -896,23 +906,27 @@ fun ProfileScreen(
                     onAction = { viewModel.pushSubScreen(SubScreen.ProfileCollection("history")) }
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 if (uiState.history.isEmpty()) {
+                    Surface(
+                        onClick = { viewModel.selectTab(PrimaryTab.HOME) },
+                        shape = RoundedCornerShape(18.dp),
+                        color = auraColors.surface1,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                        border = BorderStroke(1.dp, auraColors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(auraColors.surface1)
-                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
-                            .clickable { viewModel.selectTab(PrimaryTab.HOME) }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
                                 .background(auraColors.accentSoft),
                             contentAlignment = Alignment.Center
                         ) {
@@ -926,54 +940,66 @@ fun ProfileScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Start your watch history",
+                                text = "No recent watch history",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = auraColors.textPrimary
                             )
                             Text(
-                                text = "Playback positions save automatically for instant resume.",
+                                text = "Episodes you watch save automatically for instant resume.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textSecondary
+                                color = auraColors.textMuted
                             )
                         }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                     }
                 } else {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(uiState.history.take(10), key = { it.id }) { item ->
                             val progressFraction = if (item.dur > 0) {
-                                (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.04f, 1f)
-                            } else 0.12f
+                                (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.05f, 1f)
+                            } else 0.14f
+                            val progressPct = (progressFraction * 100f).toInt().coerceIn(1, 100)
 
-                            Column(
-                                modifier = Modifier
-                                    .width(152.dp)
-                                    .clickable {
-                                        val card = uiState.knownVideos[item.id]
-                                            ?: uiState.homeCatalog.firstOrNull { it.id == item.id }
-                                            ?: VideoCard(
-                                                id = item.id,
-                                                title = item.title,
-                                                cover = item.cover,
-                                                tags = item.tags,
-                                                episodeCount = item.episodeCount.coerceAtLeast(item.ep),
-                                                totalEpisodes = item.episodeCount.coerceAtLeast(item.ep),
-                                                isFinished = item.isFinished
-                                            )
-                                        val feedContext = if (uiState.homeCatalog.any { it.id == card.id }) {
-                                            uiState.homeCatalog
-                                        } else {
-                                            listOf(card) + uiState.homeCatalog
-                                        }
-                                        viewModel.openDramaInFeed(card, feedContext, item.ep)
+                            Surface(
+                                onClick = {
+                                    val card = uiState.knownVideos[item.id]
+                                        ?: uiState.homeCatalog.firstOrNull { it.id == item.id }
+                                        ?: VideoCard(
+                                            id = item.id,
+                                            title = item.title,
+                                            cover = item.cover,
+                                            tags = item.tags,
+                                            episodeCount = item.episodeCount.coerceAtLeast(item.ep),
+                                            totalEpisodes = item.episodeCount.coerceAtLeast(item.ep),
+                                            isFinished = item.isFinished
+                                        )
+                                    val feedContext = if (uiState.homeCatalog.any { it.id == card.id }) {
+                                        uiState.homeCatalog
+                                    } else {
+                                        listOf(card) + uiState.homeCatalog
                                     }
+                                    viewModel.openDramaInFeed(card, feedContext, item.ep)
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                color = auraColors.surface1,
+                                shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                                border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                modifier = Modifier.width(164.dp)
+                            ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .aspectRatio(1.42f)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                                        .aspectRatio(1.52f)
                                 ) {
                                     DecryptingCoverImage(
                                         coverUrl = item.cover,
@@ -981,30 +1007,24 @@ fun ProfileScreen(
                                         seedId = item.id,
                                         modifier = Modifier.fillMaxSize()
                                     )
-                                    if (auraColors.isDark) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomCenter)
-                                                .fillMaxWidth()
-                                                .height(48.dp)
-                                                .background(
-                                                    Brush.verticalGradient(
-                                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
-                                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .fillMaxWidth()
+                                            .height(52.dp)
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.76f))
                                                 )
-                                        )
-                                    }
+                                            )
+                                    )
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopStart)
-                                            .padding(7.dp)
-                                            .clip(RoundedCornerShape(50))
-                                            .background(if (auraColors.isDark) Color(0xC2090C12) else Color(0xF2FFFFFF))
-                                            .border(
-                                                0.5.dp,
-                                                if (auraColors.isDark) Color.White.copy(alpha = 0.18f) else auraColors.borderSubtle,
-                                                RoundedCornerShape(50)
-                                            )
+                                            .padding(8.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color(0xCC090D16))
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
                                     ) {
                                         Text(
@@ -1012,23 +1032,32 @@ fun ProfileScreen(
                                             fontFamily = JetBrainsMono,
                                             fontSize = 9.5.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = if (auraColors.isDark) Color.White else auraColors.textPrimary
+                                            color = Color.White
                                         )
                                     }
-                                    Box(
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)
-                                            .padding(end = 7.dp, bottom = 9.dp)
-                                            .size(24.dp)
-                                            .clip(CircleShape)
-                                            .background(auraColors.accent),
-                                        contentAlignment = Alignment.Center
+                                            .padding(end = 8.dp, bottom = 9.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(Color(0xB8090D16))
+                                            .border(0.5.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(50))
+                                            .padding(start = 6.dp, end = 7.dp, top = 2.dp, bottom = 2.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.PlayArrow,
                                             contentDescription = "Resume",
                                             tint = Color.White,
-                                            modifier = Modifier.size(14.dp)
+                                            modifier = Modifier.size(11.dp)
+                                        )
+                                        Text(
+                                            text = "$progressPct%",
+                                            fontFamily = JetBrainsMono,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
                                         )
                                     }
                                     // Real playback progress track
@@ -1037,9 +1066,7 @@ fun ProfileScreen(
                                             .align(Alignment.BottomStart)
                                             .fillMaxWidth()
                                             .height(3.dp)
-                                            .background(
-                                                if (auraColors.isDark) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.65f)
-                                            )
+                                            .background(Color.White.copy(alpha = 0.28f))
                                     ) {
                                         Box(
                                             modifier = Modifier
@@ -1049,22 +1076,27 @@ fun ProfileScreen(
                                         )
                                     }
                                 }
-                                Spacer(modifier = Modifier.height(7.dp))
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = auraColors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${item.episodeCount.coerceAtLeast(item.ep)} eps · Resume Ep ${item.ep}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = auraColors.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "Resume Ep ${item.ep} · ${item.episodeCount.coerceAtLeast(item.ep)} eps",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = auraColors.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                             }
                         }
                     }
@@ -1072,48 +1104,445 @@ fun ProfileScreen(
             }
         }
 
-        // Collections Grid (Favorites & Watch Later Cinema Cards)
+        // Unified My Library Section (Executive Download Folder Card + Substantial Bento Collection Cards)
         item {
-            Column {
+            val activeFirst = activeList.firstOrNull()
+            val totalSpeed = activeList.sumOf { if (it.paused) 0L else it.speedBytesPerSec }
+            val activePercent = if (activeList.isNotEmpty()) {
+                (activeList.sumOf { it.progressPercent } / activeList.size).coerceIn(0, 100)
+            } else 0
+            val cardHeaderBrush = if (auraColors.isDark) {
+                Brush.linearGradient(
+                    listOf(
+                        auraColors.accent.copy(alpha = if (activeFirst != null) 0.18f else 0.11f),
+                        auraColors.surface1,
+                        auraColors.surface1
+                    )
+                )
+            } else {
+                Brush.linearGradient(
+                    listOf(
+                        auraColors.accentSoft.copy(alpha = if (activeFirst != null) 0.90f else 0.65f),
+                        auraColors.surface1,
+                        auraColors.surface1
+                    )
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 ProfileSectionHeader(
                     icon = Icons.Default.Bookmarks,
-                    title = "Collections",
+                    title = "My Library",
                     count = null,
-                    actionLabel = "Favorites",
-                    onAction = { viewModel.pushSubScreen(SubScreen.ProfileCollection("favorites")) }
+                    actionLabel = "Manage",
+                    onAction = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
+                // Flagship Download Folder & Offline Storage Card
+                Surface(
+                    onClick = {
+                        viewModel.pushSubScreen(
+                            SubScreen.Downloads(if (activeFirst != null && downloadsCount == 0) 1 else 0)
+                        )
+                    },
+                    shape = RoundedCornerShape(22.dp),
+                    color = auraColors.surface1,
+                    shadowElevation = if (auraColors.isDark) 0.dp else 4.dp,
+                    border = BorderStroke(
+                        width = 1.1.dp,
+                        color = when {
+                            activeFirst != null -> auraColors.accent.copy(alpha = 0.60f)
+                            downloadsCount > 0 -> auraColors.accent.copy(alpha = 0.32f)
+                            else -> auraColors.borderSubtle
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 212.dp)
+                        .testTag("profile_downloads_card")
+                ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(cardHeaderBrush)
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    // Header Row with Prominent 54dp Icon Badge & Live/Storage Status Pill
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(
+                                            auraColors.accent.copy(alpha = 0.22f),
+                                            auraColors.accentSoft
+                                        )
+                                    )
+                                )
+                                .border(0.9.dp, auraColors.accent.copy(alpha = 0.36f), RoundedCornerShape(16.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (activeFirst != null && !uiState.isDownloadQueuePaused) {
+                                    Icons.Default.Downloading
+                                } else {
+                                    Icons.Default.FolderCopy
+                                },
+                                contentDescription = "Download Folder",
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Download Folder",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = auraColors.textPrimary
+                                )
+                                val badgeText = when {
+                                    activeFirst != null && !uiState.isDownloadQueuePaused -> "$activePercent%"
+                                    totalOfflineBytes > 0L -> formatBytes(totalOfflineBytes)
+                                    else -> "OFFLINE"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (activeFirst != null || totalOfflineBytes > 0L) auraColors.accentSoft
+                                            else auraColors.surface2
+                                        )
+                                        .border(
+                                            0.65.dp,
+                                            if (activeFirst != null || totalOfflineBytes > 0L) {
+                                                auraColors.accent.copy(alpha = 0.35f)
+                                            } else {
+                                                auraColors.borderSubtle
+                                            },
+                                            RoundedCornerShape(50)
+                                        )
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = badgeText,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (activeFirst != null || totalOfflineBytes > 0L) {
+                                            auraColors.accent
+                                        } else {
+                                            auraColors.textSecondary
+                                        }
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = when {
+                                    activeFirst != null && uiState.isDownloadQueuePaused ->
+                                        "Queue paused · ${activeList.size} pending episodes"
+                                    activeFirst != null ->
+                                        "Downloading ${activeList.size} · ${formatBytes(totalSpeed)}/s"
+                                    downloadsCount > 0 ->
+                                        "Ready offline anytime without mobile data"
+                                    else ->
+                                        "Save series & batch episodes for offline playback"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (activeFirst != null) auraColors.accent else auraColors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(auraColors.surface2)
+                                .border(0.7.dp, auraColors.borderSubtle, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = "Open Download Folder",
+                                tint = auraColors.textPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
 
+                    // 3-Column Offline Metrics Dock
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(auraColors.surface2.copy(alpha = if (auraColors.isDark) 0.58f else 0.78f))
+                            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                            .padding(vertical = 10.dp, horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DownloadFolderMetricCell(
+                            value = downloadedSeriesCount.toString(),
+                            label = "Series",
+                            valueColor = auraColors.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricVerticalDivider()
+                        DownloadFolderMetricCell(
+                            value = downloadsCount.toString(),
+                            label = "Episodes",
+                            valueColor = if (downloadsCount > 0) auraColors.accent else auraColors.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricVerticalDivider()
+                        DownloadFolderMetricCell(
+                            value = when {
+                                activeList.isNotEmpty() -> "${activeList.size} active"
+                                freeDeviceBytes > 0L -> formatBytes(freeDeviceBytes)
+                                else -> "--"
+                            },
+                            label = if (activeList.isNotEmpty()) "Queue" else "Device Free",
+                            valueColor = if (activeList.isNotEmpty()) auraColors.accent else auraColors.success,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    // Active Download Progress OR Real StatFs Device Storage Breakdown
+                    if (activeFirst != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(
+                                progress = { (activePercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50)),
+                                color = auraColors.accent,
+                                trackColor = auraColors.surface2
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = activeFirst.title.ifBlank { "Downloading Episode ${activeFirst.epNum}" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Ep ${activeFirst.epNum} · $activePercent%",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.accent
+                                )
+                            }
+                        }
+                    } else if (deviceStorage != null) {
+                        val offlineFrac = (totalOfflineBytes.toFloat() / totalDeviceBytes.toFloat()).coerceIn(0.02f, 0.70f)
+                        val freeFrac = (freeDeviceBytes.toFloat() / totalDeviceBytes.toFloat()).coerceIn(0.05f, 0.90f)
+                        val systemFrac = (1f - offlineFrac - freeFrac).coerceAtLeast(0.05f)
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(auraColors.surface2),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(offlineFrac)
+                                        .fillMaxHeight()
+                                        .background(auraColors.accent)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(systemFrac)
+                                        .fillMaxHeight()
+                                        .background(if (auraColors.isDark) Color(0xFF394357) else Color(0xFFD6DFEC))
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(freeFrac)
+                                        .fillMaxHeight()
+                                        .background(auraColors.success)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (totalOfflineBytes > 0L) {
+                                        "Offline: ${formatBytes(totalOfflineBytes)}"
+                                    } else {
+                                        "~$capacityHevc HEVC eps fit free space"
+                                    },
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "${formatBytes(freeDeviceBytes)} / ${formatBytes(totalDeviceBytes)} free",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    color = auraColors.textMuted
+                                )
+                            }
+                        }
+                    }
+
+                    // Downloaded Series Cover Strip + Executive Action Footer
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (downloadedSeriesPreviews.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                downloadedSeriesPreviews.forEach { (vid, title, cover) ->
+                                    Box(
+                                        modifier = Modifier
+                                            .width(34.dp)
+                                            .height(44.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(auraColors.surface2)
+                                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(8.dp))
+                                    ) {
+                                        DecryptingCoverImage(
+                                            coverUrl = cover,
+                                            title = title,
+                                            seedId = vid,
+                                            maxDecodeDimensionPx = 140,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
+                                if (downloadedSeriesCount > downloadedSeriesPreviews.size) {
+                                    Box(
+                                        modifier = Modifier
+                                            .height(44.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(auraColors.surface2)
+                                            .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 9.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "+${downloadedSeriesCount - downloadedSeriesPreviews.size}",
+                                            fontFamily = JetBrainsMono,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.textSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SdStorage,
+                                    contentDescription = null,
+                                    tint = auraColors.textMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "Batch & single-episode vault",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = auraColors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(auraColors.accentSoft)
+                                .border(0.75.dp, auraColors.accent.copy(alpha = 0.35f), RoundedCornerShape(50))
+                                .padding(horizontal = 13.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    activeFirst != null && downloadsCount == 0 -> "View Queue"
+                                    downloadsCount > 0 -> "Open Folder"
+                                    else -> "Open Vault"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+                }
+
+                // Side-by-Side Substantial Bento Cards for Favorites & Watch Later
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     CinemaCollectionCard(
                         title = "Favorites",
+                        subtitle = if (favoriteCount > 0) "$favoriteCount saved dramas" else "Starred dramas",
                         count = favoriteCount,
                         previewCover = favPreviewCover,
                         icon = Icons.Default.Star,
                         accentTint = Color(0xFFD97706),
-                        gradientColors = if (auraColors.isDark) {
-                            listOf(Color(0xFF2B203B), Color(0xFF452447), Color(0xFF1F162B))
-                        } else {
-                            listOf(Color(0xFFFFFCF5), Color(0xFFFFF3D8), Color(0xFFFFE8BA))
-                        },
                         onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("favorites")) },
                         modifier = Modifier.weight(1f)
                     )
                     CinemaCollectionCard(
                         title = "Watch Later",
+                        subtitle = if (watchLaterCount > 0) "$watchLaterCount queued dramas" else "Saved queue",
                         count = watchLaterCount,
                         previewCover = watchLaterPreviewCover,
                         icon = Icons.Default.Schedule,
                         accentTint = auraColors.accent,
-                        gradientColors = if (auraColors.isDark) {
-                            listOf(Color(0xFF131D32), Color(0xFF1E3256), Color(0xFF0E1626))
-                        } else {
-                            listOf(Color(0xFFF6FAFF), Color(0xFFE8F1FF), Color(0xFFD7E7FF))
-                        },
                         onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("watch_later")) },
                         modifier = Modifier.weight(1f)
                     )
@@ -1141,7 +1570,7 @@ fun ProfileScreen(
                         actionLabel = "Community",
                         onAction = { viewModel.pushSubScreen(SubScreen.CommunityPosts) }
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(followedCreators, key = { it.id }) { creator ->
                             Row(
@@ -1199,7 +1628,7 @@ fun ProfileScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 12.dp, bottom = 6.dp),
+                    .padding(top = 8.dp, bottom = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
@@ -1218,6 +1647,7 @@ fun ProfileScreen(
                 )
             }
         }
+    }
     }
 
     // Unified Account Management Dialog (Google Cloud, Email Account, Guest Mode)
@@ -1419,7 +1849,7 @@ fun ProfileScreen(
                                     isLinkingGoogle = false
                                     if (!err.isNullOrBlank()) {
                                         viewModel.showToast(err)
-                                    } else {
+                                    } else if (com.google.firebase.auth.FirebaseAuth.getInstance().currentUser != null) {
                                         showLoginDialog = false
                                     }
                                 }
@@ -1490,24 +1920,71 @@ fun ProfileScreen(
 private fun HeroMetricItem(
     count: Int,
     label: String,
-    accent: Color,
+    dotColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 6.dp, horizontal = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
         Text(
             text = count.toString(),
             fontFamily = JetBrainsMono,
-            fontSize = 18.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.ExtraBold,
-            color = accent
+            color = if (count > 0) auraColors.textPrimary else auraColors.textSecondary
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (count > 0) {
+                Box(
+                    modifier = Modifier
+                        .size(4.5.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = auraColors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun DownloadFolderMetricCell(
+    value: String,
+    label: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = value,
+            fontFamily = JetBrainsMono,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
@@ -1525,9 +2002,9 @@ private fun MetricVerticalDivider() {
     val auraColors = LocalAuraColors.current
     Box(
         modifier = Modifier
-            .width(0.8.dp)
-            .height(28.dp)
-            .background(if (auraColors.isDark) Color.White.copy(alpha = 0.09f) else auraColors.borderSubtle)
+            .width(0.75.dp)
+            .height(24.dp)
+            .background(auraColors.borderSubtle)
     )
 }
 
@@ -1546,48 +2023,49 @@ private fun ProfileSectionHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(auraColors.accentSoft),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = auraColors.accent,
-                    modifier = Modifier.size(15.dp)
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = auraColors.accent,
+                modifier = Modifier.size(17.dp)
+            )
+            Spacer(modifier = Modifier.width(7.dp))
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.ExtraBold,
                 color = auraColors.textPrimary
             )
-            if (count != null) {
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = count.toString(),
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = auraColors.textMuted
-                )
+            if (count != null && count > 0) {
+                Spacer(modifier = Modifier.width(7.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(auraColors.surface2)
+                        .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                        .padding(horizontal = 7.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = count.toString(),
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textSecondary
+                    )
+                }
             }
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(50))
                 .clickable(onClick = onAction)
-                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
             Text(
                 text = actionLabel,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = auraColors.accent
             )
@@ -1595,7 +2073,7 @@ private fun ProfileSectionHeader(
                 imageVector = Icons.Default.ChevronRight,
                 contentDescription = null,
                 tint = auraColors.accent,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
         }
     }
@@ -1604,90 +2082,93 @@ private fun ProfileSectionHeader(
 @Composable
 private fun CinemaCollectionCard(
     title: String,
+    subtitle: String,
     count: Int,
     previewCover: String?,
     icon: ImageVector,
     accentTint: Color,
-    gradientColors: List<Color>,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
-    val cardBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.12f) else auraColors.borderSubtle
-    val badgeBg = if (auraColors.isDark) Color.Black.copy(alpha = 0.42f) else Color.White.copy(alpha = 0.88f)
-    val badgeBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.22f) else auraColors.borderSubtle
-    val titleColor = if (auraColors.isDark) Color.White else auraColors.textPrimary
-    val subColor = if (auraColors.isDark) Color.White.copy(alpha = 0.76f) else auraColors.textSecondary
 
-    Box(
-        modifier = modifier
-            .height(118.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(Brush.linearGradient(gradientColors))
-            .border(0.85.dp, cardBorder, RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(20.dp),
+        color = auraColors.surface1,
+        shadowElevation = if (auraColors.isDark) 0.dp else 2.5.dp,
+        border = BorderStroke(1.dp, auraColors.borderSubtle),
+        modifier = modifier.heightIn(min = 148.dp)
     ) {
-        if (!previewCover.isNullOrBlank()) {
-            DecryptingCoverImage(
-                coverUrl = previewCover,
-                title = title,
-                seedId = title.hashCode(),
-                modifier = Modifier.fillMaxSize()
-            )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            if (auraColors.isDark) {
-                                listOf(
-                                    Color.Black.copy(alpha = 0.30f),
-                                    Color.Black.copy(alpha = 0.78f)
-                                )
-                            } else {
-                                listOf(
-                                    Color.White.copy(alpha = 0.46f),
-                                    Color.White.copy(alpha = 0.90f)
-                                )
-                            }
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accentTint.copy(alpha = 0.14f))
+                    .border(0.7.dp, accentTint.copy(alpha = 0.30f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accentTint,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (!previewCover.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(8.dp))
+                    ) {
+                        DecryptingCoverImage(
+                            coverUrl = previewCover,
+                            title = title,
+                            seedId = title.hashCode(),
+                            maxDecodeDimensionPx = 120,
+                            modifier = Modifier.fillMaxSize()
                         )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(auraColors.surface2)
+                        .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = count.toString(),
+                        fontFamily = JetBrainsMono,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (count > 0) auraColors.textPrimary else auraColors.textMuted
                     )
-            )
-        } else {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accentTint.copy(alpha = if (auraColors.isDark) 0.16f else 0.18f),
-                modifier = Modifier
-                    .size(64.dp)
-                    .align(Alignment.TopEnd)
-                    .padding(top = 8.dp, end = 8.dp)
-            )
+                }
+            }
         }
 
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(12.dp)
-                .size(30.dp)
-                .clip(CircleShape)
-                .background(badgeBg)
-                .border(0.6.dp, badgeBorder, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accentTint,
-                modifier = Modifier.size(15.dp)
-            )
-        }
+        Spacer(modifier = Modifier.height(16.dp))
 
         Row(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
@@ -1695,36 +2176,32 @@ private fun CinemaCollectionCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = auraColors.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "$count ${if (count == 1) "drama" else "dramas"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = subColor
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(badgeBg)
-                    .border(0.6.dp, badgeBorder, RoundedCornerShape(50))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = count.toString(),
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor
-                )
-            }
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = auraColors.textMuted,
+                modifier = Modifier.size(18.dp)
+            )
         }
+    }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileCollectionDetailScreen(
     section: String,
@@ -1740,6 +2217,7 @@ fun ProfileCollectionDetailScreen(
     }
 
     val allKnownCards = remember(
+        section,
         uiState.knownVideos,
         uiState.homeCatalog,
         uiState.shortDramas,
@@ -1747,41 +2225,17 @@ fun ProfileCollectionDetailScreen(
         uiState.history,
         uiState.offlineEpisodes
     ) {
-        val histCards = uiState.history.map { prog ->
-            VideoCard(
-                id = prog.id,
-                title = prog.title,
-                cover = prog.cover,
-                tags = prog.tags,
-                episodeCount = prog.episodeCount.coerceAtLeast(prog.ep),
-                totalEpisodes = prog.episodeCount.coerceAtLeast(prog.ep),
-                isFinished = prog.isFinished
-            )
+        if (section == "favorites" || section == "watch_later") {
+            resolveProfileKnownCards(uiState)
+        } else {
+            emptyList()
         }
-        val offlineCards = uiState.offlineEpisodes.groupBy { it.videoId }.mapNotNull { (vid, eps) ->
-            val first = eps.firstOrNull() ?: return@mapNotNull null
-            val maxEp = eps.maxOf { it.epNum }.coerceAtLeast(1)
-            val bestCover = eps.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
-            val bestTitle = eps.firstOrNull { t ->
-                val l = t.title.trim().lowercase()
-                l.isNotEmpty() && l != "short drama" && l != "short dramas"
-            }?.title ?: first.title
-            VideoCard(
-                id = vid,
-                title = bestTitle,
-                cover = bestCover,
-                episodeCount = maxEp,
-                totalEpisodes = maxEp
-            )
-        }
-        (uiState.knownVideos.values + uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + histCards + offlineCards)
-            .distinctBy { it.id }
     }
     val favoriteCards = remember(uiState.favs, allKnownCards) {
-        allKnownCards.filter { uiState.favs.contains(it.id) }
+        if (section == "favorites") allKnownCards.filter { uiState.favs.contains(it.id) } else emptyList()
     }
     val watchLaterCards = remember(uiState.watchLater, allKnownCards) {
-        allKnownCards.filter { uiState.watchLater.contains(it.id) }
+        if (section == "watch_later") allKnownCards.filter { uiState.watchLater.contains(it.id) } else emptyList()
     }
 
     var confirmClearSection by remember { mutableStateOf<String?>(null) }
@@ -1839,7 +2293,19 @@ fun ProfileCollectionDetailScreen(
 
         HorizontalDivider(color = auraColors.borderSubtle, thickness = 0.6.dp)
 
+        val collectionListState = rememberPreservedLazyListState("sub:collection:$section")
+        PullToRefreshBox(
+            isRefreshing = uiState.isSyncingCloud || uiState.isRefreshingCatalog,
+            onRefresh = {
+                viewModel.refreshDiscoveryCatalog()
+                if (uiState.authMode == AuthMode.GOOGLE) {
+                    viewModel.forceCloudSyncNow()
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        ) {
         LazyColumn(
+            state = collectionListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1898,7 +2364,7 @@ fun ProfileCollectionDetailScreen(
                                         video = card,
                                         isSaved = uiState.favs.contains(card.id),
                                         onClick = { viewModel.openDramaInFeed(card, watchLaterCards) },
-                                        onToggleSave = { viewModel.toggleWatchLater(card) },
+                                        onToggleSave = { viewModel.toggleFavorite(card) },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -2028,6 +2494,7 @@ fun ProfileCollectionDetailScreen(
                     }
                 }
             }
+        }
         }
     }
 

@@ -117,6 +117,10 @@ object AuraApiClient {
     var lastNetworkError: String? = null
         private set
 
+    fun clearLastNetworkError() {
+        lastNetworkError = null
+    }
+
     var baseLineUrl: String
         get() = currentBase
         set(value) {
@@ -127,6 +131,7 @@ object AuraApiClient {
     private val dxSessions = ConcurrentHashMap<String, Dx150Session>()
     private val dxHandshakeLocks = ConcurrentHashMap<String, Any>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val parallelRangeDisabledHosts = ConcurrentHashMap.newKeySet<String>()
 
     private val playbackJsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -372,7 +377,6 @@ object AuraApiClient {
             return availableLines()
         }
         return withContext(Dispatchers.IO) {
-            lastMirrorDiscoveryMs = now
             val found = linkedSetOf<String>()
             val client = buildHttpClient(7L)
             val urlRegex = Regex("""https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?""")
@@ -418,6 +422,7 @@ object AuraApiClient {
                 }
             }
             if (found.isNotEmpty()) {
+                lastMirrorDiscoveryMs = System.currentTimeMillis()
                 val fixedUrls = FIXED_LINES.map { it.url }.toSet()
                 var idx = 1
                 discoveredLines = found
@@ -839,6 +844,47 @@ object AuraApiClient {
         return null
     }
 
+    private fun extractVideoArray(payload: Any?): JSONArray? {
+        if (payload == null) return null
+        if (payload is JSONArray) return payload
+        if (payload is JSONObject) {
+            for (key in listOf("videos", "items", "list", "records", "rows", "ranks")) {
+                val arr = payload.optJSONArray(key)
+                if (arr != null) return arr
+            }
+            val nested = payload.opt("data")
+            if (nested is JSONArray) return nested
+            if (nested is JSONObject) return extractVideoArray(nested)
+            val topicObj = payload.optJSONObject("topic") ?: payload.optJSONObject("tag")
+            if (topicObj != null) return extractVideoArray(topicObj)
+        }
+        return null
+    }
+
+    private fun resolveVideoEntityId(item: JSONObject): Int {
+        val explicitVid = item.optInt("video_id", item.optInt("drama_id", item.optInt("vid", 0)))
+        if (explicitVid > 0) return explicitVid
+        val nestedVid = item.optJSONObject("video")?.optInt("id", 0) ?: 0
+        if (nestedVid > 0) return nestedVid
+        return item.optInt("id", 0)
+    }
+
+    private fun isNonVideoMetadataObject(item: JSONObject): Boolean {
+        val hasVideoSignals = item.has("video_id") ||
+            item.has("drama_id") ||
+            item.has("episode_count") ||
+            item.has("episodes_count") ||
+            item.has("total_episodes") ||
+            item.has("video_url") ||
+            item.has("play_url") ||
+            item.has("cate") ||
+            item.has("category_slug") ||
+            item.has("is_finished") ||
+            item.has("video")
+        if (hasVideoSignals) return false
+        return item.has("video_count") || item.has("hot_score") || item.has("tags") && item.optJSONArray("tags")?.optJSONObject(0)?.has("slug") == true
+    }
+
     private fun parseTags(item: JSONObject): List<String> {
         val out = mutableListOf<String>()
         val tagsArr = item.optJSONArray("tags") ?: item.optJSONArray("tag_list")
@@ -846,21 +892,21 @@ object AuraApiClient {
             for (i in 0 until tagsArr.length()) {
                 val raw = tagsArr.opt(i)
                 val name = when (raw) {
-                    is JSONObject -> raw.optString("name", raw.optString("title", ""))
-                    is String -> raw
+                    is JSONObject -> raw.cleanStr("name", "title")
+                    is String -> raw.trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
                     else -> ""
                 }
                 if (name.isNotBlank()) out.add(DramaTranslator.formatDramaTag(name))
             }
         } else {
-            val tagStr = item.optString("tags", "")
+            val tagStr = item.cleanStr("tags")
             if (tagStr.isNotBlank()) {
                 tagStr.split(",", "，", "/", " ").map { it.trim() }.filter { it.isNotBlank() }.forEach {
                     out.add(DramaTranslator.formatDramaTag(it))
                 }
             }
         }
-        return out
+        return out.map { it.trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }
     }
 
     private fun parseAuthor(item: JSONObject): Author {
@@ -895,21 +941,27 @@ object AuraApiClient {
     }
 
     private fun parseVideoCards(payload: Any?, fallbackCate: String = "ai-duanju"): List<VideoCard> {
-        val items = extractArray(payload) ?: return emptyList()
+        val items = extractVideoArray(payload) ?: return emptyList()
         val out = mutableListOf<VideoCard>()
         for (i in 0 until items.length()) {
-            val item = items.optJSONObject(i) ?: continue
-            val id = item.optInt("id", item.optInt("video_id", 0))
-            val rawTitle = item.cleanStr("title", "name")
+            val rawItem = items.optJSONObject(i) ?: continue
+            if (isNonVideoMetadataObject(rawItem)) continue
+            val item = rawItem.optJSONObject("video") ?: rawItem
+            val id = resolveVideoEntityId(rawItem)
+            val rawTitle = item.cleanStr("title", "name").ifBlank { rawItem.cleanStr("title", "name") }
             if (id <= 0 || rawTitle.isBlank()) continue
-            val tags = parseTags(item)
-            val epCount = item.optInt("episode_count", item.optInt("episodes_count", item.optInt("total_episodes", 1)))
-                .coerceAtLeast(1)
+            val tags = parseTags(item).ifEmpty { parseTags(rawItem) }
+            val epCount = item.optInt(
+                "episode_count",
+                item.optInt("episodes_count", item.optInt("total_episodes", rawItem.optInt("episode_count", 1)))
+            ).coerceAtLeast(1)
             val totalEp = item.optInt("total_episodes", epCount).coerceAtLeast(epCount)
-            val scoreVal = item.optDouble("score", item.optDouble("rating", 0.0))
+            val scoreVal = item.optDouble("score", item.optDouble("rating", rawItem.optDouble("score", 0.0)))
                 .let { if (it.isNaN() || it <= 0.0) 0.0 else it }
-            val cateVal = item.cleanStr("cate", "category_slug", "category").ifBlank { fallbackCate }
-            val coverUrl = extractCoverUrl(item)
+            val cateVal = item.cleanStr("cate", "category_slug", "category")
+                .ifBlank { rawItem.cleanStr("cate", "category_slug", "category") }
+                .ifBlank { fallbackCate }
+            val coverUrl = extractCoverUrl(item).ifBlank { extractCoverUrl(rawItem) }
             val titleText = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
             out.add(
                 VideoCard(
@@ -918,18 +970,19 @@ object AuraApiClient {
                     cover = coverUrl,
                     description = DramaTranslator.formatDramaDesc(
                         item.cleanStr("description", "intro", "desc", "summary")
+                            .ifBlank { rawItem.cleanStr("description", "intro", "desc", "summary") }
                     ),
                     tags = tags,
                     score = scoreVal,
                     episodeCount = epCount,
                     totalEpisodes = totalEp,
                     duration = item.cleanStr("duration"),
-                    hot = item.optInt("hot", item.optInt("views", item.optInt("play_count", 0))),
-                    likeCount = item.optInt("like_count", item.optInt("likes", 0)),
-                    collectCount = item.optInt("collect_count", item.optInt("fav_count", 0)),
-                    commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
+                    hot = item.optInt("hot", item.optInt("views", item.optInt("play_count", rawItem.optInt("hot", 0)))),
+                    likeCount = item.optInt("like_count", item.optInt("likes", rawItem.optInt("like_count", 0))),
+                    collectCount = item.optInt("collect_count", item.optInt("fav_count", rawItem.optInt("collect_count", 0))),
+                    commentCount = item.optInt("comment_count", item.optInt("comments", rawItem.optInt("comment_count", 0))),
                     isFinished = item.optBoolean("is_finished", item.optInt("is_finished", 1) == 1),
-                    isOriginal = item.optInt("is_original", 0),
+                    isOriginal = item.optInt("is_original", rawItem.optInt("is_original", 0)),
                     cate = cateVal,
                     author = parseAuthor(item)
                 )
@@ -938,12 +991,20 @@ object AuraApiClient {
         return out.distinctBy { it.id }
     }
 
-    suspend fun fetchFeedList(page: Int = 1, size: Int = 20, isOriginal: Int? = null, sort: String? = null): List<VideoCard> {
+    suspend fun fetchFeedList(
+        page: Int = 1,
+        size: Int = 20,
+        isOriginal: Int? = null,
+        sort: String? = null,
+        forceRefresh: Boolean = false
+    ): List<VideoCard> {
         val cacheKey = "feed:$page:$size:$isOriginal:$sort"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<VideoCard>
+        if (!forceRefresh) {
+            val cached = memoryCache[cacheKey]
+            if (cached != null && cached.first > System.currentTimeMillis()) {
+                @Suppress("UNCHECKED_CAST")
+                return cached.second as List<VideoCard>
+            }
         }
         val queryParts = mutableListOf("page=$page", "size=$size")
         if (isOriginal != null) queryParts.add("is_original=$isOriginal")
@@ -957,12 +1018,19 @@ object AuraApiClient {
         return parsed
     }
 
-    suspend fun fetchCategory(cate: String, sort: String = "latest", page: Int = 1): List<VideoCard> {
+    suspend fun fetchCategory(
+        cate: String,
+        sort: String = "latest",
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): List<VideoCard> {
         val cacheKey = "cat:$cate:$sort:$page"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<VideoCard>
+        if (!forceRefresh) {
+            val cached = memoryCache[cacheKey]
+            if (cached != null && cached.first > System.currentTimeMillis()) {
+                @Suppress("UNCHECKED_CAST")
+                return cached.second as List<VideoCard>
+            }
         }
         val path = if (cate == "original") {
             "/api/videos?is_original=1&page=$page&size=24&sort=$sort"
@@ -978,11 +1046,15 @@ object AuraApiClient {
         return parsed
     }
 
-    suspend fun fetchDetail(id: Int): Detail? {
+    suspend fun fetchDetail(id: Int, forceRefresh: Boolean = false): Detail? {
         val cacheKey = "detail:$id"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            return cached.second as? Detail
+        if (!forceRefresh) {
+            val cached = memoryCache[cacheKey]
+            if (cached != null && cached.first > System.currentTimeMillis()) {
+                return cached.second as? Detail
+            }
+        } else {
+            memoryCache.remove(cacheKey)
         }
         val remote = (requestUpstream("GET", "/api/videos/$id")
             ?: requestUpstream("GET", "/api/detail/$id")) as? JSONObject ?: return null
@@ -1091,7 +1163,9 @@ object AuraApiClient {
     }
 
     internal fun parsePlaybackObject(id: Int, epNum: Int, rootObj: JSONObject): PlayInfo? {
-        return parsePlaybackJson(id, epNum, rootObj.toString())
+        val raw = runCatching { rootObj.toString() }.getOrNull().orEmpty()
+        if (raw.isBlank()) return null
+        return parsePlaybackJson(id, epNum, raw)
     }
 
     internal fun parsePlaybackJson(id: Int, epNum: Int, rawJson: String): PlayInfo? {
@@ -1222,7 +1296,7 @@ object AuraApiClient {
         }
 
         // 3. Episode-level stream URL from detail response if present
-        val detail = fetchDetail(id)
+        val detail = fetchDetail(id, forceRefresh = forceRefresh)
         val epItem = detail?.episodes?.firstOrNull { it.epNum == epNum }
         val fallbackUrl = when {
             preferHevc && epItem?.videoUrlHevc?.startsWith("http") == true -> epItem.videoUrlHevc
@@ -1259,22 +1333,29 @@ object AuraApiClient {
         }
         val remote = requestUpstream("GET", "/api/ranks/$kind?page=1&size=50")
             ?: requestUpstream("GET", "/api/rank/$kind?page=1&size=50")
-        val items = extractArray(remote)
+        val items = extractVideoArray(remote) ?: extractArray(remote)
         val out = mutableListOf<RankItem>()
         if (items != null) {
             for (i in 0 until items.length()) {
-                val item = items.optJSONObject(i) ?: continue
-                val vid = item.optInt("video_id", item.optInt("id", 0))
-                val rawTitle = item.cleanStr("title", "name")
+                val rawItem = items.optJSONObject(i) ?: continue
+                val item = rawItem.optJSONObject("video") ?: rawItem
+                val vid = resolveVideoEntityId(rawItem)
+                val rawTitle = item.cleanStr("title", "name").ifBlank { rawItem.cleanStr("title", "name") }
                 if (vid <= 0 || rawTitle.isBlank()) continue
-                val hotVal = item.optInt("hot", item.optInt("views", item.optInt("play_count", 0)))
-                val score = item.optDouble("score", 0.0).let { if (it.isNaN() || it <= 0.0) 0.0 else it }
+                val hotVal = rawItem.optInt(
+                    "hot",
+                    rawItem.optInt("views", rawItem.optInt("play_count", item.optInt("hot", item.optInt("views", item.optInt("play_count", 0)))))
+                )
+                val score = item.optDouble("score", rawItem.optDouble("score", 0.0))
+                    .let { if (it.isNaN() || it <= 0.0) 0.0 else it }
                 val metricLabel = when (kind) {
                     "recommend" -> "Score"
                     "potential" -> "Saved"
                     else -> "Heat"
                 }
-                val cateRaw = item.cleanStr("cate_name", "cate").ifBlank { "Short Dramas" }
+                val cateRaw = item.cleanStr("cate_name", "cate")
+                    .ifBlank { rawItem.cleanStr("cate_name", "cate") }
+                    .ifBlank { "Short Dramas" }
                 val cateName = when (cateRaw) {
                     "ai-manju" -> "Anime Dramas"
                     "original" -> "Originals"
@@ -1283,21 +1364,21 @@ object AuraApiClient {
                 }
                 out.add(
                     RankItem(
-                        rank = item.optInt("rank", i + 1),
+                        rank = rawItem.optInt("rank", i + 1),
                         videoId = vid,
                         title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle },
-                        cover = extractCoverUrl(item),
-                        tags = parseTags(item),
+                        cover = extractCoverUrl(item).ifBlank { extractCoverUrl(rawItem) },
+                        tags = parseTags(item).ifEmpty { parseTags(rawItem) },
                         score = score,
                         cateName = cateName,
-                        episodeCount = item.optInt("episode_count", 1).coerceAtLeast(1),
+                        episodeCount = item.optInt("episode_count", rawItem.optInt("episode_count", 1)).coerceAtLeast(1),
                         isFinished = item.optBoolean("is_finished", item.optInt("is_finished", 1) == 1),
                         metricLabel = metricLabel,
-                        metricValue = item.optInt("metric_value", hotVal),
-                        playCount = item.optInt("play_count", hotVal),
-                        likeCount = item.optInt("like_count", 0),
-                        commentCount = item.optInt("comment_count", 0),
-                        collectCount = item.optInt("collect_count", 0)
+                        metricValue = rawItem.optInt("metric_value", hotVal),
+                        playCount = rawItem.optInt("play_count", item.optInt("play_count", hotVal)),
+                        likeCount = item.optInt("like_count", rawItem.optInt("like_count", 0)),
+                        commentCount = item.optInt("comment_count", rawItem.optInt("comment_count", 0)),
+                        collectCount = item.optInt("collect_count", rawItem.optInt("collect_count", 0))
                     )
                 )
             }
@@ -1346,9 +1427,11 @@ object AuraApiClient {
 
     suspend fun fetchTopicVideos(slug: String): List<VideoCard> {
         val enc = URLEncoder.encode(slug, "UTF-8")
-        val remote = requestUpstream("GET", "/api/topics?slug=$enc")
-            ?: requestUpstream("GET", "/api/topics/$enc")
-        return parseVideoCards(remote)
+        val direct = parseVideoCards(requestUpstream("GET", "/api/topics/$enc"))
+        if (direct.isNotEmpty()) return direct
+        val byQuery = parseVideoCards(requestUpstream("GET", "/api/topics?slug=$enc"))
+        if (byQuery.isNotEmpty()) return byQuery
+        return parseVideoCards(requestUpstream("GET", "/api/videos?topic=$enc"))
     }
 
     suspend fun fetchTagGroups(): List<TagGroup> {
@@ -1420,10 +1503,10 @@ object AuraApiClient {
         return uniqueGroups
     }
 
-    suspend fun fetchTagVideos(tagSlug: String): List<VideoCard> {
+    suspend fun fetchTagVideos(tagSlug: String, page: Int = 1): List<VideoCard> {
         val enc = URLEncoder.encode(tagSlug, "UTF-8")
-        val remote = requestUpstream("GET", "/api/videos?tag=$enc&page=1&size=24")
-            ?: requestUpstream("GET", "/api/tags/$enc?page=1&size=24")
+        val remote = requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24")
+            ?: requestUpstream("GET", "/api/tags/$enc?page=$page&size=24")
         return parseVideoCards(remote)
     }
 
@@ -1463,12 +1546,14 @@ object AuraApiClient {
         )
     }
 
-    suspend fun fetchCommunityPosts(page: Int = 1): List<PostItem> {
+    suspend fun fetchCommunityPosts(page: Int = 1, forceRefresh: Boolean = false): List<PostItem> {
         val cacheKey = "posts:$page"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<PostItem>
+        if (!forceRefresh) {
+            val cached = memoryCache[cacheKey]
+            if (cached != null && cached.first > System.currentTimeMillis()) {
+                @Suppress("UNCHECKED_CAST")
+                return cached.second as List<PostItem>
+            }
         }
         val remote = requestUpstream("GET", "/api/posts?page=$page&size=20")
         val arr = extractArray(remote) ?: return emptyList()
@@ -1503,16 +1588,21 @@ object AuraApiClient {
 
     suspend fun fetchHotSearches(): List<HotSearchVideo> {
         val rankRemote = requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
-        val rankArr = extractArray(rankRemote)
+        val rankArr = extractVideoArray(rankRemote) ?: extractArray(rankRemote)
         val out = mutableListOf<HotSearchVideo>()
         if (rankArr != null) {
             for (i in 0 until rankArr.length()) {
-                val item = rankArr.optJSONObject(i) ?: continue
-                val vid = item.optInt("video_id", item.optInt("id", 0))
+                val rawItem = rankArr.optJSONObject(i) ?: continue
+                val item = rawItem.optJSONObject("video") ?: rawItem
+                val vid = resolveVideoEntityId(rawItem)
                 val rawTitle = item.cleanStr("title", "keyword", "word", "name")
+                    .ifBlank { rawItem.cleanStr("title", "keyword", "word", "name") }
                 val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
                 if (title.isBlank()) continue
-                val plays = item.optInt("play_count", item.optInt("hot", item.optInt("heat", item.optInt("views", 0))))
+                val plays = rawItem.optInt(
+                    "play_count",
+                    rawItem.optInt("hot", rawItem.optInt("heat", rawItem.optInt("views", item.optInt("hot", 0))))
+                )
                 out.add(
                     HotSearchVideo(
                         videoId = vid,
@@ -1527,7 +1617,10 @@ object AuraApiClient {
             val arr = extractArray(remote) ?: return emptyList()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val vid = item.optInt("video_id", item.optInt("id", 0))
+                val vid = item.optInt(
+                    "video_id",
+                    item.optInt("drama_id", item.optJSONObject("video")?.optInt("id", 0) ?: 0)
+                )
                 val rawTitle = item.cleanStr("title", "keyword", "word", "name")
                 val title = DramaTranslator.formatDramaTag(rawTitle).ifBlank {
                     DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
@@ -1546,46 +1639,25 @@ object AuraApiClient {
         return out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase()}" }
     }
 
-    suspend fun searchVideos(query: String): List<VideoCard> {
+    suspend fun searchVideos(query: String, page: Int = 1): List<VideoCard> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         val enc = URLEncoder.encode(q, "UTF-8")
-        val remote = requestUpstream("GET", "/api/search?q=$enc&page=1&size=24&type=video")
-            ?: requestUpstream("GET", "/api/videos?q=$enc&page=1&size=24")
+        val remote = requestUpstream("GET", "/api/search?q=$enc&page=$page&size=24&type=video")
+            ?: requestUpstream("GET", "/api/videos?q=$enc&page=$page&size=24")
         return parseVideoCards(remote)
     }
 
-    suspend fun searchPosts(query: String): List<PostItem> {
+    suspend fun searchPosts(query: String, page: Int = 1): List<PostItem> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         val enc = URLEncoder.encode(q, "UTF-8")
-        val remote = requestUpstream("GET", "/api/search?q=$enc&page=1&size=20&type=post")
+        val remote = requestUpstream("GET", "/api/search?q=$enc&page=$page&size=20&type=post")
         val arr = extractArray(remote) ?: return emptyList()
         val out = mutableListOf<PostItem>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
-            val id = item.optInt("id", 0)
-            val rawTitle = item.cleanStr("title", "name")
-            val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
-            if (id <= 0 || title.isBlank()) continue
-            out.add(
-                PostItem(
-                    id = id,
-                    title = title,
-                    desc = DramaTranslator.formatDramaDesc(item.cleanStr("desc", "summary")),
-                    content = DramaTranslator.formatDramaDesc(item.cleanStr("content", "desc", "summary")),
-                    cover = extractCoverUrl(item),
-                    tags = parseTags(item),
-                    hot = item.optInt("hot", item.optInt("views", 0)),
-                    videoUrl = resolveMediaUrl(item.cleanStr("video_url", "play_url")),
-                    videoId = item.optInt("video_id", 0),
-                    author = parseAuthor(item),
-                    likeCount = item.optInt("like_count", 0),
-                    commentCount = item.optInt("comment_count", 0),
-                    collectCount = item.optInt("collect_count", 0),
-                    createdAt = item.cleanStr("created_at")
-                )
-            )
+            parsePostItemJson(item)?.let { out.add(it) }
         }
         return out.distinctBy { it.id }
     }
@@ -1650,6 +1722,30 @@ object AuraApiClient {
             error("Low phone storage (<25 MB free) — free up space to continue downloading")
         }
         val client = buildHttpClient(25L)
+
+        suspend fun <T> executeCancellable(req: Request, block: suspend (okhttp3.Response) -> T): T {
+            currentCoroutineContext().ensureActive()
+            val call = client.newCall(req)
+            val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
+            return try {
+                call.execute().use { resp ->
+                    block(resp)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) {
+                    call.cancel()
+                    throw e
+                }
+                currentCoroutineContext().ensureActive()
+                throw e
+            } finally {
+                cancelHandle?.dispose()
+            }
+        }
 
         fun buildMediaReq(
             url: String,
@@ -1767,11 +1863,17 @@ object AuraApiClient {
             return code in 400..499 && code != 408 && code != 429 && code != 416
         }
 
-        suspend fun backoffOrAwaitNetwork(attempt: Int) {
+        suspend fun backoffOrAwaitNetwork(attempt: Int, rateLimited: Boolean = false, retryAfterMs: Long = 0L) {
             if (isPaused() || !canUseNetwork()) {
                 waitIfPaused()
             } else {
-                delay(450L * (attempt + 1))
+                val baseDelay = if (rateLimited) {
+                    1200L * (1L shl attempt.coerceAtMost(3))
+                } else {
+                    500L * (attempt + 1)
+                }
+                val targetDelay = maxOf(baseDelay, retryAfterMs).coerceAtMost(8_000L)
+                delay(targetDelay)
             }
         }
 
@@ -1801,7 +1903,8 @@ object AuraApiClient {
             repeat(3) { attempt ->
                 waitIfPaused()
                 try {
-                    client.newCall(buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)).execute().use { resp ->
+                    var fetchedBytes: ByteArray? = null
+                    executeCancellable(buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)) { resp ->
                         if (resp.isSuccessful) {
                             val ct = resp.header("Content-Type")
                             if (isRejectedTextErrorContentType(ct)) {
@@ -1812,9 +1915,10 @@ object AuraApiClient {
                                 if (isRejectedErrorBytesPrefix(bytes, bytes.size)) {
                                     throw IllegalStateException("Upstream returned error payload while downloading $label")
                                 }
-                                return bytes
+                                fetchedBytes = bytes
+                            } else {
+                                lastErr = IllegalStateException("Empty body while downloading $label")
                             }
-                            lastErr = IllegalStateException("Empty body while downloading $label")
                         } else {
                             if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
                                 includeOriginHeaders = false
@@ -1824,6 +1928,7 @@ object AuraApiClient {
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
                         }
                     }
+                    if (fetchedBytes != null) return fetchedBytes!!
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                     lastErr = e
@@ -1858,8 +1963,11 @@ object AuraApiClient {
             var lastErr: Exception? = null
             var includeOriginHeaders = true
             val ioBuf = ByteArray(if (wifiTurboMode) 64 * 1024 else 32 * 1024)
-            repeat(3) { attempt ->
+            val maxAttempts = 4
+            repeat(maxAttempts) { attempt ->
                 waitIfPaused()
+                var rateLimitedAttempt = false
+                var retryAfterMs = 0L
                 try {
                     val req = if (byteRange != null) {
                         buildMediaReq(
@@ -1871,12 +1979,12 @@ object AuraApiClient {
                     } else {
                         buildMediaReq(url, includeOriginHeaders = includeOriginHeaders)
                     }
-                    client.newCall(req).execute().use { resp ->
+                    val streamedResult = executeCancellable(req) { resp ->
                         if (resp.isSuccessful || (byteRange != null && resp.code == 206)) {
                             val ct = resp.header("Content-Type")
                             if (isRejectedTextErrorContentType(ct)) {
                                 lastErr = IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
-                                return@use
+                                return@executeCancellable null
                             }
                             val body = resp.body
                             if (body != null) {
@@ -1949,22 +2057,30 @@ object AuraApiClient {
                                         partFile.copyTo(destFile, overwrite = true)
                                         partFile.delete()
                                     }
-                                    return written to true
+                                    return@executeCancellable written to true
                                 }
                                 partFile.delete()
                                 lastErr = IllegalStateException("Empty body while downloading $label")
+                                null
                             } else {
                                 lastErr = IllegalStateException("Empty body while downloading $label")
+                                null
                             }
                         } else {
+                            if (resp.code == 429 || resp.code == 503) {
+                                rateLimitedAttempt = true
+                                retryAfterMs = (resp.header("Retry-After")?.trim()?.toLongOrNull() ?: 0L) * 1000L
+                            }
                             if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
                                 includeOriginHeaders = false
                             } else if (isNonRetryableHttpCode(resp.code)) {
                                 throw IllegalStateException("HTTP ${resp.code} while downloading $label")
                             }
                             lastErr = IllegalStateException("HTTP ${resp.code} while downloading $label")
+                            null
                         }
                     }
+                    if (streamedResult != null) return streamedResult
                 } catch (e: Exception) {
                     partFile.delete()
                     if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
@@ -1976,7 +2092,9 @@ object AuraApiClient {
                         throw e
                     }
                 }
-                if (attempt < 2) backoffOrAwaitNetwork(attempt)
+                if (attempt < maxAttempts - 1) {
+                    backoffOrAwaitNetwork(attempt, rateLimited = rateLimitedAttempt, retryAfterMs = retryAfterMs)
+                }
             }
             throw lastErr ?: IllegalStateException("Failed downloading $label")
         }
@@ -2047,7 +2165,8 @@ object AuraApiClient {
             runCatching { mp4SigFile.writeText(currentMp4Sig) }
 
             // Multi-connection HTTP Range parallel download when Wi-Fi Turbo Mode is enabled & CDN supports 206
-            if (wifiTurboMode && !tempFile.exists()) {
+            val streamHost = runCatching { URI(streamUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
+            if (wifiTurboMode && !tempFile.exists() && (streamHost.isEmpty() || !parallelRangeDisabledHosts.contains(streamHost))) {
                 val minParallelSize = 4L * 1024L * 1024L
                 val existingPartsMeta = runCatching { partsMetaFile.readText() }.getOrNull()
                 var parallelTotal = -1L
@@ -2065,16 +2184,16 @@ object AuraApiClient {
                 if (parallelTotal < minParallelSize || parallelNumParts !in 2..4) {
                     repeat(2) { probeTry ->
                         try {
-                            client.newCall(
+                            executeCancellable(
                                 buildMediaReq(
                                     streamUrl,
                                     rangeStart = 0L,
                                     rangeEnd = 15L,
                                     includeOriginHeaders = probeOriginHeaders.get()
                                 )
-                            ).execute().use { resp ->
+                            ) { resp ->
                                 if ((resp.code == 403 || resp.code == 400) && probeOriginHeaders.compareAndSet(true, false)) {
-                                    return@use
+                                    return@executeCancellable
                                 }
                                 val ct = resp.header("Content-Type").orEmpty().lowercase()
                                 if (resp.code == 206 &&
@@ -2090,7 +2209,8 @@ object AuraApiClient {
                                     val totalFromHeader = contentRange.substringAfterLast('/', "").trim().toLongOrNull() ?: -1L
                                     if (!looksLikeHlsOrError && totalFromHeader >= minParallelSize) {
                                         parallelTotal = totalFromHeader
-                                        parallelNumParts = if (DeviceMemoryProfile.current().isLowRamDevice) 2 else 4
+                                        // Cap to 2 parallel chunks per episode so concurrent downloads never trigger CDN throttling
+                                        parallelNumParts = 2
                                         runCatching { partsMetaFile.writeText("$currentMp4Sig|$parallelTotal|$parallelNumParts") }
                                     }
                                 }
@@ -2120,8 +2240,14 @@ object AuraApiClient {
                             if (r.file.exists() && r.file.length() in 1L..expected) r.file.length() else 0L
                         }
                     )
+                    val initialExistingPartBytes = totalDownloadedParts.get()
+                    if (initialExistingPartBytes > 0L) {
+                        val resumePct = ((initialExistingPartBytes * 100L) / parallelTotal).toInt().coerceIn(1, 99)
+                        onProgress(initialExistingPartBytes, parallelTotal, resumePct, 0L)
+                    }
                     val newlyDownloadedParts = AtomicLong(0L)
                     val partProgressEmitMs = AtomicLong(0L)
+                    val rejectedByCdn = AtomicBoolean(false)
 
                     val parallelSucceeded = try {
                         coroutineScope {
@@ -2129,9 +2255,7 @@ object AuraApiClient {
                                 async(Dispatchers.IO) {
                                     val expectedPartLen = part.end - part.start + 1L
                                     if (part.file.exists() && part.file.length() > expectedPartLen) {
-                                        val removed = part.file.length()
                                         part.file.delete()
-                                        totalDownloadedParts.addAndGet(-removed)
                                     }
                                     var partDone = if (part.file.exists()) part.file.length() else 0L
                                     if (partDone == expectedPartLen) return@async
@@ -2139,7 +2263,7 @@ object AuraApiClient {
                                     val ioBuf = ByteArray(64 * 1024)
                                     var partSuccess = false
                                     var lastPartErr: Exception? = null
-                                    for (attempt in 0 until 3) {
+                                    for (attempt in 0 until 4) {
                                         waitIfPaused()
                                         partDone = if (part.file.exists()) part.file.length() else 0L
                                         if (partDone >= expectedPartLen) {
@@ -2147,20 +2271,27 @@ object AuraApiClient {
                                             break
                                         }
                                         val rangeFrom = part.start + partDone
+                                        var rateLimited = false
                                         try {
-                                            client.newCall(
+                                            executeCancellable(
                                                 buildMediaReq(
                                                     streamUrl,
                                                     rangeStart = rangeFrom,
                                                     rangeEnd = part.end,
                                                     includeOriginHeaders = probeOriginHeaders.get()
                                                 )
-                                            ).execute().use { resp ->
+                                            ) { resp ->
                                                 if ((resp.code == 403 || resp.code == 400) && probeOriginHeaders.compareAndSet(true, false)) {
                                                     lastPartErr = IllegalStateException("HTTP ${resp.code} on part ${part.index}")
-                                                    return@use
+                                                    return@executeCancellable
+                                                }
+                                                if (resp.code == 429 || resp.code == 503) {
+                                                    rateLimited = true
+                                                    rejectedByCdn.set(true)
+                                                    throw IllegalStateException("CDN rate-limited parallel range (HTTP ${resp.code})")
                                                 }
                                                 if (resp.code != 206) {
+                                                    rejectedByCdn.set(true)
                                                     throw IllegalStateException("CDN rejected parallel range (HTTP ${resp.code})")
                                                 }
                                                 val body = resp.body ?: throw IllegalStateException("Empty body on part ${part.index}")
@@ -2197,7 +2328,8 @@ object AuraApiClient {
                                         } catch (e: Exception) {
                                             if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                                             lastPartErr = e
-                                            if (attempt < 2) backoffOrAwaitNetwork(attempt)
+                                            if (rejectedByCdn.get() && !rateLimited) break
+                                            if (attempt < 3) backoffOrAwaitNetwork(attempt, rateLimited = rateLimited)
                                         }
                                     }
                                     if (!partSuccess) {
@@ -2209,10 +2341,17 @@ object AuraApiClient {
                         true
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
-                        // Clean up partial chunks and fall back cleanly to single-stream download
-                        ranges.forEach { it.file.delete() }
-                        partsMetaFile.delete()
-                        false
+                        val savedSoFar = totalDownloadedParts.get()
+                        if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
+                            // CDN rejected parallel range or negligible bytes saved: remember host and fall back cleanly to single-stream MP4
+                            if (streamHost.isNotEmpty()) parallelRangeDisabledHosts.add(streamHost)
+                            ranges.forEach { it.file.delete() }
+                            partsMetaFile.delete()
+                            false
+                        } else {
+                            // Keep valid partial chunks on disk so next retry resumes without losing progress
+                            throw e
+                        }
                     }
 
                     if (parallelSucceeded && ranges.all { it.file.exists() && it.file.length() == (it.end - it.start + 1L) }) {
@@ -2245,17 +2384,26 @@ object AuraApiClient {
                                 val finalSpeed = (newlyDownloadedParts.get() / elapsedSec).toLong()
                                 onProgress(parallelTotal, parallelTotal, 100, finalSpeed)
                                 return@withContext finalFile to parallelTotal
+                            } else {
+                                tempFile.delete()
                             }
                         } else {
+                            if (streamHost.isNotEmpty()) parallelRangeDisabledHosts.add(streamHost)
                             ranges.forEach { it.file.delete() }
                             partsMetaFile.delete()
+                            tempFile.delete()
                         }
+                    } else if (parallelSucceeded) {
+                        ranges.forEach { it.file.delete() }
+                        partsMetaFile.delete()
+                        tempFile.delete()
                     }
                 }
             }
 
             var sniffedAsHls = false
             val initialExistingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+            var sessionStartBaselineBytes = initialExistingBytes
             var existingTempBytes = initialExistingBytes
             var downloaded = existingTempBytes
             var includeOriginHeaders = true
@@ -2270,26 +2418,27 @@ object AuraApiClient {
                 downloaded = existingTempBytes
                 try {
                     var shouldRetryImmediately = false
-                    client.newCall(
+                    executeCancellable(
                         buildMediaReq(
                             streamUrl,
                             rangeStart = existingTempBytes,
                             includeOriginHeaders = includeOriginHeaders
                         )
-                    ).execute().use { resp ->
+                    ) { resp ->
                         if (resp.code == 416 && existingTempBytes > 0L && !rangeResetUsed) {
                             rangeResetUsed = true
                             tempFile.delete()
                             existingTempBytes = 0L
+                            sessionStartBaselineBytes = 0L
                             downloaded = 0L
                             shouldRetryImmediately = true
-                            return@use
+                            return@executeCancellable
                         }
                         if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
                             includeOriginHeaders = false
                             lastMp4Err = IllegalStateException("HTTP ${resp.code} while downloading stream")
                             shouldRetryImmediately = true
-                            return@use
+                            return@executeCancellable
                         }
                         if (!resp.isSuccessful && resp.code != 206) {
                             throw IllegalStateException("HTTP ${resp.code} while downloading stream")
@@ -2306,6 +2455,7 @@ object AuraApiClient {
                             val isAppend = (resp.code == 206 && existingTempBytes > 0L)
                             if (!isAppend && existingTempBytes > 0L) {
                                 downloaded = 0L
+                                sessionStartBaselineBytes = 0L
                             }
                             val remainingLen = body.contentLength()
                             val expectedTotal = when {
@@ -2314,6 +2464,10 @@ object AuraApiClient {
                                 else -> -1L
                             }
                             val total = expectedTotal.coerceAtLeast(1L)
+                            if (expectedTotal > 0L && downloaded > 0L) {
+                                val resumePct = ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
+                                onProgress(downloaded, maxOf(total, downloaded), resumePct, 0L)
+                            }
                             val buf = ByteArray(32 * 1024)
                             var checkedPrefix = isAppend
                             BufferedOutputStream(FileOutputStream(tempFile, isAppend), 64 * 1024).use { fos ->
@@ -2344,7 +2498,7 @@ object AuraApiClient {
                                         val prevEmit = lastProgressEmitMs.get()
                                         if (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now)) {
                                             val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
-                                            val sessionBytes = (downloaded - initialExistingBytes).coerceAtLeast(0L)
+                                            val sessionBytes = (downloaded - sessionStartBaselineBytes).coerceAtLeast(0L)
                                             val speed = (sessionBytes / elapsedSec).toLong()
                                             val pct = if (expectedTotal > 0L) {
                                                 ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
@@ -2384,7 +2538,6 @@ object AuraApiClient {
             if (!mp4Completed) {
                 throw lastMp4Err ?: IllegalStateException("Failed downloading video stream")
             }
-            existingTempBytes = initialExistingBytes
 
             if (sniffedAsHls) {
                 tempFile.delete()
@@ -2401,7 +2554,7 @@ object AuraApiClient {
                     tempFile.delete()
                 }
                 val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
-                val finalSpeed = ((downloaded - existingTempBytes).coerceAtLeast(0L) / elapsedSec).toLong()
+                val finalSpeed = ((downloaded - sessionStartBaselineBytes).coerceAtLeast(0L) / elapsedSec).toLong()
                 onProgress(downloaded, downloaded, 100, finalSpeed)
                 return@withContext finalFile to downloaded
             }
@@ -2433,7 +2586,10 @@ object AuraApiClient {
             n == "index.m3u8" || n.startsWith("seg_") || n.startsWith("key_") ||
                 n.startsWith("init_") || n.startsWith("media_") || n.endsWith(".part")
         } == true
-        if ((hlsSigFile.exists() && hlsSigFile.readText() != hlsSig) || (!hlsSigFile.exists() && hasExistingHlsFiles)) {
+        val existingSig = if (hlsSigFile.exists()) {
+            runCatching { hlsSigFile.readText().trim() }.getOrNull()
+        } else null
+        if ((hlsSigFile.exists() && existingSig != hlsSig) || (!hlsSigFile.exists() && hasExistingHlsFiles)) {
             clearHlsArtifacts(targetDir)
         }
         runCatching { hlsSigFile.writeText(hlsSig) }
@@ -2556,43 +2712,102 @@ object AuraApiClient {
             val prev = lastProgressEmitMs.get()
             if (force || (now - prev >= 200L && lastProgressEmitMs.compareAndSet(prev, now))) {
                 val elapsedSec = ((now - started).coerceAtLeast(200L)) / 1000.0
-                val speed = (freshBytes / elapsedSec).toLong()
-                val pct = ((done * 100) / segmentLines.size).coerceIn(1, 99)
-                val estTotal = (bytes * segmentLines.size) / done
+                val speed = if (freshBytes > 0L) (freshBytes / elapsedSec).toLong() else 0L
+                val estTotal = maxOf(bytes, (bytes * segmentLines.size) / done)
+                val pct = if (estTotal > 0L) {
+                    ((bytes * 100L) / estTotal).toInt().coerceIn(1, 99)
+                } else {
+                    ((done * 100) / segmentLines.size).coerceIn(1, 99)
+                }
                 onProgress(bytes, estTotal, pct, speed)
             }
         }
 
-        if (segJobs.size >= 4) {
+        // Pre-count segments already downloaded on disk so resume immediately reports accurate progress
+        // and never resets percentage to 1-3% while tens of megabytes are already saved.
+        val pendingSegJobs = ArrayList<HlsSegJob>(segJobs.size)
+        for (job in segJobs) {
+            val expectedRangeLen = job.byteRange?.let { (it.second - it.first + 1L).coerceAtLeast(1L) }
+            val existingLen = if (job.destFile.exists() && job.destFile.isFile) job.destFile.length() else 0L
+            val validOnDisk = existingLen > 0L && (expectedRangeLen == null || existingLen == expectedRangeLen)
+            if (validOnDisk) {
+                totalDownloaded.addAndGet(existingLen)
+                completedSegs.incrementAndGet()
+            } else {
+                if (job.destFile.exists()) job.destFile.delete()
+                pendingSegJobs.add(job)
+            }
+        }
+        if (completedSegs.get() > 0 && pendingSegJobs.isNotEmpty()) {
+            emitHlsProgress(force = true)
+        }
+
+        if (pendingSegJobs.size >= 4) {
             val isLowRam = DeviceMemoryProfile.current().isLowRamDevice
+            // Keep per-episode HLS concurrency moderate (2-3 workers) so 2 active downloads never trigger CDN 429/resets
             val workerPermits = when {
-                isLowRam && wifiTurboMode -> 3
                 isLowRam -> 2
-                wifiTurboMode -> 6
-                else -> 3
+                wifiTurboMode -> 3
+                else -> 2
             }
             val sem = Semaphore(workerPermits)
+            val deferredRetries = java.util.Collections.synchronizedList(mutableListOf<HlsSegJob>())
+            val waveError = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
             coroutineScope {
-                segJobs.map { job ->
+                pendingSegJobs.map { job ->
                     async(Dispatchers.IO) {
                         sem.withPermit {
                             waitIfPaused()
-                            val (segBytes, fresh) = streamToFileWithRetry(
-                                job.url,
-                                job.destFile,
-                                "segment ${job.segIndex + 1}/${segmentLines.size}",
-                                job.byteRange
-                            )
-                            totalDownloaded.addAndGet(segBytes)
-                            if (fresh) newlyDownloaded.addAndGet(segBytes)
-                            val done = completedSegs.incrementAndGet()
-                            emitHlsProgress(force = done == segmentLines.size)
+                            try {
+                                val (segBytes, fresh) = streamToFileWithRetry(
+                                    job.url,
+                                    job.destFile,
+                                    "segment ${job.segIndex + 1}/${segmentLines.size}",
+                                    job.byteRange
+                                )
+                                totalDownloaded.addAndGet(segBytes)
+                                if (fresh) newlyDownloaded.addAndGet(segBytes)
+                                val done = completedSegs.incrementAndGet()
+                                emitHlsProgress(force = done == segmentLines.size)
+                            } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
+                                val msg = e.message.orEmpty()
+                                val isFatalAuthOrMissing = msg.startsWith("Unexpected ") ||
+                                    msg.startsWith("Upstream returned") ||
+                                    msg.contains("HTTP 403") ||
+                                    msg.contains("HTTP 401") ||
+                                    msg.contains("HTTP 404") ||
+                                    msg.contains("HTTP 410")
+                                if (isFatalAuthOrMissing) {
+                                    throw e
+                                }
+                                deferredRetries.add(job)
+                                waveError.compareAndSet(null, e)
+                            }
                         }
                     }
                 }.awaitAll()
             }
+            // Calm sequential recovery pass for any transient segment drops so 1 flaky segment never fails the episode
+            if (deferredRetries.isNotEmpty()) {
+                val sortedRecovery = deferredRetries.sortedBy { it.segIndex }
+                for (job in sortedRecovery) {
+                    waitIfPaused()
+                    delay(450L)
+                    val (segBytes, fresh) = streamToFileWithRetry(
+                        job.url,
+                        job.destFile,
+                        "segment ${job.segIndex + 1}/${segmentLines.size}",
+                        job.byteRange
+                    )
+                    totalDownloaded.addAndGet(segBytes)
+                    if (fresh) newlyDownloaded.addAndGet(segBytes)
+                    val done = completedSegs.incrementAndGet()
+                    emitHlsProgress(force = done == segmentLines.size)
+                }
+            }
         } else {
-            for (job in segJobs) {
+            for (job in pendingSegJobs) {
                 waitIfPaused()
                 val (segBytes, fresh) = streamToFileWithRetry(
                     job.url,

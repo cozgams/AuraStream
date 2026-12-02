@@ -14,12 +14,19 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,6 +41,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -45,12 +53,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Comment
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,12 +73,18 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -115,11 +133,36 @@ import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.components.formatDurationSec
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+@Immutable
+private data class DramaPlayerPageState(
+    val detail: Detail?,
+    val isFav: Boolean,
+    val commentsCount: Int,
+    val offlineEpsForVideo: List<Int>,
+    val verifiedOfflineUrl: String?,
+    val hasAnyOfflineEpisodes: Boolean,
+    val activeEpisodeDownload: ActiveDownload?,
+    val isDownloadQueuePaused: Boolean,
+    val playError: String?,
+    val isMuted: Boolean,
+    val playbackSpeed: Float,
+    val playbackLocked: Boolean,
+    val streamQualityMode: StreamQualityMode,
+    val stopAfterOneEp: Boolean,
+    val preferHevc: Boolean,
+    val nextEpisodePreload: Boolean,
+    val autoSkipIntroSec: Int,
+    val wifiTurboMode: Boolean,
+    val sleepTimerTriggeredCount: Int,
+    val isProbingLines: Boolean
+)
 
 @Stable
 private class PlaybackTimelineState(
@@ -127,6 +170,7 @@ private class PlaybackTimelineState(
     initialDurationSec: Int
 ) {
     var positionSec by mutableIntStateOf(initialPosSec)
+    var positionMs by mutableLongStateOf(initialPosSec * 1000L)
     var bufferedSec by mutableIntStateOf(0)
     var durationSec by mutableIntStateOf(initialDurationSec)
     var isScrubbing by mutableStateOf(false)
@@ -162,7 +206,9 @@ fun HomeFeedScreen(
     initialIndex: Int = 0,
     onBackFromContext: (() -> Unit)? = null,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
-    onCleanViewChanged: (Boolean) -> Unit = {}
+    onCleanViewChanged: (Boolean) -> Unit = {},
+    isInPipMode: Boolean = false,
+    onActivePlaybackChanged: (Boolean) -> Unit = {}
 ) {
     val feedItems = contextItems ?: uiState.homeCatalog
     val auraColors = LocalAuraColors.current
@@ -297,8 +343,11 @@ fun HomeFeedScreen(
         }
     }
 
-    DisposableEffect(sharedExoPlayer) {
+    DisposableEffect(sharedExoPlayer, context) {
         onDispose {
+            CoroutineScope(Dispatchers.IO).launch {
+                WifiTurboController.setPlaybackTurboActive(context, false)
+            }
             runCatching {
                 sharedExoPlayer?.stop()
                 sharedExoPlayer?.clearMediaItems()
@@ -307,11 +356,48 @@ fun HomeFeedScreen(
         }
     }
 
+    val latestIsInPipMode by rememberUpdatedState(isInPipMode)
+    val latestOnActivePlaybackChanged by rememberUpdatedState(onActivePlaybackChanged)
+    DisposableEffect(sharedExoPlayer) {
+        if (sharedExoPlayer == null) {
+            latestOnActivePlaybackChanged(false)
+            onDispose { latestOnActivePlaybackChanged(false) }
+        } else {
+            val pipListener = object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    latestOnActivePlaybackChanged(isPlaying || sharedExoPlayer.playWhenReady)
+                }
+
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    latestOnActivePlaybackChanged(playWhenReady)
+                }
+            }
+            sharedExoPlayer.addListener(pipListener)
+            latestOnActivePlaybackChanged(sharedExoPlayer.isPlaying || sharedExoPlayer.playWhenReady)
+            onDispose {
+                sharedExoPlayer.removeListener(pipListener)
+                latestOnActivePlaybackChanged(false)
+            }
+        }
+    }
+
     var wasPlayingBeforeBackground by remember { mutableStateOf(false) }
-    DisposableEffect(lifecycleOwner, sharedExoPlayer) {
+    DisposableEffect(lifecycleOwner, sharedExoPlayer, activityForBrightness) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                Lifecycle.Event.ON_PAUSE -> {
+                    val inPip = latestIsInPipMode ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activityForBrightness?.isInPictureInPictureMode == true)
+                    if (!inPip) {
+                        runCatching {
+                            if (sharedExoPlayer?.playWhenReady == true) {
+                                wasPlayingBeforeBackground = true
+                            }
+                            sharedExoPlayer?.pause()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
                     runCatching {
                         if (sharedExoPlayer?.playWhenReady == true) {
                             wasPlayingBeforeBackground = true
@@ -348,20 +434,36 @@ fun HomeFeedScreen(
         }
     }
 
-    LaunchedEffect(pagerState.settledPage, contextItems) {
-        if (contextItems == null) {
-            viewModel.setCurrentHomeIndex(pagerState.settledPage)
-        }
-    }
-
-    LaunchedEffect(uiState.homeFilter, contextItems) {
-        if (contextItems == null && feedItems.isNotEmpty() && pagerState.currentPage != 0) {
+    LaunchedEffect(uiState.homeRefreshNonce, contextItems) {
+        if (contextItems == null && uiState.homeRefreshNonce > 0 && feedItems.isNotEmpty()) {
             pagerState.scrollToPage(0)
         }
     }
 
-    LaunchedEffect(pagerState.currentPage, feedItems.size, contextItems) {
-        if (contextItems == null && feedItems.isNotEmpty() && pagerState.currentPage >= (feedItems.size - 4).coerceAtLeast(0)) {
+    val feedHaptic = LocalHapticFeedback.current
+    var lastHapticPage by remember { mutableIntStateOf(safeInitial) }
+    LaunchedEffect(pagerState.settledPage, contextItems) {
+        if (contextItems == null) {
+            viewModel.setCurrentHomeIndex(pagerState.settledPage)
+        }
+        if (pagerState.settledPage != lastHapticPage) {
+            lastHapticPage = pagerState.settledPage
+            feedHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    var lastObservedFilter by remember { mutableStateOf(uiState.homeFilter) }
+    LaunchedEffect(uiState.homeFilter, contextItems) {
+        if (contextItems == null && lastObservedFilter != uiState.homeFilter) {
+            lastObservedFilter = uiState.homeFilter
+            if (feedItems.isNotEmpty() && pagerState.currentPage != 0) {
+                pagerState.scrollToPage(0)
+            }
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, feedItems.size, contextItems, uiState.hasMoreHome) {
+        if (contextItems == null && feedItems.isNotEmpty() && pagerState.currentPage >= (feedItems.size - 5).coerceAtLeast(0)) {
             viewModel.loadMoreHomeFeed()
         }
     }
@@ -378,32 +480,34 @@ fun HomeFeedScreen(
             if (nextVideo != null) {
                 viewModel.preloadDramaPlayback(nextVideo)
             }
+            val nextNextVideo = feedItems.getOrNull(safeCurrentPage + 2)
+            if (nextNextVideo != null) {
+                viewModel.preloadDramaPlayback(nextNextVideo)
+            }
         }
     }
 
     var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
     var fitVideoToScreen by remember { mutableStateOf(false) }
-    var cleanViewMode by remember { mutableStateOf(false) }
 
-    // Pressing Back when locked or in Clean View restores the normal player controls instead of exiting the app
-    BackHandler(enabled = cleanViewMode || uiState.playbackLocked) {
-        if (uiState.playbackLocked) {
-            viewModel.togglePlaybackLock()
-        } else if (cleanViewMode) {
-            cleanViewMode = false
-        }
+    // Pressing Back when in Clean View / Lock restores normal player controls instead of exiting the screen
+    BackHandler(enabled = uiState.playbackLocked) {
+        viewModel.setPlaybackLocked(false, silent = false)
     }
 
     LaunchedEffect(activeSheet) {
         onSheetVisibilityChanged(activeSheet != ActivePlayerSheet.NONE)
     }
-    LaunchedEffect(cleanViewMode) {
-        onCleanViewChanged(cleanViewMode)
+    LaunchedEffect(uiState.playbackLocked) {
+        onCleanViewChanged(uiState.playbackLocked)
     }
     DisposableEffect(Unit) {
         onDispose {
             onSheetVisibilityChanged(false)
             onCleanViewChanged(false)
+            if (onBackFromContext != null) {
+                viewModel.setPlaybackLocked(false, silent = true)
+            }
         }
     }
 
@@ -449,7 +553,61 @@ fun HomeFeedScreen(
     val chromePillBorder = Color.White.copy(alpha = 0.18f)
     val chromePillFg = Color.White
 
-    Box(
+    // Allow YouTube-style pull-to-refresh whenever a drag starts while settled at page 0,
+    // without flipping to false on the first scroll frame of the pull gesture itself.
+    var wasSettledAtPageZero by remember { mutableStateOf(pagerState.currentPage == 0) }
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            Triple(
+                pagerState.isScrollInProgress,
+                pagerState.currentPage,
+                pagerState.settledPage == 0 && kotlin.math.abs(pagerState.currentPageOffsetFraction) < 0.02f
+            )
+        }.collect { (scrolling, currentPage, atZero) ->
+            if (!scrolling) {
+                wasSettledAtPageZero = atZero
+            } else if (currentPage > 0) {
+                wasSettledAtPageZero = false
+            }
+        }
+    }
+    val canPullToRefreshHome = contextItems == null &&
+        !uiState.playbackLocked &&
+        activeSheet == ActivePlayerSheet.NONE
+    val pullRefreshState = rememberPullToRefreshState()
+    val pullGuardConnection = remember(canPullToRefreshHome, pagerState) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (!canPullToRefreshHome || !wasSettledAtPageZero || pagerState.currentPage != 0) {
+                    if (available.y > 0f) return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(
+                consumed: androidx.compose.ui.unit.Velocity,
+                available: androidx.compose.ui.unit.Velocity
+            ): androidx.compose.ui.unit.Velocity {
+                if (!canPullToRefreshHome || !wasSettledAtPageZero || pagerState.currentPage != 0) {
+                    if (available.y > 0f) return androidx.compose.ui.unit.Velocity(0f, available.y)
+                }
+                return androidx.compose.ui.unit.Velocity.Zero
+            }
+        }
+    }
+
+    PullToRefreshBox(
+        state = pullRefreshState,
+        isRefreshing = contextItems == null && uiState.isRefreshingHome,
+        onRefresh = {
+            if (canPullToRefreshHome) {
+                viewModel.refreshHomeFeed(randomized = true, userInitiatedRefresh = true)
+            }
+        },
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF05070B))
@@ -459,20 +617,83 @@ fun HomeFeedScreen(
             state = pagerState,
             key = { idx -> "${feedItems[idx].id}:${contextEpisodeNumbers?.getOrNull(idx) ?: idx}" },
             beyondViewportPageCount = 0,
-            modifier = Modifier.fillMaxSize(),
-            userScrollEnabled = !uiState.playbackLocked
+            modifier = Modifier
+                .fillMaxSize()
+                .nestedScroll(pullGuardConnection),
+            userScrollEnabled = !isInPipMode
         ) { pageIndex ->
             val video = feedItems[pageIndex]
             val isCurrentPage = pagerState.currentPage == pageIndex
             val epNum = contextEpisodeNumbers?.getOrNull(pageIndex) ?: viewModel.getActiveEpisode(video.id)
-            val playInfo = uiState.playInfoCache["${video.id}:$epNum"]
+            val playKey = "${video.id}:$epNum"
+            val playInfo = uiState.playInfoCache[playKey]
+            val pageDetail = uiState.detailCache[video.id]
+            val offlineEpsForVideo = remember(uiState.offlineEpisodes, uiState.verifiedOfflineKeys, video.id) {
+                viewModel.playableOfflineEpisodesForVideo(video.id)
+            }
+            val verifiedOfflineUrl = remember(uiState.offlineEpisodes, uiState.verifiedOfflineKeys, video.id, epNum) {
+                val raw = uiState.offlineEpisodes.firstOrNull {
+                    it.videoId == video.id && it.epNum == epNum
+                }?.videoUrl.orEmpty()
+                if (raw.isNotBlank() && uiState.verifiedOfflineKeys.contains(video.id to epNum)) raw else null
+            }
+            val hasAnyOfflineEpisodes = uiState.offlineEpisodes.isNotEmpty()
+            val isFav = uiState.favs.contains(video.id)
+            val commentsCount = uiState.commentsByVideo[video.id]?.size ?: 0
+            val activeEpisodeDownload = uiState.activeDownloads[playKey]
+            val playError = uiState.playErrorByKey[playKey]
+            val pageState = remember(
+                pageDetail,
+                isFav,
+                commentsCount,
+                offlineEpsForVideo,
+                verifiedOfflineUrl,
+                hasAnyOfflineEpisodes,
+                activeEpisodeDownload,
+                uiState.isDownloadQueuePaused,
+                playError,
+                uiState.isMuted,
+                uiState.playbackSpeed,
+                uiState.playbackLocked,
+                uiState.streamQualityMode,
+                uiState.stopAfterOneEp,
+                uiState.preferHevc,
+                uiState.nextEpisodePreload,
+                uiState.autoSkipIntroSec,
+                uiState.wifiTurboMode,
+                uiState.sleepTimerTriggeredCount,
+                uiState.isProbingLines
+            ) {
+                DramaPlayerPageState(
+                    detail = pageDetail,
+                    isFav = isFav,
+                    commentsCount = commentsCount,
+                    offlineEpsForVideo = offlineEpsForVideo,
+                    verifiedOfflineUrl = verifiedOfflineUrl,
+                    hasAnyOfflineEpisodes = hasAnyOfflineEpisodes,
+                    activeEpisodeDownload = activeEpisodeDownload,
+                    isDownloadQueuePaused = uiState.isDownloadQueuePaused,
+                    playError = playError,
+                    isMuted = uiState.isMuted,
+                    playbackSpeed = uiState.playbackSpeed,
+                    playbackLocked = uiState.playbackLocked,
+                    streamQualityMode = uiState.streamQualityMode,
+                    stopAfterOneEp = uiState.stopAfterOneEp,
+                    preferHevc = uiState.preferHevc,
+                    nextEpisodePreload = uiState.nextEpisodePreload,
+                    autoSkipIntroSec = uiState.autoSkipIntroSec,
+                    wifiTurboMode = uiState.wifiTurboMode,
+                    sleepTimerTriggeredCount = uiState.sleepTimerTriggeredCount,
+                    isProbingLines = uiState.isProbingLines
+                )
+            }
             val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size
             val canAdvancePager = (contextItems == null && pageIndex + 1 < feedItems.size) || hasNextOfflinePage
             val advanceHandler = remember(pageIndex, feedItems.size, contextItems == null, isOfflineOnlyFeed, video.id, epNum) {
                 if (canAdvancePager) {
                     {
                         val nextPage = pageIndex + 1
-                        if (contextItems == null && nextPage >= (feedItems.size - 3).coerceAtLeast(0)) {
+                        if (contextItems == null && nextPage >= (feedItems.size - 4).coerceAtLeast(0)) {
                             viewModel.loadMoreHomeFeed()
                         }
                         if (nextPage < feedItems.size) {
@@ -497,13 +718,14 @@ fun HomeFeedScreen(
                 isContextFeed = contextItems != null,
                 isOfflineOnlyFeed = isOfflineOnlyFeed,
                 fitVideoToScreen = fitVideoToScreen,
-                cleanViewMode = cleanViewMode,
+                cleanViewMode = uiState.playbackLocked || isInPipMode,
+                isInPipMode = isInPipMode,
                 playerBundle = if (isCurrentPage) playerBundle else null,
                 sharedHeaders = sharedHeaders,
-                uiState = uiState,
+                pageState = pageState,
                 viewModel = viewModel,
                 onAdvanceToNextSeries = advanceHandler,
-                onExitCleanView = { cleanViewMode = false },
+                onExitCleanView = { viewModel.setPlaybackLocked(false, silent = false) },
                 onOpenEpisodes = { activeSheet = ActivePlayerSheet.EPISODES },
                 onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
                 onOpenDownload = { activeSheet = ActivePlayerSheet.DOWNLOAD },
@@ -511,170 +733,292 @@ fun HomeFeedScreen(
             )
         }
 
-        // Minimalist Cinema Top Overlay: Single clean row (Episode/Back pill on left, Mute + Clean View on right)
-        if (!uiState.playbackLocked && !cleanViewMode) {
+        // Bottom-most feed load-more indicator or retry banner when user reaches end of loaded pages
+        if (contextItems == null &&
+            !isInPipMode &&
+            !uiState.playbackLocked &&
+            safeCurrentPage == feedItems.lastIndex &&
+            (uiState.isLoadingMoreFeed || !uiState.homeLoadMoreError.isNullOrBlank())
+        ) {
             Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 56.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(chromePillBg)
+                    .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
+                    .clickable(enabled = !uiState.isLoadingMoreFeed) {
+                        viewModel.loadMoreHomeFeed()
+                    }
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .testTag("home_load_more_status_pill")
+            ) {
+                if (uiState.isLoadingMoreFeed) {
+                    CircularProgressIndicator(
+                        color = auraColors.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Loading more dramas...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = chromePillFg
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Retry loading more",
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = uiState.homeLoadMoreError ?: "Tap to load more",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = chromePillFg
+                    )
+                }
+            }
+        }
+
+        // Single-Row Minimal Cinema Top Bar (TikTok / DramaBox style)
+        if (isInPipMode) {
+            // Pure video surface in Picture-in-Picture mode
+        } else if (!uiState.playbackLocked) {
+            val topShadow = Shadow(color = Color(0xB8000000), offset = Offset(0f, 1.5f), blurRadius = 6f)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .height(48.dp)
             ) {
                 if (onBackFromContext != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .weight(1f, fill = false)
-                            .padding(end = 8.dp)
-                            .heightIn(min = 40.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(chromePillBg)
-                            .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
-                            .clickable(onClick = onBackFromContext)
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .testTag("context_feed_back_button")
+                            .align(Alignment.CenterStart)
+                            .fillMaxWidth()
+                            .padding(end = 100.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = chromePillFg,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        IconButton(
+                            onClick = onBackFromContext,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("context_feed_back_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = null,
+                                    tint = Color.Black.copy(alpha = 0.45f),
+                                    modifier = Modifier
+                                        .offset(y = 1.dp)
+                                        .size(24.dp)
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = chromePillFg,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
                         if (currentOffline) {
-                            Spacer(modifier = Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
                                     .background(auraColors.success)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = contextTitle ?: currentVideo.title,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = chromePillFg,
+                            style = TextStyle(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = chromePillFg,
+                                shadow = topShadow
+                            ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 } else {
+                    // Centered Clean Typographic Feed Tabs with symmetric clearance for top-right Clean View + Volume icons
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
-                            .heightIn(min = 38.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(chromePillBg)
-                            .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
-                            .clickable { activeSheet = ActivePlayerSheet.EPISODES }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                            .testTag("top_episode_status_pill")
+                            .align(Alignment.Center)
+                            .padding(horizontal = 96.dp),
+                        horizontalArrangement = Arrangement.spacedBy(15.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (currentOffline) auraColors.success else auraColors.accent)
-                        )
-                        Text(
-                            text = if (currentOffline) "OFFLINE · EP $currentEp" else "EP $currentEp / $currentTotalEps",
-                            fontFamily = JetBrainsMono,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = chromePillFg
-                        )
+                        HomeFeedFilter.entries.forEach { filterOption ->
+                            val selected = uiState.homeFilter == filterOption
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        if (selected) {
+                                            viewModel.refreshHomeFeed(randomized = true, userInitiatedRefresh = true)
+                                        } else {
+                                            viewModel.setHomeFilter(filterOption)
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("home_filter_${filterOption.name.lowercase()}"),
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = filterOption.label,
+                                    style = TextStyle(
+                                        fontSize = if (selected) 15.5.sp else 14.5.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) Color.White else Color.White.copy(alpha = 0.68f),
+                                        shadow = topShadow
+                                    )
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .width(20.dp)
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) Color.White else Color.Transparent)
+                                )
+                            }
+                        }
                     }
                 }
 
-                // Sleek 2-icon Top-Right Control Pill (Mute & Clean View; Aspect Ratio & Lock live in More)
+                // Subtle Top-Right Action Pair: Clean View / Lock icon + Volume / Mute icon
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(chromePillBg)
-                        .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(
+                        onClick = { viewModel.togglePlaybackLock() },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("top_clean_lock_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                tint = Color.Black.copy(alpha = 0.45f),
+                                modifier = Modifier
+                                    .offset(y = 1.dp)
+                                    .size(20.dp)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = "Clean View & Lock",
+                                tint = chromePillFg.copy(alpha = 0.92f),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
                     IconButton(
                         onClick = { viewModel.toggleMute() },
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("mute_toggle_button")
                     ) {
-                        Icon(
-                            imageVector = if (uiState.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
-                            tint = if (uiState.isMuted) auraColors.danger else chromePillFg,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { cleanViewMode = true },
-                        modifier = Modifier
-                            .size(40.dp)
-                            .testTag("clean_mode_toggle_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.VisibilityOff,
-                            contentDescription = "Clean view",
-                            tint = chromePillFg,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        val muteIcon = if (uiState.isMuted) {
+                            Icons.AutoMirrored.Filled.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        }
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = muteIcon,
+                                contentDescription = null,
+                                tint = Color.Black.copy(alpha = 0.45f),
+                                modifier = Modifier
+                                    .offset(y = 1.dp)
+                                    .size(21.dp)
+                            )
+                            Icon(
+                                imageVector = muteIcon,
+                                contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
+                                tint = if (uiState.isMuted) auraColors.danger else chromePillFg.copy(alpha = 0.92f),
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
                     }
                 }
             }
-        } else if (!uiState.playbackLocked && cleanViewMode) {
-            // Minimal corner button to exit Clean View without covering the video scene
+        } else {
+            // Subtle Top-Right Action Pair in Clean View & Lock (Clean View icon + Volume icon at exact same top-right position)
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(top = 12.dp, end = 14.dp)
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(chromePillBg.copy(alpha = 0.62f))
-                    .border(0.8.dp, chromePillBorder, CircleShape)
-                    .clickable { cleanViewMode = false }
-                    .testTag("exit_clean_mode_button"),
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .height(48.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Visibility,
-                    contentDescription = "Show controls",
-                    tint = chromePillFg,
-                    modifier = Modifier.size(17.dp)
-                )
-            }
-        } else {
-            // Compact Top-End Lock Badge (out of the center video scene)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = 12.dp, end = 14.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(chromePillBg.copy(alpha = 0.72f))
-                    .border(0.85.dp, auraColors.accent.copy(alpha = 0.65f), RoundedCornerShape(50))
-                    .clickable { viewModel.togglePlaybackLock() }
-                    .padding(horizontal = 11.dp, vertical = 6.dp)
-                    .testTag("unlock_playback_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.LockOpen,
-                    contentDescription = "Unlock screen",
-                    tint = auraColors.accent,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = "Unlock",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = chromePillFg
-                )
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { viewModel.setPlaybackLocked(false, silent = false) },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("unlock_playback_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(chromePillBg.copy(alpha = 0.62f))
+                                .border(0.85.dp, auraColors.accent.copy(alpha = 0.72f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Visibility,
+                                contentDescription = "Exit Clean View & Unlock",
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { viewModel.toggleMute() },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("mute_toggle_button")
+                    ) {
+                        val muteIcon = if (uiState.isMuted) {
+                            Icons.AutoMirrored.Filled.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        }
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = muteIcon,
+                                contentDescription = null,
+                                tint = Color.Black.copy(alpha = 0.45f),
+                                modifier = Modifier
+                                    .offset(y = 1.dp)
+                                    .size(21.dp)
+                            )
+                            Icon(
+                                imageVector = muteIcon,
+                                contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
+                                tint = if (uiState.isMuted) auraColors.danger else chromePillFg.copy(alpha = 0.88f),
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -690,6 +1034,7 @@ fun HomeFeedScreen(
                     totalEpisodesOverride = currentTotalEps,
                     detail = uiState.detailCache[currentVideo.id],
                     offlineEpisodes = uiState.offlineEpisodes,
+                    history = uiState.history,
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
                     onSelectEpisode = { ep ->
@@ -705,16 +1050,12 @@ fun HomeFeedScreen(
                         }
                         activeSheet = ActivePlayerSheet.NONE
                     },
-                    onOpenRelatedVideo = { targetVideo, allRelated ->
+                    onOpenRelatedVideo = { targetVideo, orderedRelated ->
                         activeSheet = ActivePlayerSheet.NONE
-                        val playlist = (listOf(targetVideo) + allRelated.filter { it.id != targetVideo.id }).distinctBy { it.id }
-                        viewModel.pushSubScreen(
-                            SubScreen.ContextFeed(
-                                title = targetVideo.title,
-                                items = playlist,
-                                initialIndex = 0,
-                                initialEpisode = viewModel.getActiveEpisode(targetVideo.id)
-                            )
+                        viewModel.openDramaInFeed(
+                            card = targetVideo,
+                            listContext = listOf(targetVideo) + orderedRelated.filter { it.id != targetVideo.id },
+                            epNum = viewModel.getActiveEpisode(targetVideo.id)
                         )
                     },
                     onRetryRelated = {
@@ -769,6 +1110,10 @@ fun HomeFeedScreen(
                         fitVideoToScreen = fit
                         viewModel.showToast(if (fit) "Aspect: Fit frame" else "Aspect: Fill screen")
                     },
+                    onEnterCleanView = {
+                        activeSheet = ActivePlayerSheet.NONE
+                        viewModel.togglePlaybackLock()
+                    },
                     uiState = uiState,
                     viewModel = viewModel,
                     onDismiss = { activeSheet = ActivePlayerSheet.NONE }
@@ -792,9 +1137,10 @@ private fun DramaPlayerPage(
     isOfflineOnlyFeed: Boolean,
     fitVideoToScreen: Boolean,
     cleanViewMode: Boolean,
+    isInPipMode: Boolean,
     playerBundle: AuraPlayerBundle?,
     sharedHeaders: AtomicReference<Map<String, String>>,
-    uiState: AuraUiState,
+    pageState: DramaPlayerPageState,
     viewModel: AuraViewModel,
     onAdvanceToNextSeries: (() -> Unit)?,
     onExitCleanView: () -> Unit,
@@ -808,7 +1154,7 @@ private fun DramaPlayerPage(
     val isInPreviewOrRobolectric = LocalInspectionMode.current
     val auraColors = LocalAuraColors.current
 
-    val detail = uiState.detailCache[video.id]
+    val detail = pageState.detail
     val totalEpisodes = maxOf(
         detail?.episodeCount ?: 0,
         detail?.totalEpisodes ?: 0,
@@ -823,7 +1169,6 @@ private fun DramaPlayerPage(
 
     var isPlaying by remember(video.id, epNum) { mutableStateOf(true) }
     var isHolding2x by remember { mutableStateOf(false) }
-    var showDoubleTapHeart by remember { mutableStateOf(false) }
     var descExpanded by remember(video.id) { mutableStateOf(false) }
     var firstFrameRendered by remember(video.id, epNum) { mutableStateOf(false) }
     var videoAspectRatio by remember(video.id, epNum) { mutableFloatStateOf(9f / 16f) }
@@ -833,7 +1178,7 @@ private fun DramaPlayerPage(
     val timelineState = remember(video.id, epNum) {
         val resumeSec = viewModel.getResumePositionSec(video.id, epNum)
         val knownDur = (playInfo?.duration ?: 0).coerceAtLeast(0)
-        val safeIntro = if (knownDur > uiState.autoSkipIntroSec + 6) uiState.autoSkipIntroSec else 0
+        val safeIntro = if (knownDur > pageState.autoSkipIntroSec + 6) pageState.autoSkipIntroSec else 0
         val clampedResume = if (knownDur > 3) resumeSec.coerceAtMost(knownDur - 3) else resumeSec
         PlaybackTimelineState(
             initialPosSec = maxOf(clampedResume, safeIntro).coerceAtLeast(0),
@@ -843,38 +1188,34 @@ private fun DramaPlayerPage(
     var appliedIntroSkip by remember(video.id, epNum) { mutableStateOf(false) }
 
     var seekStepFeedback by remember(video.id, epNum) { mutableStateOf<String?>(null) }
+    var seekStepTimeRange by remember(video.id, epNum) { mutableStateOf<String?>(null) }
+    var seekOriginSec by remember(video.id, epNum) { mutableIntStateOf(0) }
     var seekStepSide by remember(video.id, epNum) { mutableIntStateOf(0) } // -1 left, 0 center, +1 right
+    var seekAccumulatorSec by remember(video.id, epNum) { mutableIntStateOf(0) }
     var brightnessHudValue by remember { mutableStateOf<Float?>(null) }
+    var volumeHudValue by remember { mutableStateOf<Float?>(null) }
+    var userInteractionTick by remember(video.id, epNum) { mutableIntStateOf(0) }
+    var isOverlayAutoDimmed by remember(video.id, epNum) { mutableStateOf(false) }
 
-    val offlineEpsForVideo = remember(uiState.offlineEpisodes, uiState.verifiedOfflineKeys, video.id) {
-        viewModel.playableOfflineEpisodesForVideo(video.id)
-    }
+    val offlineEpsForVideo = pageState.offlineEpsForVideo
     val nextOfflineEp = remember(offlineEpsForVideo, epNum) {
         offlineEpsForVideo.firstOrNull { it > epNum }
     }
-    val offlineMatch = remember(uiState.offlineEpisodes, video.id, epNum) {
-        uiState.offlineEpisodes.firstOrNull {
-            it.videoId == video.id && it.epNum == epNum
-        }
-    }
-    val verifiedOfflineUrl = remember(offlineMatch?.videoUrl, uiState.verifiedOfflineKeys, video.id, epNum) {
-        val raw = offlineMatch?.videoUrl.orEmpty()
-        if (raw.isNotBlank() && uiState.verifiedOfflineKeys.contains(video.id to epNum)) raw else null
-    }
+    val verifiedOfflineUrl = pageState.verifiedOfflineUrl
     val playKey = "${video.id}:$epNum"
-    val playError = uiState.playErrorByKey[playKey]
+    val playError = pageState.playError
     val candidateStreams = remember(
         isOfflineOnlyFeed,
         verifiedOfflineUrl,
         playInfo?.videoUrl,
         playInfo?.videoUrlHevc,
         playInfo?.fallbackVideoUrl,
-        uiState.preferHevc
+        pageState.preferHevc
     ) {
         if (isOfflineOnlyFeed) {
             listOfNotNull(verifiedOfflineUrl)
         } else {
-            val onlinePrimary = if (uiState.preferHevc && !playInfo?.videoUrlHevc.isNullOrBlank()) {
+            val onlinePrimary = if (pageState.preferHevc && !playInfo?.videoUrlHevc.isNullOrBlank()) {
                 playInfo?.videoUrlHevc
             } else {
                 playInfo?.videoUrl
@@ -934,13 +1275,57 @@ private fun DramaPlayerPage(
         }
     }
 
+    val haptic = LocalHapticFeedback.current
     var showBufferingSpinner by remember(video.id, epNum) { mutableStateOf(false) }
     LaunchedEffect(isBuffering, isPlaying, streamExhausted, isPlayingOfflineFile) {
         if (isBuffering && isPlaying && !streamExhausted) {
-            delay(if (isPlayingOfflineFile) 280L else 220L)
+            // Silent grace window so fast streams start cleanly with zero spinner flash
+            delay(if (isPlayingOfflineFile) 320L else 420L)
             showBufferingSpinner = true
         } else {
             showBufferingSpinner = false
+        }
+    }
+
+    // Quiet brief episode transition badge when switching episodes inside the same drama
+    var lastShownEpForVideo by remember(video.id) { mutableIntStateOf(epNum) }
+    var episodeSwitchBanner by remember(video.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(video.id, epNum, isActivePage) {
+        if (isActivePage && epNum != lastShownEpForVideo) {
+            lastShownEpForVideo = epNum
+            episodeSwitchBanner = "Playing EP $epNum..."
+            delay(1500L)
+            episodeSwitchBanner = null
+        }
+    }
+
+    // Auto-dimming cinema overlay after 3 seconds of uninterrupted active playback
+    val isCurrentlyScrubbing = timelineState.isScrubbing
+    LaunchedEffect(
+        isActivePage,
+        isPlaying,
+        isBuffering,
+        isCurrentlyScrubbing,
+        descExpanded,
+        seekStepFeedback,
+        brightnessHudValue,
+        volumeHudValue,
+        userInteractionTick
+    ) {
+        if (isActivePage &&
+            isPlaying &&
+            !isBuffering &&
+            !isCurrentlyScrubbing &&
+            !descExpanded &&
+            seekStepFeedback == null &&
+            brightnessHudValue == null &&
+            volumeHudValue == null
+        ) {
+            isOverlayAutoDimmed = false
+            delay(3000L)
+            isOverlayAutoDimmed = true
+        } else {
+            isOverlayAutoDimmed = false
         }
     }
 
@@ -950,12 +1335,13 @@ private fun DramaPlayerPage(
     val latestTotalEpisodes by rememberUpdatedState(totalEpisodes)
     val latestNextOfflineEp by rememberUpdatedState(nextOfflineEp)
     val latestIsPlayingOfflineFile by rememberUpdatedState(isPlayingOfflineFile)
-    val latestStopAfterOneEp by rememberUpdatedState(uiState.stopAfterOneEp)
+    val latestStopAfterOneEp by rememberUpdatedState(pageState.stopAfterOneEp)
     val latestIsContextFeed by rememberUpdatedState(isContextFeed)
     val latestIsOfflineOnlyFeed by rememberUpdatedState(isOfflineOnlyFeed)
     val latestHasNextFeedVideo by rememberUpdatedState(nextFeedVideo != null)
     val latestOnAdvanceToNextSeries by rememberUpdatedState(onAdvanceToNextSeries)
     val latestPlayHeaders by rememberUpdatedState(playInfo?.headers)
+    val latestAutoSkipIntroSec by rememberUpdatedState(pageState.autoSkipIntroSec)
 
     val latestActiveStreamUrl by rememberUpdatedState(activeStreamUrl)
 
@@ -1008,25 +1394,38 @@ private fun DramaPlayerPage(
                     }
                 }
 
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (!isPreparedForActiveStream()) return
+                    val isExternalSystemChange =
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
+                    if (isExternalSystemChange && isPlaying != playWhenReady) {
+                        isPlaying = playWhenReady
+                    }
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (!isPreparedForActiveStream()) return
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
-                        if (!isPreparedForActiveStream()) return
                         isBuffering = false
                         syncReadyFrameAndAspect(exoPlayer.videoSize)
                         val dur = runCatching { (exoPlayer.duration.coerceAtLeast(0L) / 1000L).toInt() }.getOrDefault(0)
                         if (dur > 0) {
                             timelineState.durationSec = dur
+                            val skipSec = latestAutoSkipIntroSec
                             if (!appliedIntroSkip &&
-                                uiState.autoSkipIntroSec > 0 &&
+                                skipSec > 0 &&
                                 viewModel.getResumePositionSec(video.id, epNum) == 0 &&
-                                dur > uiState.autoSkipIntroSec + 6 &&
+                                dur > skipSec + 6 &&
                                 exoPlayer.currentPosition < 2_500L
                             ) {
                                 appliedIntroSkip = true
                                 runCatching {
-                                    exoPlayer.seekTo(uiState.autoSkipIntroSec * 1000L)
-                                    timelineState.positionSec = uiState.autoSkipIntroSec
+                                    exoPlayer.seekTo(skipSec * 1000L)
+                                    timelineState.positionSec = skipSec
+                                    timelineState.positionMs = skipSec * 1000L
                                 }
                             } else {
                                 appliedIntroSkip = true
@@ -1059,7 +1458,7 @@ private fun DramaPlayerPage(
                                 else -> null
                             }
                             if (targetNextEp != null) {
-                                viewModel.selectEpisode(video, targetNextEp)
+                                viewModel.selectEpisode(video, targetNextEp, completedPreviousEp = true)
                             } else {
                                 runCatching {
                                     exoPlayer.seekTo(0L)
@@ -1077,6 +1476,7 @@ private fun DramaPlayerPage(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (!isPreparedForActiveStream()) return
                     isBuffering = false
                     val streams = latestCandidateStreams
                     val currentFallback = fallbackIndex.coerceIn(0, (streams.size - 1).coerceAtLeast(0))
@@ -1121,14 +1521,15 @@ private fun DramaPlayerPage(
         }
     }
 
-    // Apply dynamic streaming quality constraints and disable external text track rendering
-    LaunchedEffect(uiState.streamQualityMode, exoPlayer, isActivePage) {
+    // Apply dynamic streaming quality constraints and disable unused text track parsing
+    val deviceMemoryBudget = remember(context) { DeviceMemoryProfile.detect(context) }
+    LaunchedEffect(pageState.streamQualityMode, exoPlayer, isActivePage) {
         if (exoPlayer != null && isActivePage) {
             runCatching {
-                val budget = DeviceMemoryProfile.detect(context)
+                val budget = deviceMemoryBudget
                 val params = exoPlayer.trackSelectionParameters.buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                when (uiState.streamQualityMode) {
+                when (pageState.streamQualityMode) {
                     StreamQualityMode.DATA_SAVER -> {
                         params.setMaxVideoSize(540, 960)
                             .setMaxVideoBitrate(1_200_000)
@@ -1164,12 +1565,12 @@ private fun DramaPlayerPage(
         totalEpisodes,
         nextOfflineEp,
         nextFeedVideo?.id,
-        uiState.stopAfterOneEp,
+        pageState.stopAfterOneEp,
         isContextFeed,
         isOfflineOnlyFeed
     ) {
         if (exoPlayer != null && isActivePage) {
-            val stopOneEpActive = uiState.stopAfterOneEp && !isContextFeed && nextFeedVideo != null
+            val stopOneEpActive = pageState.stopAfterOneEp && !isContextFeed && nextFeedVideo != null
             val hasOfflineFolderNext = isOfflineOnlyFeed && nextFeedVideo != null
             val hasNextAdvance = stopOneEpActive ||
                 hasOfflineFolderNext ||
@@ -1181,9 +1582,35 @@ private fun DramaPlayerPage(
         }
     }
 
-    // Defer ExoPlayer codec setup until VerticalPager settles so swipes stay completely hitch-free
-    LaunchedEffect(activeStreamUrl, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum) {
+    // Defer TextureView inflation and ExoPlayer codec setup/teardown until VerticalPager settles so flings stay 100% hitch-free
+    var surfaceActivated by remember(video.id, epNum) { mutableStateOf(false) }
+    LaunchedEffect(isActivePage, isPagerSettled, exoPlayer) {
+        if (!isActivePage || exoPlayer == null) {
+            surfaceActivated = false
+        } else if (isPagerSettled) {
+            surfaceActivated = true
+        }
+    }
+
+    LaunchedEffect(video.id, activeStreamUrl, isActivePage, isPagerSettled, streamExhausted, playerBundle, epNum) {
         val activeBundle = playerBundle
+        if (exoPlayer != null && isActivePage) {
+            val loadedUri = runCatching {
+                exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+            }.getOrNull()
+            if (loadedUri != null && loadedUri != activeStreamUrl) {
+                firstFrameRendered = false
+                lastPreparedUrl = null
+                runCatching {
+                    if (exoPlayer.isPlaying) {
+                        exoPlayer.pause()
+                    }
+                    if (isPagerSettled && (streamExhausted || activeStreamUrl.isNullOrBlank())) {
+                        exoPlayer.clearMediaItems()
+                    }
+                }
+            }
+        }
         if (exoPlayer != null && activeBundle != null && isActivePage && isPagerSettled && !streamExhausted && !activeStreamUrl.isNullOrBlank()) {
             val nextHeaders = LinkedHashMap<String, String>(8).apply {
                 put("Referer", "${AuraApiClient.currentBase}/")
@@ -1193,7 +1620,10 @@ private fun DramaPlayerPage(
             }
             sharedHeaders.set(nextHeaders)
 
-            if (lastPreparedUrl == activeStreamUrl && exoPlayer.playbackState != Player.STATE_IDLE) {
+            val loadedUri = runCatching {
+                exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+            }.getOrNull()
+            if (lastPreparedUrl == activeStreamUrl && loadedUri == activeStreamUrl && exoPlayer.playbackState != Player.STATE_IDLE) {
                 exoPlayer.playWhenReady = isPlaying
                 return@LaunchedEffect
             }
@@ -1210,7 +1640,7 @@ private fun DramaPlayerPage(
             runCatching {
                 val savedResumeSec = viewModel.getResumePositionSec(video.id, epNum)
                 val knownDur = (playInfo?.duration ?: timelineState.durationSec).coerceAtLeast(0)
-                val safeIntroSec = if (knownDur > uiState.autoSkipIntroSec + 6) uiState.autoSkipIntroSec else 0
+                val safeIntroSec = if (knownDur > pageState.autoSkipIntroSec + 6) pageState.autoSkipIntroSec else 0
                 val clampedResume = if (knownDur > 3) savedResumeSec.coerceAtMost(knownDur - 3) else savedResumeSec
                 val initialSeekSec = maxOf(clampedResume, safeIntroSec).coerceAtLeast(0)
                 if (initialSeekSec > 0) {
@@ -1219,8 +1649,8 @@ private fun DramaPlayerPage(
                 val mediaSource = buildAuraMediaSource(activeStreamUrl, activeBundle)
                 exoPlayer.setMediaSource(mediaSource, if (initialSeekSec > 0) initialSeekSec * 1000L else 0L)
                 exoPlayer.prepare()
-                exoPlayer.volume = if (uiState.isMuted) 0f else 1f
-                exoPlayer.playbackParameters = PlaybackParameters(if (isHolding2x) 2.0f else uiState.playbackSpeed)
+                exoPlayer.volume = if (pageState.isMuted) 0f else 1f
+                exoPlayer.playbackParameters = PlaybackParameters(if (isHolding2x) 2.0f else pageState.playbackSpeed)
                 exoPlayer.playWhenReady = isPlaying
             }.onFailure {
                 lastPreparedUrl = null
@@ -1231,7 +1661,7 @@ private fun DramaPlayerPage(
                     streamExhausted = true
                 }
             }
-        } else if (isActivePage && exoPlayer != null && (streamExhausted || activeStreamUrl.isNullOrBlank())) {
+        } else if (isActivePage && isPagerSettled && exoPlayer != null && (streamExhausted || activeStreamUrl.isNullOrBlank())) {
             firstFrameRendered = false
             lastPreparedUrl = null
             runCatching {
@@ -1253,13 +1683,13 @@ private fun DramaPlayerPage(
         epNum,
         totalEpisodes,
         nextFeedVideo?.id,
-        uiState.nextEpisodePreload,
-        uiState.stopAfterOneEp,
+        pageState.nextEpisodePreload,
+        pageState.stopAfterOneEp,
         isContextFeed,
         isOfflineOnlyFeed
     ) {
-        if (firstFrameRendered && isActivePage && isPagerSettled && uiState.nextEpisodePreload && !isInPreviewOrRobolectric && !isOfflineOnlyFeed) {
-            delay(450L)
+        if (firstFrameRendered && isActivePage && isPagerSettled && pageState.nextEpisodePreload && !isInPreviewOrRobolectric && !isOfflineOnlyFeed) {
+            delay(240L)
             viewModel.prebufferUpcomingPlayback(
                 context = context,
                 currentVideo = video,
@@ -1271,9 +1701,16 @@ private fun DramaPlayerPage(
         }
     }
 
-    LaunchedEffect(isPlaying, isActivePage, exoPlayer) {
+    LaunchedEffect(isPlaying, isActivePage, exoPlayer, activeStreamUrl) {
         if (exoPlayer != null && isActivePage) {
-            runCatching { exoPlayer.playWhenReady = isPlaying }
+            runCatching {
+                val loadedUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+                if (!isPlaying) {
+                    exoPlayer.playWhenReady = false
+                } else if (!activeStreamUrl.isNullOrBlank() && loadedUri == activeStreamUrl) {
+                    exoPlayer.playWhenReady = true
+                }
+            }
         }
     }
 
@@ -1282,60 +1719,61 @@ private fun DramaPlayerPage(
         isPlaying &&
         !isPlayingOfflineFile &&
         !activeStreamUrl.isNullOrBlank() &&
-        uiState.wifiTurboMode &&
+        pageState.wifiTurboMode &&
         !isInPreviewOrRobolectric
 
     LaunchedEffect(shouldHoldWifiTurbo) {
-        WifiTurboController.setPlaybackTurboActive(context, shouldHoldWifiTurbo)
-        viewModel.refreshWifiLinkMetrics()
-    }
-
-    DisposableEffect(isActivePage) {
-        onDispose {
-            if (isActivePage) {
-                WifiTurboController.setPlaybackTurboActive(context, false)
-            }
+        withContext(Dispatchers.IO) {
+            WifiTurboController.setPlaybackTurboActive(context, shouldHoldWifiTurbo)
         }
     }
 
-    LaunchedEffect(uiState.isMuted, exoPlayer) {
+    LaunchedEffect(pageState.isMuted, exoPlayer) {
         if (exoPlayer != null && isActivePage) {
-            runCatching { exoPlayer.volume = if (uiState.isMuted) 0f else 1f }
+            runCatching { exoPlayer.volume = if (pageState.isMuted) 0f else 1f }
         }
     }
 
-    val effectiveSpeed = if (isHolding2x) 2.0f else uiState.playbackSpeed
+    val effectiveSpeed = if (isHolding2x) 2.0f else pageState.playbackSpeed
     LaunchedEffect(effectiveSpeed, exoPlayer) {
         if (exoPlayer != null && isActivePage) {
             runCatching { exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeed) }
         }
     }
 
-    LaunchedEffect(uiState.sleepTimerTriggeredCount) {
-        if (uiState.sleepTimerTriggeredCount > 0 && isActivePage) {
+    LaunchedEffect(pageState.sleepTimerTriggeredCount) {
+        if (pageState.sleepTimerTriggeredCount > 0 && isActivePage) {
             isPlaying = false
             runCatching { exoPlayer?.pause() }
         }
     }
 
-    // Isolated 2Hz timeline polling writing ONLY to PlaybackTimelineState (zero DramaPlayerPage recomposition)
+    var lastManualSeekRealtimeMs by remember(video.id, epNum) { mutableLongStateOf(0L) }
+
+    // Isolated timeline polling writing ONLY to PlaybackTimelineState (zero DramaPlayerPage recomposition)
     LaunchedEffect(isActivePage, video.id, epNum, exoPlayer) {
         var lastPersistedSec = -1
         while (isActivePage && exoPlayer != null) {
-            delay(if (isPlaying) 500L else 700L)
-            val playerDuration = runCatching { (exoPlayer.duration.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
-            val playerPos = runCatching { (exoPlayer.currentPosition.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
+            delay(if (!isPlaying) 700L else 500L)
+            val playerDurationMs = runCatching { exoPlayer.duration.coerceAtLeast(0L) }.getOrDefault(0L)
+            val playerPosMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
             val playerBuf = runCatching { (exoPlayer.bufferedPosition.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
+            val playerDuration = playerDurationMs / 1000L
             if (playerDuration > 0L) {
                 val durInt = playerDuration.toInt()
-                val posInt = playerPos.toInt().coerceIn(0, durInt)
+                val posInt = (playerPosMs / 1000L).toInt().coerceIn(0, durInt)
                 val bufInt = playerBuf.toInt().coerceIn(0, durInt)
                 if (durInt != timelineState.durationSec) timelineState.durationSec = durInt
                 if (bufInt != timelineState.bufferedSec) timelineState.bufferedSec = bufInt
-                if (!timelineState.isScrubbing && posInt != timelineState.positionSec) {
-                    timelineState.positionSec = posInt
+                val manualSeekCooldownActive =
+                    (android.os.SystemClock.elapsedRealtime() - lastManualSeekRealtimeMs) < 650L
+                if (!timelineState.isScrubbing && seekStepFeedback == null && !manualSeekCooldownActive) {
+                    timelineState.positionMs = playerPosMs.coerceIn(0L, playerDurationMs)
+                    if (posInt != timelineState.positionSec) {
+                        timelineState.positionSec = posInt
+                    }
                 }
-                if (isPlaying && posInt != lastPersistedSec) {
+                if (isPlaying && posInt != lastPersistedSec && !manualSeekCooldownActive) {
                     lastPersistedSec = posInt
                     viewModel.onPlaybackProgress(video, epNum, posInt, durInt)
                 }
@@ -1358,17 +1796,36 @@ private fun DramaPlayerPage(
         }
     }
 
-    LaunchedEffect(showDoubleTapHeart) {
-        if (showDoubleTapHeart) {
-            delay(750)
-            showDoubleTapHeart = false
+    // Buffering stall watchdog: automatically advance candidate stream or refresh play token if stalled > 11s
+    LaunchedEffect(isBuffering, isPlaying, isActivePage, isPagerSettled, activeStreamUrl, streamExhausted, isPlayingOfflineFile) {
+        if (exoPlayer != null && isActivePage && isPagerSettled && isPlaying && isBuffering && !streamExhausted && !isPlayingOfflineFile && !activeStreamUrl.isNullOrBlank()) {
+            val startPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
+            delay(11_000L)
+            val currentPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
+            val stillBuffering = runCatching { exoPlayer.playbackState == Player.STATE_BUFFERING }.getOrDefault(isBuffering)
+            if (stillBuffering && currentPos <= startPos + 200L) {
+                val nextIndex = safeFallbackIndex + 1
+                if (nextIndex < latestCandidateStreams.size) {
+                    lastPreparedUrl = null
+                    fallbackIndex = nextIndex
+                } else if (!autoRefreshedToken) {
+                    autoRefreshedToken = true
+                    lastPreparedUrl = null
+                    fallbackIndex = 0
+                    viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
+                }
+            }
         }
     }
 
-    LaunchedEffect(seekStepFeedback) {
+    var seekFeedbackTick by remember(video.id, epNum) { mutableIntStateOf(0) }
+    LaunchedEffect(seekStepFeedback, seekFeedbackTick) {
         if (seekStepFeedback != null) {
-            delay(650)
+            delay(850)
             seekStepFeedback = null
+            seekStepTimeRange = null
+            seekAccumulatorSec = 0
+            seekStepSide = 0
         }
     }
 
@@ -1379,30 +1836,97 @@ private fun DramaPlayerPage(
         }
     }
 
-    val seekBySeconds: (Int, Int) -> Unit = { delta, side ->
-        val dur = timelineState.durationSec
-        if (dur > 0 && exoPlayer != null) {
-            val target = (timelineState.positionSec + delta).coerceIn(0, dur)
-            timelineState.positionSec = target
-            runCatching { exoPlayer.seekTo(target * 1000L) }
-            seekStepSide = side
-            seekStepFeedback = if (delta > 0) "+${delta}s" else "${delta}s"
+    LaunchedEffect(volumeHudValue) {
+        if (volumeHudValue != null) {
+            delay(900)
+            volumeHudValue = null
         }
     }
 
-    val latestLocked by rememberUpdatedState(uiState.playbackLocked)
+    val seekBySeconds: (Int, Int) -> Unit = { delta, side ->
+        userInteractionTick++
+        if (exoPlayer != null) {
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            val manualSeekCooldownActive = (nowMs - lastManualSeekRealtimeMs) < 650L
+            val liveDurMs = runCatching { exoPlayer.duration }.getOrDefault(0L)
+            val liveDurSec = if (liveDurMs > 0L && liveDurMs != C.TIME_UNSET) {
+                (liveDurMs / 1000L).toInt()
+            } else {
+                0
+            }
+            val dur = maxOf(timelineState.durationSec, liveDurSec, playInfo?.duration ?: 0)
+            val livePosSec = runCatching { (exoPlayer.currentPosition.coerceAtLeast(0L) / 1000L).toInt() }
+                .getOrDefault(timelineState.positionSec)
+            val isContinuingStreak = seekStepFeedback != null && seekStepSide == side
+            val basePosSec = if (seekStepFeedback != null || manualSeekCooldownActive) {
+                timelineState.positionSec
+            } else if (livePosSec > 0) {
+                livePosSec
+            } else {
+                timelineState.positionSec
+            }
+            if (!isContinuingStreak) {
+                seekOriginSec = basePosSec
+            }
+            val target = if (dur > 0) {
+                (basePosSec + delta).coerceIn(0, dur)
+            } else {
+                (basePosSec + delta).coerceAtLeast(0)
+            }
+            if (dur > timelineState.durationSec) {
+                timelineState.durationSec = dur
+            }
+            lastManualSeekRealtimeMs = nowMs
+            timelineState.positionSec = target
+            timelineState.positionMs = target * 1000L
+            runCatching { exoPlayer.seekTo(target * 1000L) }
+            val nextAccum = if (isContinuingStreak) {
+                seekAccumulatorSec + delta
+            } else {
+                delta
+            }
+            seekAccumulatorSec = nextAccum
+            seekStepSide = side
+            seekStepFeedback = if (nextAccum > 0) "+${nextAccum}s" else "${nextAccum}s"
+            seekStepTimeRange = "${formatDurationSec(seekOriginSec)} -> ${formatDurationSec(target)}"
+            seekFeedbackTick++
+        }
+    }
+
+    val latestLocked by rememberUpdatedState(pageState.playbackLocked)
     val latestCleanView by rememberUpdatedState(cleanViewMode)
     val latestOnExitCleanView by rememberUpdatedState(onExitCleanView)
     val latestVideoId by rememberUpdatedState(video.id)
+    val latestEpNum by rememberUpdatedState(epNum)
+    val latestOfflineEpisodeMissing by rememberUpdatedState(offlineEpisodeMissing)
     val latestStreamExhausted by rememberUpdatedState(streamExhausted)
     val latestIsPlaying by rememberUpdatedState(isPlaying)
     val latestSeekBySeconds by rememberUpdatedState(seekBySeconds)
+    val latestSeekStepFeedback by rememberUpdatedState(seekStepFeedback)
+    val latestSeekStepSide by rememberUpdatedState(seekStepSide)
 
     val overlayPillBg = Color(0x6B090D16)
     val overlayPillBorder = Color.White.copy(alpha = 0.18f)
     val overlayFg = Color.White
     val overlaySubFg = Color.White.copy(alpha = 0.80f)
     val cinemaShadow = Shadow(color = Color(0xB3000000), offset = Offset(0f, 1.5f), blurRadius = 5f)
+
+    val handleCenterPlayPauseToggle: () -> Unit = {
+        userInteractionTick++
+        seekStepFeedback = null
+        seekStepTimeRange = null
+        seekAccumulatorSec = 0
+        if (latestStreamExhausted) {
+            streamExhausted = false
+            lastPreparedUrl = null
+            fallbackIndex = 0
+            isPlaying = true
+            viewModel.ensureVideoDetailLoaded(latestVideoId, latestEpNum, forceRefreshPlay = true)
+        } else if (!latestOfflineEpisodeMissing) {
+            isPlaying = !latestIsPlaying
+        }
+    }
+    val latestHandleCenterPlayPauseToggle by rememberUpdatedState(handleCenterPlayPauseToggle)
 
     Box(
         modifier = Modifier
@@ -1411,7 +1935,6 @@ private fun DramaPlayerPage(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = true)
-                    if (latestLocked) return@awaitEachGesture
 
                     val firstUp = withTimeoutOrNull(360L) {
                         waitForUpOrCancellation()
@@ -1420,7 +1943,8 @@ private fun DramaPlayerPage(
                         // Either pointer dragged (VerticalPager took over) or user is holding for 2.0x speed
                         val pointerStillDown = currentEvent.changes.any { it.id == firstDown.id && it.pressed }
                         val pointerConsumed = currentEvent.changes.any { it.id == firstDown.id && it.isConsumed }
-                        if (pointerStillDown && !pointerConsumed && !latestLocked) {
+                        if (pointerStillDown && !pointerConsumed) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             isHolding2x = true
                             try {
                                 do {
@@ -1434,47 +1958,62 @@ private fun DramaPlayerPage(
                         return@awaitEachGesture
                     }
 
-                    // Snappy 175ms double-tap detection (nearly 2x faster response than Android's 300ms default)
-                    val secondDown = withTimeoutOrNull(175L) {
+                    val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                    val firstFrac = firstUp.position.x / widthPx
+                    val isCenterZoneTap = firstFrac in 0.36f..0.64f
+
+                    // Center taps toggle Play/Pause immediately with zero delay
+                    if (isCenterZoneTap) {
+                        latestHandleCenterPlayPauseToggle()
+                        return@awaitEachGesture
+                    }
+
+                    // If user is already in a rapid double-tap seek streak on the same side, single subsequent taps continue adding +/-10s like YouTube
+                    val firstSide = when {
+                        firstFrac < 0.36f -> -1
+                        firstFrac > 0.64f -> 1
+                        else -> 0
+                    }
+                    if (latestSeekStepFeedback != null && firstSide != 0 && firstSide == latestSeekStepSide) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestSeekBySeconds(if (firstSide < 0) -10 else 10, firstSide)
+                        return@awaitEachGesture
+                    }
+
+                    val secondDown = withTimeoutOrNull(290L) {
                         awaitFirstDown(requireUnconsumed = true)
                     }
                     if (secondDown == null) {
-                        if (!latestLocked) {
-                            if (latestCleanView) {
-                                // Single tap while in Clean View restores the player controls without interrupting the scene
-                                latestOnExitCleanView()
-                            } else if (latestStreamExhausted) {
-                                streamExhausted = false
-                                lastPreparedUrl = null
-                                fallbackIndex = 0
-                                isPlaying = true
-                                viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
-                            } else {
-                                isPlaying = !latestIsPlaying
-                            }
-                        }
+                        latestHandleCenterPlayPauseToggle()
                     } else {
-                        val secondUp = withTimeoutOrNull(220L) {
-                            waitForUpOrCancellation()
+                        val secondFrac = secondDown.position.x / widthPx
+                        val effectiveSide = when {
+                            secondFrac < 0.42f -> -1
+                            secondFrac > 0.58f -> 1
+                            else -> firstSide
                         }
-                        if (secondUp != null && !latestLocked) {
-                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
-                            val frac = secondUp.position.x / widthPx
-                            when {
-                                frac < 0.30f -> latestSeekBySeconds(-10, -1)
-                                frac > 0.70f -> latestSeekBySeconds(10, 1)
-                                else -> {
-                                    viewModel.ensureLiked(latestVideoId)
-                                    showDoubleTapHeart = true
-                                }
+                        when {
+                            effectiveSide < 0 -> {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latestSeekBySeconds(-10, -1)
                             }
+                            effectiveSide > 0 -> {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latestSeekBySeconds(10, 1)
+                            }
+                            else -> {
+                                latestHandleCenterPlayPauseToggle()
+                            }
+                        }
+                        withTimeoutOrNull(300L) {
+                            waitForUpOrCancellation()
                         }
                     }
                 }
             }
     ) {
         // TextureView + AspectRatioFrameLayout eliminates SurfaceView Z-order hole-punch flicker inside VerticalPager
-        if (!isInPreviewOrRobolectric && exoPlayer != null && isActivePage) {
+        if (!isInPreviewOrRobolectric && exoPlayer != null && surfaceActivated) {
             val targetResizeMode = if (fitVideoToScreen) {
                 AspectRatioFrameLayout.RESIZE_MODE_FIT
             } else {
@@ -1533,52 +2072,57 @@ private fun DramaPlayerPage(
             )
         }
 
-        // Poster backdrop dismissed once first video frame renders (placeholder overlay suppressed so center spinner never collides)
-        if (!firstFrameRendered || !isActivePage) {
+        // Smooth zero-flash crossfade from poster backdrop into first rendered video frame
+        val posterAlpha by animateFloatAsState(
+            targetValue = if (firstFrameRendered && isActivePage) 0f else 1f,
+            animationSpec = tween(durationMillis = 190),
+            label = "poster_crossfade_alpha"
+        )
+        if (posterAlpha > 0.01f) {
             DecryptingCoverImage(
                 coverUrl = video.cover,
                 title = video.title,
                 seedId = video.id,
                 showPlaceholderOverlay = false,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = posterAlpha }
             )
         }
 
-        // Always apply smooth top/bottom cinema gradient scrims on full-screen video so white typography & icons read cleanly over bright or dark frames
-        if (!cleanViewMode && !uiState.playbackLocked) {
+        // Feathered multi-stop cinema scrims keep text razor-sharp without darkening the center scene
+        if (!cleanViewMode && !pageState.playbackLocked) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(126.dp)
+                    .height(132.dp)
                     .align(Alignment.TopCenter)
                     .background(
                         Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = 0.45f),
-                                Color.Transparent
-                            )
+                            0.0f to Color.Black.copy(alpha = 0.42f),
+                            0.45f to Color.Black.copy(alpha = 0.16f),
+                            1.0f to Color.Transparent
                         )
                     )
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(220.dp)
+                    .height(236.dp)
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.42f),
-                                Color.Black.copy(alpha = 0.78f)
-                            )
+                            0.0f to Color.Transparent,
+                            0.38f to Color.Black.copy(alpha = 0.14f),
+                            0.72f to Color.Black.copy(alpha = 0.44f),
+                            1.0f to Color.Black.copy(alpha = 0.74f)
                         )
                     )
             )
         }
 
         // Narrow Left-Edge Brightness Gesture Strip (26.dp edge zone so center VerticalPager swipes stay instant)
-        if (!uiState.playbackLocked && activity != null) {
+        if (!isInPipMode && activity != null) {
             val readEffectiveBrightness: () -> Float = {
                 val winAttr = activity.window?.attributes?.screenBrightness ?: -1f
                 if (winAttr >= 0f) {
@@ -1633,6 +2177,56 @@ private fun DramaPlayerPage(
             )
         }
 
+        // Narrow Right-Edge Volume Gesture Strip (26.dp edge zone matching left-edge Brightness control)
+        val audioManager = remember(context) {
+            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }
+        if (!isInPipMode && audioManager != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(26.dp)
+                    .height(200.dp)
+                    .pointerInput(audioManager) {
+                        var dragFraction = -1f
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
+                                change.consume()
+                                val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                dragFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                                dragFraction = (dragFraction - overSlop / 480f).coerceIn(0f, 1f)
+                                val targetVol = (dragFraction * maxVol).toInt().coerceIn(0, maxVol)
+                                runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
+                                volumeHudValue = dragFraction
+                            }
+                            if (drag != null) {
+                                var pointerId = drag.id
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) break
+                                    val dy = change.positionChange().y
+                                    if (dy != 0f) {
+                                        change.consume()
+                                        if (dragFraction < 0f) {
+                                            dragFraction = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol.toFloat()
+                                        }
+                                        dragFraction = (dragFraction - dy / 480f).coerceIn(0f, 1f)
+                                        val targetVol = (dragFraction * maxVol).toInt().coerceIn(0, maxVol)
+                                        runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
+                                        volumeHudValue = dragFraction
+                                    }
+                                    pointerId = change.id
+                                }
+                            }
+                            dragFraction = -1f
+                        }
+                    }
+            )
+        }
+
         // Floating Brightness HUD Pill
         AnimatedVisibility(
             visible = brightnessHudValue != null,
@@ -1661,6 +2255,42 @@ private fun DramaPlayerPage(
                 )
                 Text(
                     text = "Brightness $pct%",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = overlayFg
+                )
+            }
+        }
+
+        // Floating Volume HUD Pill
+        AnimatedVisibility(
+            visible = volumeHudValue != null && brightnessHudValue == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp)
+        ) {
+            val pct = ((volumeHudValue ?: 0.5f) * 100f).toInt().coerceIn(0, 100)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(overlayPillBg)
+                    .border(0.8.dp, overlayPillBorder, RoundedCornerShape(50))
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = if (pct == 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = "Volume",
+                    tint = if (pct == 0) auraColors.danger else auraColors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Volume $pct%",
                     fontFamily = JetBrainsMono,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -1704,47 +2334,115 @@ private fun DramaPlayerPage(
             }
         }
 
-        // Animated Double-Tap / Quick Seek Feedback Badge (Left / Center / Right)
-        val seekAlignment = when (seekStepSide) {
-            -1 -> Alignment.CenterStart
-            1 -> Alignment.CenterEnd
-            else -> Alignment.Center
-        }
+        // Animated Curved Side-Arc Double-Tap Seek Feedback with Triple-Chevron Ripples & Live Timecode Preview
         AnimatedVisibility(
-            visible = seekStepFeedback != null,
-            enter = fadeIn() + scaleIn(initialScale = 0.88f),
-            exit = fadeOut() + scaleOut(targetScale = 0.88f),
-            modifier = Modifier
-                .align(seekAlignment)
-                .padding(horizontal = 36.dp)
+            visible = seekStepFeedback != null && seekStepSide != 0,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier.fillMaxSize()
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(overlayPillBg)
-                    .border(0.8.dp, overlayPillBorder, RoundedCornerShape(50))
-                    .padding(horizontal = 16.dp, vertical = 9.dp)
-            ) {
-                Icon(
-                    imageVector = if (seekStepSide < 0) Icons.Default.Replay10 else Icons.Default.Forward10,
-                    contentDescription = null,
-                    tint = overlayFg,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = seekStepFeedback.orEmpty(),
-                    fontFamily = JetBrainsMono,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = overlayFg
-                )
+            val isLeftSeek = seekStepSide < 0
+            val rippleTransition = rememberInfiniteTransition(label = "seek_arc_ripple")
+            val waveProgress by rippleTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 560),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "seek_wave_progress"
+            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(0.45f)
+                        .align(if (isLeftSeek) Alignment.CenterStart else Alignment.CenterEnd)
+                ) {
+                    val centerX = if (isLeftSeek) -size.width * 0.24f else size.width * 1.24f
+                    val baseRadius = size.height * 0.40f
+                    val expandedRadius = baseRadius * (0.94f + 0.12f * waveProgress)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.20f * (1f - waveProgress * 0.45f)),
+                                Color.White.copy(alpha = 0.08f),
+                                Color.Transparent
+                            ),
+                            center = Offset(centerX, size.height * 0.5f),
+                            radius = expandedRadius
+                        ),
+                        radius = expandedRadius,
+                        center = Offset(centerX, size.height * 0.5f)
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.14f * (1f - waveProgress)),
+                        radius = baseRadius * (0.76f + 0.26f * waveProgress),
+                        center = Offset(centerX, size.height * 0.5f)
+                    )
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .align(if (isLeftSeek) Alignment.CenterStart else Alignment.CenterEnd)
+                        .padding(horizontal = 32.dp)
+                ) {
+                    // Animated triple-chevron ripple row
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy((-6).dp)
+                    ) {
+                        val chevronIndices = if (isLeftSeek) listOf(2, 1, 0) else listOf(0, 1, 2)
+                        chevronIndices.forEach { idx ->
+                            val phase = ((waveProgress * 3f) - idx).coerceIn(0f, 1f)
+                            val alpha = 0.30f + 0.70f * kotlin.math.sin(phase * Math.PI).toFloat()
+                            Icon(
+                                imageVector = if (isLeftSeek) {
+                                    Icons.AutoMirrored.Filled.KeyboardArrowLeft
+                                } else {
+                                    Icons.AutoMirrored.Filled.KeyboardArrowRight
+                                },
+                                contentDescription = null,
+                                tint = overlayFg.copy(alpha = alpha.coerceIn(0.28f, 1f)),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = seekStepFeedback.orEmpty(),
+                        style = TextStyle(
+                            fontFamily = JetBrainsMono,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = overlayFg,
+                            shadow = cinemaShadow
+                        )
+                    )
+                    if (!seekStepTimeRange.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0x99090D16))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50))
+                                .padding(horizontal = 9.dp, vertical = 2.5.dp)
+                        ) {
+                            Text(
+                                text = seekStepTimeRange.orEmpty(),
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = overlayFg.copy(alpha = 0.92f)
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // Center Stream Retry, Sleek Buffering Ring, or Frosted Transport Cluster (when paused)
-        if (streamExhausted || offlineEpisodeMissing || (activeStreamUrl.isNullOrBlank() && !playError.isNullOrBlank())) {
+        // Center Stream Retry, Smooth Buffering Ring, or Single Centered Play Icon (when paused)
+        val hasFatalStreamError = streamExhausted || offlineEpisodeMissing || (activeStreamUrl.isNullOrBlank() && !playError.isNullOrBlank())
+        if (hasFatalStreamError) {
             val isOfflineNow = offlineEpisodeMissing || !viewModel.isNetworkAvailable()
             val fallbackOfflineEp = nextOfflineEp ?: offlineEpsForVideo.firstOrNull { it != epNum }
             Column(
@@ -1816,20 +2514,49 @@ private fun DramaPlayerPage(
                     color = overlaySubFg,
                     textAlign = TextAlign.Center
                 )
-                if (fallbackOfflineEp != null || uiState.offlineEpisodes.isNotEmpty() || offlineEpisodeMissing) {
+                if (fallbackOfflineEp != null || pageState.hasAnyOfflineEpisodes || offlineEpisodeMissing || (!isOfflineNow && !isPlayingOfflineFile)) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!isOfflineNow && !isPlayingOfflineFile && !offlineEpisodeMissing) {
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(auraColors.accent)
+                                    .clickable {
+                                        streamExhausted = false
+                                        autoRefreshedToken = false
+                                        autoPlayerRetryCount = 0
+                                        pendingAutoPlayerRetry = false
+                                        lastPreparedUrl = null
+                                        fallbackIndex = 0
+                                        isBuffering = true
+                                        isPlaying = true
+                                        viewModel.switchToFastestMirrorAndRetry(video.id, epNum)
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("player_switch_mirror_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (pageState.isProbingLines) "Switching..." else "Switch Mirror",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
                         if (fallbackOfflineEp != null) {
                             Box(
                                 modifier = Modifier
-                                    .heightIn(min = 38.dp)
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.accent)
                                     .clickable {
                                         streamExhausted = false
                                         viewModel.selectEpisode(video, fallbackOfflineEp)
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
                                     .testTag("player_fallback_offline_ep_button"),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1841,15 +2568,15 @@ private fun DramaPlayerPage(
                                 )
                             }
                         }
-                        if (uiState.offlineEpisodes.isNotEmpty() || offlineEpisodeMissing) {
+                        if (pageState.hasAnyOfflineEpisodes || offlineEpisodeMissing) {
                             Box(
                                 modifier = Modifier
-                                    .heightIn(min = 38.dp)
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(Color.White.copy(alpha = 0.14f))
                                     .border(0.75.dp, overlayPillBorder, RoundedCornerShape(50))
                                     .clickable { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
                                     .testTag("player_download_folder_button"),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1864,72 +2591,88 @@ private fun DramaPlayerPage(
                     }
                 }
             }
-        } else if (showBufferingSpinner && isBuffering && isPlaying) {
+        }
+
+        AnimatedVisibility(
+            visible = !hasFatalStreamError && showBufferingSpinner && isBuffering && isPlaying,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(58.dp)
+                    .size(54.dp)
                     .clip(CircleShape)
                     .background(overlayPillBg)
                     .border(0.8.dp, overlayPillBorder, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 CircularProgressIndicator(
-                    color = auraColors.accent,
-                    trackColor = auraColors.accent.copy(alpha = 0.18f),
-                    strokeWidth = 2.6.dp,
-                    modifier = Modifier.size(26.dp)
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.18f),
+                    strokeWidth = 2.4.dp,
+                    modifier = Modifier.size(24.dp)
                 )
             }
-        } else if (!isPlaying && !uiState.playbackLocked && !cleanViewMode) {
-            PausedTransportOverlay(
-                timelineState = timelineState,
-                onSeekDelta = { delta -> seekBySeconds(delta, if (delta < 0) -1 else 1) },
-                onResume = { isPlaying = true },
-                modifier = Modifier.align(Alignment.Center)
-            )
         }
 
         AnimatedVisibility(
-            visible = showDoubleTapHeart,
-            enter = fadeIn() + scaleIn(initialScale = 0.65f, animationSpec = spring(dampingRatio = 0.55f)),
-            exit = fadeOut() + scaleOut(targetScale = 1.2f),
+            visible = !hasFatalStreamError && !isPlaying && !isInPipMode && !isInPreviewOrRobolectric,
+            enter = fadeIn(tween(140)) + scaleIn(
+                initialScale = 0.86f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 500f)
+            ),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.90f),
             modifier = Modifier.align(Alignment.Center)
         ) {
-            Icon(
-                imageVector = Icons.Default.Favorite,
-                contentDescription = "Liked",
-                tint = Color(0xFFFF4D5A),
-                modifier = Modifier.size(88.dp)
+            PausedTransportOverlay(
+                onResume = { isPlaying = true }
             )
         }
 
-        if (!uiState.playbackLocked && !cleanViewMode) {
-            // Compact Right-Side Action Rail (Star, Comments, Save Offline, More) — Share removed to save space
-            val isFav = uiState.favs.contains(video.id)
+        val railBottomPadding = if (isContextFeed) 62.dp else 114.dp
+        val bottomDockOffset = if (isContextFeed || pageState.playbackLocked || cleanViewMode) 8.dp else 60.dp
+        val isActivelyScrubbing = timelineState.isScrubbing
+        val chromeIdleAlpha by animateFloatAsState(
+            targetValue = when {
+                isActivelyScrubbing -> 0.10f
+                isOverlayAutoDimmed && isPlaying -> 0.65f
+                else -> 1f
+            },
+            animationSpec = tween(durationMillis = if (isActivelyScrubbing) 140 else 380),
+            label = "player_chrome_idle_alpha"
+        )
+
+        if (!pageState.playbackLocked && !cleanViewMode) {
+            // Minimal Borderless Right Action Rail (Fav, Comments, Download, More)
+            val isFav = pageState.isFav
             val isOfflineSaved = verifiedOfflineUrl != null
-            val activeEpisodeDownload = uiState.activeDownloads[playKey]
-            val commentList = uiState.commentsByVideo[video.id]
+            val activeEpisodeDownload = pageState.activeEpisodeDownload
             val baseCollect = maxOf(video.collectCount, detail?.collectCount ?: 0)
             val baseLikes = maxOf(video.likeCount, detail?.likeCount ?: 0)
             val favCountVal = baseCollect + baseLikes + if (isFav) 1 else 0
-            val commentCountVal = maxOf(commentList?.size ?: 0, detail?.commentCount ?: 0, video.commentCount)
+            val commentCountVal = maxOf(pageState.commentsCount, detail?.commentCount ?: 0, video.commentCount)
 
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 12.dp, bottom = 162.dp),
+                    .padding(end = 10.dp, bottom = railBottomPadding)
+                    .graphicsLayer { alpha = chromeIdleAlpha },
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 CleanRailAction(
                     icon = if (isFav) Icons.Default.Star else Icons.Outlined.StarBorder,
                     label = if (favCountVal > 0) formatCount(favCountVal) else if (isFav) "Saved" else "Fav",
                     tint = if (isFav) Color(0xFFFBBF24) else overlayFg,
-                    activeHighlight = isFav,
+                    bounceKey = isFav,
                     testTag = "rail_save_button",
-                    onClick = { viewModel.toggleFavorite(video) }
+                    onClick = {
+                        userInteractionTick++
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleFavorite(video)
+                    }
                 )
 
                 CleanRailAction(
@@ -1937,28 +2680,31 @@ private fun DramaPlayerPage(
                     label = if (commentCountVal > 0) formatCount(commentCountVal) else "Comment",
                     tint = overlayFg,
                     testTag = "rail_comments_button",
-                    onClick = onOpenComments
+                    onClick = {
+                        userInteractionTick++
+                        onOpenComments()
+                    }
                 )
 
                 val isDownloadFailed = !isOfflineSaved && activeEpisodeDownload?.failedReason != null
                 val dlIcon = when {
                     isOfflineSaved -> Icons.Default.DownloadDone
                     isDownloadFailed -> Icons.Default.Refresh
-                    activeEpisodeDownload?.paused == true || (activeEpisodeDownload != null && uiState.isDownloadQueuePaused) -> Icons.Default.PauseCircle
+                    activeEpisodeDownload?.paused == true || (activeEpisodeDownload != null && pageState.isDownloadQueuePaused) -> Icons.Default.PauseCircle
                     activeEpisodeDownload != null -> Icons.Default.Downloading
                     else -> Icons.Default.Download
                 }
                 val dlLabel = when {
                     isOfflineSaved -> "Saved"
                     isDownloadFailed -> "Retry"
-                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || uiState.isDownloadQueuePaused) -> "Paused"
+                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || pageState.isDownloadQueuePaused) -> "Paused"
                     activeEpisodeDownload != null -> "${activeEpisodeDownload.progressPercent}%"
-                    else -> "Download"
+                    else -> "Save"
                 }
                 val dlTint = when {
                     isOfflineSaved -> Color(0xFF34D399)
                     isDownloadFailed -> auraColors.danger
-                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || uiState.isDownloadQueuePaused) -> auraColors.warning
+                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || pageState.isDownloadQueuePaused) -> auraColors.warning
                     activeEpisodeDownload != null -> auraColors.accent
                     else -> overlayFg
                 }
@@ -1966,9 +2712,9 @@ private fun DramaPlayerPage(
                     icon = dlIcon,
                     label = dlLabel,
                     tint = dlTint,
-                    activeHighlight = isOfflineSaved || activeEpisodeDownload != null,
                     testTag = "rail_download_button",
                     onClick = {
+                        userInteractionTick++
                         if (isDownloadFailed) {
                             viewModel.retryDownload(playKey)
                         } else {
@@ -1978,85 +2724,122 @@ private fun DramaPlayerPage(
                 )
 
                 CleanRailAction(
-                    icon = Icons.Default.Tune,
+                    icon = Icons.Default.MoreHoriz,
                     label = "More",
                     tint = overlayFg,
                     testTag = "top_more_button",
-                    onClick = onOpenMore
+                    onClick = {
+                        userInteractionTick++
+                        onOpenMore()
+                    }
                 )
             }
+        }
 
-            // Bottom Editorial Metadata Stack + Isolated Precision Scrubber above Floating Dock
+        if (!isInPipMode) {
+            // Clean Bottom Editorial Metadata (hidden in Clean View & Lock) + Hairline Scrubber (always active)
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(start = 14.dp, end = 14.dp, bottom = 96.dp)
+                    .padding(bottom = bottomDockOffset)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(end = 68.dp)
+                // Seamless Bottom-Left Episode Up-Next Indicator (1.5s transition toast)
+                AnimatedVisibility(
+                    visible = episodeSwitchBanner != null && !isActivelyScrubbing,
+                    enter = fadeIn(tween(160)) + slideInVertically(initialOffsetY = { it / 3 }),
+                    exit = fadeOut(tween(220)),
+                    modifier = Modifier.padding(start = 14.dp, bottom = 6.dp)
                 ) {
-                    // Clean editorial Creator handle (and OFFLINE badge only when playing downloaded file)
-                    val resolvedAuthor = remember(video.author, detail?.author) {
-                        val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
-                        base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
-                    }
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(bottom = 3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xAA090D16))
+                            .border(0.7.dp, auraColors.accent.copy(alpha = 0.55f), RoundedCornerShape(50))
+                            .padding(horizontal = 11.dp, vertical = 4.dp)
                     ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(13.dp)
+                        )
                         Text(
-                            text = "@${resolvedAuthor.name}",
-                            style = TextStyle(
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = overlayFg.copy(alpha = 0.88f),
-                                shadow = cinemaShadow
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .clickable {
-                                    val resolvedId = viewModel.resolveAuthorId(resolvedAuthor)
-                                    viewModel.pushSubScreen(
-                                        SubScreen.CreatorProfile(resolvedAuthor.copy(id = resolvedId))
+                            text = episodeSwitchBanner.orEmpty(),
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                if (!pageState.playbackLocked && !cleanViewMode) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 72.dp)
+                            .graphicsLayer { alpha = chromeIdleAlpha }
+                    ) {
+                        val resolvedAuthor = remember(video.author, detail?.author) {
+                            val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
+                            base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(bottom = 3.dp)
+                        ) {
+                            Text(
+                                text = "@${resolvedAuthor.name}",
+                                style = TextStyle(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = overlayFg.copy(alpha = 0.90f),
+                                    shadow = cinemaShadow
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clickable {
+                                        userInteractionTick++
+                                        val resolvedId = viewModel.resolveAuthorId(resolvedAuthor)
+                                        viewModel.pushSubScreen(
+                                            SubScreen.CreatorProfile(resolvedAuthor.copy(id = resolvedId))
+                                        )
+                                    }
+                                    .testTag("player_creator_pill")
+                            )
+                            if (isPlayingOfflineFile) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color(0x52090D16))
+                                        .border(0.7.dp, Color(0x8834D399), RoundedCornerShape(50))
+                                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.OfflinePin,
+                                        contentDescription = "Offline video",
+                                        tint = Color(0xFF34D399),
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = "OFFLINE",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = overlayFg
                                     )
                                 }
-                                .testTag("player_creator_pill")
-                        )
-                        if (isPlayingOfflineFile) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color(0x52090D16))
-                                    .border(0.7.dp, Color(0x8834D399), RoundedCornerShape(50))
-                                    .padding(horizontal = 6.dp, vertical = 1.5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.OfflinePin,
-                                    contentDescription = "Offline video",
-                                    tint = Color(0xFF34D399),
-                                    modifier = Modifier.size(10.dp)
-                                )
-                                Text(
-                                    text = "OFFLINE",
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 8.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = overlayFg
-                                )
                             }
                         }
-                    }
 
-                    // Clean Cinema Title + Optional Tappable Synopsis directly over bottom gradient scrim
-                    Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = video.title,
                             style = TextStyle(
@@ -2069,6 +2852,7 @@ private fun DramaPlayerPage(
                             maxLines = if (descExpanded) 2 else 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.clickable(enabled = videoDescription.isNotBlank()) {
+                                userInteractionTick++
                                 descExpanded = !descExpanded
                             }
                         )
@@ -2085,164 +2869,73 @@ private fun DramaPlayerPage(
                                 ),
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.clickable { descExpanded = false }
+                                modifier = Modifier.clickable {
+                                    userInteractionTick++
+                                    descExpanded = false
+                                }
                             )
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(9.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                    // Clean, Focused Action Row: Episodes · 1-Ep Stop Toggle (Home) · Next Ep / Next Drama
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState())
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                        // Single Clean Episodes Entry Pill with >=48dp accessible hit target
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(overlayPillBg)
-                                .border(0.75.dp, overlayPillBorder, RoundedCornerShape(50))
-                                .clickable { onOpenEpisodes() }
-                                .padding(horizontal = 11.dp, vertical = 6.dp)
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    userInteractionTick++
+                                    onOpenEpisodes()
+                                }
                                 .testTag("open_episodes_bar")
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
-                                contentDescription = null,
-                                tint = overlayFg,
-                                modifier = Modifier.size(13.5.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Episodes · $epNum / $totalEpisodes",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = overlayFg
-                            )
-                            Spacer(modifier = Modifier.width(2.dp))
-                            Icon(
-                                imageVector = Icons.Default.ChevronRight,
-                                contentDescription = "Episodes",
-                                tint = overlaySubFg,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-
-                        if (!isContextFeed) {
-                            val oneEpActive = uiState.stopAfterOneEp
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (oneEpActive) auraColors.accent.copy(alpha = 0.90f) else overlayPillBg)
-                                    .border(
-                                        0.75.dp,
-                                        if (oneEpActive) auraColors.accent else overlayPillBorder,
-                                        RoundedCornerShape(50)
-                                    )
-                                    .clickable { viewModel.toggleStopAfterOneEp() }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x52090D16))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("stop_one_ep_toggle_button")
                             ) {
                                 Icon(
-                                    imageVector = if (oneEpActive) Icons.Default.StopCircle else Icons.Default.Stop,
-                                    contentDescription = if (oneEpActive) "1-Episode Stop enabled" else "Enable 1-Episode Stop",
-                                    tint = Color.White,
+                                    imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                    contentDescription = null,
+                                    tint = overlayFg.copy(alpha = 0.92f),
                                     modifier = Modifier.size(14.dp)
                                 )
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (oneEpActive) "1 EP · Stop" else "1 EP",
+                                    text = "EP $epNum / $totalEpisodes · Episodes",
                                     style = MaterialTheme.typography.labelLarge,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                            }
-                        }
-
-                        val nextPillEp = if (isOfflineOnlyFeed) {
-                            nextOfflineEp
-                        } else {
-                            when {
-                                viewModel.isNetworkAvailable() && epNum < totalEpisodes -> epNum + 1
-                                nextOfflineEp != null -> nextOfflineEp
-                                else -> null
-                            }
-                        }
-                        if (uiState.stopAfterOneEp && !isContextFeed && onAdvanceToNextSeries != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(overlayPillBg)
-                                    .border(0.75.dp, overlayPillBorder, RoundedCornerShape(50))
-                                    .clickable { onAdvanceToNextSeries() }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("next_series_pill")
-                            ) {
-                                Text(
-                                    text = "Next Drama",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontSize = 11.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = overlayFg
                                 )
-                                Spacer(modifier = Modifier.width(2.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
                                 Icon(
-                                    imageVector = Icons.Default.SkipNext,
-                                    contentDescription = "Next drama",
-                                    tint = overlayFg,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        } else if (nextPillEp != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(auraColors.accent.copy(alpha = 0.88f))
-                                    .clickable {
-                                        if (isOfflineOnlyFeed && onAdvanceToNextSeries != null) {
-                                            onAdvanceToNextSeries()
-                                        } else {
-                                            viewModel.selectEpisode(video, nextPillEp)
-                                        }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("next_episode_pill")
-                            ) {
-                                Text(
-                                    text = if (nextPillEp == epNum + 1) "Next Ep" else "Next Ep $nextPillEp",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Spacer(modifier = Modifier.width(2.dp))
-                                Icon(
-                                    imageVector = Icons.Default.SkipNext,
-                                    contentDescription = "Next episode",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(14.dp)
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Open episodes",
+                                    tint = overlaySubFg,
+                                    modifier = Modifier.size(15.dp)
                                 )
                             }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
 
                 PlayerTimelineOverlay(
                     timelineState = timelineState,
+                    isPaused = !isPlaying,
                     isBuffering = isBuffering,
                     accentColor = auraColors.accent,
                     onSeekTo = { targetSec ->
+                        userInteractionTick++
+                        lastManualSeekRealtimeMs = android.os.SystemClock.elapsedRealtime()
                         runCatching { exoPlayer?.seekTo(targetSec * 1000L) }
-                    }
+                    },
+                    modifier = Modifier.padding(horizontal = 14.dp)
                 )
             }
         }
@@ -2251,153 +2944,128 @@ private fun DramaPlayerPage(
 
 @Composable
 private fun PausedTransportOverlay(
-    timelineState: PlaybackTimelineState,
-    onSeekDelta: (Int) -> Unit,
     onResume: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val btnBg = Color(0x6B090C12)
-    val centerBg = Color(0x7D090C12)
-    val btnBorder = Color.White.copy(alpha = 0.24f)
-    val btnFg = Color.White
-    val hasDuration = timelineState.durationSec > 0
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(22.dp)
+    Box(
+        modifier = modifier
+            .size(66.dp)
+            .clip(CircleShape)
+            .background(Color(0x5E000000))
+            .border(0.9.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+            .clickable(onClick = onResume)
+            .testTag("player_center_play_button"),
+        contentAlignment = Alignment.Center
     ) {
-        if (hasDuration) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(btnBg)
-                    .border(0.8.dp, btnBorder, CircleShape)
-                    .clickable { onSeekDelta(-10) }
-                    .testTag("player_rewind_10_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Replay10,
-                    contentDescription = "Rewind 10 seconds",
-                    tint = btnFg,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .size(68.dp)
-                .clip(CircleShape)
-                .background(centerBg)
-                .border(1.2.dp, btnBorder, CircleShape)
-                .clickable(onClick = onResume)
-                .testTag("player_center_play_button"),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Default.PlayArrow,
-                contentDescription = "Play video",
-                tint = btnFg,
-                modifier = Modifier.size(38.dp)
-            )
-        }
-
-        if (hasDuration) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(btnBg)
-                    .border(0.8.dp, btnBorder, CircleShape)
-                    .clickable { onSeekDelta(10) }
-                    .testTag("player_forward_10_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Forward10,
-                    contentDescription = "Forward 10 seconds",
-                    tint = btnFg,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-        }
+        Icon(
+            imageVector = Icons.Default.PlayArrow,
+            contentDescription = "Play video",
+            tint = Color.White,
+            modifier = Modifier.size(38.dp)
+        )
     }
 }
 
 @Composable
 private fun PlayerTimelineOverlay(
     timelineState: PlaybackTimelineState,
+    isPaused: Boolean,
     isBuffering: Boolean,
     accentColor: Color,
-    onSeekTo: (Int) -> Unit
+    onSeekTo: (Int) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val durationSec = timelineState.durationSec
     val isScrubbing = timelineState.isScrubbing
     val shownPosSec = if (isScrubbing) timelineState.scrubPreviewSec else timelineState.positionSec
-    val pillBg = Color(0xC00A0D14)
-    val pillBorder = Color.White.copy(alpha = 0.22f)
-    val timePrimaryFg = Color.White.copy(alpha = 0.90f)
+    val showExpandedTimeline = isPaused || isScrubbing
+    val pillBg = Color(0xC80A0D14)
+    val pillBorder = Color.White.copy(alpha = 0.20f)
+    val timePrimaryFg = Color.White.copy(alpha = 0.92f)
     val timeMutedFg = Color.White.copy(alpha = 0.68f)
     val timeShadow = Shadow(color = Color(0xAA000000), offset = Offset(0f, 1f), blurRadius = 4f)
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        // Floating Scrub Preview Pill (appears cleanly above track only while scrubbing)
+    var trackWidthPx by remember { mutableIntStateOf(0) }
+    val scrubFraction = if (durationSec > 0) {
+        (timelineState.scrubPreviewSec.toFloat() / durationSec.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .onSizeChanged { trackWidthPx = it.width }
+    ) {
+        // Floating Thumb-Aligned Scrub Time Bubble (tracks horizontal finger position while dragging)
         AnimatedVisibility(
             visible = isScrubbing && durationSec > 0,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.CenterHorizontally)
+            enter = fadeIn(tween(110)) + scaleIn(initialScale = 0.90f),
+            exit = fadeOut(tween(130))
         ) {
-            Box(
-                modifier = Modifier
-                    .padding(bottom = 6.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(pillBg)
-                    .border(0.8.dp, pillBorder, RoundedCornerShape(50))
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = "${formatDurationSec(timelineState.scrubPreviewSec)} / ${formatDurationSec(durationSec)}",
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val bubbleWidth = 104.dp
+                val maxOffset = (maxWidth - bubbleWidth).coerceAtLeast(0.dp)
+                val targetOffset = (maxWidth * scrubFraction - bubbleWidth / 2).coerceIn(0.dp, maxOffset)
+                Box(
+                    modifier = Modifier
+                        .offset(x = targetOffset)
+                        .width(bubbleWidth)
+                        .padding(bottom = 7.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(pillBg)
+                        .border(0.85.dp, accentColor.copy(alpha = 0.65f), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 4.5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "${formatDurationSec(timelineState.scrubPreviewSec)} / ${formatDurationSec(durationSec)}",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
-        // Precision Custom Scrubber + Clean Shadowed Timecodes directly over bottom scrim
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        // Show timestamps only when paused or scrubbing so active playback stays distraction-free
+        AnimatedVisibility(
+            visible = showExpandedTimeline && (durationSec > 0 || isBuffering),
+            enter = fadeIn(),
+            exit = fadeOut()
         ) {
-            Text(
-                text = if (durationSec > 0) formatDurationSec(shownPosSec) else "--:--",
-                style = TextStyle(
-                    fontFamily = JetBrainsMono,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = timePrimaryFg,
-                    shadow = timeShadow
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (durationSec > 0) formatDurationSec(shownPosSec) else "--:--",
+                    style = TextStyle(
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = timePrimaryFg,
+                        shadow = timeShadow
+                    )
                 )
-            )
-            Text(
-                text = when {
-                    durationSec > 0 -> formatDurationSec(durationSec)
-                    isBuffering -> "Loading..."
-                    else -> "--:--"
-                },
-                style = TextStyle(
-                    fontFamily = JetBrainsMono,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = timeMutedFg,
-                    shadow = timeShadow
+                Text(
+                    text = when {
+                        durationSec > 0 -> formatDurationSec(durationSec)
+                        isBuffering -> "Loading..."
+                        else -> "--:--"
+                    },
+                    style = TextStyle(
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = timeMutedFg,
+                        shadow = timeShadow
+                    )
                 )
-            )
+            }
         }
 
         CinemaVideoScrubber(
@@ -2405,8 +3073,8 @@ private fun PlayerTimelineOverlay(
             bufferedSec = timelineState.bufferedSec,
             durationSec = durationSec,
             isScrubbing = isScrubbing,
+            isExpanded = showExpandedTimeline,
             accentColor = accentColor,
-            isDark = true,
             onScrubStart = { targetSec ->
                 timelineState.isScrubbing = true
                 timelineState.scrubPreviewSec = targetSec
@@ -2418,6 +3086,7 @@ private fun PlayerTimelineOverlay(
             onScrubEnd = { targetSec ->
                 timelineState.isScrubbing = false
                 timelineState.positionSec = targetSec
+                timelineState.positionMs = targetSec * 1000L
                 onSeekTo(targetSec)
             },
             modifier = Modifier
@@ -2433,8 +3102,8 @@ private fun CinemaVideoScrubber(
     bufferedSec: Int,
     durationSec: Int,
     isScrubbing: Boolean,
+    isExpanded: Boolean,
     accentColor: Color,
-    isDark: Boolean = true,
     onScrubStart: (Int) -> Unit,
     onScrubChange: (Int) -> Unit,
     onScrubEnd: (Int) -> Unit,
@@ -2447,12 +3116,20 @@ private fun CinemaVideoScrubber(
     val buffered = (bufferedSec.toFloat() / safeDuration.toFloat()).coerceIn(progress, 1f)
 
     val trackHeight by animateDpAsState(
-        targetValue = if (isScrubbing) 5.5.dp else 3.dp,
+        targetValue = when {
+            isScrubbing -> 5.dp
+            isExpanded -> 3.5.dp
+            else -> 2.dp
+        },
         animationSpec = spring(stiffness = 500f),
         label = "scrubber_track_height"
     )
     val thumbRadius by animateDpAsState(
-        targetValue = if (isScrubbing) 7.5.dp else 4.5.dp,
+        targetValue = when {
+            isScrubbing -> 7.dp
+            isExpanded -> 5.dp
+            else -> 0.dp
+        },
         animationSpec = spring(stiffness = 500f),
         label = "scrubber_thumb_radius"
     )
@@ -2464,27 +3141,15 @@ private fun CinemaVideoScrubber(
     val latestOnScrubStart by rememberUpdatedState(onScrubStart)
     val latestOnScrubChange by rememberUpdatedState(onScrubChange)
     val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
+    val scrubHaptic = LocalHapticFeedback.current
 
-    val inactiveTrackColor = if (isDark) {
-        Color.White.copy(alpha = if (enabled) 0.22f else 0.14f)
-    } else {
-        Color.White.copy(alpha = if (enabled) 0.65f else 0.40f)
-    }
-    val bufferedTrackColor = if (isDark) {
-        Color.White.copy(alpha = 0.36f)
-    } else {
-        Color.White.copy(alpha = 0.85f)
-    }
-    val activeBrushColors = if (isDark) {
-        listOf(Color.White, accentColor.copy(alpha = 0.95f), Color.White)
-    } else {
-        listOf(accentColor, accentColor.copy(alpha = 0.88f), accentColor)
-    }
-    val thumbColor = if (isDark) Color.White else accentColor
+    val inactiveTrackColor = Color.White.copy(alpha = if (enabled) 0.22f else 0.12f)
+    val bufferedTrackColor = Color.White.copy(alpha = 0.36f)
+    val activeTrackColor = Color.White.copy(alpha = if (isExpanded) 0.96f else 0.88f)
 
     Box(
         modifier = modifier
-            .height(30.dp)
+            .height(26.dp)
             .onSizeChanged { boxSize = it }
             .pointerInput(Unit) {
                 awaitEachGesture {
@@ -2493,30 +3158,38 @@ private fun CinemaVideoScrubber(
                     if (!latestEnabled || widthPx <= 0f) return@awaitEachGesture
 
                     down.consume()
+                    scrubHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     var currentSec = ((down.position.x / widthPx).coerceIn(0f, 1f) * latestDuration)
                         .toInt()
                         .coerceIn(0, latestDuration)
                     latestDragSec = currentSec
                     latestOnScrubStart(currentSec)
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                break
+                            }
                             change.consume()
-                            break
+                            val nextSec = ((change.position.x / widthPx).coerceIn(0f, 1f) * latestDuration)
+                                .toInt()
+                                .coerceIn(0, latestDuration)
+                            if (nextSec != currentSec) {
+                                if (nextSec / 5 != currentSec / 5 || nextSec == 0 || nextSec == latestDuration) {
+                                    scrubHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                currentSec = nextSec
+                                latestDragSec = nextSec
+                                latestOnScrubChange(nextSec)
+                            }
                         }
-                        change.consume()
-                        val nextSec = ((change.position.x / widthPx).coerceIn(0f, 1f) * latestDuration)
-                            .toInt()
-                            .coerceIn(0, latestDuration)
-                        if (nextSec != currentSec) {
-                            currentSec = nextSec
-                            latestDragSec = nextSec
-                            latestOnScrubChange(nextSec)
-                        }
+                    } finally {
+                        scrubHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnScrubEnd(currentSec)
                     }
-                    latestOnScrubEnd(currentSec)
                 }
             },
         contentAlignment = Alignment.Center
@@ -2547,25 +3220,26 @@ private fun CinemaVideoScrubber(
             val activeWidth = (trackWidth * progress).coerceIn(0f, trackWidth)
             if (enabled && activeWidth > 0f) {
                 drawRoundRect(
-                    brush = Brush.horizontalGradient(activeBrushColors),
+                    color = activeTrackColor,
                     topLeft = Offset(0f, trackTop),
                     size = Size(activeWidth.coerceAtLeast(trackPx), trackPx),
                     cornerRadius = CornerRadius(radiusPx, radiusPx)
                 )
             }
 
-            if (enabled) {
-                val thumbX = activeWidth.coerceIn(thumbRadius.toPx(), (trackWidth - thumbRadius.toPx()).coerceAtLeast(thumbRadius.toPx()))
+            val thumbPx = thumbRadius.toPx()
+            if (enabled && thumbPx > 0.5f) {
+                val thumbX = activeWidth.coerceIn(thumbPx, (trackWidth - thumbPx).coerceAtLeast(thumbPx))
                 if (isScrubbing) {
                     drawCircle(
                         color = accentColor.copy(alpha = 0.28f),
-                        radius = thumbRadius.toPx() * 1.85f,
+                        radius = thumbPx * 1.8f,
                         center = Offset(thumbX, centerY)
                     )
                 }
                 drawCircle(
-                    color = thumbColor,
-                    radius = thumbRadius.toPx(),
+                    color = Color.White,
+                    radius = thumbPx,
                     center = Offset(thumbX, centerY)
                 )
             }
@@ -2579,13 +3253,24 @@ private fun CleanRailAction(
     label: String,
     tint: Color,
     testTag: String,
-    activeHighlight: Boolean = false,
+    bounceKey: Boolean = false,
     onClick: () -> Unit
 ) {
     val labelColor = Color.White.copy(alpha = 0.94f)
-    val railShadow = Shadow(color = Color(0xB3000000), offset = Offset(0f, 1.5f), blurRadius = 5f)
-    val circleBg = if (activeHighlight) Color(0x52090D16) else Color(0x36090D16)
-    val circleBorder = if (activeHighlight) tint.copy(alpha = 0.60f) else Color.White.copy(alpha = 0.16f)
+    val railShadow = Shadow(color = Color(0xC0000000), offset = Offset(0f, 1.5f), blurRadius = 5f)
+    var pulseTrigger by remember { mutableStateOf(false) }
+    LaunchedEffect(bounceKey) {
+        if (bounceKey) {
+            pulseTrigger = true
+            delay(130L)
+            pulseTrigger = false
+        }
+    }
+    val iconScale by animateFloatAsState(
+        targetValue = if (pulseTrigger) 1.24f else 1f,
+        animationSpec = spring(dampingRatio = 0.45f, stiffness = 480f),
+        label = "rail_icon_bounce"
+    )
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2596,28 +3281,33 @@ private fun CleanRailAction(
     ) {
         Box(
             modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(circleBg)
-                .border(
-                    width = 0.75.dp,
-                    color = circleBorder,
-                    shape = CircleShape
-                ),
+                .size(34.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                },
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
+                contentDescription = null,
+                tint = Color.Black.copy(alpha = 0.42f),
+                modifier = Modifier
+                    .offset(y = 1.5.dp)
+                    .size(28.dp)
+            )
+            Icon(
+                imageVector = icon,
                 contentDescription = label,
                 tint = tint,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(28.dp)
             )
         }
-        Spacer(modifier = Modifier.height(3.dp))
+        Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
             style = TextStyle(
-                fontSize = 10.5.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = labelColor,
                 shadow = railShadow
@@ -2634,6 +3324,7 @@ private fun EpisodesBottomSheet(
     totalEpisodesOverride: Int = 0,
     detail: Detail?,
     offlineEpisodes: List<OfflineEpisode>,
+    history: List<WatchProgress> = emptyList(),
     relatedVideos: List<VideoCard> = emptyList(),
     isLoadingRelated: Boolean = false,
     onSelectEpisode: (Int) -> Unit,
@@ -2670,6 +3361,13 @@ private fun EpisodesBottomSheet(
     }
     val downloadedEpSet = remember(offlineEpisodes, video.id) {
         offlineEpisodes.filter { it.videoId == video.id }.map { it.epNum }.toSet()
+    }
+    val watchedProgressByEp = remember(history, video.id) {
+        history
+            .filter { it.id == video.id && it.dur > 0 && it.t > 0 }
+            .associate { item ->
+                item.ep to (item.t.toFloat() / item.dur.toFloat()).coerceIn(0f, 1f)
+            }
     }
     val baseSeriesTitle = remember(video.title) {
         extractSeasonBaseTitle(video.title)?.lowercase()
@@ -2728,18 +3426,23 @@ private fun EpisodesBottomSheet(
                         color = auraColors.textMuted
                     )
                     if (onOpenCreator != null) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "@${sheetCreator.name} · View Creator Profile",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.accent,
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
                                 .clickable { onOpenCreator(sheetCreator) }
-                                .padding(vertical = 2.dp)
+                                .padding(horizontal = 2.dp, vertical = 4.dp)
                                 .testTag("episodes_sheet_creator_link")
-                        )
+                        ) {
+                            Text(
+                                text = "@${sheetCreator.name} · View Creator Profile",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.accent
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
@@ -2779,6 +3482,7 @@ private fun EpisodesBottomSheet(
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(9.dp))
                             .background(if (selected) auraColors.accent else Color.Transparent)
                             .clickable { activeTab = idx }
@@ -2829,7 +3533,9 @@ private fun EpisodesBottomSheet(
                         }
                         siblingSeasons.forEach { seasonVideo ->
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(auraColors.surface2)
                                     .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
@@ -2892,40 +3598,151 @@ private fun EpisodesBottomSheet(
                 val startEp = selectedChunk * chunkSize + 1
                 val endEp = ((selectedChunk + 1) * chunkSize).coerceAtMost(total)
                 val episodesInChunk = (startEp..endEp).toList()
+                val epGridState = rememberLazyGridState()
+                LaunchedEffect(selectedChunk, currentEp, episodesInChunk.size) {
+                    val idx = episodesInChunk.indexOf(currentEp)
+                    if (idx >= 0) {
+                        epGridState.scrollToItem((idx - 5).coerceAtLeast(0))
+                    }
+                }
+
+                // Clean One-Tap Prev / Next Bar inside Episodes Sheet (keeps the video canvas pure)
+                if (total > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(auraColors.surface2)
+                            .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Now Playing · EP $currentEp / $total",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val canPrev = currentEp > 1
+                            val canNext = currentEp < total
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (canPrev) auraColors.surface1 else Color.Transparent)
+                                    .border(
+                                        0.7.dp,
+                                        if (canPrev) auraColors.borderSubtle else auraColors.borderSubtle.copy(alpha = 0.4f),
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable(enabled = canPrev) { onSelectEpisode(currentEp - 1) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("episodes_sheet_prev_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SkipPrevious,
+                                    contentDescription = "Previous episode",
+                                    tint = if (canPrev) auraColors.textPrimary else auraColors.textMuted.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Prev",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (canPrev) auraColors.textPrimary else auraColors.textMuted.copy(alpha = 0.45f)
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (canNext) auraColors.accent else Color.Transparent)
+                                    .border(
+                                        0.7.dp,
+                                        if (canNext) auraColors.accent else auraColors.borderSubtle.copy(alpha = 0.4f),
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable(enabled = canNext) { onSelectEpisode(currentEp + 1) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("episodes_sheet_next_button")
+                            ) {
+                                Text(
+                                    text = "Next",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (canNext) Color.White else auraColors.textMuted.copy(alpha = 0.45f)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Icon(
+                                    imageVector = Icons.Default.SkipNext,
+                                    contentDescription = "Next episode",
+                                    tint = if (canNext) Color.White else auraColors.textMuted.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(5),
+                    state = epGridState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 340.dp),
+                        .heightIn(max = 320.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(episodesInChunk) { ep ->
+                    items(episodesInChunk, key = { it }) { ep ->
                         val isCurrent = ep == currentEp
                         val isDownloaded = downloadedEpSet.contains(ep)
                         val durSec = epDurationByNum[ep] ?: 0
+                        val watchedFrac = watchedProgressByEp[ep] ?: 0f
+                        val isCompleted = watchedFrac >= 0.90f
                         Box(
                             modifier = Modifier
-                                .height(if (durSec > 0) 50.dp else 44.dp)
+                                .height(if (durSec > 0) 52.dp else 48.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (isCurrent) auraColors.accent else auraColors.surface2)
+                                .background(
+                                    when {
+                                        isCurrent -> auraColors.accent
+                                        isCompleted -> auraColors.surface2.copy(alpha = 0.72f)
+                                        else -> auraColors.surface2
+                                    }
+                                )
                                 .border(
                                     width = 1.dp,
-                                    color = if (isDownloaded) auraColors.success else auraColors.borderSubtle,
+                                    color = when {
+                                        isCurrent -> auraColors.accent
+                                        isDownloaded -> auraColors.success
+                                        else -> auraColors.borderSubtle
+                                    },
                                     shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { onSelectEpisode(ep) }
                                 .testTag("ep_cell_$ep"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(bottom = if (watchedFrac > 0.02f) 3.dp else 0.dp)
+                            ) {
                                 Text(
                                     text = ep.toString(),
                                     fontFamily = JetBrainsMono,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
-                                    color = if (isCurrent) Color.White else auraColors.textPrimary
+                                    color = when {
+                                        isCurrent -> Color.White
+                                        isCompleted -> auraColors.textMuted
+                                        else -> auraColors.textPrimary
+                                    }
                                 )
                                 if (durSec > 0) {
                                     Text(
@@ -2945,6 +3762,25 @@ private fun EpisodesBottomSheet(
                                         .clip(CircleShape)
                                         .background(if (isCurrent) Color.White else auraColors.success)
                                 )
+                            }
+                            if (watchedFrac > 0.02f) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .background(
+                                            if (isCurrent) Color.White.copy(alpha = 0.25f)
+                                            else auraColors.borderSubtle.copy(alpha = 0.5f)
+                                        )
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(watchedFrac.coerceIn(0.08f, 1f))
+                                            .fillMaxHeight()
+                                            .background(if (isCurrent) Color.White else auraColors.accent)
+                                    )
+                                }
                             }
                         }
                     }
@@ -3261,7 +4097,12 @@ fun DownloadAndBatchSheet(
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
-    val selectedQuality = DownloadQuality.AUTO
+    val selectedQuality = defaultQuality
+    val qualityShortLabel = when (selectedQuality) {
+        DownloadQuality.HEVC -> "HEVC Saver"
+        DownloadQuality.STANDARD -> "Standard HD"
+        DownloadQuality.AUTO -> "Auto HD"
+    }
     val total = maxOf(video.episodeCount, totalEpisodesOverride, currentEp, 1)
     val initialRange = remember(total) { (1..total).toList() }
 
@@ -3297,8 +4138,8 @@ fun DownloadAndBatchSheet(
             }.getOrDefault(4L * 1024L * 1024L * 1024L)
         }
     }
-    val capacityCount = remember(freeBytes, offlineEpisodes) {
-        AuraRepository.calculateDownloadableEpisodeCount(freeBytes, DownloadQuality.AUTO, offlineEpisodes)
+    val capacityCount = remember(freeBytes, offlineEpisodes, selectedQuality) {
+        AuraRepository.calculateDownloadableEpisodeCount(freeBytes, selectedQuality, offlineEpisodes)
     }
     val isLowStorage = capacityCount <= 0
     val exceedsCapacity = validSelected.size > capacityCount && capacityCount >= 0
@@ -3389,8 +4230,8 @@ fun DownloadAndBatchSheet(
                     text = when {
                         isLowStorage -> "Storage critically low (<50 MB reserve) · Free space to download"
                         exceedsCapacity -> "Selection (${validSelected.size}) exceeds free space · Up to $capacityCount eps will queue"
-                        validSelected.isNotEmpty() -> "Auto quality active · ${validSelected.size} selected fits within free phone storage"
-                        else -> "Auto quality active · ${downloadableEpisodes.size} remaining episodes ready to download"
+                        validSelected.isNotEmpty() -> "$qualityShortLabel active · ${validSelected.size} selected fits within free phone storage"
+                        else -> "$qualityShortLabel active · ${downloadableEpisodes.size} remaining episodes ready to download"
                     },
                     fontFamily = JetBrainsMono,
                     fontSize = 10.sp,
@@ -3446,7 +4287,7 @@ fun DownloadAndBatchSheet(
 
                     Box(
                         modifier = Modifier
-                            .height(38.dp)
+                            .height(48.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(
                                 when {
@@ -3536,38 +4377,28 @@ private fun MoreControlsSheet(
     video: VideoCard,
     fitVideoToScreen: Boolean,
     onSetFitVideoToScreen: (Boolean) -> Unit,
+    onEnterCleanView: () -> Unit,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
-    val audioManager = remember(context) {
-        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    }
-    val maxVolume = remember(audioManager) {
-        (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15).coerceAtLeast(1)
-    }
-    var mediaVolumeFraction by remember {
-        mutableFloatStateOf(
-            ((audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 8).toFloat() / maxVolume.toFloat())
-                .coerceIn(0f, 1f)
+    val isWatchLater = uiState.watchLater.contains(video.id)
+    val activeSleepMin = (uiState.sleepTimerRemainingSec + 59) / 60
+    var showAdvancedOptions by remember {
+        mutableStateOf(
+            uiState.stopAfterOneEp ||
+                uiState.autoSkipIntroSec > 0 ||
+                uiState.sleepTimerRemainingSec > 0
         )
     }
-    var brightnessFraction by remember {
-        val current = activity?.window?.attributes?.screenBrightness ?: -1f
-        val initial = if (current >= 0f) {
-            current.coerceIn(0.05f, 1f)
-        } else {
-            runCatching {
-                (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 140) / 255f)
-                    .coerceIn(0.05f, 1f)
-            }.getOrDefault(0.55f)
-        }
-        mutableFloatStateOf(initial)
-    }
-    val isWatchLater = uiState.watchLater.contains(video.id)
+
+    val sheetChipColors = FilterChipDefaults.filterChipColors(
+        containerColor = auraColors.surface2,
+        labelColor = auraColors.textSecondary,
+        selectedContainerColor = auraColors.accent,
+        selectedLabelColor = auraColors.onAccent
+    )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -3580,343 +4411,445 @@ private fun MoreControlsSheet(
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
-                .padding(bottom = 26.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "Playback Options",
-                style = MaterialTheme.typography.titleLarge,
-                color = auraColors.textPrimary
-            )
-
-            val sheetChipColors = FilterChipDefaults.filterChipColors(
-                containerColor = auraColors.surface2,
-                labelColor = auraColors.textSecondary,
-                selectedContainerColor = auraColors.accent,
-                selectedLabelColor = auraColors.onAccent
-            )
-            val sheetSliderColors = SliderDefaults.colors(
-                thumbColor = auraColors.accent,
-                activeTrackColor = auraColors.accent,
-                inactiveTrackColor = auraColors.surface3
-            )
-
-            // 1-Episode Auto-Stop Mode on Home Feed
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(auraColors.surface2)
-                    .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
-                    .clickable { viewModel.toggleStopAfterOneEp() }
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                    Text(
-                        text = "1-Episode Home Mode",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = auraColors.textPrimary
-                    )
-                    Text(
-                        text = "Stop after 1 episode on Home and move to the next drama",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = auraColors.textSecondary
-                    )
-                }
-                Switch(
-                    checked = uiState.stopAfterOneEp,
-                    onCheckedChange = { viewModel.setStopAfterOneEp(it) },
-                    modifier = Modifier.testTag("more_stop_one_ep_switch")
-                )
-            }
-
-            // Video Aspect Ratio (Fill / Fit)
-            Column {
-                Text(
-                    text = "Display Aspect",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textSecondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(false to "Fill Screen", true to "Fit Frame").forEach { (fit, label) ->
-                        val selected = fitVideoToScreen == fit
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onSetFitVideoToScreen(fit) },
-                            label = { Text(label, fontSize = 11.5.sp) },
-                            colors = sheetChipColors,
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = auraColors.borderSubtle,
-                                selectedBorderColor = auraColors.accent
-                            ),
-                            modifier = Modifier.testTag(if (fit) "aspect_fit_chip" else "aspect_fill_chip")
-                        )
-                    }
-                }
-            }
-
-            // Stream Quality Selector
-            Column {
-                Text(
-                    text = "Streaming Quality",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textSecondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        StreamQualityMode.AUTO to "Auto",
-                        StreamQualityMode.HIGH to "High HD",
-                        StreamQualityMode.DATA_SAVER to "Data Saver"
-                    ).forEach { (mode, label) ->
-                        val selected = uiState.streamQualityMode == mode
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.setStreamQualityMode(mode) },
-                            label = { Text(label, fontSize = 11.5.sp) },
-                            colors = sheetChipColors,
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = auraColors.borderSubtle,
-                                selectedBorderColor = auraColors.accent
-                            ),
-                            modifier = Modifier.testTag("quality_${mode.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-
-            // Screen Brightness & Media Volume Sliders
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.BrightnessHigh,
-                            contentDescription = null,
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Screen Brightness",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = auraColors.textSecondary
-                        )
-                    }
-                    Text(
-                        text = "${(brightnessFraction * 100f).toInt()}%",
-                        fontFamily = JetBrainsMono,
-                        fontSize = 11.sp,
-                        color = auraColors.accent
-                    )
-                }
-                Slider(
-                    value = brightnessFraction,
-                    onValueChange = { v ->
-                        val clamped = v.coerceIn(0.05f, 1.0f)
-                        brightnessFraction = clamped
-                        activity?.window?.let { win ->
-                            val lp = win.attributes
-                            lp.screenBrightness = clamped
-                            win.attributes = lp
-                        }
-                    },
-                    valueRange = 0.05f..1.0f,
-                    colors = sheetSliderColors,
-                    modifier = Modifier.testTag("brightness_slider")
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = null,
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Media Volume",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = auraColors.textSecondary
-                        )
-                    }
-                    Text(
-                        text = "${(mediaVolumeFraction * 100f).toInt()}%",
-                        fontFamily = JetBrainsMono,
-                        fontSize = 11.sp,
-                        color = auraColors.accent
-                    )
-                }
-                Slider(
-                    value = mediaVolumeFraction,
-                    onValueChange = { v ->
-                        val clamped = v.coerceIn(0f, 1f)
-                        mediaVolumeFraction = clamped
-                        val targetStep = (clamped * maxVolume).toInt().coerceIn(0, maxVolume)
-                        runCatching {
-                            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetStep, 0)
-                        }
-                        if (clamped > 0f && uiState.isMuted) {
-                            viewModel.toggleMute()
-                        }
-                    },
-                    valueRange = 0f..1f,
-                    colors = sheetSliderColors,
-                    modifier = Modifier.testTag("volume_slider")
-                )
-            }
-
-            Column {
-                Text(
-                    text = "Playback Speed",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textSecondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { speed ->
-                        val selected = uiState.playbackSpeed == speed
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.setPlaybackSpeed(speed) },
-                            label = {
-                                Text(
-                                    text = "${speed}x",
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 11.sp
-                                )
-                            },
-                            colors = sheetChipColors,
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = auraColors.borderSubtle,
-                                selectedBorderColor = auraColors.accent
-                            )
-                        )
-                    }
-                }
-            }
-
-            Column {
-                Text(
-                    text = "Skip Intro",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textSecondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(0 to "Off", 5 to "5s", 10 to "10s", 15 to "15s", 30 to "30s").forEach { (sec, label) ->
-                        val selected = uiState.autoSkipIntroSec == sec
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.setAutoSkipIntro(sec) },
-                            label = {
-                                Text(
-                                    text = label,
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 11.sp
-                                )
-                            },
-                            colors = sheetChipColors,
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = auraColors.borderSubtle,
-                                selectedBorderColor = auraColors.accent
-                            )
-                        )
-                    }
-                }
-            }
-
-            Column {
-                val activeSleepMin = (uiState.sleepTimerRemainingSec + 59) / 60
-                Text(
-                    text = if (uiState.sleepTimerRemainingSec > 0) "Sleep Timer ($activeSleepMin min left)" else "Sleep Timer",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textSecondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m").forEach { (mins, label) ->
-                        val selected = (mins == 0 && uiState.sleepTimerRemainingSec == 0) || (mins > 0 && activeSleepMin == mins)
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.startSleepTimer(mins) },
-                            label = { Text(label, fontSize = 11.sp) },
-                            colors = sheetChipColors,
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = auraColors.borderSubtle,
-                                selectedBorderColor = auraColors.accent
-                            )
-                        )
-                    }
-                }
-            }
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                OutlinedButton(
+                Text(
+                    text = "Playback Options",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.textPrimary
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close",
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // Primary Quick Actions Row (Merged Clean View & Lock + Watch Later)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MoreQuickActionTile(
+                    icon = if (uiState.playbackLocked) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                    label = if (uiState.playbackLocked) "Unlock View" else "Clean View & Lock",
+                    highlighted = uiState.playbackLocked,
+                    testTag = "clean_mode_toggle_button",
+                    onClick = onEnterCleanView,
+                    modifier = Modifier.weight(1f)
+                )
+                MoreQuickActionTile(
+                    icon = if (isWatchLater) Icons.Default.BookmarkAdded else Icons.Default.WatchLater,
+                    label = if (isWatchLater) "Saved" else "Watch Later",
+                    highlighted = isWatchLater,
+                    testTag = "more_watch_later_button",
                     onClick = {
                         viewModel.toggleWatchLater(video)
                         onDismiss()
                     },
                     modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = if (isWatchLater) Icons.Default.BookmarkAdded else Icons.Default.WatchLater,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isWatchLater) "In Watch Later" else "Watch Later")
+                )
+            }
+
+            // Grouped Primary Settings Card (Playback Speed, Quality, Display Aspect)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(auraColors.surface2.copy(alpha = 0.65f))
+                    .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                    .padding(13.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Playback Speed
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Playback Speed",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary
+                        )
+                        Text(
+                            text = "${uiState.playbackSpeed}x",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.accent
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { speed ->
+                            val selected = uiState.playbackSpeed == speed
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.setPlaybackSpeed(speed) },
+                                label = {
+                                    Text(
+                                        text = "${speed}x",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                },
+                                colors = sheetChipColors,
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = auraColors.borderSubtle,
+                                    selectedBorderColor = auraColors.accent
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
 
-                FilledTonalButton(
-                    onClick = {
-                        viewModel.togglePlaybackLock()
-                        onDismiss()
-                    },
-                    modifier = Modifier.weight(1f)
+                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
+
+                // Streaming Quality & Display Aspect compact row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Quality",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            StreamQualityMode.AUTO to "Auto",
+                            StreamQualityMode.HIGH to "HD",
+                            StreamQualityMode.DATA_SAVER to "Saver"
+                        ).forEach { (mode, label) ->
+                            val selected = uiState.streamQualityMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.setStreamQualityMode(mode) },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = sheetChipColors,
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = auraColors.borderSubtle,
+                                    selectedBorderColor = auraColors.accent
+                                ),
+                                modifier = Modifier.testTag("quality_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Screen Fit",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(false to "Fill", true to "Fit").forEach { (fit, label) ->
+                            val selected = fitVideoToScreen == fit
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSetFitVideoToScreen(fit) },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = sheetChipColors,
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = auraColors.borderSubtle,
+                                    selectedBorderColor = auraColors.accent
+                                ),
+                                modifier = Modifier.testTag(if (fit) "aspect_fit_chip" else "aspect_fill_chip")
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Advanced Section (hides Skip Intro, Sleep Timer, 1-EP Mode, CDN Mirror by default)
+            val activeSummary = remember(
+                uiState.stopAfterOneEp,
+                uiState.autoSkipIntroSec,
+                activeSleepMin
+            ) {
+                buildList {
+                    if (uiState.stopAfterOneEp) add("1-EP")
+                    if (uiState.autoSkipIntroSec > 0) add("Skip ${uiState.autoSkipIntroSec}s")
+                    if (activeSleepMin > 0) add("Sleep ${activeSleepMin}m")
+                }.joinToString(" · ")
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(auraColors.surface2.copy(alpha = 0.55f))
+                    .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                    .clickable { showAdvancedOptions = !showAdvancedOptions }
+                    .padding(horizontal = 14.dp, vertical = 11.dp)
+                    .testTag("more_advanced_options_toggle"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Lock,
+                        imageVector = Icons.Default.Tune,
                         contentDescription = null,
+                        tint = auraColors.textSecondary,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Lock Screen")
+                    Text(
+                        text = "Advanced Settings",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (activeSummary.isNotBlank()) {
+                        Text(
+                            text = activeSummary,
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.accent
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showAdvancedOptions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (showAdvancedOptions) "Hide advanced settings" else "Show advanced settings",
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = showAdvancedOptions) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(auraColors.surface2.copy(alpha = 0.50f))
+                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                        .padding(13.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Sleep Timer
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (activeSleepMin > 0) "Sleep (${activeSleepMin}m)" else "Sleep Timer",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = auraColors.textSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m").forEach { (mins, label) ->
+                                val selected = (mins == 0 && uiState.sleepTimerRemainingSec == 0) || (mins > 0 && activeSleepMin == mins)
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { viewModel.startSleepTimer(mins) },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    colors = sheetChipColors,
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = selected,
+                                        borderColor = auraColors.borderSubtle,
+                                        selectedBorderColor = auraColors.accent
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // Skip Intro
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Skip Intro",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = auraColors.textSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(0 to "Off", 5 to "5s", 10 to "10s", 15 to "15s", 30 to "30s").forEach { (sec, label) ->
+                                val selected = uiState.autoSkipIntroSec == sec
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { viewModel.setAutoSkipIntro(sec) },
+                                    label = { Text(label, fontFamily = JetBrainsMono, fontSize = 10.5.sp) },
+                                    colors = sheetChipColors,
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = selected,
+                                        borderColor = auraColors.borderSubtle,
+                                        selectedBorderColor = auraColors.accent
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // 1-Episode Home Mode
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { viewModel.toggleStopAfterOneEp() },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "1-Episode Home Mode",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "Move to next drama after 1 episode on Home",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = uiState.stopAfterOneEp,
+                            onCheckedChange = { viewModel.setStopAfterOneEp(it) },
+                            modifier = Modifier.testTag("more_stop_one_ep_switch")
+                        )
+                    }
+
+                    // Compact CDN Mirror Switcher
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "CDN Streaming Line",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = AuraApiClient.currentBase.removePrefix("https://").take(32),
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                color = auraColors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { viewModel.switchToFastestMirror() },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("more_switch_mirror_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SwapCalls,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (uiState.isProbingLines) "Testing..." else "Switch Line",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MoreQuickActionTile(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .heightIn(min = 66.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (highlighted) auraColors.accentSoft else auraColors.surface2)
+            .border(
+                0.75.dp,
+                if (highlighted) auraColors.accent.copy(alpha = 0.55f) else auraColors.borderSubtle,
+                RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (highlighted) auraColors.accent else auraColors.textPrimary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.height(5.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = if (highlighted) auraColors.accent else auraColors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

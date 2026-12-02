@@ -39,10 +39,15 @@ import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.InfiniteScrollTrigger
+import com.aurastream.app.ui.components.PaginatedListFooter
 import com.aurastream.app.ui.components.RankRowItem
+import com.aurastream.app.ui.components.ShimmerPosterGridSkeleton
 import com.aurastream.app.ui.components.ShimmerRankSkeletonList
+import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -177,12 +182,14 @@ fun SearchScreen(
         }
 
         if (uiState.searchQuery.isBlank()) {
+            val exploreListState = rememberPreservedLazyListState("tab:search:explore")
             PullToRefreshBox(
                 isRefreshing = uiState.isRefreshingCatalog,
                 onRefresh = { viewModel.refreshDiscoveryCatalog() },
                 modifier = Modifier.fillMaxSize()
             ) {
                 LazyColumn(
+                    state = exploreListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -230,6 +237,7 @@ fun SearchScreen(
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
+                                            .heightIn(min = 48.dp)
                                             .clip(RoundedCornerShape(50))
                                             .background(auraColors.surface2)
                                             .clickable {
@@ -237,28 +245,35 @@ fun SearchScreen(
                                                 keyboardController?.hide()
                                                 viewModel.submitSearch(term)
                                             }
-                                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                                            .padding(start = 14.dp, end = 2.dp)
                                     ) {
                                         Text(
                                             text = term,
                                             style = MaterialTheme.typography.labelLarge,
                                             color = auraColors.textPrimary
                                         )
-                                        Spacer(modifier = Modifier.width(4.dp))
                                         Box(
                                             modifier = Modifier
-                                                .size(22.dp)
+                                                .size(48.dp)
                                                 .clip(CircleShape)
                                                 .clickable { viewModel.removeSearchHistoryItem(term) }
                                                 .testTag("remove_search_hist_$term"),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "Remove $term",
-                                                tint = auraColors.textMuted,
-                                                modifier = Modifier.size(13.dp)
-                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(22.dp)
+                                                    .clip(CircleShape)
+                                                    .background(auraColors.surface3.copy(alpha = 0.5f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "Remove $term",
+                                                    tint = auraColors.textMuted,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -578,31 +593,30 @@ fun SearchScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 displayKeywords.forEach { kw ->
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .background(auraColors.surface2)
-                                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
-                                            .clickable {
-                                                focusManager.clearFocus()
-                                                keyboardController?.hide()
-                                                val matchedTag = flatTags.firstOrNull {
-                                                    it.name.equals(kw, ignoreCase = true) ||
-                                                        it.slug.equals(kw, ignoreCase = true)
-                                                }
-                                                if (matchedTag != null) {
-                                                    viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
-                                                } else {
-                                                    viewModel.submitSearch(kw)
-                                                }
+                                    Surface(
+                                        onClick = {
+                                            focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                            val matchedTag = flatTags.firstOrNull {
+                                                it.name.equals(kw, ignoreCase = true) ||
+                                                    it.slug.equals(kw, ignoreCase = true)
                                             }
-                                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                                            if (matchedTag != null) {
+                                                viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
+                                            } else {
+                                                viewModel.submitSearch(kw)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                        color = auraColors.surface2,
+                                        border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle)
                                     ) {
                                         Text(
                                             text = kw,
                                             style = MaterialTheme.typography.labelLarge,
                                             fontWeight = FontWeight.Medium,
-                                            color = auraColors.textPrimary
+                                            color = auraColors.textPrimary,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                                         )
                                     }
                                 }
@@ -658,175 +672,229 @@ fun SearchScreen(
                 }
 
                 if (searchTab == "dramas") {
-                    if (uiState.isSearching && uiState.searchResults.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(
-                                color = auraColors.accent,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(30.dp)
+                    PullToRefreshBox(
+                        isRefreshing = uiState.isSearching && uiState.searchResults.isNotEmpty(),
+                        onRefresh = { viewModel.submitSearch(uiState.searchQuery, forceRefresh = true) },
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (uiState.isSearching && uiState.searchResults.isEmpty()) {
+                            ShimmerPosterGridSkeleton(rows = 3)
+                        } else if (uiState.searchResults.isEmpty()) {
+                            val isOnline = viewModel.isNetworkAvailable()
+                            EmptyStateBox(
+                                icon = Icons.Default.SearchOff,
+                                title = "No Dramas Found",
+                                subtitle = if (isOnline) {
+                                    "No live catalog dramas matched \"${uiState.searchQuery}\". Try another title or genre."
+                                } else {
+                                    "You are offline and no downloaded or recent titles matched \"${uiState.searchQuery}\"."
+                                },
+                                ctaLabel = "Retry Search",
+                                onCtaClick = { viewModel.submitSearch(uiState.searchQuery, forceRefresh = true) }
                             )
-                        }
-                    } else if (uiState.searchResults.isEmpty()) {
-                        val isOnline = viewModel.isNetworkAvailable()
-                        EmptyStateBox(
-                            icon = Icons.Default.SearchOff,
-                            title = "No Dramas Found",
-                            subtitle = if (isOnline) {
-                                "No live catalog dramas matched \"${uiState.searchQuery}\". Try another title or genre."
-                            } else {
-                                "You are offline and no downloaded or recent titles matched \"${uiState.searchQuery}\"."
-                            },
-                            ctaLabel = "Retry Search",
-                            onCtaClick = { viewModel.submitSearch() }
-                        )
-                    } else {
-                        val rows = remember(uiState.searchResults) {
-                            uiState.searchResults.chunked(2)
-                        }
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            items(rows, key = { row -> row.first().id }) { rowCards ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    rowCards.forEach { card ->
-                                        DramaPosterCard(
-                                            video = card,
-                                            isSaved = uiState.favs.contains(card.id),
-                                            onClick = {
-                                                focusManager.clearFocus()
-                                                keyboardController?.hide()
-                                                viewModel.openDramaInFeed(card, uiState.searchResults)
-                                            },
-                                            onToggleSave = { viewModel.toggleFavorite(card) },
-                                            modifier = Modifier.weight(1f)
-                                        )
+                        } else {
+                            val rows = remember(uiState.searchResults) {
+                                uiState.searchResults.chunked(2)
+                            }
+                            val resultListState = rememberPreservedLazyListState("tab:search:dramas:${uiState.searchQuery.trim()}")
+                            InfiniteScrollTrigger(
+                                listState = resultListState,
+                                bufferItems = 3,
+                                enabled = uiState.hasMoreSearchVideos && !uiState.isSearching,
+                                isLoading = uiState.isLoadingMoreSearchVideos,
+                                itemCount = rows.size,
+                                onLoadMore = { viewModel.loadMoreSearchVideos() }
+                            )
+                            LazyColumn(
+                                state = resultListState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(rows, key = { row -> row.first().id }) { rowCards ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        rowCards.forEach { card ->
+                                            DramaPosterCard(
+                                                video = card,
+                                                isSaved = uiState.favs.contains(card.id),
+                                                onClick = {
+                                                    focusManager.clearFocus()
+                                                    keyboardController?.hide()
+                                                    viewModel.openDramaInFeed(card, uiState.searchResults)
+                                                },
+                                                onToggleSave = { viewModel.toggleFavorite(card) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (rowCards.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
                                     }
-                                    if (rowCards.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
+                                }
+                                item(key = "search_videos_load_more_footer") {
+                                    val scope = rememberCoroutineScope()
+                                    PaginatedListFooter(
+                                        keyToken = "search_v:${uiState.searchQuery}",
+                                        itemCount = uiState.searchResults.size,
+                                        hasMore = uiState.hasMoreSearchVideos && !uiState.isSearching,
+                                        isLoading = uiState.isLoadingMoreSearchVideos,
+                                        loadingLabel = "Loading more matches...",
+                                        loadMoreLabel = "Load More Results",
+                                        endLabel = "All ${uiState.searchResults.size} matches shown",
+                                        onLoadMore = { viewModel.loadMoreSearchVideos() },
+                                        onBackToTop = {
+                                            scope.launch { resultListState.animateScrollToItem(0) }
+                                        }
+                                    )
                                 }
                             }
                         }
                     }
                 } else {
-                    if (uiState.isSearching && uiState.searchPostResults.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(
-                                color = auraColors.accent,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(30.dp)
+                    PullToRefreshBox(
+                        isRefreshing = uiState.isSearching && uiState.searchPostResults.isNotEmpty(),
+                        onRefresh = { viewModel.submitSearch(uiState.searchQuery, forceRefresh = true) },
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (uiState.isSearching && uiState.searchPostResults.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 48.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    color = auraColors.accent,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                        } else if (uiState.searchPostResults.isEmpty()) {
+                            val isOnline = viewModel.isNetworkAvailable()
+                            EmptyStateBox(
+                                icon = Icons.Default.Forum,
+                                title = "No Community Posts Found",
+                                subtitle = if (isOnline) {
+                                    "No community discussions matched \"${uiState.searchQuery}\"."
+                                } else {
+                                    "You are offline. Reconnect to search community posts."
+                                },
+                                ctaLabel = "Retry Search",
+                                onCtaClick = { viewModel.submitSearch(uiState.searchQuery, forceRefresh = true) }
                             )
-                        }
-                    } else if (uiState.searchPostResults.isEmpty()) {
-                        val isOnline = viewModel.isNetworkAvailable()
-                        EmptyStateBox(
-                            icon = Icons.Default.Forum,
-                            title = "No Community Posts Found",
-                            subtitle = if (isOnline) {
-                                "No community discussions matched \"${uiState.searchQuery}\"."
-                            } else {
-                                "You are offline. Reconnect to search community posts."
-                            },
-                            ctaLabel = "Retry Search",
-                            onCtaClick = { viewModel.submitSearch() }
-                        )
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            items(uiState.searchPostResults, key = { it.id }) { post ->
-                                val postAuthorName = post.author.name.ifBlank { "AuraStream Studio" }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(auraColors.surface1)
-                                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            focusManager.clearFocus()
-                                            keyboardController?.hide()
-                                            viewModel.pushSubScreen(SubScreen.PostDetail(post))
-                                        }
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    DecryptingCoverImage(
-                                        coverUrl = post.cover,
-                                        title = post.title,
-                                        seedId = post.id,
-                                        maxDecodeDimensionPx = 280,
+                        } else {
+                            val postListState = rememberPreservedLazyListState("tab:search:posts:${uiState.searchQuery.trim()}")
+                            InfiniteScrollTrigger(
+                                listState = postListState,
+                                bufferItems = 4,
+                                enabled = uiState.hasMoreSearchPosts && !uiState.isSearching,
+                                isLoading = uiState.isLoadingMoreSearchPosts,
+                                itemCount = uiState.searchPostResults.size,
+                                onLoadMore = { viewModel.loadMoreSearchPosts() }
+                            )
+                            LazyColumn(
+                                state = postListState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 108.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(uiState.searchPostResults, key = { it.id }) { post ->
+                                    val postAuthorName = post.author.name.ifBlank { "AuraStream Studio" }
+                                    Row(
                                         modifier = Modifier
-                                            .size(64.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = "@$postAuthorName",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = auraColors.accent,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .clickable {
-                                                        focusManager.clearFocus()
-                                                        keyboardController?.hide()
-                                                        val resolvedId = viewModel.resolveAuthorId(post.author)
-                                                        viewModel.pushSubScreen(
-                                                            SubScreen.CreatorProfile(
-                                                                post.author.copy(id = resolvedId, name = postAuthorName)
-                                                            )
-                                                        )
-                                                    }
-                                                    .padding(vertical = 2.dp)
-                                            )
-                                            if (post.hot > 0) {
-                                                Text(
-                                                    text = if (post.hot >= 1000) "· ${post.hot / 1000}K views" else "· ${post.hot} views",
-                                                    fontFamily = JetBrainsMono,
-                                                    fontSize = 10.sp,
-                                                    color = auraColors.textMuted
-                                                )
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(auraColors.surface1)
+                                            .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                viewModel.pushSubScreen(SubScreen.PostDetail(post))
                                             }
+                                            .padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        DecryptingCoverImage(
+                                            coverUrl = post.cover,
+                                            title = post.title,
+                                            seedId = post.id,
+                                            maxDecodeDimensionPx = 280,
+                                            modifier = Modifier
+                                                .size(64.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "@$postAuthorName",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.accent,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .minimumInteractiveComponentSize()
+                                                        .clickable {
+                                                            focusManager.clearFocus()
+                                                            keyboardController?.hide()
+                                                            val resolvedId = viewModel.resolveAuthorId(post.author)
+                                                            viewModel.pushSubScreen(
+                                                                SubScreen.CreatorProfile(
+                                                                    post.author.copy(id = resolvedId, name = postAuthorName)
+                                                                )
+                                                            )
+                                                        }
+                                                        .padding(vertical = 2.dp, horizontal = 4.dp)
+                                                )
+                                                if (post.hot > 0) {
+                                                    Text(
+                                                        text = if (post.hot >= 1000) "· ${post.hot / 1000}K views" else "· ${post.hot} views",
+                                                        fontFamily = JetBrainsMono,
+                                                        fontSize = 10.sp,
+                                                        color = auraColors.textMuted
+                                                    )
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = post.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = auraColors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                text = post.desc,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = auraColors.textSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = post.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = auraColors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = post.desc,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = auraColors.textSecondary,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
                                     }
+                                }
+                                item(key = "search_posts_load_more_footer") {
+                                    val scope = rememberCoroutineScope()
+                                    PaginatedListFooter(
+                                        keyToken = "search_p:${uiState.searchQuery}",
+                                        itemCount = uiState.searchPostResults.size,
+                                        hasMore = uiState.hasMoreSearchPosts && !uiState.isSearching,
+                                        isLoading = uiState.isLoadingMoreSearchPosts,
+                                        loadingLabel = "Loading more posts...",
+                                        loadMoreLabel = "Load More Posts",
+                                        endLabel = "All ${uiState.searchPostResults.size} posts shown",
+                                        onLoadMore = { viewModel.loadMoreSearchPosts() },
+                                        onBackToTop = {
+                                            scope.launch { postListState.animateScrollToItem(0) }
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -848,8 +916,9 @@ fun RankingsScreen(
     val auraColors = LocalAuraColors.current
 
     LaunchedEffect(initialType) {
-        if (uiState.rankingType != initialType || uiState.rankingItems.isEmpty()) {
-            viewModel.setRankingType(initialType)
+        val targetType = initialType.ifBlank { uiState.rankingType.ifBlank { "hot" } }
+        if (uiState.rankingItems.isEmpty() || uiState.rankingType != targetType) {
+            viewModel.setRankingType(targetType)
         }
     }
 
@@ -871,7 +940,7 @@ fun RankingsScreen(
             IconButton(
                 onClick = onBack,
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(auraColors.surface1)
                     .border(0.8.dp, auraColors.borderSubtle, CircleShape)
@@ -974,7 +1043,9 @@ fun RankingsScreen(
                         )
                     }
                 }
+                val rankListState = rememberPreservedLazyListState("sub:rankings:${uiState.rankingType}")
                 LazyColumn(
+                    state = rankListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)

@@ -42,13 +42,24 @@ import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import com.aurastream.app.ui.components.ContinueWatchingBar
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.InfiniteScrollTrigger
+import com.aurastream.app.ui.components.LocalAuraScrollStates
+import com.aurastream.app.ui.components.PaginatedListFooter
+import com.aurastream.app.ui.components.ShimmerPosterGridSkeleton
 import com.aurastream.app.ui.components.ShimmerPosterSkeletonRow
+import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,24 +68,35 @@ fun CategoriesScreen(
     viewModel: AuraViewModel
 ) {
     val auraColors = LocalAuraColors.current
-    val shortDramas = remember(uiState.shortDramas, uiState.homeCatalog) {
-        uiState.shortDramas.ifEmpty { uiState.homeCatalog.filter { it.cate == "ai-duanju" } }
-            .distinctBy { it.id }
+    val shortDramas = remember(uiState.shortDramas, uiState.homeCatalog, uiState.isLoadingShortDramas) {
+        if (uiState.shortDramas.isNotEmpty()) {
+            uiState.shortDramas.distinctBy { it.id }
+        } else if (uiState.isLoadingShortDramas) {
+            emptyList()
+        } else {
+            uiState.homeCatalog.filter { it.cate == "ai-duanju" }.distinctBy { it.id }
+        }
     }
-    val animeDramas = remember(uiState.animeDramas, uiState.homeCatalog) {
-        uiState.animeDramas.ifEmpty { uiState.homeCatalog.filter { it.cate == "ai-manju" } }
-            .distinctBy { it.id }
+    val animeDramas = remember(uiState.animeDramas, uiState.homeCatalog, uiState.isLoadingAnimeDramas) {
+        if (uiState.animeDramas.isNotEmpty()) {
+            uiState.animeDramas.distinctBy { it.id }
+        } else if (uiState.isLoadingAnimeDramas) {
+            emptyList()
+        } else {
+            uiState.homeCatalog.filter { it.cate == "ai-manju" }.distinctBy { it.id }
+        }
     }
     val featuredHero = remember(uiState.homeCatalog, shortDramas) {
         (uiState.homeCatalog.ifEmpty { shortDramas })
             .distinctBy { it.id }
-            .sortedByDescending { it.hot }
             .take(5)
     }
 
     val bgBrush = Brush.verticalGradient(
         listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
     )
+
+    val listState = rememberPreservedLazyListState("tab:categories")
 
     PullToRefreshBox(
         isRefreshing = uiState.isRefreshingCatalog,
@@ -86,6 +108,7 @@ fun CategoriesScreen(
             .testTag("categories_screen_root")
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 112.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -246,7 +269,7 @@ fun CategoriesScreen(
                     title = "Short Dramas",
                     subtitle = "Fast-paced & viral short series",
                     items = shortDramas,
-                    isLoading = uiState.isLoadingFeed || uiState.isRefreshingCatalog,
+                    isLoading = uiState.isLoadingShortDramas || uiState.isLoadingFeed || uiState.isRefreshingCatalog,
                     favIds = uiState.favs,
                     onViewAll = {
                         viewModel.pushSubScreen(SubScreen.Channel("ai-duanju", "Short Dramas"))
@@ -266,7 +289,7 @@ fun CategoriesScreen(
                     title = "Anime Dramas",
                     subtitle = "Animated comic dramas · Weekly updates",
                     items = animeDramas,
-                    isLoading = uiState.isLoadingFeed || uiState.isRefreshingCatalog,
+                    isLoading = uiState.isLoadingAnimeDramas || uiState.isLoadingFeed || uiState.isRefreshingCatalog,
                     favIds = uiState.favs,
                     onViewAll = {
                         viewModel.pushSubScreen(SubScreen.Channel("ai-manju", "Anime Dramas"))
@@ -323,9 +346,10 @@ fun CategoriesScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { viewModel.pushSubScreen(SubScreen.CommunityPosts) }
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
                             .testTag("hub_community_card")
                     ) {
                         Text(
@@ -363,16 +387,21 @@ fun CategoriesScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = auraColors.textMuted
                         )
-                        Text(
-                            text = "Retry",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = auraColors.accent,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { viewModel.refreshDiscoveryCatalog() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent
+                            )
+                        }
                     }
                 } else {
                     LazyRow(
@@ -466,6 +495,7 @@ private fun FeaturedHeroCarousel(
     ) {
         HorizontalPager(
             state = pagerState,
+            key = { idx -> items[idx].id },
             pageSpacing = 12.dp,
             modifier = Modifier.fillMaxWidth()
         ) { idx ->
@@ -712,10 +742,11 @@ private fun HeroInfoBlock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(50))
                     .background(auraColors.accent)
                     .clickable(onClick = onWatch)
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
@@ -734,11 +765,12 @@ private fun HeroInfoBlock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(50))
                     .background(pillBg)
                     .border(0.8.dp, pillBorder, RoundedCornerShape(50))
                     .clickable(onClick = onToggleSave)
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
             ) {
                 Icon(
                     imageVector = if (isSaved) Icons.Default.Star else Icons.Outlined.StarBorder,
@@ -864,9 +896,10 @@ private fun ChannelCarouselSection(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(onClick = onViewAll)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = "All",
@@ -901,16 +934,21 @@ private fun ChannelCarouselSection(
                     style = MaterialTheme.typography.bodySmall,
                     color = auraColors.textMuted
                 )
-                Text(
-                    text = "Retry",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = auraColors.accent,
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(onClick = onRetry)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "Retry",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.accent
+                    )
+                }
             }
         } else {
             LazyRow(
@@ -930,6 +968,7 @@ private fun ChannelCarouselSection(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChannelDetailScreen(
     cate: String,
@@ -939,27 +978,50 @@ fun ChannelDetailScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    var sortMode by remember { mutableStateOf("hot") }
-    var statusFilter by remember { mutableStateOf("all") }
+    val scrollStore = LocalAuraScrollStates.current
+    val coroutineScope = rememberCoroutineScope()
+    val sortStoreKey = "sub:channel:$cate:sort"
+    val statusStoreKey = "sub:channel:$cate:status"
+    var sortMode by remember(cate) {
+        mutableStateOf(scrollStore.getString(sortStoreKey, uiState.channelSortByCate[cate] ?: "latest"))
+    }
+    var statusFilter by remember(cate) { mutableStateOf(scrollStore.getString(statusStoreKey, "all")) }
+    val listState = rememberPreservedLazyListState("sub:channel:$cate")
 
-    val filtered = remember(uiState.channelVideos, uiState.homeCatalog, cate, sortMode, statusFilter) {
-        val base = uiState.channelVideos[cate].orEmpty().ifEmpty {
-            when (cate) {
+    // Keep strict append-only server order across pages so newly loaded pages ALWAYS append below the viewport
+    val filtered = remember(uiState.channelVideos, uiState.homeCatalog, uiState.isLoadingChannel, cate, statusFilter) {
+        val channelLoaded = uiState.channelVideos[cate]
+        val base = when {
+            channelLoaded != null -> channelLoaded
+            uiState.isLoadingChannel -> emptyList()
+            else -> when (cate) {
                 "originals", "original" -> uiState.homeCatalog.filter { it.isOriginal == 1 }
                 else -> uiState.homeCatalog.filter { it.cate == cate }
             }
         }
-
-        val byStatus = when (statusFilter) {
+        when (statusFilter) {
             "finished" -> base.filter { it.isFinished }
             "ongoing" -> base.filter { !it.isFinished }
             else -> base
         }
+    }
+    val rows = remember(filtered) { filtered.chunked(2) }
+    val hasMoreChannel = uiState.channelHasMoreByCate[cate] ?: (filtered.size >= 8)
+    val showScrollTop by remember(listState) {
+        derivedStateOf { listState.firstVisibleItemIndex >= 5 }
+    }
 
-        when (sortMode) {
-            "score" -> byStatus.sortedByDescending { it.score }
-            "episodes" -> byStatus.sortedByDescending { it.episodeCount }
-            else -> byStatus.sortedByDescending { it.hot }
+    InfiniteScrollTrigger(
+        listState = listState,
+        bufferItems = 3,
+        enabled = hasMoreChannel && !uiState.isLoadingChannel,
+        isLoading = uiState.isLoadingMoreChannel,
+        itemCount = rows.size,
+        onLoadMore = { viewModel.loadMoreChannelVideos(cate, sortMode) }
+    )
+    LaunchedEffect(statusFilter, filtered.size, hasMoreChannel, uiState.isLoadingChannel, uiState.isLoadingMoreChannel) {
+        if (statusFilter != "all" && filtered.size < 6 && hasMoreChannel && !uiState.isLoadingChannel && !uiState.isLoadingMoreChannel) {
+            viewModel.loadMoreChannelVideos(cate, sortMode)
         }
     }
 
@@ -970,21 +1032,39 @@ fun ChannelDetailScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        SubScreenTopBar(title = title, subtitle = "${filtered.size} titles available", onBack = onBack)
+        SubScreenTopBar(
+            title = title,
+            subtitle = if (uiState.isLoadingChannel && filtered.isEmpty()) "Loading series..." else "${filtered.size} titles available",
+            onBack = onBack
+        )
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .horizontalScroll(rememberScrollState()),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf("hot" to "Most Popular", "score" to "Highest Score", "episodes" to "Full Length").forEach { (k, label) ->
+            listOf(
+                "hot" to "Most Popular",
+                "latest" to "Latest",
+                "score" to "Highest Score",
+                "episodes" to "Full Length"
+            ).forEach { (k, label) ->
                 val selected = sortMode == k
                 FilterChip(
                     selected = selected,
-                    onClick = { sortMode = k },
-                    label = { Text(label) },
+                    onClick = {
+                        if (sortMode != k) {
+                            sortMode = k
+                            scrollStore.saveString(sortStoreKey, k)
+                            scrollStore.save("sub:channel:$cate", 0, 0)
+                            coroutineScope.launch { listState.scrollToItem(0) }
+                            viewModel.loadChannelVideos(cate, sort = k, forceRefresh = false)
+                        }
+                    },
+                    label = { Text(label, maxLines = 1) },
+                    shape = RoundedCornerShape(12.dp),
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = auraColors.surface1,
                         labelColor = auraColors.textSecondary,
@@ -1003,8 +1083,16 @@ fun ChannelDetailScreen(
                 val selected = statusFilter == k
                 FilterChip(
                     selected = selected,
-                    onClick = { statusFilter = k },
-                    label = { Text(label) },
+                    onClick = {
+                        if (statusFilter != k) {
+                            statusFilter = k
+                            scrollStore.saveString(statusStoreKey, k)
+                            scrollStore.save("sub:channel:$cate", 0, 0)
+                            coroutineScope.launch { listState.scrollToItem(0) }
+                        }
+                    },
+                    label = { Text(label, maxLines = 1) },
+                    shape = RoundedCornerShape(12.dp),
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = auraColors.surface1,
                         labelColor = auraColors.textSecondary,
@@ -1020,67 +1108,102 @@ fun ChannelDetailScreen(
                 )
             }
         }
+        HorizontalDivider(
+            thickness = 0.6.dp,
+            color = auraColors.borderSubtle.copy(alpha = 0.65f)
+        )
 
-        if (filtered.isEmpty()) {
-            EmptyStateBox(
-                icon = Icons.Default.Movie,
-                title = "No $title Available",
-                subtitle = "No series loaded for this filter or source right now.",
-                ctaLabel = "Retry",
-                onCtaClick = {
-                    statusFilter = "all"
-                    viewModel.loadChannelVideos(cate)
-                }
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+        Box(modifier = Modifier.fillMaxSize()) {
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshingSubScreen,
+                onRefresh = { viewModel.loadChannelVideos(cate, sort = sortMode, forceRefresh = true) },
+                modifier = Modifier.fillMaxSize()
             ) {
-                val rows = filtered.chunked(2)
-                items(rows, key = { row -> row.first().id }) { rowCards ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                if (uiState.isLoadingChannel && filtered.isEmpty()) {
+                    ShimmerPosterGridSkeleton(rows = 3)
+                } else if (filtered.isEmpty()) {
+                    EmptyStateBox(
+                        icon = Icons.Default.Movie,
+                        title = "No $title Available",
+                        subtitle = "No series loaded for this filter or source right now.",
+                        ctaLabel = "Retry",
+                        onCtaClick = {
+                            statusFilter = "all"
+                            scrollStore.saveString(statusStoreKey, "all")
+                            viewModel.loadChannelVideos(cate, sort = sortMode, forceRefresh = true)
+                        }
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        rowCards.forEach { card ->
-                            DramaPosterCard(
-                                video = card,
-                                isSaved = uiState.favs.contains(card.id),
-                                onClick = { viewModel.openDramaInFeed(card, filtered) },
-                                onToggleSave = { viewModel.toggleFavorite(card) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (rowCards.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
-                val hasMoreChannel = uiState.channelHasMoreByCate[cate] ?: (filtered.size >= 12)
-                if (hasMoreChannel) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 6.dp, bottom = 12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (uiState.isLoadingMoreChannel) {
-                                CircularProgressIndicator(
-                                    color = auraColors.accent,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            } else {
-                                OutlinedButton(
-                                    onClick = { viewModel.loadMoreChannelVideos(cate, sortMode) },
-                                    modifier = Modifier.testTag("channel_load_more_button")
-                                ) {
-                                    Text("Load More Series")
+                        items(rows, key = { row -> row.first().id }) { rowCards ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                rowCards.forEach { card ->
+                                    DramaPosterCard(
+                                        video = card,
+                                        isSaved = uiState.favs.contains(card.id),
+                                        onClick = { viewModel.openDramaInFeed(card, filtered) },
+                                        onToggleSave = { viewModel.toggleFavorite(card) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (rowCards.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
+                        item(key = "channel_load_more_footer") {
+                            PaginatedListFooter(
+                                keyToken = "$cate:$sortMode:$statusFilter",
+                                itemCount = filtered.size,
+                                hasMore = hasMoreChannel,
+                                isLoading = uiState.isLoadingMoreChannel,
+                                loadingLabel = "Loading more series...",
+                                loadMoreLabel = "Load More Series",
+                                endLabel = "All ${filtered.size} titles loaded",
+                                buttonTestTag = "channel_load_more_button",
+                                onLoadMore = { viewModel.loadMoreChannelVideos(cate, sortMode) },
+                                onBackToTop = {
+                                    coroutineScope.launch { listState.animateScrollToItem(0) }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showScrollTop,
+                enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 18.dp, bottom = 18.dp)
+            ) {
+                Surface(
+                    onClick = { coroutineScope.launch { listState.animateScrollToItem(0) } },
+                    shape = CircleShape,
+                    color = auraColors.surface1,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .border(0.8.dp, auraColors.borderSubtle, CircleShape)
+                        .testTag("channel_back_to_top")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "Back to top",
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
             }
@@ -1088,6 +1211,7 @@ fun ChannelDetailScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TopicsScreen(
     uiState: AuraUiState,
@@ -1095,6 +1219,7 @@ fun TopicsScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val listState = rememberPreservedLazyListState("sub:topics")
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1108,73 +1233,81 @@ fun TopicsScreen(
             onBack = onBack
         )
 
-        if (uiState.topics.isEmpty()) {
-            EmptyStateBox(
-                icon = Icons.Default.CollectionsBookmark,
-                title = "No Collections Loaded",
-                subtitle = "Unable to load curated anthologies from the active streaming line.",
-                ctaLabel = "Retry",
-                onCtaClick = { viewModel.refreshDiscoveryCatalog() }
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                items(uiState.topics, key = { it.id }) { topic ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(auraColors.surface1)
-                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
-                        .clickable {
-                            viewModel.pushSubScreen(SubScreen.TopicDetail(topic))
-                        }
-                        .padding(14.dp)
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingCatalog,
+            onRefresh = { viewModel.refreshDiscoveryCatalog() },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (uiState.topics.isEmpty()) {
+                EmptyStateBox(
+                    icon = Icons.Default.CollectionsBookmark,
+                    title = "No Collections Loaded",
+                    subtitle = "Unable to load curated anthologies from the active streaming line.",
+                    ctaLabel = "Retry",
+                    onCtaClick = { viewModel.refreshDiscoveryCatalog() }
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        DecryptingCoverImage(
-                            coverUrl = topic.cover,
-                            title = topic.title,
-                            seedId = topic.id,
+                    items(uiState.topics, key = { it.id }) { topic ->
+                        Column(
                             modifier = Modifier
-                                .size(72.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${topic.videoCount} SERIES COLLECTION",
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = auraColors.accent
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = topic.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = auraColors.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = topic.intro,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(auraColors.surface1)
+                                .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                                .clickable {
+                                    viewModel.pushSubScreen(SubScreen.TopicDetail(topic))
+                                }
+                                .padding(14.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                DecryptingCoverImage(
+                                    coverUrl = topic.cover,
+                                    title = topic.title,
+                                    seedId = topic.id,
+                                    modifier = Modifier
+                                        .size(72.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${topic.videoCount} SERIES COLLECTION",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.accent
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = topic.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = auraColors.textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = topic.intro,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TopicDetailScreen(
     topic: TopicCard,
@@ -1183,6 +1316,7 @@ fun TopicDetailScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val listState = rememberPreservedLazyListState("sub:topic:${topic.slug}")
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1195,38 +1329,49 @@ fun TopicDetailScreen(
             subtitle = topic.intro,
             onBack = onBack
         )
-        val topicList = uiState.topicVideos[topic.slug].orEmpty()
-        if (topicList.isEmpty()) {
-            EmptyStateBox(
-                icon = Icons.Default.CollectionsBookmark,
-                title = "Collection Empty",
-                subtitle = "Series for \"${topic.title}\" could not be loaded right now.",
-                ctaLabel = "Retry",
-                onCtaClick = { viewModel.loadTopicVideos(topic.slug) }
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                val rows = topicList.chunked(2)
-                items(rows, key = { row -> row.first().id }) { rowCards ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        rowCards.forEach { card ->
-                            DramaPosterCard(
-                                video = card,
-                                isSaved = uiState.favs.contains(card.id),
-                                onClick = { viewModel.openDramaInFeed(card, topicList) },
-                                onToggleSave = { viewModel.toggleFavorite(card) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (rowCards.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
+        val loadedTopicList = uiState.topicVideos[topic.slug]
+        val isLoadingTopic = loadedTopicList == null
+        val topicList = loadedTopicList.orEmpty()
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingSubScreen,
+            onRefresh = { viewModel.loadTopicVideos(topic.slug, pullRefresh = true) },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (isLoadingTopic) {
+                ShimmerPosterGridSkeleton(rows = 3)
+            } else if (topicList.isEmpty()) {
+                EmptyStateBox(
+                    icon = Icons.Default.CollectionsBookmark,
+                    title = "Collection Empty",
+                    subtitle = "Series for \"${topic.title}\" could not be loaded right now.",
+                    ctaLabel = "Retry",
+                    onCtaClick = { viewModel.loadTopicVideos(topic.slug, pullRefresh = true) }
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val rows = topicList.chunked(2)
+                    items(rows, key = { row -> row.first().id }) { rowCards ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            rowCards.forEach { card ->
+                                DramaPosterCard(
+                                    video = card,
+                                    isSaved = uiState.favs.contains(card.id),
+                                    onClick = { viewModel.openDramaInFeed(card, topicList) },
+                                    onToggleSave = { viewModel.toggleFavorite(card) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (rowCards.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -1235,7 +1380,7 @@ fun TopicDetailScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun TagsDirectoryScreen(
     uiState: AuraUiState,
@@ -1243,6 +1388,7 @@ fun TagsDirectoryScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val listState = rememberPreservedLazyListState("sub:tags")
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1255,64 +1401,71 @@ fun TagsDirectoryScreen(
             subtitle = "Browse series by narrative archetype",
             onBack = onBack
         )
-        if (uiState.tagGroups.isEmpty()) {
-            EmptyStateBox(
-                icon = Icons.Default.LocalOffer,
-                title = "No Genres Loaded",
-                subtitle = "Unable to load genre tags from the current streaming source.",
-                ctaLabel = "Retry",
-                onCtaClick = { viewModel.refreshDiscoveryCatalog() }
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
-            ) {
-                items(uiState.tagGroups, key = { it.id }) { group ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(auraColors.surface1)
-                            .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
-                            .padding(14.dp)
-                    ) {
-                        Text(
-                            text = group.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = auraColors.textPrimary
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingCatalog,
+            onRefresh = { viewModel.refreshDiscoveryCatalog() },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (uiState.tagGroups.isEmpty()) {
+                EmptyStateBox(
+                    icon = Icons.Default.LocalOffer,
+                    title = "No Genres Loaded",
+                    subtitle = "Unable to load genre tags from the current streaming source.",
+                    ctaLabel = "Retry",
+                    onCtaClick = { viewModel.refreshDiscoveryCatalog() }
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    items(uiState.tagGroups, key = { it.id }) { group ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(auraColors.surface1)
+                                .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                                .padding(14.dp)
                         ) {
-                            group.tags.forEach { tag ->
-                                AssistChip(
-                                    onClick = {
-                                        viewModel.pushSubScreen(SubScreen.TagDetail(tag))
-                                    },
-                                    label = {
-                                        Text(
-                                            text = if (tag.hotScore >= 1000) {
-                                                "${tag.name} (${tag.hotScore / 1000}K)"
-                                            } else if (tag.hotScore > 0) {
-                                                "${tag.name} (${tag.hotScore})"
-                                            } else {
-                                                tag.name
-                                            }
+                            Text(
+                                text = group.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = auraColors.textPrimary
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                group.tags.forEach { tag ->
+                                    AssistChip(
+                                        onClick = {
+                                            viewModel.pushSubScreen(SubScreen.TagDetail(tag))
+                                        },
+                                        label = {
+                                            Text(
+                                                text = if (tag.hotScore >= 1000) {
+                                                    "${tag.name} (${tag.hotScore / 1000}K)"
+                                                } else if (tag.hotScore > 0) {
+                                                    "${tag.name} (${tag.hotScore})"
+                                                } else {
+                                                    tag.name
+                                                }
+                                            )
+                                        },
+                                        colors = AssistChipDefaults.assistChipColors(
+                                            containerColor = auraColors.surface2,
+                                            labelColor = auraColors.textPrimary
+                                        ),
+                                        border = AssistChipDefaults.assistChipBorder(
+                                            enabled = true,
+                                            borderColor = auraColors.borderSubtle
                                         )
-                                    },
-                                    colors = AssistChipDefaults.assistChipColors(
-                                        containerColor = auraColors.surface2,
-                                        labelColor = auraColors.textPrimary
-                                    ),
-                                    border = AssistChipDefaults.assistChipBorder(
-                                        enabled = true,
-                                        borderColor = auraColors.borderSubtle
                                     )
-                                )
+                                }
                             }
                         }
                     }
@@ -1322,6 +1475,7 @@ fun TagsDirectoryScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TagDetailScreen(
     tag: TagItem,
@@ -1330,18 +1484,32 @@ fun TagDetailScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val coroutineScope = rememberCoroutineScope()
+    val listState = rememberPreservedLazyListState("sub:tag:${tag.slug}")
     val loadedTagList = uiState.tagVideos[tag.slug]
     val isLoading = loadedTagList == null
+    // Wait for remote tag response while loading so cards never swap from local fallback to remote list right before a tap
     val matches = remember(tag, loadedTagList, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {
-        val remote = loadedTagList.orEmpty()
-        val local = (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
-            .distinctBy { it.id }
-            .filter { card ->
-                card.tags.any { it.contains(tag.name, ignoreCase = true) || it.equals(tag.slug, ignoreCase = true) } ||
-                    card.description.contains(tag.name, ignoreCase = true)
-            }
-        (remote + local).distinctBy { it.id }
+        when {
+            loadedTagList == null -> emptyList()
+            loadedTagList.isNotEmpty() -> loadedTagList
+            else -> (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
+                .distinctBy { it.id }
+                .filter { card ->
+                    card.tags.any { it.contains(tag.name, ignoreCase = true) || it.equals(tag.slug, ignoreCase = true) }
+                }
+        }
     }
+    val rows = remember(matches) { matches.chunked(2) }
+    val hasMoreTag = uiState.tagHasMoreBySlug[tag.slug] ?: ((loadedTagList?.size ?: 0) >= 8)
+    InfiniteScrollTrigger(
+        listState = listState,
+        bufferItems = 3,
+        enabled = hasMoreTag,
+        isLoading = uiState.isLoadingMoreTag,
+        itemCount = rows.size,
+        onLoadMore = { viewModel.loadMoreTagVideos(tag.slug) }
+    )
 
     Column(
         modifier = Modifier
@@ -1355,45 +1523,62 @@ fun TagDetailScreen(
             subtitle = if (isLoading && matches.isEmpty()) "Loading dramas..." else "${matches.size} dramas tagged with ${tag.name}",
             onBack = onBack
         )
-        if (isLoading && matches.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(color = auraColors.accent)
-            }
-        } else if (matches.isEmpty()) {
-            EmptyStateBox(
-                icon = Icons.Default.LocalOffer,
-                title = "No Dramas Found for #${tag.name}",
-                subtitle = "Unable to load series tagged with #${tag.name} right now.",
-                ctaLabel = "Retry",
-                onCtaClick = { viewModel.loadTagVideos(tag.slug) }
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                val rows = matches.chunked(2)
-                items(rows, key = { row -> row.first().id }) { rowCards ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        rowCards.forEach { card ->
-                            DramaPosterCard(
-                                video = card,
-                                isSaved = uiState.favs.contains(card.id),
-                                onClick = { viewModel.openDramaInFeed(card, matches) },
-                                onToggleSave = { viewModel.toggleFavorite(card) },
-                                modifier = Modifier.weight(1f)
-                            )
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingSubScreen,
+            onRefresh = { viewModel.loadTagVideos(tag.slug, pullRefresh = true) },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (isLoading && matches.isEmpty()) {
+                ShimmerPosterGridSkeleton(rows = 3)
+            } else if (matches.isEmpty()) {
+                EmptyStateBox(
+                    icon = Icons.Default.LocalOffer,
+                    title = "No Dramas Found for #${tag.name}",
+                    subtitle = "Unable to load series tagged with #${tag.name} right now.",
+                    ctaLabel = "Retry",
+                    onCtaClick = { viewModel.loadTagVideos(tag.slug, pullRefresh = true) }
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(rows, key = { row -> row.first().id }) { rowCards ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            rowCards.forEach { card ->
+                                DramaPosterCard(
+                                    video = card,
+                                    isSaved = uiState.favs.contains(card.id),
+                                    onClick = { viewModel.openDramaInFeed(card, matches) },
+                                    onToggleSave = { viewModel.toggleFavorite(card) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (rowCards.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
-                        if (rowCards.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
+                    }
+                    item(key = "tag_load_more_footer") {
+                        PaginatedListFooter(
+                            keyToken = tag.slug,
+                            itemCount = matches.size,
+                            hasMore = hasMoreTag,
+                            isLoading = uiState.isLoadingMoreTag,
+                            loadingLabel = "Loading more series...",
+                            loadMoreLabel = "Load More Series",
+                            endLabel = "All ${matches.size} tagged titles loaded",
+                            buttonTestTag = "tag_load_more_button",
+                            onLoadMore = { viewModel.loadMoreTagVideos(tag.slug) },
+                            onBackToTop = {
+                                coroutineScope.launch { listState.animateScrollToItem(0) }
+                            }
+                        )
                     }
                 }
             }
@@ -1401,6 +1586,7 @@ fun TagDetailScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CommunityPostsScreen(
     uiState: AuraUiState,
@@ -1408,6 +1594,15 @@ fun CommunityPostsScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val listState = rememberPreservedLazyListState("sub:community")
+    InfiniteScrollTrigger(
+        listState = listState,
+        bufferItems = 4,
+        enabled = uiState.hasMoreCommunity,
+        isLoading = uiState.isLoadingMoreCommunity,
+        itemCount = uiState.communityPosts.size,
+        onLoadMore = { viewModel.loadMoreCommunityPosts() }
+    )
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1420,147 +1615,150 @@ fun CommunityPostsScreen(
             subtitle = "Viewer reviews, episode breakdowns & recommendations",
             onBack = onBack
         )
-        if (uiState.communityPosts.isEmpty()) {
-            EmptyStateBox(
-                icon = Icons.Default.ChatBubbleOutline,
-                title = "No Community Threads",
-                subtitle = "Viewer reviews and discussions are unavailable right now.",
-                ctaLabel = "Retry",
-                onCtaClick = { viewModel.refreshDiscoveryCatalog() }
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                items(uiState.communityPosts, key = { it.id }) { post ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(auraColors.surface1)
-                        .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
-                        .clickable {
-                            viewModel.pushSubScreen(SubScreen.PostDetail(post))
-                        }
-                        .padding(14.dp)
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingSubScreen,
+            onRefresh = { viewModel.refreshCommunityPosts() },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (uiState.communityPosts.isEmpty()) {
+                EmptyStateBox(
+                    icon = Icons.Default.ChatBubbleOutline,
+                    title = "No Community Threads",
+                    subtitle = "Viewer reviews and discussions are unavailable right now.",
+                    ctaLabel = "Retry",
+                    onCtaClick = { viewModel.refreshCommunityPosts() }
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                val resolvedId = viewModel.resolveAuthorId(post.author)
-                                val displayName = post.author.name.ifBlank { "AuraStream Studio" }
-                                viewModel.pushSubScreen(
-                                    SubScreen.CreatorProfile(
-                                        post.author.copy(id = resolvedId, name = displayName)
-                                    )
-                                )
-                            }
-                            .padding(vertical = 2.dp, horizontal = 4.dp)
-                            .testTag("community_author_row_${post.id}"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
+                    items(uiState.communityPosts, key = { it.id }) { post ->
+                        Column(
                             modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(auraColors.accentSoft),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(auraColors.surface1)
+                                .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                                .clickable {
+                                    viewModel.pushSubScreen(SubScreen.PostDetail(post))
+                                }
+                                .padding(14.dp)
                         ) {
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        val resolvedId = viewModel.resolveAuthorId(post.author)
+                                        val displayName = post.author.name.ifBlank { "AuraStream Studio" }
+                                        viewModel.pushSubScreen(
+                                            SubScreen.CreatorProfile(
+                                                post.author.copy(id = resolvedId, name = displayName)
+                                            )
+                                        )
+                                    }
+                                    .padding(vertical = 4.dp, horizontal = 4.dp)
+                                    .testTag("community_author_row_${post.id}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(auraColors.accentSoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = post.author.name.ifBlank { "AS" }.take(2).uppercase(),
+                                        fontFamily = JetBrainsMono,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = auraColors.accent
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = post.author.name.ifBlank { "AuraStream Studio" },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = auraColors.textPrimary
+                                    )
+                                    Text(
+                                        text = post.createdAt,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textMuted
+                                    )
+                                }
+                                if (post.hot > 0) {
+                                    Text(
+                                        text = if (post.hot >= 1000) "${post.hot / 1000}K views" else "${post.hot} views",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp,
+                                        color = auraColors.accent
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = post.author.name.ifBlank { "AS" }.take(2).uppercase(),
-                                fontFamily = JetBrainsMono,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = auraColors.accent
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = post.author.name.ifBlank { "AuraStream Studio" },
-                                style = MaterialTheme.typography.labelLarge,
+                                text = post.title,
+                                style = MaterialTheme.typography.titleMedium,
                                 color = auraColors.textPrimary
                             )
+                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = post.createdAt,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted
+                                text = post.desc,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = auraColors.textSecondary
                             )
-                        }
-                        if (post.hot > 0) {
-                            Text(
-                                text = if (post.hot >= 1000) "${post.hot / 1000}K views" else "${post.hot} views",
-                                fontFamily = JetBrainsMono,
-                                fontSize = 11.sp,
-                                color = auraColors.accent
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = post.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = auraColors.textPrimary
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = post.desc,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = auraColors.textSecondary
-                    )
-                    if (post.tags.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        @OptIn(ExperimentalLayoutApi::class)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            post.tags.forEach { tag ->
-                                Text(
-                                    text = "#$tag",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = auraColors.accent,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(auraColors.accentSoft)
-                                        .clickable {
-                                            viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
+                            if (post.tags.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                @OptIn(ExperimentalLayoutApi::class)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    post.tags.forEach { tag ->
+                                        Surface(
+                                            onClick = {
+                                                viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
+                                            },
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = auraColors.accentSoft
+                                        ) {
+                                            Text(
+                                                text = "#$tag",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = auraColors.accent,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
-            if (uiState.hasMoreCommunity && uiState.communityPosts.size >= 10) {
-                item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (uiState.isLoadingMoreCommunity) {
-                            CircularProgressIndicator(
-                                color = auraColors.accent,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        } else {
-                            OutlinedButton(
-                                onClick = { viewModel.loadMoreCommunityPosts() },
-                                modifier = Modifier.testTag("community_load_more_button")
-                            ) {
-                                Text("Load More Threads")
+                    item(key = "community_load_more_footer") {
+                        val scope = rememberCoroutineScope()
+                        PaginatedListFooter(
+                            keyToken = "community",
+                            itemCount = uiState.communityPosts.size,
+                            hasMore = uiState.hasMoreCommunity && uiState.communityPosts.size >= 10,
+                            isLoading = uiState.isLoadingMoreCommunity,
+                            loadingLabel = "Loading more threads...",
+                            loadMoreLabel = "Load More Threads",
+                            endLabel = "All ${uiState.communityPosts.size} threads loaded",
+                            buttonTestTag = "community_load_more_button",
+                            onLoadMore = { viewModel.loadMoreCommunityPosts() },
+                            onBackToTop = {
+                                scope.launch { listState.animateScrollToItem(0) }
                             }
-                        }
+                        )
                     }
                 }
             }
-        }
         }
     }
 }
@@ -1605,7 +1803,9 @@ fun PostDetailScreen(
             subtitle = if (resolvedPost.createdAt.isNotBlank()) "Posted by @$authorDisplayName · ${resolvedPost.createdAt}" else "Posted by @$authorDisplayName",
             onBack = onBack
         )
+        val postListState = rememberPreservedLazyListState("sub:post:${post.id}")
         LazyColumn(
+            state = postListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1921,7 +2121,7 @@ fun PostDetailScreen(
                             IconButton(
                                 onClick = { viewModel.downloadEpisodeOffline(linkedDrama, epNum = 1) },
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .testTag("post_linked_download_button")
                             ) {
                                 Icon(
@@ -1945,6 +2145,7 @@ fun PostDetailScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreatorProfileScreen(
     author: Author,
@@ -1960,10 +2161,13 @@ fun CreatorProfileScreen(
     val key = remember(author.id, displayName) {
         viewModel.creatorKey(author.copy(name = displayName))
     }
+    val scrollStore = LocalAuraScrollStates.current
+    val tabStoreKey = "sub:creator:$key:tab"
+    val listState = rememberPreservedLazyListState("sub:creator:$key")
     val isFollowing = uiState.follows.contains(resolvedId)
     val creatorDramas = uiState.creatorVideos[key].orEmpty()
     val creatorPosts = uiState.creatorPosts[key].orEmpty()
-    var activeTab by remember { mutableIntStateOf(0) }
+    var activeTab by remember(key) { mutableIntStateOf(scrollStore.getString(tabStoreKey, "0").toIntOrNull() ?: 0) }
     val baseFollowers = if (author.followers > 0) author.followers else (120 + (resolvedId % 4800))
     val displayedFollowers = baseFollowers + if (isFollowing) 1 else 0
 
@@ -1981,7 +2185,13 @@ fun CreatorProfileScreen(
             onBack = onBack
         )
 
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshingSubScreen,
+            onRefresh = { viewModel.loadCreatorContent(author, pullRefresh = true) },
+            modifier = Modifier.fillMaxSize()
+        ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -2121,13 +2331,19 @@ fun CreatorProfileScreen(
                 ) {
                     FilterChip(
                         selected = activeTab == 0,
-                        onClick = { activeTab = 0 },
+                        onClick = {
+                            activeTab = 0
+                            scrollStore.saveString(tabStoreKey, "0")
+                        },
                         label = { Text("Dramas (${creatorDramas.size})") },
                         modifier = Modifier.testTag("creator_tab_dramas")
                     )
                     FilterChip(
                         selected = activeTab == 1,
-                        onClick = { activeTab = 1 },
+                        onClick = {
+                            activeTab = 1
+                            scrollStore.saveString(tabStoreKey, "1")
+                        },
                         label = { Text("Community Threads (${creatorPosts.size})") },
                         modifier = Modifier.testTag("creator_tab_threads")
                     )
@@ -2186,7 +2402,10 @@ fun CreatorProfileScreen(
                             title = "No Community Threads",
                             subtitle = "No community reviews or episode threads found for $displayName.",
                             ctaLabel = "View Dramas",
-                            onCtaClick = { activeTab = 0 }
+                            onCtaClick = {
+                                activeTab = 0
+                                scrollStore.saveString(tabStoreKey, "0")
+                            }
                         )
                     }
                 } else {
@@ -2228,6 +2447,7 @@ fun CreatorProfileScreen(
                 }
             }
         }
+        }
     }
 }
 
@@ -2247,7 +2467,7 @@ fun SubScreenTopBar(
         IconButton(
             onClick = onBack,
             modifier = Modifier
-                .size(44.dp)
+                .size(48.dp)
                 .clip(CircleShape)
                 .background(auraColors.surface1)
                 .border(1.dp, auraColors.borderSubtle, CircleShape)

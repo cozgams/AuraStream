@@ -120,12 +120,29 @@ class AuraOkHttpDataSource private constructor(
                 val contentRange = executedResponse.header("Content-Range")
                 val docSize = parseContentRangeDocumentSize(contentRange)
                 if (docSize != C.LENGTH_UNSET.toLong() && dataSpec.position == docSize) {
+                    closeConnectionQuietly()
                     opened = true
                     transferStarted(dataSpec)
                     return 0L
                 }
             }
-            val rawBody = runCatching { responseByteStream?.readBytes() }.getOrElse { ByteArray(0) } ?: ByteArray(0)
+            val rawBody = runCatching {
+                val stream = responseByteStream
+                if (stream == null) ByteArray(0)
+                else {
+                    val maxErrBytes = 8 * 1024
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(2048)
+                    var total = 0
+                    while (total < maxErrBytes) {
+                        val n = stream.read(buf, 0, minOf(buf.size, maxErrBytes - total))
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.toByteArray()
+                }
+            }.getOrElse { ByteArray(0) }
             val headers = executedResponse.headers.toMultimap()
             val message = executedResponse.message
             closeConnectionQuietly()
@@ -146,16 +163,17 @@ class AuraOkHttpDataSource private constructor(
 
         val contentLength = body?.contentLength() ?: -1L
         val bytesToSkip = if (code == 200 && dataSpec.position != 0L) dataSpec.position else 0L
-        bytesToRead = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            dataSpec.length
-        } else if (contentLength != -1L) {
+        val remainingFromContent = if (contentLength != -1L) {
             (contentLength - bytesToSkip).coerceAtLeast(0L)
         } else {
             C.LENGTH_UNSET.toLong()
         }
-
-        opened = true
-        transferStarted(dataSpec)
+        bytesToRead = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() && remainingFromContent != C.LENGTH_UNSET.toLong() ->
+                minOf(dataSpec.length, remainingFromContent)
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+            else -> remainingFromContent
+        }
 
         if (bytesToSkip > 0L) {
             try {
@@ -165,6 +183,9 @@ class AuraOkHttpDataSource private constructor(
                 throw e
             }
         }
+
+        opened = true
+        transferStarted(dataSpec)
         return bytesToRead
     }
 
@@ -226,8 +247,9 @@ class AuraOkHttpDataSource private constructor(
             builder.header("Accept-Encoding", "identity")
         }
 
+        val rawBody = dataSpec.httpBody
         val httpBody: RequestBody? = when {
-            dataSpec.httpBody != null -> dataSpec.httpBody!!.toRequestBody(null)
+            rawBody != null -> rawBody.toRequestBody(null)
             dataSpec.httpMethod == DataSpec.HTTP_METHOD_POST -> ByteArray(0).toRequestBody("application/octet-stream".toMediaTypeOrNull())
             else -> null
         }

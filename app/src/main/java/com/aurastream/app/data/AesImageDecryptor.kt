@@ -7,8 +7,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.Request
 import java.io.File
 import java.net.URI
@@ -41,11 +44,17 @@ object AesImageDecryptor {
     @Volatile
     private var maxDiskCacheBytes: Long = 24L * 1024L * 1024L
 
-    private val fetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val fetchDispatcher = Dispatchers.IO.limitedParallelism(6)
+    private val fetchScope = CoroutineScope(SupervisorJob() + fetchDispatcher)
+    private val decodeSemaphore = Semaphore(permits = 4)
+    private val sha256Local = ThreadLocal<MessageDigest>()
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val cacheLock = Any()
     private var bitmapCache: LruCache<String, Bitmap> = createLruCache(12 * 1024 * 1024)
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val failedUrlUntilMs = ConcurrentHashMap<String, Long>()
+    private val diskWriteCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
     @Volatile
     private var cachedProxySignature: String = ""
@@ -107,6 +116,10 @@ object AesImageDecryptor {
         val resolved = AuraApiClient.resolveMediaUrl(url)
         if (resolved.isBlank()) return null
         return synchronized(cacheLock) { bitmapCache.get(resolved) }
+    }
+
+    fun clearFailedUrls() {
+        failedUrlUntilMs.clear()
     }
 
     fun clearCache(): Int {
@@ -208,9 +221,25 @@ object AesImageDecryptor {
     ): Bitmap? {
         val resolved = AuraApiClient.resolveMediaUrl(url)
         if (resolved.isBlank() || !resolved.startsWith("http")) return null
-        getCachedBitmap(resolved)?.let { return it }
-
         val targetDim = requestedMaxDimPx.coerceIn(120, maxDecodeDimensionPx)
+        val cached = getCachedBitmap(resolved)
+        if (cached != null) {
+            val cachedMaxSide = maxOf(cached.width, cached.height)
+            if (targetDim <= 240 || cachedMaxSide * 2 >= targetDim) {
+                return cached
+            }
+            // Only re-decode if disk bytes exist; otherwise keep cached to avoid redundant network hits on tiny images
+            val diskBytes = readDiskCache(resolved)
+            if (diskBytes != null) {
+                val upgraded = decodeScaledBitmap(diskBytes, targetDim)
+                if (upgraded != null && maxOf(upgraded.width, upgraded.height) > cachedMaxSide) {
+                    putInMemoryCache(resolved, upgraded)
+                    return upgraded
+                }
+            }
+            return cached
+        }
+
         val existingDeferred = inFlight[resolved]
         if (existingDeferred != null && !existingDeferred.isCancelled) {
             return existingDeferred.await()
@@ -219,44 +248,46 @@ object AesImageDecryptor {
         // Run shared decode/download on a supervised scope so scrolling one card off-screen
         // never cancels cover loading for other visible cards awaiting the same URL.
         val candidate = fetchScope.async(start = CoroutineStart.LAZY) {
-            try {
-                // 1. Fast local disk cache hit
-                readDiskCache(resolved)?.let { diskBytes ->
-                    val decoded = decodeScaledBitmap(diskBytes, targetDim)
-                    if (decoded != null) {
-                        putInMemoryCache(resolved, decoded)
-                        return@async decoded
+            decodeSemaphore.withPermit {
+                try {
+                    // 1. Fast local disk cache hit
+                    readDiskCache(resolved)?.let { diskBytes ->
+                        val decoded = decodeScaledBitmap(diskBytes, targetDim)
+                        if (decoded != null) {
+                            putInMemoryCache(resolved, decoded)
+                            return@async decoded
+                        }
                     }
-                }
 
-                // Skip repeating failing HTTP mirror probes for 45 seconds during rapid scrolling
-                val now = System.currentTimeMillis()
-                val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
-                if (blockedUntil > now) {
-                    return@async null
-                }
+                    // Skip repeating failing HTTP mirror probes for 45 seconds during rapid scrolling
+                    val now = System.currentTimeMillis()
+                    val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
+                    if (blockedUntil > now) {
+                        return@async null
+                    }
 
-                // 2. Network download with smart referer & mirror host failover
-                val rawBytes = downloadWithFallback(resolved, refererBase)
-                if (rawBytes == null) {
-                    failedUrlUntilMs[resolved] = now + 45_000L
-                    return@async null
-                }
-                val plain = decryptCoverBytes(rawBytes)
-                val bitmap = decodeScaledBitmap(plain, targetDim)
-                    ?: if (plain !== rawBytes) decodeScaledBitmap(rawBytes, targetDim) else null
+                    // 2. Network download with smart referer & mirror host failover
+                    val rawBytes = downloadWithFallback(resolved, refererBase)
+                    if (rawBytes == null) {
+                        failedUrlUntilMs[resolved] = now + 45_000L
+                        return@async null
+                    }
+                    val plain = decryptCoverBytes(rawBytes)
+                    val bitmap = decodeScaledBitmap(plain, targetDim)
+                        ?: if (plain !== rawBytes) decodeScaledBitmap(rawBytes, targetDim) else null
 
-                if (bitmap != null) {
-                    failedUrlUntilMs.remove(resolved)
-                    putInMemoryCache(resolved, bitmap)
-                    val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
-                    writeDiskCache(resolved, bytesToStore)
-                } else {
-                    failedUrlUntilMs[resolved] = now + 45_000L
+                    if (bitmap != null) {
+                        failedUrlUntilMs.remove(resolved)
+                        putInMemoryCache(resolved, bitmap)
+                        val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
+                        writeDiskCache(resolved, bytesToStore)
+                    } else {
+                        failedUrlUntilMs[resolved] = now + 45_000L
+                    }
+                    bitmap
+                } catch (_: Exception) {
+                    null
                 }
-                bitmap
-            } catch (_: Exception) {
-                null
             }
         }
 
@@ -335,18 +366,28 @@ object AesImageDecryptor {
 
     private fun cacheFileFor(url: String): File? {
         val dir = diskCacheDir ?: return null
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest(url.toByteArray(Charsets.UTF_8))
-            .take(12)
-            .joinToString("") { "%02x".format(it) }
-        return File(dir, "$hash.img")
+        val digest = sha256Local.get() ?: MessageDigest.getInstance("SHA-256").also {
+            sha256Local.set(it)
+        }
+        digest.reset()
+        val bytes = digest.digest(url.toByteArray(Charsets.UTF_8))
+        val hex = CharArray(24)
+        for (i in 0 until 12) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = HEX_CHARS[v ushr 4]
+            hex[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return File(dir, "${String(hex)}.img")
     }
 
     private fun readDiskCache(url: String): ByteArray? {
         val file = cacheFileFor(url) ?: return null
         if (!file.exists() || !file.isFile || file.length() <= 32L) return null
         return runCatching {
-            file.setLastModified(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            if (now - file.lastModified() > 600_000L) {
+                file.setLastModified(now)
+            }
             file.readBytes()
         }.getOrNull()
     }
@@ -356,11 +397,22 @@ object AesImageDecryptor {
         val dir = diskCacheDir ?: return
         val file = cacheFileFor(url) ?: return
         runCatching {
-            val tmp = File(dir, "${file.name}.tmp")
-            tmp.writeBytes(bytes)
-            if (file.exists()) file.delete()
-            tmp.renameTo(file)
-            pruneDiskCacheIfNeeded(dir)
+            val writeSeq = diskWriteCounter.incrementAndGet()
+            val tmp = File(dir, "${file.name}.$writeSeq.tmp")
+            try {
+                tmp.writeBytes(bytes)
+                if (file.exists()) file.delete()
+                if (!tmp.renameTo(file)) {
+                    file.writeBytes(bytes)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
+            if (writeSeq % 12 == 0) {
+                pruneDiskCacheIfNeeded(dir)
+            }
         }
     }
 
@@ -380,27 +432,34 @@ object AesImageDecryptor {
 
     private fun decodeScaledBitmap(bytes: ByteArray, maxDimension: Int): Bitmap? {
         if (bytes.isEmpty()) return null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sampleSize = 1
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-        if (maxSide > maxDimension) {
-            while ((maxSide / sampleSize) > maxDimension) {
-                sampleSize *= 2
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sampleSize = 1
+            val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+            if (maxSide > maxDimension) {
+                while ((maxSide / sampleSize) > maxDimension) {
+                    sampleSize *= 2
+                }
             }
+            val isOpaqueJpeg = bounds.outMimeType.equals("image/jpeg", ignoreCase = true) ||
+                bounds.outMimeType.equals("image/jpg", ignoreCase = true)
+            val rgbOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = if (isOpaqueJpeg) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, rgbOpts)
+                ?: BitmapFactory.decodeByteArray(
+                    bytes,
+                    0,
+                    bytes.size,
+                    BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                )
+        } catch (_: OutOfMemoryError) {
+            trimCache(0.25f)
+            null
         }
-        val rgbOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, rgbOpts)
-            ?: BitmapFactory.decodeByteArray(
-                bytes,
-                0,
-                bytes.size,
-                BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            )
     }
 
     fun clearMemoryCache(): Int {

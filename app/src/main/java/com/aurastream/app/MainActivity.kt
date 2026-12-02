@@ -2,16 +2,28 @@ package com.aurastream.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.Image
@@ -63,6 +75,8 @@ import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.data.ThemePreference
+import com.aurastream.app.ui.components.AuraScrollStateStore
+import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.data.AccentColor
 import com.aurastream.app.ui.*
 import com.aurastream.app.ui.components.ToastOverlay
@@ -87,6 +101,9 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 }
 
 class MainActivity : ComponentActivity() {
+    internal var allowAutoPip: Boolean = false
+    internal val isInPipModeState = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val budget = DeviceMemoryProfile.detect(applicationContext)
@@ -95,6 +112,26 @@ class MainActivity : ComponentActivity() {
         setContent {
             AuraStreamRoot()
         }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (allowAutoPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(9, 16))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
     }
 
     @Suppress("DEPRECATION")
@@ -146,7 +183,7 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
     when {
         user != null -> {
             val googleAccountKey = LocalAccountStore.computeGoogleAccountKey(user.uid)
-            val mergeKey = pendingMergeSourceKey
+            val mergeKey = pendingMergeSourceKey ?: currentLocal?.accountKey
             key(googleAccountKey) {
                 val vm: AuraViewModel = viewModel(
                     key = googleAccountKey,
@@ -274,6 +311,30 @@ fun AuraStreamApp(
         }
     }
 
+    val scrollStateStore = remember { AuraScrollStateStore() }
+    LaunchedEffect(uiState.subScreenStack) {
+        val activeKeys = buildSet {
+            uiState.subScreenStack.forEach { sub ->
+                when (sub) {
+                    is SubScreen.Channel -> add("sub:channel:${sub.cate}")
+                    is SubScreen.Rankings -> add("sub:rankings")
+                    is SubScreen.Topics -> add("sub:topics")
+                    is SubScreen.TopicDetail -> add("sub:topic:${sub.topic.slug}")
+                    is SubScreen.Tags -> add("sub:tags")
+                    is SubScreen.TagDetail -> add("sub:tag:${sub.tag.slug}")
+                    is SubScreen.CommunityPosts -> add("sub:community")
+                    is SubScreen.PostDetail -> add("sub:post:${sub.post.id}")
+                    is SubScreen.Downloads -> add("sub:downloads")
+                    is SubScreen.ProfileCollection -> add("sub:collection:${sub.section}")
+                    is SubScreen.CreatorProfile -> add("sub:creator:${viewModel.creatorKey(sub.author)}")
+                    else -> Unit
+                }
+            }
+        }
+        scrollStateStore.retainSubKeys(activeKeys)
+    }
+
+    CompositionLocalProvider(LocalAuraScrollStates provides scrollStateStore) {
     AuraStreamTheme(
         themePreference = uiState.themePreference,
         accentColor = uiState.accentColor
@@ -286,14 +347,21 @@ fun AuraStreamApp(
         LaunchedEffect(isOverVideo) {
             if (!isOverVideo) {
                 isCleanViewMode = false
+                if (uiState.playbackLocked) {
+                    viewModel.setPlaybackLocked(false, silent = true)
+                }
             }
         }
 
-        LaunchedEffect(auraColors.isDark) {
+        LaunchedEffect(activeSubScreen, uiState.activeTab) {
+            isOverlaySheetOpen = false
+        }
+
+        LaunchedEffect(auraColors.isDark, isOverVideo) {
             val window = (context as? Activity)?.window
             if (window != null) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
-                val lightIcons = !auraColors.isDark
+                val lightIcons = !auraColors.isDark && !isOverVideo
                 controller.isAppearanceLightStatusBars = lightIcons
                 controller.isAppearanceLightNavigationBars = lightIcons
             }
@@ -302,6 +370,7 @@ fun AuraStreamApp(
         // Graceful Back navigation & double-tap exit on Home tab (v0.1.9)
         BackHandler(enabled = true) {
             when {
+                uiState.playbackLocked -> viewModel.setPlaybackLocked(false, silent = false)
                 viewModel.popSubScreen() -> Unit
                 uiState.activeTab != PrimaryTab.HOME -> viewModel.selectTab(PrimaryTab.HOME)
                 else -> {
@@ -316,15 +385,22 @@ fun AuraStreamApp(
             }
         }
 
+        val hostActivity = context as? MainActivity
+        val isInPipMode = hostActivity?.isInPipModeState?.value == true
+        var isActiveVideoPlaying by remember { mutableStateOf(false) }
+        SideEffect {
+            hostActivity?.allowAutoPip = isOverVideo && isActiveVideoPlaying && !isOverlaySheetOpen
+        }
+
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isWideScreen = maxWidth >= 720.dp
             val isVideoSceneHidden = isOverVideo && (uiState.playbackLocked || isCleanViewMode)
-            val showMobileBottomBar = !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
+            val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
 
             Row(modifier = Modifier.fillMaxSize()) {
                 // Wide-Screen Sidebar for tablet/foldable layouts
-                if (isWideScreen) {
+                if (isWideScreen && !isInPipMode && !isVideoSceneHidden) {
                     AuraWideSidebar(
                         activeTab = uiState.activeTab,
                         isRankingsActive = activeSubScreen is SubScreen.Rankings,
@@ -340,7 +416,57 @@ fun AuraStreamApp(
                         .fillMaxHeight()
                         .background(auraColors.background)
                 ) {
-                    when (val sub = activeSubScreen) {
+                    val sceneKey = when (val s = activeSubScreen) {
+                        is SubScreen.Channel -> "sub:channel:${s.cate}"
+                        is SubScreen.Rankings -> "sub:rankings"
+                        is SubScreen.Topics -> "sub:topics"
+                        is SubScreen.TopicDetail -> "sub:topic:${s.topic.slug}"
+                        is SubScreen.Tags -> "sub:tags"
+                        is SubScreen.TagDetail -> "sub:tag:${s.tag.slug}"
+                        is SubScreen.CommunityPosts -> "sub:community"
+                        is SubScreen.PostDetail -> "sub:post:${s.post.id}"
+                        is SubScreen.Settings -> "sub:settings"
+                        is SubScreen.Downloads -> "sub:downloads"
+                        is SubScreen.ProfileCollection -> "sub:profile:${s.section}"
+                        is SubScreen.CreatorProfile -> "sub:creator:${s.author.id}:${s.author.name}"
+                        is SubScreen.ContextFeed -> "sub:context:${s.title}:${s.initialIndex}:${s.initialEpisode}:${s.offlineOnly}:${s.items.size}:${s.items.getOrNull(s.initialIndex)?.id}:${s.items.firstOrNull()?.id}:${s.fixedEpisodeNumbers}"
+                        null -> "tab:${uiState.activeTab.name}"
+                    }
+                    val sceneDepth = uiState.subScreenStack.size
+                    AnimatedContent(
+                        targetState = Triple(sceneKey, sceneDepth, activeSubScreen to uiState.activeTab),
+                        contentKey = { it.first },
+                        transitionSpec = {
+                            val fromDepth = initialState.second
+                            val toDepth = targetState.second
+                            val involvesVideoPlayer =
+                                targetState.first.startsWith("sub:context:") ||
+                                    initialState.first.startsWith("sub:context:") ||
+                                    targetState.first == "tab:HOME" ||
+                                    initialState.first == "tab:HOME"
+                            when {
+                                involvesVideoPlayer -> {
+                                    // Avoid two ExoPlayer instances overlapping on decoder/audio hardware
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                }
+                                toDepth > fromDepth -> {
+                                    (slideInHorizontally(tween(210)) { full -> full / 5 } + fadeIn(tween(180))) togetherWith
+                                        (slideOutHorizontally(tween(210)) { full -> -full / 8 } + fadeOut(tween(140)))
+                                }
+                                toDepth < fromDepth -> {
+                                    (slideInHorizontally(tween(210)) { full -> -full / 6 } + fadeIn(tween(180))) togetherWith
+                                        (slideOutHorizontally(tween(210)) { full -> full / 5 } + fadeOut(tween(140)))
+                                }
+                                else -> {
+                                    fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                }
+                            }
+                        },
+                        label = "aura_navigation_transition"
+                    ) { (_, _, targetRoute) ->
+                    val targetSub = targetRoute.first
+                    val targetTab = targetRoute.second
+                    when (val sub = targetSub) {
                         is SubScreen.Channel -> {
                             ChannelDetailScreen(
                                 cate = sub.cate,
@@ -436,7 +562,15 @@ fun AuraStreamApp(
                             )
                         }
                         is SubScreen.ContextFeed -> {
-                            key(sub.title, sub.initialIndex, sub.offlineOnly, sub.fixedEpisodeNumbers, sub.items.firstOrNull()?.id) {
+                            key(
+                                sub.title,
+                                sub.initialIndex,
+                                sub.initialEpisode,
+                                sub.offlineOnly,
+                                sub.fixedEpisodeNumbers,
+                                sub.items.getOrNull(sub.initialIndex)?.id,
+                                sub.items.firstOrNull()?.id
+                            ) {
                                 HomeFeedScreen(
                                     uiState = uiState,
                                     viewModel = viewModel,
@@ -447,19 +581,23 @@ fun AuraStreamApp(
                                     initialIndex = sub.initialIndex,
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                    onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                                    onCleanViewChanged = { clean -> isCleanViewMode = clean },
+                                    isInPipMode = isInPipMode,
+                                    onActivePlaybackChanged = { playing -> isActiveVideoPlaying = playing }
                                 )
                             }
                         }
                         null -> {
-                            when (uiState.activeTab) {
+                            when (targetTab) {
                                 PrimaryTab.HOME -> {
                                     HomeFeedScreen(
                                         uiState = uiState,
                                         viewModel = viewModel,
                                         initialIndex = uiState.currentHomeIndex,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                        onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                                        onCleanViewChanged = { clean -> isCleanViewMode = clean },
+                                        isInPipMode = isInPipMode,
+                                        onActivePlaybackChanged = { playing -> isActiveVideoPlaying = playing }
                                     )
                                 }
                                 PrimaryTab.CATEGORIES -> {
@@ -486,6 +624,7 @@ fun AuraStreamApp(
                             }
                         }
                     }
+                    }
 
                     // Floating Capsule Bottom Navigation Bar matching AuraStream v0.1.71
                     if (showMobileBottomBar) {
@@ -500,21 +639,31 @@ fun AuraStreamApp(
                             onSelectTab = { tab -> viewModel.selectTab(tab) },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .navigationBarsPadding()
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .then(
+                                    if (isOverVideo) {
+                                        Modifier.fillMaxWidth()
+                                    } else {
+                                        Modifier
+                                            .navigationBarsPadding()
+                                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    }
+                                )
                         )
                     }
 
-                    ToastOverlay(
-                        message = uiState.toastMessage,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(bottom = if (showMobileBottomBar) 88.dp else 18.dp)
-                    )
+                    if (!isInPipMode) {
+                        ToastOverlay(
+                            message = uiState.toastMessage,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(bottom = if (showMobileBottomBar) (if (isOverVideo) 72.dp else 88.dp) else 18.dp)
+                        )
+                    }
                 }
             }
         }
+    }
     }
 }
 
@@ -540,6 +689,61 @@ private fun AuraBottomNavBar(
         NavTabItem(PrimaryTab.CATEGORIES, "Categories", Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
         NavTabItem(PrimaryTab.PROFILE, "Profile", Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
     )
+
+    if (isVideoOverlay) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .background(Color(0xEB05070B))
+                .navigationBarsPadding()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.6.dp)
+                    .background(Color.White.copy(alpha = 0.10f))
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                navItems.forEach { item ->
+                    val selected = activeTab == item.tab
+                    val contentTint = if (selected) Color.White else Color.White.copy(alpha = 0.56f)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clickable { onSelectTab(item.tab) }
+                            .testTag(item.testTag),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                            contentDescription = item.label,
+                            tint = contentTint,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = item.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = contentTint,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
 
     val useDarkDock = auraColors.isDark
     val capsuleBg = if (useDarkDock) Color(0xEB0C1018) else Color(0xFCFFFFFF)
@@ -653,6 +857,7 @@ private fun AuraWideSidebar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(auraColors.surface2)
                 .clickable { onSelectTab(PrimaryTab.SEARCH) }
@@ -711,6 +916,7 @@ private fun AuraWideSidebar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable { onSelectTab(PrimaryTab.PROFILE) }
                 .padding(8.dp),
@@ -760,6 +966,7 @@ private fun SidebarNavRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) auraColors.accentSoft else Color.Transparent)
             .border(

@@ -157,6 +157,7 @@ fun SettingsScreen(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .heightIn(min = 48.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (selected) auraColors.accent else Color.Transparent)
                                         .clickable { viewModel.setThemePreference(pref) }
@@ -471,6 +472,7 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clickable { viewModel.runRamBoosterAndCachePurge(context) }
                             .padding(horizontal = 14.dp, vertical = 13.dp)
                             .testTag("clear_cache_button"),
@@ -535,8 +537,7 @@ fun SettingsScreen(
                             if (availableUpdate != null) {
                                 showUpdateDialog = true
                             } else {
-                                openDialogAfterManualCheck = true
-                                viewModel.checkForAppUpdate(manual = true)
+                                openDialogAfterManualCheck = viewModel.checkForAppUpdate(manual = true)
                             }
                         }
                     )
@@ -728,14 +729,16 @@ private fun SettingsGroupCard(
                 color = auraColors.textMuted
             )
         }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
-                .background(auraColors.surface1)
-                .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = auraColors.surface1,
+            shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+            border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            content()
+            Column(modifier = Modifier.fillMaxWidth()) {
+                content()
+            }
         }
     }
 }
@@ -762,6 +765,7 @@ private fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -871,6 +875,7 @@ private fun SettingsDisclosureRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 14.dp)
             .testTag(testTag),

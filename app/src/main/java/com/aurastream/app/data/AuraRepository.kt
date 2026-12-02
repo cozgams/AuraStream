@@ -81,11 +81,28 @@ class AuraRepository internal constructor(
 
     val api = AuraApiClient
 
+    @Volatile
+    private var cachedVerifiedMediaDir: File? = null
+
+    @Volatile
+    private var cachedNetworkStatus: NetworkStatus? = null
+
+    @Volatile
+    private var cachedNetworkStatusAtMs: Long = 0L
+
     fun offlineMediaDir(): File {
-        val dir = mediaDirOverride ?: File(requireNotNull(context).filesDir, "offline_media")
-        return dir.apply {
-            if (!exists()) mkdirs()
+        val cached = cachedVerifiedMediaDir
+        if (cached != null && cached.isDirectory) {
+            return cached
         }
+        val dir = mediaDirOverride ?: File(requireNotNull(context).filesDir, "offline_media")
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        if (dir.isDirectory) {
+            cachedVerifiedMediaDir = dir
+        }
+        return dir
     }
 
     fun availableStorageBytes(): Long {
@@ -125,10 +142,15 @@ class AuraRepository internal constructor(
     )
 
     fun observeNetworkConnectivity(): Flow<NetworkStatus> = callbackFlow {
-        fun snapshot(): NetworkStatus = NetworkStatus(
-            isConnected = isNetworkAvailable(),
-            isWifi = isOnWifi()
-        )
+        fun snapshot(): NetworkStatus {
+            val status = NetworkStatus(
+                isConnected = queryNetworkAvailable(),
+                isWifi = queryOnWifi()
+            )
+            cachedNetworkStatus = status
+            cachedNetworkStatusAtMs = System.currentTimeMillis()
+            return status
+        }
         trySend(snapshot())
         val ctx = context
         val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -164,7 +186,22 @@ class AuraRepository internal constructor(
         }
     }.distinctUntilChanged()
 
-    fun isOnWifi(): Boolean {
+    private fun getCachedOrQueryNetworkStatus(): NetworkStatus {
+        val cached = cachedNetworkStatus
+        val now = System.currentTimeMillis()
+        if (cached != null && (now - cachedNetworkStatusAtMs) in 0L..2_500L) {
+            return cached
+        }
+        val fresh = NetworkStatus(
+            isConnected = queryNetworkAvailable(),
+            isWifi = queryOnWifi()
+        )
+        cachedNetworkStatus = fresh
+        cachedNetworkStatusAtMs = now
+        return fresh
+    }
+
+    private fun queryOnWifi(): Boolean {
         val ctx = context ?: return true
         return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -176,7 +213,7 @@ class AuraRepository internal constructor(
         }.getOrDefault(true)
     }
 
-    fun isNetworkAvailable(): Boolean {
+    private fun queryNetworkAvailable(): Boolean {
         val ctx = context ?: return true
         return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -189,6 +226,16 @@ class AuraRepository internal constructor(
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
         }.getOrDefault(true)
+    }
+
+    fun isOnWifi(): Boolean {
+        if (context == null) return true
+        return getCachedOrQueryNetworkStatus().isWifi
+    }
+
+    fun isNetworkAvailable(): Boolean {
+        if (context == null) return true
+        return getCachedOrQueryNetworkStatus().isConnected
     }
 
     @Suppress("DEPRECATION")
@@ -253,7 +300,7 @@ class AuraRepository internal constructor(
                     }
                     val rssi = info.rssi
                     if (rssi > -127 && rssi <= 0) {
-                        signalBars = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                        signalBars = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             val maxLvl = wm.maxSignalLevel.coerceAtLeast(1)
                             val lvl = wm.calculateSignalLevel(rssi).coerceIn(0, maxLvl)
                             ((lvl * 4f) / maxLvl.toFloat()).toInt().coerceIn(0, 4)
@@ -278,7 +325,7 @@ class AuraRepository internal constructor(
     }
 
     @Synchronized
-    fun loadVaultState(): PersistedVaultState {
+    fun loadVaultState(verifyOfflineFiles: Boolean = true): PersistedVaultState {
         val scopedRaw = prefs.getString(scopedKey, null)
         val backupRaw = prefs.getString(backupKey, null)
         val migratingLegacy = scopedRaw.isNullOrBlank() && backupRaw.isNullOrBlank() && scopedKey != "vault_json_v3"
@@ -305,8 +352,12 @@ class AuraRepository internal constructor(
                 if (api.currentBase != targetBase) {
                     api.baseLineUrl = targetBase
                 }
-                val validOffline = parsed.offlineEpisodes.filter { ep ->
-                    isOfflineMediaPlayable(ep.videoUrl)
+                val validOffline = if (verifyOfflineFiles) {
+                    parsed.offlineEpisodes.filter { ep ->
+                        isOfflineMediaPlayable(ep.videoUrl)
+                    }
+                } else {
+                    parsed.offlineEpisodes
                 }
                 val lightMigratedKey = "light_theme_migrated_v4_$scopedKey"
                 val shouldMigrateLight = !prefs.getBoolean(lightMigratedKey, false)
@@ -375,7 +426,11 @@ class AuraRepository internal constructor(
             watchLater = target.watchLater + source.watchLater,
             follows = target.follows + source.follows,
             history = mergedHistory,
-            searchHist = (target.searchHist + source.searchHist).distinct().take(20),
+            searchHist = (target.searchHist + source.searchHist)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .take(20),
             offlineEpisodes = mergedOffline
         )
         saveVaultState(merged)

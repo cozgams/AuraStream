@@ -475,10 +475,11 @@ class DownloadForegroundService : Service() {
                     lastItemKey = ""
                     lastItemTitle = ""
                     lastNotification = null
-                    if (isServiceRunning || pendingForegroundStart) {
-                        if (pendingForegroundStart && !isServiceRunning) {
-                            shouldStopAfterForeground = true
-                        }
+                    if (pendingForegroundStart && !isServiceRunning) {
+                        // A startForegroundService() intent is already in flight; let onStartCommand()
+                        // promote foreground and stop itself cleanly instead of racing with stopService().
+                        shouldStopAfterForeground = true
+                    } else if (isServiceRunning) {
                         isServiceRunning = false
                         val stopIntent = Intent(appCtx, DownloadForegroundService::class.java).apply {
                             action = ACTION_STOP

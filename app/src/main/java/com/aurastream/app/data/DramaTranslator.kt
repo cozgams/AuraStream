@@ -230,8 +230,7 @@ object DramaTranslator {
         "医疗" to "Medical",
         "破案" to "Detective",
         "军事" to "Action",
-        "后宫" to "Royal Court",
-        "热血" to "Action"
+        "后宫" to "Royal Court"
     )
 
     private val KNOWN_AUTHORS = mapOf(

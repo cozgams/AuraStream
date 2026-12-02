@@ -326,6 +326,11 @@ object AppUpdater {
                 reqBuilder.header("Range", "bytes=$existingBytes-")
             }
             val call = downloadClient.newCall(reqBuilder.build())
+            val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
             try {
                 var retryImmediately = false
                 call.execute().use { response ->
@@ -349,6 +354,11 @@ object AppUpdater {
                     }
                     var downloaded = if (isAppend) existingBytes else 0L
                     var lastEmitMs = 0L
+                    if (isAppend && expectedTotalBytes > 0L) {
+                        val resumePct = ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
+                        onProgress(downloaded, expectedTotalBytes, resumePct)
+                        lastEmitMs = System.currentTimeMillis()
+                    }
 
                     body.byteStream().use { input ->
                         FileOutputStream(tempFile, isAppend).use { output ->
@@ -402,10 +412,13 @@ object AppUpdater {
                 throw ce
             } catch (t: Throwable) {
                 call.cancel()
+                currentCoroutineContext().ensureActive()
                 lastError = t
                 if (attempt < maxAttempts - 1) {
                     kotlinx.coroutines.delay(500L * (attempt + 1))
                 }
+            } finally {
+                cancelHandle?.dispose()
             }
         }
         if (tempFile.exists() && tempFile.length() == 0L) {

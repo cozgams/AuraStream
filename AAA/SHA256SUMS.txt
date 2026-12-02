@@ -1,1 +1,1 @@
-425927243a1c5f95e0f101981ff5f559f84459b8cb30d39523aba7cb048c3d47  AuraStream_v0.1.76_release.apk
+15e216b4771b31fcc520e68ea6a118ac42bba2cfc8ea24297bac65c484f489d4  AuraStream_v0.1.88_release.apk
