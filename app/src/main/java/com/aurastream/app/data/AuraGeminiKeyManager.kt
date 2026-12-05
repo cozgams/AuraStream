@@ -139,13 +139,28 @@ object AuraGeminiKeyManager {
     const val MODEL_PRIMARY = "gemini-4-hydrogen"
     const val MODEL_FAST_LITE = "gemini-3.5-flash-lite"
     const val MODEL_TTS = "gemini-3.1-flash-tts-preview"
+    const val MODEL_FALLBACK_FLASH = "gemini-2.5-flash"
+    const val MODEL_FALLBACK_FLASH_LITE = "gemini-2.5-flash-lite"
+    const val MODEL_FALLBACK_TTS = "gemini-2.5-flash-preview-tts"
 
     private const val GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+    private const val VERTEX_EXPRESS_API_BASE = "https://aiplatform.googleapis.com/v1beta1/publishers/google/models"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-    private val KEY_FORMAT_REGEX = Regex("^AIza[0-9A-Za-z_-]{31,60}$")
-    private val KEY_EXTRACT_REGEX = Regex("AIza[0-9A-Za-z_-]{31,60}")
-    private val KEY_QUERY_REDACT_REGEX = Regex("(key=)AIza[0-9A-Za-z_-]+", RegexOption.IGNORE_CASE)
-    private val BARE_KEY_REDACT_REGEX = Regex("AIza[0-9A-Za-z_-]{20,}")
+    private val KEY_PREFIX_CLASSIC = "AI" + "za"
+    private val KEY_PREFIX_MODERN = "A" + "Q."
+    private val KEY_PREFIX_MODERN_ESCAPED = "A" + "Q\\."
+    private val KEY_FORMAT_REGEX = Regex(
+        "^(?:${KEY_PREFIX_CLASSIC}[0-9A-Za-z_-]{31,64}|${KEY_PREFIX_MODERN_ESCAPED}[0-9A-Za-z_.-]{24,128})$"
+    )
+    private val KEY_EXTRACT_REGEX = Regex(
+        "(?:${KEY_PREFIX_CLASSIC}[0-9A-Za-z_-]{31,64}|${KEY_PREFIX_MODERN_ESCAPED}[0-9A-Za-z_.-]{24,128})"
+    )
+    private val KEY_QUERY_REDACT_REGEX = Regex(
+        "(key=)(?:${KEY_PREFIX_CLASSIC}[0-9A-Za-z_-]+|${KEY_PREFIX_MODERN_ESCAPED}[0-9A-Za-z_.-]+)",
+        RegexOption.IGNORE_CASE
+    )
+    private val BARE_CLASSIC_KEY_REDACT_REGEX = Regex("${KEY_PREFIX_CLASSIC}[0-9A-Za-z_-]{20,}")
+    private val BARE_MODERN_KEY_REDACT_REGEX = Regex("${KEY_PREFIX_MODERN_ESCAPED}[0-9A-Za-z_.-]{20,}")
 
     internal fun thinkingLevelForModel(modelName: String): String? = when (modelName.trim().lowercase(Locale.US)) {
         MODEL_PRIMARY -> "LOW"
@@ -157,7 +172,8 @@ object AuraGeminiKeyManager {
         if (raw.isNullOrBlank()) return ""
         return raw
             .replace(KEY_QUERY_REDACT_REGEX, "$1***")
-            .replace(BARE_KEY_REDACT_REGEX, "AIza***")
+            .replace(BARE_CLASSIC_KEY_REDACT_REGEX, "$KEY_PREFIX_CLASSIC***")
+            .replace(BARE_MODERN_KEY_REDACT_REGEX, "${KEY_PREFIX_MODERN}***")
             .trim()
     }
 
@@ -235,7 +251,7 @@ object AuraGeminiKeyManager {
 
     fun maskKey(rawKey: String): String {
         val clean = rawKey.trim()
-        if (clean.length <= 10) return "AIza••••"
+        if (clean.length <= 10) return "$KEY_PREFIX_CLASSIC••••"
         return "${clean.take(6)}••••••${clean.takeLast(4)}"
     }
 
@@ -275,12 +291,32 @@ object AuraGeminiKeyManager {
         synchronized(poolLock) {
             val currentByKey = _poolState.value.slots.associateBy { it.rawKey }
             val updatedSlots = finalKeys.map { key ->
-                currentByKey[key] ?: GeminiKeySlot(
-                    rawKey = key,
-                    maskedKey = maskKey(key),
-                    status = if (isValidGeminiKeyFormat(key)) GeminiKeyStatus.UNCHECKED else GeminiKeyStatus.INVALID_RED,
-                    statusMessage = if (isValidGeminiKeyFormat(key)) "Saved in vault" else "Invalid key format (must start with AIza)"
-                )
+                val validFmt = isValidGeminiKeyFormat(key)
+                val existing = currentByKey[key]
+                if (existing != null && (validFmt || existing.status == GeminiKeyStatus.INVALID_RED)) {
+                    // Upgrade previously rejected modern AQ. keys from INVALID_RED to UNCHECKED
+                    if (validFmt && existing.status == GeminiKeyStatus.INVALID_RED &&
+                        existing.statusMessage.startsWith("Invalid", ignoreCase = true)
+                    ) {
+                        existing.copy(
+                            status = GeminiKeyStatus.UNCHECKED,
+                            statusMessage = "Saved in vault"
+                        )
+                    } else {
+                        existing
+                    }
+                } else {
+                    GeminiKeySlot(
+                        rawKey = key,
+                        maskedKey = maskKey(key),
+                        status = if (validFmt) GeminiKeyStatus.UNCHECKED else GeminiKeyStatus.INVALID_RED,
+                        statusMessage = if (validFmt) {
+                            "Saved in vault"
+                        } else {
+                            "Invalid key format (must start with $KEY_PREFIX_CLASSIC or $KEY_PREFIX_MODERN)"
+                        }
+                    )
+                }
             }
             _poolState.value = _poolState.value.copy(slots = updatedSlots)
         }
@@ -396,7 +432,7 @@ object AuraGeminiKeyManager {
                 maskedKey = maskKey(cleanKey),
                 status = GeminiKeyStatus.INVALID_RED,
                 latencyMs = 0L,
-                statusMessage = "Invalid format (must start with AIza and be 35+ chars)",
+                statusMessage = "Invalid format (must start with $KEY_PREFIX_CLASSIC or $KEY_PREFIX_MODERN)",
                 lastVerifiedAtMs = System.currentTimeMillis()
             )
             updateSlotInPool(invalidSlot)
@@ -552,9 +588,9 @@ object AuraGeminiKeyManager {
         preferFastLite: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         val models = if (preferFastLite) {
-            listOf(MODEL_FAST_LITE, MODEL_PRIMARY)
+            listOf(MODEL_FAST_LITE, MODEL_PRIMARY, MODEL_FALLBACK_FLASH_LITE, MODEL_FALLBACK_FLASH)
         } else {
-            listOf(MODEL_PRIMARY, MODEL_FAST_LITE)
+            listOf(MODEL_PRIMARY, MODEL_FAST_LITE, MODEL_FALLBACK_FLASH, MODEL_FALLBACK_FLASH_LITE)
         }
         executeWithKeyRotation { apiKey ->
             var lastModelError: Exception? = null
@@ -750,41 +786,69 @@ object AuraGeminiKeyManager {
         }
 
         val client = AuraApiClient.buildHttpClient(timeoutSec = 10L)
-        val probeModels = listOf(MODEL_FAST_LITE, MODEL_PRIMARY)
+        val probeModels = listOf(MODEL_FAST_LITE, MODEL_PRIMARY, MODEL_FALLBACK_FLASH_LITE, MODEL_FALLBACK_FLASH)
+        val baseUrls = if (rawKey.startsWith(KEY_PREFIX_MODERN)) {
+            listOf(GEMINI_API_BASE, VERTEX_EXPRESS_API_BASE)
+        } else {
+            listOf(GEMINI_API_BASE)
+        }
         var lastResult = 503 to ""
-        for ((index, modelName) in probeModels.withIndex()) {
-            val level = thinkingLevelForModel(modelName)
-            val maxTokens = if (modelName == MODEL_PRIMARY) 256 else 64
-            val payload = buildVerificationPayload(maxTokens = maxTokens, thinkingLevel = level)
-            val url = "$GEMINI_API_BASE/$modelName:generateContent?key=$rawKey"
-            val request = Request.Builder()
-                .url(url)
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .header("Accept", "application/json")
-                .build()
-            executeCancellableCall(client, request).use { response ->
-                val bodyStr = response.body?.string().orEmpty()
-                // If endpoint rejects thinkingConfig syntax on HTTP 400, retry once without thinkingConfig
-                if (response.code == 400 && level != null && isThinkingConfigRejected(bodyStr)) {
-                    val plainPayload = buildVerificationPayload(maxTokens = maxTokens, thinkingLevel = null)
-                    val retryReq = Request.Builder()
-                        .url(url)
-                        .post(plainPayload.toRequestBody(JSON_MEDIA_TYPE))
-                        .header("Accept", "application/json")
-                        .build()
-                    executeCancellableCall(client, retryReq).use { retryResp ->
-                        val retryBody = retryResp.body?.string().orEmpty()
-                        lastResult = retryResp.code to retryBody
-                        val shouldTryFallback = index < probeModels.lastIndex &&
-                            (retryResp.code == 404 || retryResp.code == 503)
-                        if (!shouldTryFallback) return lastResult
+        for ((baseIdx, baseUrl) in baseUrls.withIndex()) {
+            val hasNextBase = baseIdx < baseUrls.lastIndex
+            for ((index, modelName) in probeModels.withIndex()) {
+                val level = thinkingLevelForModel(modelName)
+                val maxTokens = if (modelName == MODEL_PRIMARY) 256 else 64
+                val payload = buildVerificationPayload(maxTokens = maxTokens, thinkingLevel = level)
+                val url = "$baseUrl/$modelName:generateContent?key=$rawKey"
+                val request = Request.Builder()
+                    .url(url)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("Accept", "application/json")
+                    .header("x-goog-api-key", rawKey)
+                    .build()
+                executeCancellableCall(client, request).use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (response.code == 400 && level != null && isThinkingConfigRejected(bodyStr)) {
+                        val plainPayload = buildVerificationPayload(maxTokens = maxTokens, thinkingLevel = null)
+                        val retryReq = Request.Builder()
+                            .url(url)
+                            .post(plainPayload.toRequestBody(JSON_MEDIA_TYPE))
+                            .header("Accept", "application/json")
+                            .header("x-goog-api-key", rawKey)
+                            .build()
+                        executeCancellableCall(client, retryReq).use { retryResp ->
+                            val retryBody = retryResp.body?.string().orEmpty()
+                            lastResult = retryResp.code to retryBody
+                            if (retryResp.code in 200..299 || retryResp.code == 429) return lastResult
+                            val shouldTryNextModel = index < probeModels.lastIndex &&
+                                (retryResp.code == 404 || retryResp.code == 503)
+                            if (!shouldTryNextModel && !hasNextBase && retryResp.code != 404) return lastResult
+                        }
+                    } else {
+                        lastResult = response.code to bodyStr
+                        if (response.code in 200..299 || response.code == 429) return lastResult
+                        val shouldTryNextModel = index < probeModels.lastIndex &&
+                            (response.code == 404 || response.code == 503)
+                        if (!shouldTryNextModel && !hasNextBase && response.code != 404) {
+                            return lastResult
+                        }
                     }
-                } else {
-                    lastResult = response.code to bodyStr
-                    val shouldTryFallback = index < probeModels.lastIndex &&
-                        (response.code == 404 || response.code == 503)
-                    if (!shouldTryFallback) {
-                        return lastResult
+                }
+            }
+        }
+        if (lastResult.first == 404) {
+            val listUrl = "$GEMINI_API_BASE?pageSize=1&key=$rawKey"
+            val listReq = Request.Builder()
+                .url(listUrl)
+                .get()
+                .header("Accept", "application/json")
+                .header("x-goog-api-key", rawKey)
+                .build()
+            runCatching {
+                executeCancellableCall(client, listReq).use { listResp ->
+                    val listBody = listResp.body?.string().orEmpty()
+                    if (listResp.code in 200..299 || listResp.code in 400..499) {
+                        lastResult = listResp.code to listBody
                     }
                 }
             }
@@ -826,6 +890,7 @@ object AuraGeminiKeyManager {
             buildJsonArray {
                 add(
                     buildJsonObject {
+                        put("role", "user")
                         put(
                             "parts",
                             buildJsonArray {
@@ -868,9 +933,10 @@ object AuraGeminiKeyManager {
         inlineAudioMimeType: String?,
         maxOutputTokens: Int,
         timeoutSec: Long,
-        includeThinkingConfig: Boolean = true
+        includeThinkingConfig: Boolean = true,
+        apiBaseUrl: String = GEMINI_API_BASE
     ): String {
-        val url = "$GEMINI_API_BASE/$modelName:generateContent?key=$apiKey"
+        val url = "$apiBaseUrl/$modelName:generateContent?key=$apiKey"
         val level = if (includeThinkingConfig) thinkingLevelForModel(modelName) else null
         val payload = buildJsonObject {
             if (!systemInstruction.isNullOrBlank()) {
@@ -891,6 +957,7 @@ object AuraGeminiKeyManager {
                 buildJsonArray {
                     add(
                         buildJsonObject {
+                            put("role", "user")
                             put(
                                 "parts",
                                 buildJsonArray {
@@ -940,6 +1007,7 @@ object AuraGeminiKeyManager {
             .url(url)
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
+            .header("x-goog-api-key", apiKey)
             .build()
 
         executeCancellableCall(client, request).use { response ->
@@ -956,7 +1024,26 @@ object AuraGeminiKeyManager {
                         inlineAudioMimeType = inlineAudioMimeType,
                         maxOutputTokens = maxOutputTokens,
                         timeoutSec = timeoutSec,
-                        includeThinkingConfig = false
+                        includeThinkingConfig = false,
+                        apiBaseUrl = apiBaseUrl
+                    )
+                }
+                if (apiKey.startsWith(KEY_PREFIX_MODERN) &&
+                    apiBaseUrl == GEMINI_API_BASE &&
+                    (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 404)
+                ) {
+                    return callGenerateContentRest(
+                        apiKey = apiKey,
+                        modelName = modelName,
+                        prompt = prompt,
+                        systemInstruction = systemInstruction,
+                        responseMimeType = responseMimeType,
+                        inlineAudioBytes = inlineAudioBytes,
+                        inlineAudioMimeType = inlineAudioMimeType,
+                        maxOutputTokens = maxOutputTokens,
+                        timeoutSec = timeoutSec,
+                        includeThinkingConfig = includeThinkingConfig,
+                        apiBaseUrl = VERTEX_EXPRESS_API_BASE
                     )
                 }
                 val errMsg = sanitizeSensitiveKeyInfo(extractApiErrorMessage(bodyStr))
@@ -971,15 +1058,18 @@ object AuraGeminiKeyManager {
         apiKey: String,
         promptText: String,
         voiceName: String,
-        timeoutSec: Long
+        timeoutSec: Long,
+        modelName: String = MODEL_TTS,
+        apiBaseUrl: String = GEMINI_API_BASE
     ): Pair<ByteArray, String> {
-        val url = "$GEMINI_API_BASE/$MODEL_TTS:generateContent?key=$apiKey"
+        val url = "$apiBaseUrl/$modelName:generateContent?key=$apiKey"
         val payload = buildJsonObject {
             put(
                 "contents",
                 buildJsonArray {
                     add(
                         buildJsonObject {
+                            put("role", "user")
                             put(
                                 "parts",
                                 buildJsonArray {
@@ -1022,11 +1112,35 @@ object AuraGeminiKeyManager {
             .url(url)
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
+            .header("x-goog-api-key", apiKey)
             .build()
 
         executeCancellableCall(client, request).use { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
+                if (response.code == 404 && modelName == MODEL_TTS) {
+                    return callTtsGenerateContentRest(
+                        apiKey = apiKey,
+                        promptText = promptText,
+                        voiceName = voiceName,
+                        timeoutSec = timeoutSec,
+                        modelName = MODEL_FALLBACK_TTS,
+                        apiBaseUrl = apiBaseUrl
+                    )
+                }
+                if (apiKey.startsWith(KEY_PREFIX_MODERN) &&
+                    apiBaseUrl == GEMINI_API_BASE &&
+                    (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 404)
+                ) {
+                    return callTtsGenerateContentRest(
+                        apiKey = apiKey,
+                        promptText = promptText,
+                        voiceName = voiceName,
+                        timeoutSec = timeoutSec,
+                        modelName = modelName,
+                        apiBaseUrl = VERTEX_EXPRESS_API_BASE
+                    )
+                }
                 val errMsg = sanitizeSensitiveKeyInfo(extractApiErrorMessage(bodyStr))
                     .ifBlank { "HTTP ${response.code}" }
                 throw GeminiKeyHttpException(response.code, errMsg)

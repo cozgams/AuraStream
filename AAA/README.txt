@@ -1,49 +1,26 @@
-AuraStream v0.1.138 (versionCode 238) Release Bundle
-====================================================
+AuraStream for Android — v0.1.140 Release Bundle (versionCode 240)
+==================================================================
 
 This App Created by AAA. All rights reserved.
 
-Included Signed Release APKs
-----------------------------
-1. AuraStream_v0.1.138_release.apk (Personal Edition - Ad-Free)
-   - Package ID : com.aurastream.app
-   - App Label  : AuraStream
-   - Size       : 9,203,038 bytes
-   - SHA-256    : d46d71fad1ae3452f4dfe068c4348bc5503c8bceb03d3780927a016afb0dc4b1
-   - Ads        : 100% Ad-Free (Google Mobile Ads SDK excluded)
+Included Release Artifacts (Strictly Two APKs Only)
+---------------------------------------------------
+1. AuraStream_v0.1.140_personal_release.apk
+   - Edition: Personal Edition (100% Ad-Free + Firebase AI Logic + Cloud Sync)
+   - Package Name: com.aurastream.app
+   - Exact File Size: 9,205,962 bytes
+   - SHA-256: 45569b617eb3cd4650acbd68e8f10fb2f50ec78b9a6a80646b474667b14ac1ec
 
-2. AuraStream_v0.1.138_personal_release.apk (Personal Edition - Ad-Free)
-   - Package ID : com.aurastream.app
-   - App Label  : AuraStream
-   - Size       : 9,203,038 bytes
-   - SHA-256    : d46d71fad1ae3452f4dfe068c4348bc5503c8bceb03d3780927a016afb0dc4b1
-   - Ads        : 100% Ad-Free (Google Mobile Ads SDK excluded)
+2. AuraStream_v0.1.140_public_ads_release.apk
+   - Edition: Public Edition (Adsterra Primary + Backup Smartlink Rotation + User Google AI Studio API Key Pool)
+   - Package Name: com.aurastream.publicapp
+   - Exact File Size: 9,205,974 bytes
+   - SHA-256: 647ee4177d9bd766f0d5a48575d4fa014a65e0ea382a270e5584997f06e2c334
+   - Cloudflare R2 Public Mirror: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
-3. AuraStream_v0.1.138_public_ads_release.apk (Public Edition - AdMob + Adsterra)
-   - Package ID : com.aurastream.publicapp
-   - App Label  : AuraStream Public
-   - Size       : 11,536,720 bytes
-   - SHA-256    : ed8c9da70ab2019178de04b94cb14b3ee5d6ba653d7eba57fab85e8685646ba2
-   - Ads        : Google AdMob (App ID + Adaptive Banner + Native Advanced + Interstitial)
-                  with automatic Adsterra Banner / External Browser Smartlink failover
-
-Official App Store & Download Portal
-------------------------------------
-- Store Home    : https://aurastream-app-store.pages.dev/
-- Download Page : https://aurastream-app-store.pages.dev/download/
-- AdMob app-ads : https://aurastream-app-store.pages.dev/app-ads.txt
-                  (google.com, pub-5356761432305414, DIRECT, f08c47fec0942fa0)
-
-What's New in v0.1.138
-----------------------
-- Audited and hardened the Public Edition ad pipeline across all 9 non-video browse placements (categories, search, profile, settings, downloads, rankings, topics, tags, community) and all 3 interstitial/Smartlink triggers (every 3 episodes, manual episode downloads, and every 3 meaningful browse navigations with 90s cooldown).
-- Added instant Frame-0 Sponsored Partner standby cards inside AdMobAdaptiveBanner and AdMobNativeAdvancedCard while AdMob initializes or awaits network fill (including while AdMob approval status is "Requires review"), eliminating blank banner slots and swapping seamlessly to live AdMob creatives on load.
-- Fixed ContextWrapper unwrapping in AuraAdsManager.resolveActiveActivity and MainActivity navigation triggers, added automatic Adsterra Smartlink failover if an AdMob interstitial fails at show() time, and set the Adsterra WebView origin to the official publisher domain (https://aurastream-app-store.pages.dev/).
-- Updated .github/workflows/release.yml to also publish AuraStream_public_latest.apk alongside AuraStream_v<version>_public_ads_release.apk.
-
-Verification
-------------
-Verify APK checksums against SHA256SUMS.txt before installation:
-  sha256sum -c SHA256SUMS.txt
-
-This App Created by AAA. All rights reserved.
+What Is New in v0.1.140
+-----------------------
+- Strict Two-APK GitHub Actions Release & Cloudflare R2 Sync: Builds and publishes exclusively AuraStream_v0.1.140_personal_release.apk and AuraStream_v0.1.140_public_ads_release.apk (plus SHA256SUMS.txt) and uploads the Public Edition APK to Cloudflare R2 bucket aurastream-app-files/aurastream.apk.
+- Full Firebase Sign-In, Cloud Vault Sync & Firebase AI Logic Restoration: Provisioned both com.aurastream.app and com.aurastream.publicapp with XOR-masked runtime Firebase fallback options so Google Sign-In and Cloud Sync work across local and GitHub Actions builds without committing google-services.json.
+- Adsterra Exclusive Engine with Primary & Backup Smartlink Rotation: Removed Google AdMob completely and upgraded Adsterra Smartlink triggers (video watch, episode transition, single/batch downloads, and browse navigation) with round-robin rotation and failover across primary auctionr.org and backup ardance.org Smartlinks.
+- Modern AQ. & Classic AIza Google AI Studio API Key Support: Added full validation, rotation, model fallback, and dual-endpoint support for both classic AIza... and modern AQ.... Google AI Studio API keys, and fixed key status badge layout so ACTIVE/INACTIVE never wraps across lines.

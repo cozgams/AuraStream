@@ -47,14 +47,6 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- Google AdMob App ID (populated only in Public Edition; SDK is excluded in Personal Edition) -->
-        <meta-data
-            android:name="com.google.android.gms.ads.APPLICATION_ID"
-            android:value="${admobAppId}" />
-        <meta-data
-            android:name="com.google.android.gms.ads.DELAY_APP_MEASUREMENT_INIT"
-            android:value="true" />
-
         <!-- Zero ad-ID / analytics tracking opt-out -->
         <meta-data
             android:name="firebase_analytics_collection_enabled"

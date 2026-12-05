@@ -243,7 +243,11 @@ object AppUpdater {
         return cleaned.ifBlank { "Performance improvements, smoother video playback, and stability fixes." }
     }
 
-    fun parseLatestReleaseJson(jsonText: String, currentVersion: String): AppUpdateInfo? {
+    fun parseLatestReleaseJson(
+        jsonText: String,
+        currentVersion: String,
+        isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
+    ): AppUpdateInfo? {
         val root = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return null
         if (root["draft"]?.jsonPrimitive?.booleanOrNull == true) return null
         if (root["prerelease"]?.jsonPrimitive?.booleanOrNull == true) return null
@@ -257,16 +261,21 @@ object AppUpdater {
 
         val assets = root["assets"]?.jsonArray
         val selected = if (assets != null) {
-            selectBestApkAsset(assets)
+            selectBestApkAsset(assets, isPublicEdition = isPublicEdition)
         } else {
             val directUrl = (root["download_url"]?.jsonPrimitive?.contentOrNull
                 ?: root["browser_download_url"]?.jsonPrimitive?.contentOrNull)
                 ?.trim()
                 .orEmpty()
             if (directUrl.startsWith("https://", ignoreCase = true)) {
+                val defaultAssetName = if (isPublicEdition) {
+                    "AuraStream_v${normalizeVersion(tagName)}_public_ads_release.apk"
+                } else {
+                    "AuraStream_v${normalizeVersion(tagName)}_personal_release.apk"
+                }
                 val assetName = root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
                     ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
-                    ?: "AuraStream_v${normalizeVersion(tagName)}_release.apk"
+                    ?: defaultAssetName
                 val sizeBytes = root["size"]?.jsonPrimitive?.longOrNull ?: 0L
                 SelectedApkAsset(name = assetName, downloadUrl = directUrl, sizeBytes = sizeBytes)
             } else {

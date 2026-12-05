@@ -1239,6 +1239,7 @@ class AuraViewModel(
         if (!hasVerifiedOffline && repository.isNetworkAvailable()) {
             ensureVideoDetailLoaded(enrichedCard.id, safeEp)
         }
+        com.aurastream.app.data.AuraAdsManager.onVideoWatchRequested()
     }
 
     /**
@@ -1283,6 +1284,9 @@ class AuraViewModel(
                     offlineOnly = true
                 )
             )
+        }
+        if (repository.isNetworkAvailable()) {
+            com.aurastream.app.data.AuraAdsManager.onVideoWatchRequested()
         }
     }
 
@@ -2833,6 +2837,7 @@ class AuraViewModel(
             }
         }
         if (queuedCount > 0) {
+            com.aurastream.app.data.AuraAdsManager.onDownloadTriggered()
             showToast("Queued $queuedCount Watch Later series for offline download")
         } else {
             showToast("Watch Later episodes are already downloaded or queued")
@@ -3456,7 +3461,7 @@ class AuraViewModel(
     fun addAndVerifyGeminiKeys(rawInput: String) {
         val parsed = AuraGeminiKeyManager.parseBulkKeys(rawInput)
         if (parsed.isEmpty()) {
-            showToast("Paste one or more Google AI Studio API keys (starting with AIza)")
+            showToast("Paste one or more Google AI Studio API keys (AIza or AQ.)")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -3484,6 +3489,9 @@ class AuraViewModel(
     fun verifySingleGeminiKey(rawKey: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val slot = AuraGeminiKeyManager.verifySingleKey(rawKey)
+            if (slot.status == GeminiKeyStatus.ACTIVE_GREEN) {
+                HybridDramaTranslator.clearCooldown()
+            }
             val msg = when (slot.status) {
                 GeminiKeyStatus.ACTIVE_GREEN -> "Key ${slot.maskedKey} is ACTIVE (${slot.latencyMs}ms)"
                 GeminiKeyStatus.COOLDOWN_AMBER -> "Key ${slot.maskedKey} is valid (rate-limit cooldown)"
@@ -3500,6 +3508,9 @@ class AuraViewModel(
         }
         viewModelScope.launch(Dispatchers.IO) {
             val state = AuraGeminiKeyManager.verifyAllKeys()
+            if (state.activeGreenCount > 0) {
+                HybridDramaTranslator.clearCooldown()
+            }
             showToast("Health check complete: ${state.activeGreenCount}/${state.slots.size} key(s) active")
         }
     }
@@ -5565,6 +5576,7 @@ class AuraViewModel(
                 activeDownloads = updatedActive
             )
         }
+        com.aurastream.app.data.AuraAdsManager.onDownloadTriggered()
         repository.syncDownloadNotification(_uiState.value.activeDownloads)
         saveLocalOnly()
 

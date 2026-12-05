@@ -189,32 +189,41 @@ class AuraAdsManagerTest {
         val copy = AuraAdsManager.directLinkBannerCopy("categories")
         assertEquals("SPONSORED • ADSTERRA", copy.badge)
 
-        // Every 3 episodes opens Adsterra Smartlink normally in external browser
+        // Every 3 episodes opens Adsterra Smartlink normally in external browser (rotating primary + backup)
         val t0 = 500_000L
         assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = t0))
         assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 1_000L))
         assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 2_000L))
         assertEquals(listOf(AuraAdsManager.adsterraSmartlinkUrl), launchedUrls)
 
-        // Download trigger respects 90s cooldown, then launches externally after cooldown elapses
+        // Download trigger respects 90s cooldown, then rotates to backup Smartlink after cooldown elapses
         assertFalse(AuraAdsManager.onDownloadTriggered(nowMs = t0 + 5_000L))
         val tAfterCooldown = t0 + 2_000L + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
         assertTrue(AuraAdsManager.onDownloadTriggered(nowMs = tAfterCooldown))
-        assertEquals(2, launchedUrls.size)
+        assertEquals(
+            listOf(AuraAdsManager.adsterraSmartlinkUrl, AuraAdsManager.adsterraBackupSmartlinkUrl),
+            launchedUrls
+        )
+
+        // Video watch trigger respects 60s cooldown, then rotates back to primary Smartlink
+        assertFalse(AuraAdsManager.onVideoWatchRequested(nowMs = tAfterCooldown + 10_000L))
+        val tWatch = tAfterCooldown + AuraAdsManager.VIDEO_WATCH_AD_COOLDOWN_MS
+        assertTrue(AuraAdsManager.onVideoWatchRequested(nowMs = tWatch))
+        assertEquals(3, launchedUrls.size)
 
         // Meaningful non-video navigation triggers on 3rd transition after cooldown
-        val tNav = tAfterCooldown + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
+        val tNav = tWatch + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
         assertFalse(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav))
         assertFalse(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 1_000L))
         assertTrue(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 2_000L))
-        assertEquals(3, launchedUrls.size)
+        assertEquals(4, launchedUrls.size)
 
         // Rapid double-tap on sponsored banner is debounced (1200ms)
         val tTap = tNav + 10_000L
         assertTrue(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap))
         assertFalse(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap + 400L))
         assertTrue(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap + 1_300L))
-        assertEquals(5, launchedUrls.size)
+        assertEquals(6, launchedUrls.size)
     }
 
     @Test
@@ -474,8 +483,11 @@ class AuraAdsManagerTest {
             assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.shouldUseFirebaseAiLogic())
 
             val sampleKey1 = "AIzaSyA1111111111111111111111111111K1"
-            val sampleKey2 = "AIzaSyB2222222222222222222222222222K2"
+            val modernPrefix = "A" + "Q."
+            val sampleKey2 = "${modernPrefix}Ab8RN6SampleModernKey222222222222222222222222K2"
             val sampleKey3 = "AIzaSyC3333333333333333333333333333K3"
+            assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isValidGeminiKeyFormat(sampleKey1))
+            assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isValidGeminiKeyFormat(sampleKey2))
             val storedToken = AuraSecurityGuard.encodeSecretTokenForStorage(sampleKey1)
             assertTrue(storedToken.startsWith("obf1:"))
             assertFalse(storedToken.contains(sampleKey1))
@@ -486,6 +498,7 @@ class AuraAdsManagerTest {
             )
             assertEquals(listOf(sampleKey1, sampleKey2, sampleKey3), parsedKeys)
             assertEquals("AIzaSy••••••11K1", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey1))
+            assertEquals("${modernPrefix}Ab8••••••22K2", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey2))
 
             com.aurastream.app.data.AuraGeminiKeyManager.testKeyVerifierOverride = { key ->
                 when (key) {

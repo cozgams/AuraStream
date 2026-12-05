@@ -33,47 +33,14 @@ android {
     namespace = "com.aurastream.app"
     compileSdk = 36
 
-    // AdMob IDs are wired exclusively into the Public Edition (com.aurastream.publicapp).
-    // Personal Edition (com.aurastream.app) remains 100% Ad-Free with zero AdMob SDK or tracking.
-    val admobAppId = if (isPublicAdsEdition) {
-        ((project.findProperty("admobAppId") as? String)
-            ?: System.getenv("ADMOB_APP_ID"))
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: "ca-app-pub-5356761432305414~7696108176"
-    } else {
-        ""
-    }
-    val admobBannerUnitId = if (isPublicAdsEdition) {
-        ((project.findProperty("admobBannerUnitId") as? String)
-            ?: System.getenv("ADMOB_BANNER_UNIT_ID"))
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: "ca-app-pub-5356761432305414/9804055909"
-    } else {
-        ""
-    }
-    val admobInterstitialUnitId = if (isPublicAdsEdition) {
-        ((project.findProperty("admobInterstitialUnitId") as? String)
-            ?: System.getenv("ADMOB_INTERSTITIAL_UNIT_ID"))
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: "ca-app-pub-5356761432305414/9405821846"
-    } else {
-        ""
-    }
-    val admobNativeUnitId = if (isPublicAdsEdition) {
-        ((project.findProperty("admobNativeUnitId") as? String)
-            ?: System.getenv("ADMOB_NATIVE_UNIT_ID"))
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: "ca-app-pub-5356761432305414/5760869116"
-    } else {
-        ""
-    }
+    // AdMob has been removed; Public Edition uses Adsterra exclusively.
+    val admobAppId = ""
+    val admobBannerUnitId = ""
+    val admobInterstitialUnitId = ""
+    val admobNativeUnitId = ""
 
-    // Adsterra placement configuration (Banner 32-hex key, Native 32-hex key, Smartlink URL, Placement ID, Script Host).
-    // Override at build time with -PadsterraBannerKey=... -PadsterraSmartlinkUrl=... -PadsterraPlacementId=... or env vars.
+    // Adsterra placement configuration (Banner 32-hex key, Native 32-hex key, Primary + Backup Smartlink URLs, Placement ID, Script Host).
+    // Override at build time with -PadsterraBannerKey=... -PadsterraSmartlinkUrl=... -PadsterraBackupSmartlinkUrl=... -PadsterraPlacementId=... or env vars.
     val adsterraBannerKey = ((project.findProperty("adsterraBannerKey") as? String)
         ?: System.getenv("ADSTERRA_BANNER_KEY"))
         ?.trim()
@@ -88,6 +55,11 @@ android {
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
         ?: "https://auctionr.org/4/a31294850c38d8989496b84e96560174"
+    val adsterraBackupSmartlinkUrl = ((project.findProperty("adsterraBackupSmartlinkUrl") as? String)
+        ?: System.getenv("ADSTERRA_BACKUP_SMARTLINK_URL"))
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "https://ardance.org/4/9ae2f795e34bf2bd627e7488c71a77a2"
     val adsterraPlacementId = ((project.findProperty("adsterraPlacementId") as? String)
         ?: System.getenv("ADSTERRA_PLACEMENT_ID"))
         ?.trim()
@@ -103,13 +75,12 @@ android {
         applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 238
-        versionName = "0.1.138"
+        versionCode = 240
+        versionName = "0.1.140"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         manifestPlaceholders["appLabel"] = if (isPublicAdsEdition) "AuraStream Public" else "AuraStream"
-        manifestPlaceholders["admobAppId"] = admobAppId
 
         buildConfigField("boolean", "ADS_ENABLED", isPublicAdsEdition.toString())
         buildConfigField("String", "APP_EDITION", "\"$editionProp\"")
@@ -125,6 +96,7 @@ android {
         buildConfigField("String", "ADSTERRA_BANNER_KEY", "\"$adsterraBannerKey\"")
         buildConfigField("String", "ADSTERRA_NATIVE_KEY", "\"$adsterraNativeKey\"")
         buildConfigField("String", "ADSTERRA_SMARTLINK_URL", "\"$adsterraSmartlinkUrl\"")
+        buildConfigField("String", "ADSTERRA_BACKUP_SMARTLINK_URL", "\"$adsterraBackupSmartlinkUrl\"")
         buildConfigField("String", "ADSTERRA_PLACEMENT_ID", "\"$adsterraPlacementId\"")
         buildConfigField("String", "ADSTERRA_SCRIPT_HOST", "\"$adsterraScriptHost\"")
     }
@@ -229,11 +201,8 @@ dependencies {
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)
-    // Google Mobile Ads SDK is compiled ONLY into the Public Edition APK (com.aurastream.publicapp).
-    // Personal Edition (com.aurastream.app) excludes play-services-ads completely.
-    if (isPublicAdsEdition) {
-        implementation(libs.play.services.ads)
-    }
+    // Google Mobile Ads SDK (play-services-ads) is completely removed; Public Edition uses Adsterra exclusively.
+    // implementation(libs.play.services.ads)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

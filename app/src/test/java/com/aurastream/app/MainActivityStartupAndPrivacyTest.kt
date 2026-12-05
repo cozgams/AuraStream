@@ -48,25 +48,14 @@ class MainActivityStartupAndPrivacyTest {
         )
         val requested = pkgInfo.requestedPermissions?.toSet().orEmpty()
         val providerNames = pkgInfo.providers?.map { it.name }.orEmpty()
-        if (BuildConfig.ADS_ENABLED) {
-            assertTrue(
-                "Public Edition should include MobileAdsInitProvider with delayed app measurement init",
-                providerNames.any { it.contains("MobileAdsInitProvider") }
-            )
-            assertTrue(
-                "Public Edition should retain AD_ID permission required by Google Mobile Ads SDK",
-                requested.contains("com.google.android.gms.permission.AD_ID")
-            )
-        } else {
-            assertFalse("AD_ID tracking permission must be absent in Personal Edition", requested.contains("com.google.android.gms.permission.AD_ID"))
-            assertFalse("ACCESS_ADSERVICES_AD_ID must be absent in Personal Edition", requested.contains("android.permission.ACCESS_ADSERVICES_AD_ID"))
-            assertFalse("ACCESS_ADSERVICES_ATTRIBUTION must be absent in Personal Edition", requested.contains("android.permission.ACCESS_ADSERVICES_ATTRIBUTION"))
-            assertFalse("ACCESS_ADSERVICES_TOPICS must be absent in Personal Edition", requested.contains("android.permission.ACCESS_ADSERVICES_TOPICS"))
-            assertFalse(
-                "Unused MobileAdsInitProvider must not be present in Personal Edition",
-                providerNames.any { it.contains("MobileAdsInitProvider") }
-            )
-        }
+        assertFalse("AD_ID tracking permission must be absent", requested.contains("com.google.android.gms.permission.AD_ID"))
+        assertFalse("ACCESS_ADSERVICES_AD_ID must be absent", requested.contains("android.permission.ACCESS_ADSERVICES_AD_ID"))
+        assertFalse("ACCESS_ADSERVICES_ATTRIBUTION must be absent", requested.contains("android.permission.ACCESS_ADSERVICES_ATTRIBUTION"))
+        assertFalse("ACCESS_ADSERVICES_TOPICS must be absent", requested.contains("android.permission.ACCESS_ADSERVICES_TOPICS"))
+        assertFalse(
+            "MobileAdsInitProvider must not be present in either edition now that AdMob is removed",
+            providerNames.any { it.contains("MobileAdsInitProvider") }
+        )
 
         val metaData = pkgInfo.applicationInfo?.metaData
         assertNotNull("Application metadata must be present", metaData)

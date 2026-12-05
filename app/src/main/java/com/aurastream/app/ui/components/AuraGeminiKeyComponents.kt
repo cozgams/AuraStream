@@ -355,7 +355,7 @@ private fun AuraGeminiKeyPoolContent(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "Step 1: Tap 'Open Google AI Studio' below and sign in with any Google account.\n" +
-                        "Step 2: Tap 'Create API key' and copy the key (starts with AIza...).\n" +
+                        "Step 2: Tap 'Create API key' and copy the key.\n" +
                         "Step 3: Paste 1 or multiple keys below (from different Google projects) and tap 'Verify & Add'. AuraStream automatically rotates keys when one hits a rate limit.",
                     style = MaterialTheme.typography.bodySmall,
                     fontSize = 11.5.sp,
@@ -397,8 +397,8 @@ private fun AuraGeminiKeyPoolContent(
     OutlinedTextField(
         value = keyInputText,
         onValueChange = { keyInputText = it },
-        label = { Text("Paste 1 or multiple Google AI Studio API keys (AIza...)") },
-        placeholder = { Text("AIzaSy... (separate multiple keys with newline or comma)") },
+        label = { Text("Paste 1 or multiple Google AI Studio API keys") },
+        placeholder = { Text("Paste API key(s) here (separate multiple keys with newline or comma)") },
         minLines = 2,
         maxLines = 4,
         modifier = Modifier
@@ -580,7 +580,11 @@ private fun GeminiKeySlotRow(
                     fontFamily = JetBrainsMono,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    color = auraColors.textPrimary
+                    color = auraColors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Surface(
                     shape = RoundedCornerShape(5.dp),
@@ -592,6 +596,8 @@ private fun GeminiKeySlotRow(
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = badgeColor,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }

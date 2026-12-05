@@ -668,8 +668,7 @@ internal fun DirectLinkNativeBannerCard(
     placementKey: String,
     modifier: Modifier = Modifier
 ) {
-    val targetUrl = AuraAdsManager.adsterraSmartlinkUrl
-    if (!AuraAdsManager.isValidDirectLinkUrl(targetUrl)) return
+    if (!AuraAdsManager.isAdsterraSmartlinkConfigured) return
 
     val context = LocalContext.current
     val copy = remember(placementKey) {
@@ -684,10 +683,7 @@ internal fun DirectLinkNativeBannerCard(
         modifier = modifier
             .fillMaxWidth()
             .clickable {
-                AuraAdsManager.openExternalAdUrl(
-                    context = context,
-                    rawUrl = targetUrl
-                )
+                AuraAdsManager.openNextSmartlinkWithFailover(context = context)
             }
             .testTag("aura_banner_ad_$placementKey")
     ) {

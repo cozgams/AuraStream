@@ -22,6 +22,9 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             FirebaseApp.initializeApp(context)
         }
         if (FirebaseApp.getApps(context).isEmpty()) {
+            com.aurastream.app.data.AuraSecurityGuard.initializeFallbackFirebaseApp(context)
+        }
+        if (FirebaseApp.getApps(context).isEmpty()) {
             Log.w(TAG, "FirebaseApp is not configured; skipping App Check setup.")
             return
         }

@@ -45,8 +45,13 @@ data class DirectLinkBannerCopy(
  * This App Created by AAA. All rights reserved.
  */
 object AuraAdsManager {
+    const val DEFAULT_ADSTERRA_SMARTLINK_URL: String =
+        "https://auctionr.org/4/a31294850c38d8989496b84e96560174"
+    const val DEFAULT_ADSTERRA_BACKUP_SMARTLINK_URL: String =
+        "https://ardance.org/4/9ae2f795e34bf2bd627e7488c71a77a2"
     const val EPISODES_PER_AD_BREAK: Int = 3
     const val INTERSTITIAL_COOLDOWN_MS: Long = 90_000L
+    const val VIDEO_WATCH_AD_COOLDOWN_MS: Long = 60_000L
     const val MIN_TRANSITIONS_BEFORE_INTERSTITIAL: Int = 3
     const val PROVIDER_FAILURE_COOLDOWN_MS: Long = 120_000L
     const val SMARTLINK_CLICK_DEBOUNCE_MS: Long = 1_200L
@@ -65,6 +70,7 @@ object AuraAdsManager {
 
     private val initialized = AtomicBoolean(false)
     private val providerFailureTimestamps = ConcurrentHashMap<AdProvider, Long>()
+    private val smartlinkRotationCursor = java.util.concurrent.atomic.AtomicInteger(0)
 
     @Volatile
     private var appContext: Context? = null
@@ -80,6 +86,9 @@ object AuraAdsManager {
 
     @Volatile
     private var lastShownAtMs: Long = 0L
+
+    @Volatile
+    private var lastVideoWatchAdAtMs: Long = 0L
 
     @Volatile
     private var lastExternalAdClickAtMs: Long = 0L
@@ -115,6 +124,9 @@ object AuraAdsManager {
     internal var testAdsterraSmartlinkUrlOverride: String? = null
 
     @Volatile
+    internal var testAdsterraBackupSmartlinkUrlOverride: String? = null
+
+    @Volatile
     internal var testAdsterraPlacementIdOverride: String? = null
 
     @Volatile
@@ -144,6 +156,9 @@ object AuraAdsManager {
     val adsterraSmartlinkUrl: String
         get() = (testAdsterraSmartlinkUrlOverride ?: BuildConfig.ADSTERRA_SMARTLINK_URL).trim()
 
+    val adsterraBackupSmartlinkUrl: String
+        get() = (testAdsterraBackupSmartlinkUrlOverride ?: BuildConfig.ADSTERRA_BACKUP_SMARTLINK_URL).trim()
+
     val adsterraPlacementId: String
         get() = (testAdsterraPlacementIdOverride ?: BuildConfig.ADSTERRA_PLACEMENT_ID).trim()
 
@@ -168,11 +183,33 @@ object AuraAdsManager {
     val isAdsterraNativeConfigured: Boolean
         get() = isValidAdsterraKey(adsterraNativeKey)
 
+    val isAdsterraBackupSmartlinkConfigured: Boolean
+        get() = isValidAdsterraSmartlink(adsterraBackupSmartlinkUrl)
+
     val isAdsterraSmartlinkConfigured: Boolean
-        get() = isValidAdsterraSmartlink(adsterraSmartlinkUrl)
+        get() = isValidAdsterraSmartlink(adsterraSmartlinkUrl) || isAdsterraBackupSmartlinkConfigured
 
     val isAdsterraConfigured: Boolean
         get() = isAdsterraBannerConfigured || isAdsterraNativeConfigured || isAdsterraSmartlinkConfigured
+
+    fun activeSmartlinkUrls(): List<String> {
+        val candidates = if (testAdsterraSmartlinkUrlOverride != null && testAdsterraBackupSmartlinkUrlOverride == null) {
+            listOf(adsterraSmartlinkUrl)
+        } else {
+            listOf(adsterraSmartlinkUrl, adsterraBackupSmartlinkUrl)
+        }
+        return candidates
+            .map { it.trim() }
+            .filter { isValidAdsterraSmartlink(it) }
+            .distinct()
+    }
+
+    fun nextAdsterraSmartlinkUrl(): String {
+        val pool = activeSmartlinkUrls()
+        if (pool.isEmpty()) return adsterraSmartlinkUrl
+        val idx = (smartlinkRotationCursor.getAndIncrement() and Int.MAX_VALUE) % pool.size
+        return pool[idx]
+    }
 
     fun editionShortLabel(adsEnabled: Boolean = isAdsEnabled): String =
         if (adsEnabled) "Public Edition" else "Personal Edition"
@@ -467,7 +504,7 @@ object AuraAdsManager {
         nativeKey: String = adsterraNativeKey,
         scriptHost: String = adsterraScriptHost,
         placementId: String = adsterraPlacementId,
-        smartlinkUrl: String = adsterraSmartlinkUrl,
+        smartlinkUrl: String = nextAdsterraSmartlinkUrl(),
         isDarkTheme: Boolean = true
     ): String {
         val safeHost = sanitizeAdsterraHost(scriptHost)
@@ -713,9 +750,67 @@ object AuraAdsManager {
         return true
     }
 
+    fun openNextSmartlinkWithFailover(
+        context: Context? = appContext,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = launchRotatedSmartlinkWithFailover(context = context, nowMs = nowMs)
+
+    private fun launchRotatedSmartlinkWithFailover(
+        context: Context?,
+        nowMs: Long
+    ): Boolean {
+        val primaryCandidate = nextAdsterraSmartlinkUrl()
+        if (openExternalAdUrl(context = context, rawUrl = primaryCandidate, nowMs = nowMs)) {
+            return true
+        }
+        val backups = activeSmartlinkUrls().filterNot { it.equals(primaryCandidate, ignoreCase = true) }
+        for (backupUrl in backups) {
+            lastExternalAdClickAtMs = 0L
+            if (openExternalAdUrl(context = context, rawUrl = backupUrl, nowMs = nowMs)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Triggers Adsterra Smartlink (rotating primary `auctionr.org` and backup `ardance.org`)
+     * when a Public Edition viewer selects a drama/episode to watch, respecting `VIDEO_WATCH_AD_COOLDOWN_MS`.
+     */
+    fun onVideoWatchRequested(
+        context: Context? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
+            return false
+        }
+        if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) < VIDEO_WATCH_AD_COOLDOWN_MS) {
+            return false
+        }
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < VIDEO_WATCH_AD_COOLDOWN_MS) {
+            return false
+        }
+        val activeActivity = resolveActiveActivity(context)
+        val canLaunch = testExternalBrowserLauncherOverride != null ||
+            activeActivity != null ||
+            context != null ||
+            appContext != null
+        if (!canLaunch) return false
+
+        val launched = launchRotatedSmartlinkWithFailover(
+            context = activeActivity ?: context ?: appContext,
+            nowMs = nowMs
+        )
+        if (launched) {
+            lastVideoWatchAdAtMs = nowMs
+            lastShownAtMs = nowMs
+        }
+        return launched
+    }
+
     /**
      * Triggers Adsterra Smartlink normally in the external system browser every `EPISODES_PER_AD_BREAK`
-     * episodes on Public Edition, respecting cooldown pacing so playback is never spammed.
+     * episodes on Public Edition, rotating primary & backup Smartlinks and respecting cooldown pacing.
      */
     fun onEpisodeTransition(
         context: Context? = null,
@@ -731,23 +826,8 @@ object AuraAdsManager {
         if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) return false
 
         val activeActivity = resolveActiveActivity(context)
-        val shownAdMob = if (
-            testExternalBrowserLauncherOverride == null &&
-            activeActivity != null &&
-            isAdMobInterstitialConfigured &&
-            (AuraAdMobBridge.hasReadyInterstitial() || !isProviderCoolingDown(AdProvider.ADMOB_INTERSTITIAL, nowMs))
-        ) {
-            AuraAdMobBridge.showInterstitialIfReady(
-                activity = activeActivity,
-                unitId = admobInterstitialUnitId
-            )
-        } else {
-            false
-        }
-
-        val launched = shownAdMob || openExternalAdUrl(
+        val launched = launchRotatedSmartlinkWithFailover(
             context = activeActivity ?: context ?: appContext,
-            rawUrl = adsterraSmartlinkUrl,
             nowMs = nowMs
         )
         if (launched) {
@@ -759,8 +839,8 @@ object AuraAdsManager {
     }
 
     /**
-     * Triggers an AdMob interstitial (or Adsterra Smartlink fallback in the external system browser)
-     * when a Public Edition viewer starts a manual episode download (respecting cooldown pacing).
+     * Triggers Adsterra Smartlink (rotating primary `auctionr.org` and backup `ardance.org`)
+     * when a Public Edition viewer starts a manual episode or batch download (respecting cooldown pacing).
      */
     fun onDownloadTriggered(
         context: Context? = null,
@@ -772,23 +852,8 @@ object AuraAdsManager {
         if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) return false
 
         val activeActivity = resolveActiveActivity(context)
-        val shownAdMob = if (
-            testExternalBrowserLauncherOverride == null &&
-            activeActivity != null &&
-            isAdMobInterstitialConfigured &&
-            (AuraAdMobBridge.hasReadyInterstitial() || !isProviderCoolingDown(AdProvider.ADMOB_INTERSTITIAL, nowMs))
-        ) {
-            AuraAdMobBridge.showInterstitialIfReady(
-                activity = activeActivity,
-                unitId = admobInterstitialUnitId
-            )
-        } else {
-            false
-        }
-
-        val launched = shownAdMob || openExternalAdUrl(
+        val launched = launchRotatedSmartlinkWithFailover(
             context = activeActivity ?: context ?: appContext,
-            rawUrl = adsterraSmartlinkUrl,
             nowMs = nowMs
         )
         if (launched) {
@@ -798,7 +863,7 @@ object AuraAdsManager {
     }
 
     /**
-     * Triggers an AdMob interstitial (or Adsterra Smartlink fallback in the external system browser)
+     * Triggers Adsterra Smartlink (rotating primary `auctionr.org` and backup `ardance.org`)
      * after `MIN_TRANSITIONS_BEFORE_INTERSTITIAL` non-video browse navigations once cooldown elapses.
      */
     fun onMeaningfulNavigation(
@@ -831,23 +896,8 @@ object AuraAdsManager {
             appContext != null
         if (!canLaunch) return false
 
-        val shownAdMob = if (
-            testExternalBrowserLauncherOverride == null &&
-            resolvedActivity != null &&
-            isAdMobInterstitialConfigured &&
-            (AuraAdMobBridge.hasReadyInterstitial() || !isProviderCoolingDown(AdProvider.ADMOB_INTERSTITIAL, nowMs))
-        ) {
-            AuraAdMobBridge.showInterstitialIfReady(
-                activity = resolvedActivity,
-                unitId = admobInterstitialUnitId
-            )
-        } else {
-            false
-        }
-
-        val launched = shownAdMob || openExternalAdUrl(
+        val launched = launchRotatedSmartlinkWithFailover(
             context = resolvedActivity ?: appContext,
-            rawUrl = adsterraSmartlinkUrl,
             nowMs = nowMs
         )
         if (launched) {
@@ -859,8 +909,7 @@ object AuraAdsManager {
 
     fun adMobDiagnosticsSummary(): String {
         if (!isAdsEnabled) return "Ad-Free Personal Edition"
-        if (!AuraAdMobBridge.isSdkAvailable) return "AdMob SDK not bundled"
-        return AuraAdMobBridge.diagnosticsSummary()
+        return "Adsterra Active (${activeSmartlinkUrls().size} Smartlinks Ready)"
     }
 
     internal fun resetForTesting() {
@@ -872,14 +921,17 @@ object AuraAdsManager {
         testAdsterraBannerKeyOverride = null
         testAdsterraNativeKeyOverride = null
         testAdsterraSmartlinkUrlOverride = null
+        testAdsterraBackupSmartlinkUrlOverride = null
         testAdsterraPlacementIdOverride = null
         testExternalBrowserLauncherOverride = null
         providerFailureTimestamps.clear()
+        smartlinkRotationCursor.set(0)
         currentActivityRef = null
         pacingPrefs?.edit()?.putInt(KEY_EPISODE_COUNTER, 0)?.apply()
         _isInPipModeFlow.value = false
         initialized.set(false)
         lastShownAtMs = 0L
+        lastVideoWatchAdAtMs = 0L
         lastExternalAdClickAtMs = 0L
         transitionsSinceLastAd = 0
         episodeTransitionsSinceLastAd = 0
