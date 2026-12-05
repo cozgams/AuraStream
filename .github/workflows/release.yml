@@ -176,3 +176,21 @@ jobs:
           files: artifacts/*
           generate_release_notes: true
           make_latest: "true"
+
+      - name: Publish public APK to Cloudflare R2 stable download URL
+        env:
+          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_KEY:-}" ] || [ -z "${CLOUDFLARE_EMAIL:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Missing CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL, or CLOUDFLARE_ACCOUNT_ID GitHub Actions secret." >&2
+            exit 1
+          fi
+          npx --yes wrangler@4.171.0 r2 object put \
+            aurastream-app-files/aurastream.apk \
+            --file artifacts/AuraStream_public_latest.apk \
+            --content-type application/vnd.android.package-archive \
+            --remote \
+            --account-id "$CLOUDFLARE_ACCOUNT_ID"
