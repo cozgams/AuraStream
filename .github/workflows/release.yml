@@ -181,5 +181,4 @@ jobs:
             aurastream-app-files/aurastream.apk \
             --file artifacts/AuraStream_public_latest.apk \
             --content-type application/vnd.android.package-archive \
-            --remote \
-            --account-id "$CLOUDFLARE_ACCOUNT_ID"
+            --remote
