@@ -134,7 +134,7 @@ jobs:
           fi
           cp "$PUB_APK" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
 
-      - name: Verify strictly two APKs and generate SHA256SUMS.txt
+      - name: Verify strictly two APKs, generate SHA256SUMS.txt and release.json
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -154,8 +154,24 @@ jobs:
               "AuraStream_v${VERSION}_public_ads_release.apk" \
               > SHA256SUMS.txt
           )
+          PUBLIC_SIZE="$(stat -c '%s' "artifacts/AuraStream_v${VERSION}_public_ads_release.apk")"
+          python3 - "$VERSION" "$PUBLIC_SIZE" <<'PY'
+          import json, sys
+          version, size = sys.argv[1], int(sys.argv[2])
+          payload = {
+              "version": version,
+              "filename": "AuraStream-public.apk",
+              "size_bytes": size,
+              "size_label": f"{size / 1048576:.1f} MB",
+              "channel": "public",
+          }
+          with open("artifacts/release.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, separators=(",", ":"))
+              f.write("\n")
+          PY
           ls -lh artifacts/
           cat artifacts/SHA256SUMS.txt
+          cat artifacts/release.json
 
       - name: Publish GitHub Release with strictly two APKs and SHA256SUMS.txt
         uses: softprops/action-gh-release@v2
@@ -183,28 +199,49 @@ jobs:
           generate_release_notes: true
           make_latest: "true"
 
-      - name: Upload public ads APK to Cloudflare R2
+      - name: Upload public ads APK and release.json to private Cloudflare Worker
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
-          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_UPLOAD_TOKEN: ${{ secrets.R2_UPLOAD_TOKEN }}
+          R2_UPLOAD_URL: https://aurastream-release-ingest.aaateam2.workers.dev
         run: |
           set -euo pipefail
           PUBLIC_APK="artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
+          RELEASE_JSON="artifacts/release.json"
+
           if [ ! -f "$PUBLIC_APK" ]; then
-            echo "ERROR: Missing public APK at $PUBLIC_APK" >&2
+            echo "ERROR: Missing public ads APK at $PUBLIC_APK" >&2
             exit 1
           fi
-          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ] || [ -z "${CLOUDFLARE_API_KEY:-}" ] || [ -z "${CLOUDFLARE_EMAIL:-}" ]; then
-            echo "ERROR: Missing required Cloudflare repository secrets (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL)." >&2
+          if [ ! -f "$RELEASE_JSON" ]; then
+            echo "ERROR: Missing release metadata at $RELEASE_JSON" >&2
             exit 1
           fi
-          R2_URL="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/aurastream-app-files/objects/aurastream.apk"
-          curl -f -sS -L --retry 3 --retry-delay 2 --max-time 300 \
-            -X PUT "$R2_URL" \
-            -H "X-Auth-Email: ${CLOUDFLARE_EMAIL}" \
-            -H "X-Auth-Key: ${CLOUDFLARE_API_KEY}" \
+          if [ -z "${R2_UPLOAD_TOKEN:-}" ]; then
+            echo "ERROR: Missing R2_UPLOAD_TOKEN GitHub Actions secret." >&2
+            exit 1
+          fi
+
+          echo "Uploading $PUBLIC_APK as aurastream.apk via Worker ($R2_UPLOAD_URL/upload/apk)..."
+          if ! curl --fail-with-body -sS --retry 3 --retry-delay 2 --max-time 300 \
+            -X POST "$R2_UPLOAD_URL/upload/apk" \
+            -H "Authorization: Bearer $R2_UPLOAD_TOKEN" \
             -H "Content-Type: application/vnd.android.package-archive" \
-            --data-binary "@$PUBLIC_APK"
-          echo "Uploaded $PUBLIC_APK to Cloudflare R2 bucket aurastream-app-files/aurastream.apk"
+            --data-binary "@$PUBLIC_APK"; then
+            echo "ERROR: Worker upload failed at POST $R2_UPLOAD_URL/upload/apk" >&2
+            exit 1
+          fi
+
+          echo "Uploading $RELEASE_JSON via Worker ($R2_UPLOAD_URL/upload/release-json)..."
+          if ! curl --fail-with-body -sS --retry 3 --retry-delay 2 --max-time 60 \
+            -X POST "$R2_UPLOAD_URL/upload/release-json" \
+            -H "Authorization: Bearer $R2_UPLOAD_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$RELEASE_JSON"; then
+            echo "ERROR: Worker upload failed at POST $R2_UPLOAD_URL/upload/release-json" >&2
+            exit 1
+          fi
+
+          echo "Cloudflare R2 Worker uploads succeeded for v${VERSION}:"
+          echo "  - https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
+          echo "  - https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json"

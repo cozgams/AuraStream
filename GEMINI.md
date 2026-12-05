@@ -24,8 +24,8 @@ Whenever ANY UI improvements, new features, bug fixes, or design adjustments are
      - `AuraStream_v<VERSION>_personal_release.apk`
      - `AuraStream_v<VERSION>_public_ads_release.apk`
      - `SHA256SUMS.txt`
-   - Upload `artifacts/AuraStream_v<VERSION>_public_ads_release.apk` to Cloudflare R2 bucket `aurastream-app-files` as object `aurastream.apk` (`application/vnd.android.package-archive`) using ONLY encrypted GitHub repository secrets (`CLOUDFLARE_API_KEY`, `CLOUDFLARE_EMAIL`, `CLOUDFLARE_ACCOUNT_ID`).
-   - Keep the website download URL unchanged: `https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk`.
+   - Upload `artifacts/AuraStream_v<VERSION>_public_ads_release.apk` (via `POST /upload/apk`) and `artifacts/release.json` (via `POST /upload/release-json`) through the private Cloudflare Worker (`https://aurastream-release-ingest.aaateam2.workers.dev`) using ONLY the encrypted GitHub repository secret `R2_UPLOAD_TOKEN`. Do NOT use direct Cloudflare R2 REST API URLs.
+   - Keep the stable public download and metadata URLs unchanged: `https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk` and `https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json`.
 5. **Surface Release Link**:
    - Always present the clickable GitHub Release link (`https://github.com/cozgams/AuraStream/releases/tag/v<version>`) in the final response to the user so they can immediately download the APK on their device.
 
