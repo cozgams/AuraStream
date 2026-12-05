@@ -111,10 +111,13 @@ class AuraStreamRobolectricTest {
     @Test
     fun auraApiClient_configuresRealHuangguoLinesAndResolvesMediaUrls() {
         val lines = AuraApiClient.availableLines()
-        assertTrue("Should expose at least 3 Huangguo AI upstream lines", lines.size >= 3)
-        assertTrue(lines.any { it.url == "https://huangguoai.com" })
-        assertTrue(lines.any { it.url == "https://huangguoai.ai" })
-        assertTrue(lines.any { it.url == "https://huangguoai.io" })
+        val node1 = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode1Url()
+        val node2 = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode2Url()
+        val node3 = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode3Url()
+        assertTrue("Should expose at least 3 Aura Cloud upstream lines", lines.size >= 3)
+        assertTrue(lines.any { it.url == node1 })
+        assertTrue(lines.any { it.url == node2 })
+        assertTrue(lines.any { it.url == node3 })
         assertTrue(lines.none { it.url.contains("commondatastorage.googleapis.com") })
 
         val absUrl = AuraApiClient.resolveMediaUrl("https://cdn.example.com/poster.jpg")
@@ -123,8 +126,8 @@ class AuraStreamRobolectricTest {
         val protoRel = AuraApiClient.resolveMediaUrl("//cdn.example.com/video.m3u8")
         assertEquals("https://cdn.example.com/video.m3u8", protoRel)
 
-        val pathRel = AuraApiClient.resolveMediaUrl("/upload/cover.enc", "https://huangguoai.com")
-        assertEquals("https://huangguoai.com/upload/cover.enc", pathRel)
+        val pathRel = AuraApiClient.resolveMediaUrl("/upload/cover.enc", node1)
+        assertEquals("$node1/upload/cover.enc", pathRel)
 
         // Guard against Android JSONObject.optString literal "null" / "undefined" values
         assertEquals("", AuraApiClient.resolveMediaUrl("null"))
@@ -160,8 +163,8 @@ class AuraStreamRobolectricTest {
 
         // Base64-wrapped AES-128-CBC and trailing-newline AES payloads must also decrypt cleanly
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        val keySpec = SecretKeySpec("f5d965df75336270".toByteArray(Charsets.UTF_8), "AES")
-        val ivSpec = IvParameterSpec("97b60394abc2fbe1".toByteArray(Charsets.UTF_8))
+        val keySpec = SecretKeySpec(com.aurastream.app.data.AuraSecurityGuard.resolveCoverAesKeyBytes(), "AES")
+        val ivSpec = IvParameterSpec(com.aurastream.app.data.AuraSecurityGuard.resolveCoverAesIvBytes())
         cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec)
         val encrypted = cipher.doFinal(pngHeader)
         val withNewline = encrypted + "\n".toByteArray(Charsets.US_ASCII)
@@ -175,6 +178,7 @@ class AuraStreamRobolectricTest {
     @Test
     fun parsePlaybackJson_handlesNullFieldsTopLevelHeadersNestedAndArrayStreams() {
         val previousHevc = AuraApiClient.preferHevc
+        val node1 = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode1Url()
         AuraApiClient.preferHevc = false
         try {
             // 1. JSON null on main stream should fall back to hls, and top-level headers work without cdn object
@@ -187,7 +191,7 @@ class AuraStreamRobolectricTest {
                     "hls": "https://cdn.example.com/ep2/index.m3u8"
                   },
                   "headers": {
-                    "Referer": "https://huangguoai.com/",
+                    "Referer": "$node1/",
                     "X-Stream-Token": "abc123"
                   }
                 }
@@ -196,7 +200,7 @@ class AuraStreamRobolectricTest {
             assertNotNull(parsed1)
             assertEquals("https://cdn.example.com/ep2/index.m3u8", parsed1?.videoUrl)
             assertEquals(145, parsed1?.duration)
-            assertEquals("https://huangguoai.com/", parsed1?.headers?.get("Referer"))
+            assertEquals("$node1/", parsed1?.headers?.get("Referer"))
             assertEquals("abc123", parsed1?.headers?.get("X-Stream-Token"))
 
             // 2. Nested playback object with array-shaped streams and HEVC preference
@@ -211,7 +215,7 @@ class AuraStreamRobolectricTest {
                     ]
                   },
                   "headers": {
-                    "Origin": "https://huangguoai.com"
+                    "Origin": "$node1"
                   }
                 }
             """.trimIndent()
@@ -220,7 +224,7 @@ class AuraStreamRobolectricTest {
             assertEquals("https://cdn.example.com/ep3/hevc.m3u8", parsed2?.videoUrl)
             assertEquals("https://cdn.example.com/ep3/hevc.m3u8", parsed2?.videoUrlHevc)
             assertEquals("https://cdn.example.com/ep3/h264.m3u8", parsed2?.fallbackVideoUrl)
-            assertEquals("https://huangguoai.com", parsed2?.headers?.get("Origin"))
+            assertEquals(node1, parsed2?.headers?.get("Origin"))
             assertEquals(ThemePreference.LIGHT.name, PersistedVaultState().themePreference)
         } finally {
             AuraApiClient.preferHevc = previousHevc
@@ -381,19 +385,13 @@ class AuraStreamRobolectricTest {
     @Test
     fun vaultState_serializesAndDeserializesCleanly() {
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-        val customSubtitles = SubtitleSettings(
-            enabled = true,
-            verticalPercent = SubtitlePreset.TOP.verticalPercent,
-            fontSizeSp = 18,
-            colorName = SubtitleColorOption.CYAN.name,
-            bgStyleName = SubtitleBgStyle.SOLID.name
-        )
         val original = PersistedVaultState(
             likes = setOf(1001, 1002),
             favs = setOf(1003),
             themePreference = ThemePreference.DARK.name,
             accentColor = AccentColor.CYAN.name,
-            subtitleSettings = customSubtitles,
+            useEnglishDubAudio = false,
+            autoDubOfflineVideos = false,
             autoSkipIntroSec = 15,
             audioSyncOffsetMs = -50,
             streamQualityMode = StreamQualityMode.DATA_SAVER.name
@@ -405,8 +403,8 @@ class AuraStreamRobolectricTest {
         assertEquals(original.likes, decoded.likes)
         assertEquals(original.favs, decoded.favs)
         assertEquals(AccentColor.CYAN.name, decoded.accentColor)
-        assertEquals(82, decoded.subtitleSettings.verticalPercent)
-        assertEquals(18, decoded.subtitleSettings.fontSizeSp)
+        assertFalse(decoded.useEnglishDubAudio)
+        assertFalse(decoded.autoDubOfflineVideos)
         assertEquals(15, decoded.autoSkipIntroSec)
         assertEquals(-50, decoded.audioSyncOffsetMs)
         assertEquals(StreamQualityMode.DATA_SAVER.name, decoded.streamQualityMode)

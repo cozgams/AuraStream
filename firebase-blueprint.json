@@ -77,6 +77,19 @@
           "type": "array",
           "items": { "type": "string" }
         },
+        "userGeminiApiKey": {
+          "type": "string",
+          "description": "Primary XOR-obfuscated Google AI Studio Gemini API key synced across user devices."
+        },
+        "userGeminiApiKeys": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Pool of XOR-obfuscated Google AI Studio Gemini API keys for proxy-style rate-limit rotation."
+        },
+        "apiKeyPromptDismissed": {
+          "type": "boolean",
+          "description": "Whether the user dismissed the first-launch Google AI Studio API key setup modal."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

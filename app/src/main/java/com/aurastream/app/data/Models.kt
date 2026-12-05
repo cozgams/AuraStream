@@ -300,34 +300,11 @@ enum class StreamQualityMode(val id: String, val label: String, val subtitle: St
     DATA_SAVER("data_saver", "Data Saver", "540p · Low data")
 }
 
-enum class SubtitlePreset(val label: String, val verticalPercent: Int) {
-    DOWNSIDE("Downside", 16),
-    ABOVE_TITLE("Above Title", 28),
-    MIDDLE("Middle", 52),
-    TOP("Top", 82)
+enum class VideoScaleMode(val label: String) {
+    SHORTS("Shorts"),
+    FILL("Fill"),
+    FIT("Fit")
 }
-
-enum class SubtitleColorOption(val label: String, val hex: Long) {
-    WHITE("Pure White", 0xFFFFFFFF),
-    AMBER("Cinema Gold", 0xFFFBBF24),
-    CYAN("Neon Cyan", 0xFF00E5FF),
-    MINT("Soft Mint", 0xFF4CC38A)
-}
-
-enum class SubtitleBgStyle(val label: String, val alpha: Float) {
-    PILL("Translucent Pill", 0.68f),
-    SOLID("Solid Box", 0.92f),
-    SHADOW_ONLY("Edge Shadow Only", 0.0f)
-}
-
-@Serializable
-data class SubtitleSettings(
-    val enabled: Boolean = true,
-    val verticalPercent: Int = 28,
-    val fontSizeSp: Int = 15,
-    val colorName: String = SubtitleColorOption.WHITE.name,
-    val bgStyleName: String = SubtitleBgStyle.PILL.name
-)
 
 data class NetDiagReport(
     val verdict: String,

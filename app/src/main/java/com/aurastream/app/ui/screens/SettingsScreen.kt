@@ -40,11 +40,10 @@ import com.aurastream.app.data.*
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsScreen(
@@ -106,9 +105,11 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val backgroundBrush = Brush.verticalGradient(
-        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-    )
+    val backgroundBrush = remember(auraColors) {
+        Brush.verticalGradient(
+            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -288,123 +289,134 @@ fun SettingsScreen(
                     )
                     GroupDivider()
                     SettingsSwitchRow(
-                        title = "Auto-Generate English CC on Download",
-                        subtitle = "Off by default · Generate English CC from voice only for videos you choose, or enable to auto-generate after every download",
-                        checked = uiState.autoGenerateOfflineCc,
-                        testTag = "settings_auto_offline_cc_switch",
-                        onCheckedChange = { viewModel.setAutoGenerateOfflineCc(it) }
+                        title = "Auto-Dub Downloads to English Voice",
+                        subtitle = "Automatically replace foreign audio with synced multi-voice English dubbing after each download",
+                        checked = uiState.autoDubOfflineVideos,
+                        testTag = "settings_auto_dub_switch",
+                        onCheckedChange = { viewModel.setAutoDubOfflineVideos(it) }
                     )
                 }
             }
 
-            // Section 2.5: Network & Wi-Fi Speed
+            // Section 2.2: Google AI Studio API Key Pool & Live Health Checker
             item {
-                val metrics = uiState.wifiMetrics
-                val activeBaseHost = remember(uiState.baseLineUrl) {
-                    runCatching { Uri.parse(uiState.baseLineUrl).host ?: uiState.baseLineUrl }
-                        .getOrDefault(uiState.baseLineUrl)
+                SettingsGroupCard(icon = Icons.Default.Key, header = "GOOGLE AI STUDIO API KEY POOL") {
+                    com.aurastream.app.ui.components.AuraGeminiKeyPoolSection(
+                        uiState = uiState,
+                        viewModel = viewModel
+                    )
                 }
-                val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
-                    uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
-                }
-                val linkBadgeText = remember(metrics) {
-                    buildString {
-                        append(metrics.transportLabel)
-                        if (metrics.frequencyLabel.isNotBlank()) {
-                            append(" · ")
-                            append(metrics.frequencyLabel)
-                        }
-                        if (metrics.linkSpeedMbps > 0) {
-                            append(" · ")
-                            append("${metrics.linkSpeedMbps} Mbps link")
-                        } else if (metrics.downstreamCapMbps > 0) {
-                            append(" · ")
-                            append("~${metrics.downstreamCapMbps} Mbps cap")
+            }
+
+            // Section 2.5: Network & Wi-Fi Speed (Personal Edition only — hidden from Public Edition)
+            if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                item {
+                    val metrics = uiState.wifiMetrics
+                    val activeBaseHost = remember(uiState.baseLineUrl) {
+                        com.aurastream.app.data.AuraSecurityGuard.publicSafeNodeName(uiState.baseLineUrl)
+                    }
+                    val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
+                        uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
+                    }
+                    val linkBadgeText = remember(metrics) {
+                        buildString {
+                            append(metrics.transportLabel)
+                            if (metrics.frequencyLabel.isNotBlank()) {
+                                append(" · ")
+                                append(metrics.frequencyLabel)
+                            }
+                            if (metrics.linkSpeedMbps > 0) {
+                                append(" · ")
+                                append("${metrics.linkSpeedMbps} Mbps link")
+                            } else if (metrics.downstreamCapMbps > 0) {
+                                append(" · ")
+                                append("~${metrics.downstreamCapMbps} Mbps cap")
+                            }
                         }
                     }
-                }
-                val signalQualityLabel = remember(metrics) {
-                    when {
-                        !metrics.isConnected -> "Offline"
-                        !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo Pool Active" else "Standard"
-                        metrics.signalBars >= 4 -> "Excellent signal"
-                        metrics.signalBars == 3 -> "Strong signal"
-                        metrics.signalBars == 2 -> "Fair signal"
-                        metrics.signalBars == 1 -> "Weak signal"
-                        else -> "Signal active"
+                    val signalQualityLabel = remember(metrics) {
+                        when {
+                            !metrics.isConnected -> "Offline"
+                            !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo Pool Active" else "Standard"
+                            metrics.signalBars >= 4 -> "Excellent signal"
+                            metrics.signalBars == 3 -> "Strong signal"
+                            metrics.signalBars == 2 -> "Fair signal"
+                            metrics.signalBars == 1 -> "Weak signal"
+                            else -> "Signal active"
+                        }
                     }
-                }
-                SettingsGroupCard(icon = Icons.Default.Wifi, header = "NETWORK & WI-FI SPEED") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .testTag("settings_wifi_status_row")
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    SettingsGroupCard(icon = Icons.Default.Wifi, header = "NETWORK & WI-FI SPEED") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("settings_wifi_status_row")
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Live Network Link",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = when {
+                                        metrics.turboLockHeld -> "Low-Latency Active"
+                                        uiState.wifiTurboMode -> "Turbo Ready"
+                                        else -> "Power Saving"
+                                    },
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Live Network Link",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
+                                text = "$linkBadgeText · $signalQualityLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
                                 color = auraColors.textPrimary
                             )
+                            Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                text = when {
-                                    metrics.turboLockHeld -> "Low-Latency Active"
-                                    uiState.wifiTurboMode -> "Turbo Ready"
-                                    else -> "Power Saving"
-                                },
-                                fontFamily = JetBrainsMono,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted
+                                text = "Saturates available Wi-Fi with HTTP/2 multiplexing, low-latency radio lock, and multi-stream downloads. Router/ISP speed caps remain external.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
                             )
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "$linkBadgeText · $signalQualityLabel",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = auraColors.textPrimary
+                        GroupDivider()
+                        SettingsSwitchRow(
+                            title = "Wi-Fi Max Speed Mode",
+                            subtitle = "Low-latency Wi-Fi lock, shared HTTP/2 pool, 4-part downloads & deeper pre-buffer",
+                            checked = uiState.wifiTurboMode,
+                            testTag = "settings_wifi_turbo_switch",
+                            onCheckedChange = { viewModel.setWifiTurboMode(it) }
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = "Saturates available Wi-Fi with HTTP/2 multiplexing, low-latency radio lock, and multi-stream downloads. Router/ISP speed caps remain external.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = auraColors.textMuted
+                        GroupDivider()
+                        SettingsSwitchRow(
+                            title = "Auto-Select Fastest Mirror",
+                            subtitle = "Automatically fail over to the lowest-latency streaming server",
+                            checked = uiState.autoLine,
+                            testTag = "settings_auto_line_switch",
+                            onCheckedChange = { viewModel.setAutoLine(it) }
+                        )
+                        GroupDivider()
+                        SettingsDisclosureRow(
+                            title = "Switch to Fastest Mirror",
+                            value = when {
+                                uiState.isProbingLines -> "Testing mirrors..."
+                                fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
+                                else -> activeBaseHost
+                            },
+                            testTag = "settings_fastest_mirror_button",
+                            onClick = { viewModel.switchToFastestMirror() }
                         )
                     }
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "Wi-Fi Max Speed Mode",
-                        subtitle = "Low-latency Wi-Fi lock, shared HTTP/2 pool, 4-part downloads & deeper pre-buffer",
-                        checked = uiState.wifiTurboMode,
-                        testTag = "settings_wifi_turbo_switch",
-                        onCheckedChange = { viewModel.setWifiTurboMode(it) }
-                    )
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "Auto-Select Fastest Mirror",
-                        subtitle = "Automatically fail over to the lowest-latency streaming server",
-                        checked = uiState.autoLine,
-                        testTag = "settings_auto_line_switch",
-                        onCheckedChange = { viewModel.setAutoLine(it) }
-                    )
-                    GroupDivider()
-                    SettingsDisclosureRow(
-                        title = "Switch to Fastest Mirror",
-                        value = when {
-                            uiState.isProbingLines -> "Testing mirrors..."
-                            fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
-                            else -> activeBaseHost
-                        },
-                        testTag = "settings_fastest_mirror_button",
-                        onClick = { viewModel.switchToFastestMirror() }
-                    )
                 }
             }
 
@@ -459,33 +471,35 @@ fun SettingsScreen(
                         testTag = "settings_storage_capacity_button",
                         onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
                     )
-                    GroupDivider()
-                    CacheBucketRow(
-                        title = "Video Pre-Buffer Cache",
-                        subtitle = "Bounded cap: ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode startup",
-                        sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
-                        actionLabel = "Clear",
-                        testTag = "clear_video_prebuffer_button",
-                        onAction = { viewModel.clearVideoPrebufferCache(context) }
-                    )
-                    GroupDivider()
-                    CacheBucketRow(
-                        title = "Cover Image Cache",
-                        subtitle = "Decrypted drama posters stored for smooth scrolling",
-                        sizeLabel = formatBytes(breakdown.coverImageBytes),
-                        actionLabel = "Clear",
-                        testTag = "clear_cover_cache_button",
-                        onAction = { viewModel.clearCoverImageCache(context) }
-                    )
-                    GroupDivider()
-                    CacheBucketRow(
-                        title = "API Metadata Cache",
-                        subtitle = "Cached feed lists and stream lookup responses",
-                        sizeLabel = "${breakdown.apiCacheEntries} entries",
-                        actionLabel = "Clear",
-                        testTag = "clear_api_cache_button",
-                        onAction = { viewModel.clearApiMetadataCache(context) }
-                    )
+                    if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                        GroupDivider()
+                        CacheBucketRow(
+                            title = "Video Pre-Buffer Cache",
+                            subtitle = "Bounded cap: ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode startup",
+                            sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
+                            actionLabel = "Clear",
+                            testTag = "clear_video_prebuffer_button",
+                            onAction = { viewModel.clearVideoPrebufferCache(context) }
+                        )
+                        GroupDivider()
+                        CacheBucketRow(
+                            title = "Cover Image Cache",
+                            subtitle = "Decrypted drama posters stored for smooth scrolling",
+                            sizeLabel = formatBytes(breakdown.coverImageBytes),
+                            actionLabel = "Clear",
+                            testTag = "clear_cover_cache_button",
+                            onAction = { viewModel.clearCoverImageCache(context) }
+                        )
+                        GroupDivider()
+                        CacheBucketRow(
+                            title = "API Metadata Cache",
+                            subtitle = "Cached feed lists and stream lookup responses",
+                            sizeLabel = "${breakdown.apiCacheEntries} entries",
+                            actionLabel = "Clear",
+                            testTag = "clear_api_cache_button",
+                            onAction = { viewModel.clearApiMetadataCache(context) }
+                        )
+                    }
                     GroupDivider()
                     Row(
                         modifier = Modifier
@@ -510,7 +524,7 @@ fun SettingsScreen(
                                 } else if (uiState.ramCacheFreedMb > 0f) {
                                     String.format(java.util.Locale.US, "Last cleared %.1f MB · Offline downloads stay safe", uiState.ramCacheFreedMb)
                                 } else {
-                                    "Clears video, cover & API caches · Offline downloads stay safe"
+                                    "Clears temporary cache · Offline downloads stay safe"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = auraColors.textMuted
@@ -562,10 +576,20 @@ fun SettingsScreen(
                     GroupDivider()
                     SettingsDisclosureRow(
                         title = "About AuraStream",
-                        value = "v${BuildConfig.VERSION_NAME} · AAA",
+                        value = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                            "v${BuildConfig.VERSION_NAME}"
+                        } else {
+                            "v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
+                        },
                         testTag = "about_app_button",
                         onClick = { showAboutDialog = true }
                     )
+                }
+            }
+
+            if (AuraAdsManager.isAdsEnabled) {
+                item(key = "settings_banner_ad") {
+                    AuraBannerAd(placementKey = "settings")
                 }
             }
 
@@ -607,6 +631,18 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleSmall,
                         color = auraColors.accent
                     )
+                    Text(
+                        text = "${AuraAdsManager.editionBadgeLabel()} · ${BuildConfig.APPLICATION_ID}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = auraColors.textSecondary
+                    )
+                    if (AuraAdsManager.isAdsEnabled) {
+                        Text(
+                            text = "Ad Status: ${AuraAdsManager.adMobDiagnosticsSummary()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = auraColors.textMuted
+                        )
+                    }
                     Text(
                         text = "This App Created by AAA. All rights reserved.",
                         style = MaterialTheme.typography.bodySmall
@@ -690,7 +726,9 @@ fun SettingsScreen(
                 if (updateState.isDownloading) {
                     OutlinedButton(
                         onClick = { viewModel.cancelAppUpdateDownload() },
-                        modifier = Modifier.testTag("settings_update_cancel_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_update_cancel_button")
                     ) {
                         Text("Cancel")
                     }
@@ -703,7 +741,9 @@ fun SettingsScreen(
                                 viewModel.downloadAndInstallAppUpdate(context)
                             }
                         },
-                        modifier = Modifier.testTag("settings_update_install_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_update_install_button")
                     ) {
                         Text(if (isReadyToInstall) "Install Update" else "Download & Install")
                     }
@@ -711,7 +751,10 @@ fun SettingsScreen(
             },
             dismissButton = {
                 if (!updateState.isDownloading) {
-                    TextButton(onClick = { showUpdateDialog = false }) {
+                    TextButton(
+                        onClick = { showUpdateDialog = false },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
                         Text("Later")
                     }
                 }
@@ -784,6 +827,7 @@ private fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clickable { onCheckedChange(!checked) }
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,

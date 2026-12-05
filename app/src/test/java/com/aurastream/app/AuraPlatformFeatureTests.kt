@@ -11,6 +11,7 @@ import com.aurastream.app.ui.components.AuraScrollStateStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -219,8 +220,9 @@ class AuraPlatformFeatureTests {
         assertEquals(5, parsed!!.epNum)
         assertEquals(180, parsed.duration)
         assertEquals("Return of the God of War", parsed.title)
-        assertEquals("https://huangguoai.com/hls/5/hevc.m3u8", parsed.videoUrl)
-        assertEquals("https://huangguoai.com/hls/5/main.m3u8", parsed.fallbackVideoUrl)
+        val node1 = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode1Url()
+        assertEquals("$node1/hls/5/hevc.m3u8", parsed.videoUrl)
+        assertEquals("$node1/hls/5/main.m3u8", parsed.fallbackVideoUrl)
         assertEquals("tok_9988", parsed.headers["X-Auth-Token"])
         assertEquals(2, parsed.subtitles.size)
         assertEquals(4.5f, parsed.subtitles[0].endSec, 0.01f)
@@ -340,7 +342,8 @@ class AuraPlatformFeatureTests {
             vm.toggleMute()
             vm.setAutoSkipIntro(15)
             vm.setAudioSyncOffset(-100)
-            vm.updateSubtitleSettings { it.copy(fontSizeSp = 19, colorName = SubtitleColorOption.AMBER.name) }
+            vm.setUseEnglishDubAudio(false)
+            vm.setAutoDubOfflineVideos(false)
 
             val st = vm.uiState.value
             assertTrue(st.likes.contains(8801))
@@ -355,7 +358,8 @@ class AuraPlatformFeatureTests {
             assertTrue(st.isMuted)
             assertEquals(15, st.autoSkipIntroSec)
             assertEquals(-100, st.audioSyncOffsetMs)
-            assertEquals(19, st.subtitleSettings.fontSizeSp)
+            assertFalse(st.useEnglishDubAudio)
+            assertFalse(st.autoDubOfflineVideos)
 
             // Record progress and verify resume position lookup
             vm.recordWatchProgress(drama, epNum = 2, positionSec = 42, durationSec = 120)
@@ -639,12 +643,12 @@ class AuraPlatformFeatureTests {
                 accountDisplayName = "Viewer"
             )
 
-            // Subtitles toggle and font sizing
-            assertTrue(vm.uiState.value.subtitleSettings.enabled)
-            vm.updateSubtitleSettings { it.copy(enabled = false, fontSizeSp = 18, colorName = "YELLOW") }
-            assertFalse(vm.uiState.value.subtitleSettings.enabled)
-            assertEquals(18, vm.uiState.value.subtitleSettings.fontSizeSp)
-            assertEquals("YELLOW", vm.uiState.value.subtitleSettings.colorName)
+            // English voice dub toggle defaults to enabled (original muted)
+            assertTrue(vm.uiState.value.useEnglishDubAudio)
+            vm.setUseEnglishDubAudio(false)
+            assertFalse(vm.uiState.value.useEnglishDubAudio)
+            vm.setUseEnglishDubAudio(true)
+            assertTrue(vm.uiState.value.useEnglishDubAudio)
 
             // Audio sync offset clamping
             vm.setAudioSyncOffset(125)
@@ -827,6 +831,278 @@ class AuraPlatformFeatureTests {
             delay(150)
             Dispatchers.resetMain()
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun strictSecurityStartupSyncAndQualityModeInvalidatesPlayCacheAndTranslationDeltaUpdatesAllMetadata() {
+        val prefs = InMemorySharedPreferences()
+        val mediaRoot = Files.createTempDirectory("aura_regression_vm").toFile()
+        try {
+            AuraApiClient.strictSecurity = false
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "regression_vm")
+            repo.saveVaultState(
+                PersistedVaultState(
+                    strictSecurity = true,
+                    customBaseLineUrl = "http://insecure.mirror.local",
+                    preferHevc = true,
+                    streamQualityMode = StreamQualityMode.HIGH.name
+                )
+            )
+            val vm = AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = AuthMode.GUEST,
+                accountDisplayName = "Tester"
+            )
+            // strictSecurity on loadVaultState resets insecure http:// base line; ViewModel must reflect api.currentBase
+            assertEquals(AuraApiClient.DEFAULT_BASE, AuraApiClient.currentBase)
+            assertEquals(AuraApiClient.currentBase, vm.uiState.value.baseLineUrl)
+
+            val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            val samplePlay = PlayInfo(
+                id = 501,
+                epNum = 1,
+                duration = 90,
+                title = "Sample",
+                videoUrl = "https://cdn.example.com/hevc.m3u8",
+                videoUrlHevc = "https://cdn.example.com/hevc.m3u8"
+            )
+            val samplePost = PostItem(
+                id = 88,
+                title = "PostFallbackTitle",
+                desc = "PostFallbackDesc",
+                content = "PostFallbackContent",
+                cover = "",
+                tags = listOf("TagFallback"),
+                hot = 10,
+                author = Author(id = 7, name = "AuthorFallback")
+            )
+            mutableState.value = mutableState.value.copy(
+                playInfoCache = mapOf("501:1" to samplePlay),
+                creatorPosts = mapOf("id:7" to listOf(samplePost)),
+                tagGroups = listOf(TagGroup(id = 1, name = "GroupFallback", tags = listOf(TagItem(10, "TagFallback", "tag-10")))),
+                searchKeywords = listOf("KeywordFallback"),
+                rankingItems = listOf(
+                    RankItem(
+                        rank = 1,
+                        videoId = 501,
+                        title = "RankFallbackTitle",
+                        cover = "",
+                        tags = listOf("TagFallback"),
+                        score = 9.1,
+                        cateName = "CateFallback",
+                        episodeCount = 20,
+                        isFinished = true,
+                        metricLabel = "Hot",
+                        metricValue = 100,
+                        playCount = 1000,
+                        likeCount = 50,
+                        commentCount = 10,
+                        collectCount = 20
+                    )
+                ),
+                detailCache = mapOf(
+                    501 to Detail(
+                        id = 501,
+                        title = "DetailTitle",
+                        description = "DetailDesc",
+                        cover = "",
+                        tags = listOf("TagFallback"),
+                        score = 9.0,
+                        episodeCount = 1,
+                        totalEpisodes = 1,
+                        episodes = listOf(Episode(epNum = 1, title = "EpisodeFallback")),
+                        likeCount = 1,
+                        collectCount = 1,
+                        commentCount = 1,
+                        hotCount = 1,
+                        author = Author(7, "AuthorFallback"),
+                        videoUrl = ""
+                    )
+                )
+            )
+
+            // Switching StreamQualityMode to DATA_SAVER must flip preferHevc AND clear playInfoCache
+            vm.setStreamQualityMode(StreamQualityMode.DATA_SAVER)
+            assertFalse(vm.uiState.value.preferHevc)
+            assertTrue("Switching quality mode must clear cached PlayInfo URLs", vm.uiState.value.playInfoCache.isEmpty())
+
+            // Re-populate cache, switch back to HIGH -> clears cache again
+            mutableState.value = mutableState.value.copy(playInfoCache = mapOf("501:1" to samplePlay))
+            vm.setStreamQualityMode(StreamQualityMode.HIGH)
+            assertTrue(vm.uiState.value.preferHevc)
+            assertTrue(vm.uiState.value.playInfoCache.isEmpty())
+
+            // TranslationBatchDelta must update creatorPosts, tagGroups, searchKeywords, post author/tags, ranking cateName, and detail episodes
+            vm.applyTranslationDelta(
+                TranslationBatchDelta(
+                    fallbackToTranslated = mapOf(
+                        "PostFallbackTitle" to "Real Review Title",
+                        "PostFallbackDesc" to "Real Review Summary",
+                        "PostFallbackContent" to "Full Episode Analysis",
+                        "TagFallback" to "Romance",
+                        "AuthorFallback" to "StarStudio",
+                        "GroupFallback" to "Moods & Genres",
+                        "KeywordFallback" to "Rebirth",
+                        "CateFallback" to "Short Dramas",
+                        "RankFallbackTitle" to "Top Drama",
+                        "EpisodeFallback" to "Episode 1: Awakening"
+                    ),
+                    rawToTranslated = emptyMap()
+                )
+            )
+
+            val updated = vm.uiState.value
+            val updatedPost = updated.creatorPosts["id:7"]?.firstOrNull()
+            assertEquals("Real Review Title", updatedPost?.title)
+            assertEquals("StarStudio", updatedPost?.author?.name)
+            assertEquals(listOf("Romance"), updatedPost?.tags)
+            assertEquals("Moods & Genres", updated.tagGroups.first().name)
+            assertEquals("Romance", updated.tagGroups.first().tags.first().name)
+            assertEquals(listOf("Rebirth"), updated.searchKeywords)
+            assertEquals("Short Dramas", updated.rankingItems.first().cateName)
+            assertEquals("Episode 1: Awakening", updated.detailCache[501]?.episodes?.firstOrNull()?.title)
+        } finally {
+            AuraApiClient.strictSecurity = false
+            AuraApiClient.resetLine()
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun dubAudioTimelineProcessor_concatFilesRespectsByteCapAndResolvesHls() {
+        val tempDir = Files.createTempDirectory("aura_dub_cap_test").toFile()
+        try {
+            val part1 = File(tempDir, "p1.bin").apply { writeBytes(ByteArray(300_000) { 0x11 }) }
+            val part2 = File(tempDir, "p2.bin").apply { writeBytes(ByteArray(300_000) { 0x22 }) }
+            val merged = File(tempDir, "merged.bin")
+
+            val ok = DubAudioTimelineProcessor.concatFiles(listOf(part1, part2), merged, 350_000L)
+            assertTrue(ok)
+            assertEquals("concatFiles must enforce maxBytes inside copy loop", 350_000L, merged.length())
+
+            val episodeDir = OfflineVoiceDubber.resolveEpisodeDir(tempDir, 777, 1).apply { mkdirs() }
+            val segFile = File(episodeDir, "seg_0001.ts").apply { writeBytes(byteArrayOf(0x47, 0x01, 0x02)) }
+
+            val resolvedRel = DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "seg_0001.ts")
+            assertEquals(segFile.canonicalPath, resolvedRel?.canonicalPath)
+
+            val resolvedFileSlashUri = DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, segFile.toURI().toString())
+            assertEquals(segFile.canonicalPath, resolvedFileSlashUri?.canonicalPath)
+
+            val resolvedFileDoubleSlashUri = DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "file://${segFile.absolutePath}")
+            assertEquals(segFile.canonicalPath, resolvedFileDoubleSlashUri?.canonicalPath)
+
+            assertNull(DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "https://cdn.example.com/seg.ts"))
+            assertNull(DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "http://cdn.example.com/seg.ts"))
+            assertNull(DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "   "))
+
+            val appCheckMsg = OfflineVoiceDubber.formatFriendlyDubError(
+                IllegalStateException("Error fetching App Check token: attestation invalid")
+            )
+            assertTrue(appCheckMsg.contains("App Check", ignoreCase = true))
+
+            val quotaMsg = OfflineVoiceDubber.formatFriendlyDubError(
+                IllegalStateException("HTTP 429 RESOURCE_EXHAUSTED quota")
+            )
+            if (AuraGeminiKeyManager.isPublicAdsEdition()) {
+                assertTrue(quotaMsg.contains("rate limit", ignoreCase = true))
+            } else {
+                assertTrue(quotaMsg.contains("busy", ignoreCase = true))
+            }
+
+            val cjkCleanMsg = OfflineVoiceDubber.formatFriendlyDubError(
+                IllegalStateException("配音失败 \u274C please retry")
+            )
+            assertFalse(DramaTranslator.containsCjk(cjkCleanMsg))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hybridDramaTranslator_preservesConcurrentInFlightFallbacksAndContextSessionId() = runBlocking {
+        val prefs = InMemorySharedPreferences()
+        val mediaRoot = Files.createTempDirectory("aura_inflight_test").toFile()
+        HybridDramaTranslator.resetForTesting()
+        try {
+            val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+            HybridDramaTranslator.testBatchTranslatorOverride = { items ->
+                started.complete(Unit)
+                release.await()
+                items.associate { (id, _) -> id to "Secret Empress Returns" }
+            }
+
+            val updates = mutableListOf<TranslationBatchDelta>()
+            val collectJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+                HybridDramaTranslator.translationUpdates.collect { delta ->
+                    synchronized(updates) { updates.add(delta) }
+                }
+            }
+
+            HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, "神秘女皇归来", "Fallback A")
+            started.await()
+            HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, "神秘女皇归来", "Fallback B")
+            release.complete(Unit)
+
+            val deadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < deadline) {
+                val found = synchronized(updates) {
+                    updates.any { it.fallbackToTranslated["Fallback B"] == "Secret Empress Returns" }
+                }
+                if (found) break
+                delay(20)
+            }
+            collectJob.cancel()
+
+            val mappedB = synchronized(updates) {
+                updates.any {
+                    it.fallbackToTranslated["Fallback A"] == "Secret Empress Returns" &&
+                        it.fallbackToTranslated["Fallback B"] == "Secret Empress Returns"
+                }
+            }
+            assertTrue("Late concurrent enqueue fallback must not be dropped while in-flight", mappedB)
+
+            // ContextFeed sessionId must stay constant when background translation mutates its title/items
+            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "ctx_sess_test")
+            val vm = AuraViewModel(
+                repository = repo,
+                cloudRepository = null,
+                currentUserId = "",
+                authMode = AuthMode.GUEST,
+                accountDisplayName = "Tester"
+            )
+            val originalContext = SubScreen.ContextFeed(
+                title = "Fallback Context Title",
+                items = listOf(VideoCard(id = 909, title = "Fallback Item Title", cover = "", tags = listOf("Romance"))),
+                initialIndex = 0
+            )
+            val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            mutableState.value = mutableState.value.copy(subScreenStack = listOf(originalContext))
+
+            vm.applyTranslationDelta(
+                TranslationBatchDelta(
+                    fallbackToTranslated = mapOf(
+                        "Fallback Context Title" to "Translated Context Title",
+                        "Fallback Item Title" to "Translated Item Title"
+                    ),
+                    rawToTranslated = emptyMap()
+                )
+            )
+            val updatedContext = vm.uiState.value.subScreenStack.single() as SubScreen.ContextFeed
+            assertEquals("Translated Context Title", updatedContext.title)
+            assertEquals("Translated Item Title", updatedContext.items.single().title)
+            assertEquals(originalContext.sessionId, updatedContext.sessionId)
+        } finally {
+            HybridDramaTranslator.resetForTesting()
+            mediaRoot.deleteRecursively()
         }
     }
 

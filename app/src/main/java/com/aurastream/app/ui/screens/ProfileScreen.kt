@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
+import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DownloadQuality
@@ -50,6 +51,7 @@ import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.PrimaryTab
 import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
@@ -265,9 +267,11 @@ fun ProfileScreen(
         findFirstCoverForIds(uiState, uiState.watchLater)
     }
 
-    val backgroundBrush = Brush.verticalGradient(
-        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-    )
+    val backgroundBrush = remember(auraColors) {
+        Brush.verticalGradient(
+            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+        )
+    }
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val profileListState = rememberPreservedLazyListState("tab:profile")
 
@@ -662,6 +666,7 @@ fun ProfileScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
                                         .clickable {
                                             if (!isLinkingGoogle) {
                                                 isLinkingGoogle = true
@@ -1556,6 +1561,12 @@ fun ProfileScreen(
                     }
                 }
 
+                if (AuraAdsManager.isAdsEnabled) {
+                    item(key = "profile_banner_ad") {
+                        AuraBannerAd(placementKey = "profile")
+                    }
+                }
+
                 // 8. Clean AAA Footer Branding
                 item(key = "profile_footer") {
                     Column(
@@ -1566,7 +1577,11 @@ fun ProfileScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "AuraStream v${BuildConfig.VERSION_NAME}",
+                            text = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                                "AuraStream v${BuildConfig.VERSION_NAME}"
+                            } else {
+                                "AuraStream v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
+                            },
                             fontFamily = JetBrainsMono,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2239,6 +2254,8 @@ fun ProfileCollectionDetailScreen(
             },
             modifier = Modifier.fillMaxSize()
         ) {
+            val favoriteRows = remember(favoriteCards) { favoriteCards.chunked(2) }
+            val watchLaterRows = remember(watchLaterCards) { watchLaterCards.chunked(2) }
             LazyColumn(
                 state = collectionListState,
                 modifier = Modifier.fillMaxSize(),
@@ -2258,7 +2275,10 @@ fun ProfileCollectionDetailScreen(
                                 )
                             }
                         } else {
-                            items(favoriteCards.chunked(2), key = { row -> row.first().id }) { rowCards ->
+                            items(
+                                favoriteRows,
+                                key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                            ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -2289,7 +2309,10 @@ fun ProfileCollectionDetailScreen(
                                 )
                             }
                         } else {
-                            items(watchLaterCards.chunked(2), key = { row -> row.first().id }) { rowCards ->
+                            items(
+                                watchLaterRows,
+                                key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                            ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)

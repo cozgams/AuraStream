@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,6 +77,11 @@ private val POSTER_GRADIENTS_DARK = listOf(
     listOf(Color(0xFF381E2B), Color(0xFF54283E), Color(0xFF26141D))
 )
 
+private val POSTER_TOP_SCRIM_DARK = Brush.verticalGradient(listOf(Color(0x75000000), Color.Transparent))
+private val POSTER_TOP_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color(0x33000000), Color.Transparent))
+private val POSTER_BOTTOM_SCRIM_DARK = Brush.verticalGradient(listOf(Color.Transparent, Color(0xA3000000)))
+private val POSTER_BOTTOM_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color.Transparent, Color(0x47000000)))
+
 @Composable
 fun DecryptingCoverImage(
     coverUrl: String,
@@ -89,7 +95,7 @@ fun DecryptingCoverImage(
     val resolvedUrl = remember(coverUrl, AuraApiClient.currentBase) {
         AuraApiClient.resolveMediaUrl(coverUrl)
     }
-    val retryEpoch by AesImageDecryptor.retrySignal.collectAsState()
+    val retryEpoch by AesImageDecryptor.retrySignal.collectAsStateWithLifecycle()
     val isLoadableUrl = resolvedUrl.startsWith("http") || resolvedUrl.startsWith("data:image/", ignoreCase = true)
     val cachedInitial = remember(resolvedUrl) { AesImageDecryptor.getCachedBitmap(resolvedUrl) }
     var bitmap by remember(resolvedUrl) { mutableStateOf(cachedInitial) }
@@ -107,7 +113,11 @@ fun DecryptingCoverImage(
             }
             if (loaded == null && allowNetwork && resolvedUrl.startsWith("http")) {
                 delay(2_200L)
-                loaded = AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
+                loaded = AesImageDecryptor.loadBitmap(
+                    url = resolvedUrl,
+                    requestedMaxDimPx = maxDecodeDimensionPx,
+                    bypassCooldown = true
+                )
             }
             bitmap = loaded
             isLoading = false
@@ -125,9 +135,10 @@ fun DecryptingCoverImage(
     val auraColors = LocalAuraColors.current
     val gradientPool = if (auraColors.isDark) POSTER_GRADIENTS_DARK else POSTER_GRADIENTS_LIGHT
     val palette = gradientPool[abs(seedId) % gradientPool.size]
+    val backgroundBrush = remember(palette) { Brush.verticalGradient(palette) }
 
     Box(
-        modifier = modifier.background(Brush.verticalGradient(palette))
+        modifier = modifier.background(backgroundBrush)
     ) {
         if (imageBitmap != null) {
             Image(
@@ -505,28 +516,14 @@ fun DramaPosterCard(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .height(44.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = if (auraColors.isDark) 0.46f else 0.20f),
-                                Color.Transparent
-                            )
-                        )
-                    )
+                    .background(if (auraColors.isDark) POSTER_TOP_SCRIM_DARK else POSTER_TOP_SCRIM_LIGHT)
             )
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .height(58.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = if (auraColors.isDark) 0.64f else 0.28f)
-                            )
-                        )
-                    )
+                    .background(if (auraColors.isDark) POSTER_BOTTOM_SCRIM_DARK else POSTER_BOTTOM_SCRIM_LIGHT)
             )
 
             val badgeBg = if (auraColors.isDark) Color(0xB8090C12) else Color(0xF2FFFFFF)
@@ -1062,7 +1059,9 @@ fun rememberPreservedLazyListState(key: String): LazyListState {
                     Triple(
                         state.layoutInfo.totalItemsCount,
                         state.isScrollInProgress,
-                        state.firstVisibleItemIndex == initialIndex && state.firstVisibleItemScrollOffset == initialOffset
+                        state.layoutInfo.totalItemsCount > initialIndex &&
+                            state.firstVisibleItemIndex == initialIndex &&
+                            state.firstVisibleItemScrollOffset == initialOffset
                     )
                 }
             }.collect { (total, userScrolling, alreadyAtTarget) ->

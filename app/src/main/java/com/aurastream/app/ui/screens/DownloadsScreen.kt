@@ -523,6 +523,12 @@ fun DownloadsStudioScreen(
                         }
                     }
 
+                    if (com.aurastream.app.data.AuraAdsManager.isAdsEnabled) {
+                        item(key = "downloads_partner_banner") {
+                            com.aurastream.app.ui.components.AuraBannerAd(placementKey = "downloads")
+                        }
+                    }
+
                     // Compact Device Storage Vault Card
                     item(key = "device_storage_card") {
                         val totalBytes = storageStats?.totalBytes ?: 0L
@@ -657,6 +663,112 @@ fun DownloadsStudioScreen(
                                             fontFamily = JetBrainsMono,
                                             fontSize = 10.sp,
                                             color = auraColors.textMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Batch English Voice Dubbing Bar (Dub All + Auto-Dub toggle)
+                    if (uiState.offlineEpisodes.isNotEmpty()) {
+                        item(key = "offline_voice_dub_batch_card") {
+                            val totalDownloaded = uiState.offlineEpisodes.size
+                            val dubbedCount = uiState.offlineEpisodes.count { ep ->
+                                !uiState.dubbedAudioPathsByKey["${ep.videoId}:${ep.epNum}"].isNullOrBlank()
+                            }
+                            val allDubbed = dubbedCount >= totalDownloaded && totalDownloaded > 0
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = auraColors.surface1,
+                                border = BorderStroke(0.75.dp, auraColors.borderSubtle),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("downloads_voice_dub_batch_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(auraColors.accentSoft),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.RecordVoiceOver,
+                                                contentDescription = null,
+                                                tint = auraColors.accent,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "English Voice Dub",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.textPrimary
+                                            )
+                                            Text(
+                                                text = uiState.batchDubProgress
+                                                    ?: "$dubbedCount/$totalDownloaded dubbed · Original voice silent",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontSize = 11.sp,
+                                                color = auraColors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                if (uiState.isBatchDubbing) {
+                                                    viewModel.cancelBatchDubbing()
+                                                } else {
+                                                    viewModel.dubAllDownloadedEpisodes(forceRegenerate = allDubbed)
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = if (uiState.isBatchDubbing) auraColors.danger else auraColors.accent
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("downloads_dub_all_button")
+                                        ) {
+                                            if (uiState.isBatchDubbing) {
+                                                Text("Stop", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            } else {
+                                                Text(
+                                                    text = if (allDubbed) "Re-dub All" else "Dub All",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "Auto-dub new downloads to English voice",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontSize = 11.5.sp,
+                                            color = auraColors.textSecondary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Switch(
+                                            checked = uiState.autoDubOfflineVideos,
+                                            onCheckedChange = { viewModel.setAutoDubOfflineVideos(it) },
+                                            modifier = Modifier.testTag("downloads_auto_dub_switch")
                                         )
                                     }
                                 }
@@ -1108,58 +1220,58 @@ fun DownloadsStudioScreen(
                                                             overflow = TextOverflow.Ellipsis
                                                         )
                                                         Spacer(modifier = Modifier.height(4.dp))
-                                                        val ccKey = "${epItem.videoId}:${epItem.epNum}"
-                                                        val hasCc = !uiState.offlineSubtitlesByKey[ccKey].isNullOrEmpty()
-                                                        val isGenCc = uiState.generatingSubtitleKeys.contains(ccKey)
-                                                        val hasCcErr = !uiState.subtitleErrorByKey[ccKey].isNullOrBlank()
+                                                        val dubKey = "${epItem.videoId}:${epItem.epNum}"
+                                                        val hasDub = !uiState.dubbedAudioPathsByKey[dubKey].isNullOrBlank()
+                                                        val isDubbing = uiState.dubbingKeys.contains(dubKey)
+                                                        val hasDubErr = !uiState.dubbingErrorByKey[dubKey].isNullOrBlank()
                                                         Box(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
-                                                                .heightIn(min = 38.dp)
+                                                                .heightIn(min = 48.dp)
                                                                 .clip(RoundedCornerShape(7.dp))
                                                                 .background(
                                                                     when {
-                                                                        hasCc -> auraColors.success.copy(alpha = 0.16f)
-                                                                        isGenCc -> auraColors.accentSoft
-                                                                        hasCcErr -> auraColors.danger.copy(alpha = 0.14f)
+                                                                        hasDub -> auraColors.success.copy(alpha = 0.16f)
+                                                                        isDubbing -> auraColors.accentSoft
+                                                                        hasDubErr -> auraColors.danger.copy(alpha = 0.14f)
                                                                         else -> auraColors.surface1
                                                                     }
                                                                 )
                                                                 .border(
                                                                     0.6.dp,
                                                                     when {
-                                                                        hasCc -> auraColors.success.copy(alpha = 0.5f)
-                                                                        isGenCc -> auraColors.accent.copy(alpha = 0.5f)
-                                                                        hasCcErr -> auraColors.danger.copy(alpha = 0.5f)
+                                                                        hasDub -> auraColors.success.copy(alpha = 0.5f)
+                                                                        isDubbing -> auraColors.accent.copy(alpha = 0.5f)
+                                                                        hasDubErr -> auraColors.danger.copy(alpha = 0.5f)
                                                                         else -> auraColors.borderSubtle
                                                                     },
                                                                     RoundedCornerShape(7.dp)
                                                                 )
-                                                                .clickable(enabled = !isGenCc) {
-                                                                    viewModel.generateOfflineEnglishSubtitles(
+                                                                .clickable(enabled = !isDubbing) {
+                                                                    viewModel.dubOfflineEpisodeToEnglishVoice(
                                                                         videoId = epItem.videoId,
                                                                         epNum = epItem.epNum,
-                                                                        forceRegenerate = hasCc
+                                                                        forceRegenerate = hasDub
                                                                     )
                                                                 }
                                                                 .padding(horizontal = 6.dp, vertical = 6.dp)
-                                                                .testTag("download_ep_cc_button_${epItem.videoId}_${epItem.epNum}"),
+                                                                .testTag("download_ep_dub_button_${epItem.videoId}_${epItem.epNum}"),
                                                             contentAlignment = Alignment.Center
                                                         ) {
                                                             Text(
                                                                 text = when {
-                                                                    isGenCc -> "CC..."
-                                                                    hasCc -> "EN CC Ready"
-                                                                    hasCcErr -> "Retry CC"
-                                                                    else -> "+ EN CC"
+                                                                    isDubbing -> "Dubbing..."
+                                                                    hasDub -> "EN Voice"
+                                                                    hasDubErr -> "Retry Voice"
+                                                                    else -> "+ EN Voice"
                                                                 },
                                                                 fontFamily = JetBrainsMono,
                                                                 fontSize = 9.5.sp,
                                                                 fontWeight = FontWeight.Bold,
                                                                 color = when {
-                                                                    hasCc -> auraColors.success
-                                                                    isGenCc -> auraColors.accent
-                                                                    hasCcErr -> auraColors.danger
+                                                                    hasDub -> auraColors.success
+                                                                    isDubbing -> auraColors.accent
+                                                                    hasDubErr -> auraColors.danger
                                                                     else -> auraColors.textSecondary
                                                                 },
                                                                 maxLines = 1
@@ -1582,30 +1694,38 @@ fun DownloadsStudioScreen(
                                         color = auraColors.textMuted
                                     )
                                 }
-                                val manageCcKey = "${ep.videoId}:${ep.epNum}"
-                                val manageHasCc = !uiState.offlineSubtitlesByKey[manageCcKey].isNullOrEmpty()
-                                val manageGenCc = uiState.generatingSubtitleKeys.contains(manageCcKey)
+                                val manageDubKey = "${ep.videoId}:${ep.epNum}"
+                                val manageHasDub = !uiState.dubbedAudioPathsByKey[manageDubKey].isNullOrBlank()
+                                val manageDubbing = uiState.dubbingKeys.contains(manageDubKey)
+                                val manageDubError = !manageHasDub && !uiState.dubbingErrorByKey[manageDubKey].isNullOrBlank()
                                 TextButton(
                                     onClick = {
-                                        viewModel.generateOfflineEnglishSubtitles(
+                                        viewModel.dubOfflineEpisodeToEnglishVoice(
                                             videoId = ep.videoId,
                                             epNum = ep.epNum,
-                                            forceRegenerate = manageHasCc
+                                            forceRegenerate = manageHasDub
                                         )
                                     },
-                                    enabled = !manageGenCc,
-                                    modifier = Modifier.testTag("manage_ep_cc_button_${ep.videoId}_${ep.epNum}")
+                                    enabled = !manageDubbing,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("manage_ep_dub_button_${ep.videoId}_${ep.epNum}")
                                 ) {
                                     Text(
                                         text = when {
-                                            manageGenCc -> "CC..."
-                                            manageHasCc -> "EN CC"
-                                            else -> "+ EN CC"
+                                            manageDubbing -> "Dub..."
+                                            manageHasDub -> "EN Voice"
+                                            manageDubError -> "Retry"
+                                            else -> "+ Voice"
                                         },
                                         fontFamily = JetBrainsMono,
                                         fontSize = 10.5.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (manageHasCc) auraColors.success else auraColors.accent
+                                        color = when {
+                                            manageHasDub -> auraColors.success
+                                            manageDubError -> auraColors.danger
+                                            else -> auraColors.accent
+                                        }
                                     )
                                 }
                                 IconButton(

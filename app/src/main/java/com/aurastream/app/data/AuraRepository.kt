@@ -45,11 +45,15 @@ data class PersistedVaultState(
     val nextEpisodePreload: Boolean = true,
     val autoSkipIntroSec: Int = 0,
     val audioSyncOffsetMs: Int = 0,
-    val subtitleSettings: SubtitleSettings = SubtitleSettings(),
+    val useEnglishDubAudio: Boolean = true,
+    val autoDubOfflineVideos: Boolean = true,
     val userProfile: UserProfile? = null,
     val customBaseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
     val pendingDownloads: List<PendingDownloadTask> = emptyList(),
-    val autoGenerateOfflineCc: Boolean = false
+    val videoScaleMode: String = VideoScaleMode.SHORTS.name,
+    val userGeminiApiKey: String = "",
+    val userGeminiApiKeys: List<String> = emptyList(),
+    val apiKeyPromptDismissed: Boolean = false
 )
 
 class AuraRepository internal constructor(
@@ -81,6 +85,7 @@ class AuraRepository internal constructor(
     }
 
     val api = AuraApiClient
+    val appContext: Context? get() = context
 
     @Volatile
     private var cachedVerifiedMediaDir: File? = null
@@ -349,7 +354,7 @@ class AuraRepository internal constructor(
                 if (api.proxyMode != loadedProxyMode || api.customProxyUrl != parsed.customProxyUrl.trim()) {
                     api.setProxyConfig(loadedProxyMode, parsed.customProxyUrl)
                 }
-                val targetBase = parsed.customBaseLineUrl.ifBlank { AuraApiClient.DEFAULT_BASE_URL }
+                val targetBase = AuraSecurityGuard.decodeNodeAliasFromStorage(parsed.customBaseLineUrl)
                 if (api.currentBase != targetBase) {
                     api.baseLineUrl = targetBase
                 }
@@ -367,9 +372,20 @@ class AuraRepository internal constructor(
                 } else {
                     parsed.themePreference
                 }
+                val decodedPrimaryKey = AuraSecurityGuard.decodeSecretTokenFromStorage(parsed.userGeminiApiKey)
+                val decodedKeyPool = (parsed.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
+                    listOfNotNull(decodedPrimaryKey.takeIf { it.isNotBlank() }))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(20)
+                val resolvedPrimaryKey = decodedKeyPool.firstOrNull().orEmpty()
                 val cleaned = parsed.copy(
                     offlineEpisodes = validOffline,
-                    themePreference = effectiveTheme
+                    themePreference = effectiveTheme,
+                    customBaseLineUrl = targetBase,
+                    userGeminiApiKey = resolvedPrimaryKey,
+                    userGeminiApiKeys = decodedKeyPool
                 )
                 val offlinePruned = validOffline.size != parsed.offlineEpisodes.size
                 if (shouldMigrateLight) {
@@ -395,13 +411,20 @@ class AuraRepository internal constructor(
 
     @Synchronized
     fun saveVaultState(state: PersistedVaultState) {
-        api.preferHevc = state.preferHevc
-        api.strictSecurity = state.strictSecurity
-        if (api.wifiTurboMode != state.wifiTurboMode) {
-            api.setWifiTurboEnabled(state.wifiTurboMode)
-        }
         runCatching {
-            val encoded = json.encodeToString(state)
+            val cleanPool = (state.userGeminiApiKeys + listOfNotNull(state.userGeminiApiKey.takeIf { it.isNotBlank() }))
+                .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(20)
+            val encodedPool = cleanPool.map { AuraSecurityGuard.encodeSecretTokenForStorage(it) }
+            val encodedPrimary = encodedPool.firstOrNull().orEmpty()
+            val storageSafeState = state.copy(
+                customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl),
+                userGeminiApiKey = encodedPrimary,
+                userGeminiApiKeys = encodedPool
+            )
+            val encoded = json.encodeToString(storageSafeState)
             val editor = prefs.edit()
                 .putString(scopedKey, encoded)
                 .putString(backupKey, encoded)
@@ -429,6 +452,21 @@ class AuraRepository internal constructor(
         val mergedOffline = (target.offlineEpisodes + source.offlineEpisodes)
             .filter { isOfflineMediaPlayable(it.videoUrl) }
             .distinctBy { "${it.videoId}:${it.epNum}" }
+        val sourcePrimaryKey = AuraSecurityGuard.decodeSecretTokenFromStorage(source.userGeminiApiKey)
+        val sourceKeys = (source.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
+            listOfNotNull(sourcePrimaryKey.takeIf { it.isNotBlank() }))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val mergedApiKeys = (
+            target.userGeminiApiKeys +
+                listOfNotNull(target.userGeminiApiKey.takeIf { it.isNotBlank() }) +
+                sourceKeys
+            )
+            .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+        val mergedPrimaryApiKey = mergedApiKeys.firstOrNull().orEmpty()
         val merged = target.copy(
             likes = target.likes + source.likes,
             favs = target.favs + source.favs,
@@ -440,7 +478,10 @@ class AuraRepository internal constructor(
                 .filter { it.isNotEmpty() }
                 .distinctBy { it.lowercase() }
                 .take(20),
-            offlineEpisodes = mergedOffline
+            offlineEpisodes = mergedOffline,
+            userGeminiApiKey = mergedPrimaryApiKey,
+            userGeminiApiKeys = mergedApiKeys,
+            apiKeyPromptDismissed = target.apiKeyPromptDismissed || source.apiKeyPromptDismissed || mergedApiKeys.isNotEmpty()
         )
         saveVaultState(merged)
         return merged
@@ -494,8 +535,16 @@ class AuraRepository internal constructor(
         }
 
         fun resolveLocalFile(videoUrl: String): File? {
-            if (!videoUrl.startsWith("file://")) return null
-            val rawPath = videoUrl.removePrefix("file://")
+            if (!videoUrl.startsWith("file:", ignoreCase = true)) return null
+            runCatching {
+                val parsed = java.net.URI(videoUrl)
+                if (parsed.scheme.equals("file", ignoreCase = true) && !parsed.path.isNullOrBlank()) {
+                    return File(parsed.path)
+                }
+            }
+            val rawPath = videoUrl
+                .replaceFirst(Regex("^file://", RegexOption.IGNORE_CASE), "")
+                .replaceFirst(Regex("^file:", RegexOption.IGNORE_CASE), "")
             if (rawPath.isBlank()) return null
             return File(rawPath)
         }

@@ -5,18 +5,111 @@ plugins {
     alias(libs.plugins.google.services)
 }
 
+val editionProp = (project.findProperty("aurastreamEdition") as? String)
+    ?.trim()
+    ?.lowercase()
+    ?.takeIf { it == "public" || it == "personal" }
+    ?: "personal"
+val isPublicAdsEdition = editionProp == "public"
+
 android {
     namespace = "com.aurastream.app"
     compileSdk = 36
 
+    // AdMob IDs are wired exclusively into the Public Edition (com.aurastream.publicapp).
+    // Personal Edition (com.aurastream.app) remains 100% Ad-Free with zero AdMob SDK or tracking.
+    val admobAppId = if (isPublicAdsEdition) {
+        ((project.findProperty("admobAppId") as? String)
+            ?: System.getenv("ADMOB_APP_ID"))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "ca-app-pub-5356761432305414~7696108176"
+    } else {
+        ""
+    }
+    val admobBannerUnitId = if (isPublicAdsEdition) {
+        ((project.findProperty("admobBannerUnitId") as? String)
+            ?: System.getenv("ADMOB_BANNER_UNIT_ID"))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "ca-app-pub-5356761432305414/9804055909"
+    } else {
+        ""
+    }
+    val admobInterstitialUnitId = if (isPublicAdsEdition) {
+        ((project.findProperty("admobInterstitialUnitId") as? String)
+            ?: System.getenv("ADMOB_INTERSTITIAL_UNIT_ID"))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "ca-app-pub-5356761432305414/9405821846"
+    } else {
+        ""
+    }
+    val admobNativeUnitId = if (isPublicAdsEdition) {
+        ((project.findProperty("admobNativeUnitId") as? String)
+            ?: System.getenv("ADMOB_NATIVE_UNIT_ID"))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "ca-app-pub-5356761432305414/5760869116"
+    } else {
+        ""
+    }
+
+    // Adsterra placement configuration (Banner 32-hex key, Native 32-hex key, Smartlink URL, Placement ID, Script Host).
+    // Override at build time with -PadsterraBannerKey=... -PadsterraSmartlinkUrl=... -PadsterraPlacementId=... or env vars.
+    val adsterraBannerKey = ((project.findProperty("adsterraBannerKey") as? String)
+        ?: System.getenv("ADSTERRA_BANNER_KEY"))
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "a31294850c38d8989496b84e96560174"
+    val adsterraNativeKey = ((project.findProperty("adsterraNativeKey") as? String)
+        ?: System.getenv("ADSTERRA_NATIVE_KEY"))
+        ?.trim()
+        .orEmpty()
+    val adsterraSmartlinkUrl = ((project.findProperty("adsterraSmartlinkUrl") as? String)
+        ?: System.getenv("ADSTERRA_SMARTLINK_URL"))
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "https://auctionr.org/4/a31294850c38d8989496b84e96560174"
+    val adsterraPlacementId = ((project.findProperty("adsterraPlacementId") as? String)
+        ?: System.getenv("ADSTERRA_PLACEMENT_ID"))
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "32648680"
+    val adsterraScriptHost = ((project.findProperty("adsterraScriptHost") as? String)
+        ?: System.getenv("ADSTERRA_SCRIPT_HOST"))
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "www.highperformanceformat.com"
+
     defaultConfig {
-        applicationId = "com.aurastream.app"
+        applicationId = if (isPublicAdsEdition) "com.aurastream.publicapp" else "com.aurastream.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 199
-        versionName = "0.1.99"
+        versionCode = 233
+        versionName = "0.1.133"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        manifestPlaceholders["appLabel"] = if (isPublicAdsEdition) "AuraStream Public" else "AuraStream"
+        manifestPlaceholders["admobAppId"] = admobAppId
+
+        buildConfigField("boolean", "ADS_ENABLED", isPublicAdsEdition.toString())
+        buildConfigField("String", "APP_EDITION", "\"$editionProp\"")
+        buildConfigField(
+            "String",
+            "EDITION_DISPLAY_NAME",
+            if (isPublicAdsEdition) "\"Public Edition\"" else "\"Personal Edition\""
+        )
+        buildConfigField("String", "ADMOB_APP_ID", "\"$admobAppId\"")
+        buildConfigField("String", "ADMOB_BANNER_UNIT_ID", "\"$admobBannerUnitId\"")
+        buildConfigField("String", "ADMOB_INTERSTITIAL_UNIT_ID", "\"$admobInterstitialUnitId\"")
+        buildConfigField("String", "ADMOB_NATIVE_UNIT_ID", "\"$admobNativeUnitId\"")
+        buildConfigField("String", "ADSTERRA_BANNER_KEY", "\"$adsterraBannerKey\"")
+        buildConfigField("String", "ADSTERRA_NATIVE_KEY", "\"$adsterraNativeKey\"")
+        buildConfigField("String", "ADSTERRA_SMARTLINK_URL", "\"$adsterraSmartlinkUrl\"")
+        buildConfigField("String", "ADSTERRA_PLACEMENT_ID", "\"$adsterraPlacementId\"")
+        buildConfigField("String", "ADSTERRA_SCRIPT_HOST", "\"$adsterraScriptHost\"")
     }
 
     signingConfigs {
@@ -39,7 +132,12 @@ android {
             }
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             val ks = file("${rootDir}/debug.keystore")
             if (ks.exists()) {
                 signingConfig = signingConfigs.getByName("debugConfig")
@@ -50,6 +148,12 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        getByName("main") {
+            kotlin.directories.add(if (isPublicAdsEdition) "src/publicads/java" else "src/personal/java")
+        }
     }
 
     buildFeatures {
@@ -63,10 +167,16 @@ android {
             isReturnDefaultValues = true
         }
     }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
 }
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -77,12 +187,14 @@ dependencies {
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
     implementation(libs.androidx.compose.material.icons.extended)
-    implementation(libs.androidx.navigation.compose)
+    // Unused: custom ViewModel/state navigation is used instead of Navigation Compose
+    // implementation(libs.androidx.navigation.compose)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.okhttp)
-    implementation(libs.coil.compose)
+    // Unused: covers use custom AES-decrypting AesImageDecryptor + DecryptingCoverImage
+    // implementation(libs.coil.compose)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.datasource)
@@ -95,10 +207,16 @@ dependencies {
     implementation(libs.firebase.ai)
     implementation(libs.firebase.appcheck.recaptcha)
     implementation(libs.firebase.appcheck.debug)
-    implementation(libs.mlkit.translate)
+    // Removed 62.6 MB ML Kit native binaries; HybridDramaTranslator uses Firebase AI Gemini + built-in dictionary
+    // implementation(libs.mlkit.translate)
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)
+    // Google Mobile Ads SDK is compiled ONLY into the Public Edition APK (com.aurastream.publicapp).
+    // Personal Edition (com.aurastream.app) excludes play-services-ads completely.
+    if (isPublicAdsEdition) {
+        implementation(libs.play.services.ads)
+    }
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

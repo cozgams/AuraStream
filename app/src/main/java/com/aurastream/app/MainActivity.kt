@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -70,6 +71,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import android.content.ComponentCallbacks2
 import com.aurastream.app.data.AesImageDecryptor
+import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.AuraCloudSyncRepository
 import com.aurastream.app.data.AuraRepository
@@ -95,6 +97,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 
 private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
@@ -105,30 +108,69 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 }
 
 class MainActivity : ComponentActivity() {
-    internal var allowAutoPip: Boolean = false
-    internal val isInPipModeState = mutableStateOf(false)
+    companion object {
+        const val MEDIA_KEY_PLAY_PAUSE = 1
+        const val MEDIA_KEY_REWIND_10 = 2
+        const val MEDIA_KEY_FORWARD_10 = 3
+        const val MEDIA_KEY_PLAY = 4
+        const val MEDIA_KEY_PAUSE = 5
+    }
+
+    internal var onMediaKeyAction: ((Int) -> Unit)? = null
+    internal var isVideoOrAdEligibleForPip: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // STEP 1: Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase call
         configureAppCheck(this, intent)
-        DramaTranslator.init(applicationContext)
-        val budget = DeviceMemoryProfile.detect(applicationContext)
-        AesImageDecryptor.configureForMemory(budget, cacheRootDir = applicationContext.cacheDir)
+        runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(applicationContext) }
+        runCatching { DramaTranslator.init(applicationContext) }
+        runCatching {
+            AuraAdsManager.attachActivity(this)
+            AuraAdsManager.initialize(applicationContext)
+        }
+        runCatching {
+            val budget = DeviceMemoryProfile.detect(applicationContext)
+            AesImageDecryptor.configureForMemory(budget, cacheRootDir = applicationContext.cacheDir)
+            com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(applicationContext)
+        }
         enableEdgeToEdge()
         setContent {
             AuraStreamRoot()
         }
     }
 
+    internal fun syncPipParams(eligible: Boolean) {
+        isVideoOrAdEligibleForPip = eligible
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            runCatching {
+                val builder = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(9, 16))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder.setAutoEnterEnabled(eligible)
+                    builder.setSeamlessResizeEnabled(true)
+                }
+                setPictureInPictureParams(builder.build())
+            }
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (allowAutoPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
+        if (isVideoOrAdEligibleForPip &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
+            !isInPictureInPictureMode
+        ) {
             runCatching {
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(9, 16))
                     .build()
-                enterPictureInPictureMode(params)
+                if (enterPictureInPictureMode(params)) {
+                    AuraAdsManager.setPipModeState(true)
+                }
             }
         }
     }
@@ -138,7 +180,49 @@ class MainActivity : ComponentActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        isInPipModeState.value = isInPictureInPictureMode
+        AuraAdsManager.setPipModeState(isInPictureInPictureMode)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AuraAdsManager.attachActivity(this)
+    }
+
+    override fun onDestroy() {
+        onMediaKeyAction = null
+        AuraAdsManager.detachActivity(this)
+        AuraAdsManager.setPipModeState(false)
+        super.onDestroy()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val handler = onMediaKeyAction
+        if (handler != null) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    handler(MEDIA_KEY_PLAY_PAUSE)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    handler(MEDIA_KEY_PLAY)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    handler(MEDIA_KEY_PAUSE)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    handler(MEDIA_KEY_REWIND_10)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    handler(MEDIA_KEY_FORWARD_10)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     @Suppress("DEPRECATION")
@@ -167,10 +251,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
+fun AuraStreamRoot(auth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()) {
     val context = LocalContext.current
     val accountStore = remember(context) { LocalAccountStore(context) }
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val authFlow = remember(auth) { auth?.authStateFlow() ?: flowOf(null) }
+    val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = auth?.currentUser)
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
     var pendingMergeSourceKey by remember { mutableStateOf<String?>(null) }
 
@@ -201,12 +286,18 @@ fun AuraStreamRoot(auth: FirebaseAuth = Firebase.auth) {
                             }
                             val repo = AuraRepository(app.applicationContext, accountKey = googleAccountKey)
                             val databaseId = app.getString(R.string.firestore_database_id)
-                            val db = AuraCloudSyncRepository.configureBoundedCache(
-                                FirebaseFirestore.getInstance(databaseId)
-                            )
+                            val db = runCatching {
+                                AuraCloudSyncRepository.configureBoundedCache(
+                                    FirebaseFirestore.getInstance(databaseId)
+                                )
+                            }.getOrNull()
                             AuraViewModel(
                                 repository = repo,
-                                cloudRepository = AuraCloudSyncRepository(db = db, auth = auth),
+                                cloudRepository = if (db != null && auth != null) {
+                                    AuraCloudSyncRepository(db = db, auth = auth)
+                                } else {
+                                    null
+                                },
                                 currentUserId = user.uid,
                                 authMode = AuthMode.GOOGLE,
                                 accountDisplayName = user.displayName.orEmpty(),
@@ -391,16 +482,15 @@ fun AuraStreamApp(
             }
         }
 
-        val hostActivity = context as? MainActivity
-        val isInPipMode = hostActivity?.isInPipModeState?.value == true
-        var isActiveVideoPlaying by remember { mutableStateOf(false) }
-        SideEffect {
-            hostActivity?.allowAutoPip = isOverVideo && isActiveVideoPlaying && !isOverlaySheetOpen
+        val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
+
+        LaunchedEffect(isOverVideo) {
+            (context as? MainActivity)?.syncPipParams(isOverVideo)
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isWideScreen = maxWidth >= 720.dp
-            val isVideoSceneHidden = isOverVideo && (uiState.playbackLocked || isCleanViewMode)
+            val isWideScreen = maxWidth >= 720.dp && !isInPipMode
+            val isVideoSceneHidden = isInPipMode || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             val activeDownloads = uiState.activeDownloads.values
@@ -421,7 +511,7 @@ fun AuraStreamApp(
 
             Row(modifier = Modifier.fillMaxSize()) {
                 // Wide-Screen Sidebar for tablet/foldable layouts
-                if (isWideScreen && !isInPipMode && !isVideoSceneHidden) {
+                if (isWideScreen && !isVideoSceneHidden && !isInPipMode) {
                     AuraWideSidebar(
                         activeTab = if (activeSubScreen is SubScreen.Downloads) PrimaryTab.PROFILE else uiState.activeTab,
                         isRankingsActive = activeSubScreen is SubScreen.Rankings,
@@ -451,10 +541,22 @@ fun AuraStreamApp(
                         is SubScreen.Downloads -> "sub:downloads"
                         is SubScreen.ProfileCollection -> "sub:profile:${s.section}"
                         is SubScreen.CreatorProfile -> "sub:creator:${s.author.id}:${s.author.name}"
-                        is SubScreen.ContextFeed -> "sub:context:${s.title}:${s.initialIndex}:${s.initialEpisode}:${s.offlineOnly}:${s.items.size}:${s.items.getOrNull(s.initialIndex)?.id}:${s.items.firstOrNull()?.id}:${s.fixedEpisodeNumbers}"
+                        is SubScreen.ContextFeed -> "sub:context:${s.sessionId}"
                         null -> "tab:${uiState.activeTab.name}"
                     }
                     val sceneDepth = uiState.subScreenStack.size
+                    var lastAdTrackedSceneKey by remember { mutableStateOf<String?>(null) }
+                    LaunchedEffect(sceneKey) {
+                        val prev = lastAdTrackedSceneKey
+                        lastAdTrackedSceneKey = sceneKey
+                        if (prev != null && prev != sceneKey && !isOverVideo) {
+                            AuraAdsManager.onMeaningfulNavigation(
+                                activity = context as? Activity,
+                                isVideoScreen = false,
+                                isCleanViewOrLocked = isVideoSceneHidden
+                            )
+                        }
+                    }
                     AnimatedContent(
                         targetState = Triple(sceneKey, sceneDepth, activeSubScreen to uiState.activeTab),
                         contentKey = { it.first },
@@ -584,15 +686,7 @@ fun AuraStreamApp(
                             )
                         }
                         is SubScreen.ContextFeed -> {
-                            key(
-                                sub.title,
-                                sub.initialIndex,
-                                sub.initialEpisode,
-                                sub.offlineOnly,
-                                sub.fixedEpisodeNumbers,
-                                sub.items.getOrNull(sub.initialIndex)?.id,
-                                sub.items.firstOrNull()?.id
-                            ) {
+                            key(sub.sessionId) {
                                 HomeFeedScreen(
                                     uiState = uiState,
                                     viewModel = viewModel,
@@ -600,12 +694,11 @@ fun AuraStreamApp(
                                     contextEpisodeNumbers = sub.fixedEpisodeNumbers,
                                     isOfflineOnlyFeed = sub.offlineOnly,
                                     contextTitle = sub.title,
+                                    contextSessionId = sub.sessionId,
                                     initialIndex = sub.initialIndex,
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                    onCleanViewChanged = { clean -> isCleanViewMode = clean },
-                                    isInPipMode = isInPipMode,
-                                    onActivePlaybackChanged = { playing -> isActiveVideoPlaying = playing }
+                                    onCleanViewChanged = { clean -> isCleanViewMode = clean }
                                 )
                             }
                         }
@@ -617,9 +710,7 @@ fun AuraStreamApp(
                                         viewModel = viewModel,
                                         initialIndex = uiState.currentHomeIndex,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                        onCleanViewChanged = { clean -> isCleanViewMode = clean },
-                                        isInPipMode = isInPipMode,
-                                        onActivePlaybackChanged = { playing -> isActiveVideoPlaying = playing }
+                                        onCleanViewChanged = { clean -> isCleanViewMode = clean }
                                     )
                                 }
                                 PrimaryTab.CATEGORIES -> {
@@ -684,6 +775,13 @@ fun AuraStreamApp(
                                 .padding(bottom = if (showMobileBottomBar) (if (isOverVideo) 72.dp else 88.dp) else 18.dp)
                         )
                     }
+
+                    if (!isInPipMode) {
+                        com.aurastream.app.ui.components.AuraFirstLaunchApiKeyDialog(
+                            uiState = uiState,
+                            viewModel = viewModel
+                        )
+                    }
                 }
             }
         }
@@ -699,6 +797,13 @@ private data class NavTabItem(
     val testTag: String
 )
 
+private val BOTTOM_NAV_ITEMS = listOf(
+    NavTabItem(PrimaryTab.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
+    NavTabItem(PrimaryTab.SEARCH, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
+    NavTabItem(PrimaryTab.CATEGORIES, "Categories", Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
+    NavTabItem(PrimaryTab.PROFILE, "Profile", Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
+)
+
 @Composable
 private fun AuraBottomNavBar(
     activeTab: PrimaryTab,
@@ -709,12 +814,7 @@ private fun AuraBottomNavBar(
 ) {
     val auraColors = LocalAuraColors.current
     val haptic = LocalHapticFeedback.current
-    val navItems = listOf(
-        NavTabItem(PrimaryTab.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
-        NavTabItem(PrimaryTab.SEARCH, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
-        NavTabItem(PrimaryTab.CATEGORIES, "Categories", Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
-        NavTabItem(PrimaryTab.PROFILE, "Profile", Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
-    )
+    val navItems = BOTTOM_NAV_ITEMS
 
     if (isVideoOverlay) {
         Column(

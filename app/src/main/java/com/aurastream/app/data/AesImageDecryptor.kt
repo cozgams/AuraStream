@@ -37,8 +37,8 @@ import javax.crypto.spec.SecretKeySpec
  */
 object AesImageDecryptor {
 
-    private val IMG_KEY = "f5d965df75336270".toByteArray(Charsets.UTF_8)
-    private val IMG_IV = "97b60394abc2fbe1".toByteArray(Charsets.UTF_8)
+    private val IMG_KEY: ByteArray by lazy { AuraSecurityGuard.resolveCoverAesKeyBytes() }
+    private val IMG_IV: ByteArray by lazy { AuraSecurityGuard.resolveCoverAesIvBytes() }
 
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -60,6 +60,7 @@ object AesImageDecryptor {
     private val sha256Local = ThreadLocal<MessageDigest>()
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val cacheLock = Any()
+    private val fastBitmapIndex = ConcurrentHashMap<String, Bitmap>()
     private var bitmapCache: LruCache<String, Bitmap> = createLruCache(12 * 1024 * 1024)
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val failedUrlUntilMs = ConcurrentHashMap<String, Long>()
@@ -96,6 +97,14 @@ object AesImageDecryptor {
             override fun sizeOf(key: String, value: Bitmap): Int {
                 return value.allocationByteCount.coerceAtLeast(1024)
             }
+
+            override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
+                if (newValue == null) {
+                    fastBitmapIndex.remove(key, oldValue)
+                } else {
+                    fastBitmapIndex[key] = newValue
+                }
+            }
         }
     }
 
@@ -112,6 +121,7 @@ object AesImageDecryptor {
         synchronized(cacheLock) {
             if (bitmapCache.maxSize() != budget.coverCacheBytes) {
                 bitmapCache.evictAll()
+                fastBitmapIndex.clear()
                 bitmapCache = createLruCache(budget.coverCacheBytes)
             }
         }
@@ -127,7 +137,14 @@ object AesImageDecryptor {
     fun getCachedBitmap(url: String): Bitmap? {
         val resolved = AuraApiClient.resolveMediaUrl(url)
         if (resolved.isBlank()) return null
-        return synchronized(cacheLock) { bitmapCache.get(resolved) }
+        // Lock-free fast path avoids stalling the Main thread on cacheLock during rapid LazyColumn/Grid scrolls
+        val fast = fastBitmapIndex[resolved]
+        if (fast != null && !fast.isRecycled) return fast
+        return synchronized(cacheLock) {
+            bitmapCache.get(resolved)?.takeUnless { it.isRecycled }?.also {
+                fastBitmapIndex[resolved] = it
+            }
+        }
     }
 
     fun clearFailedUrls() {
@@ -140,6 +157,7 @@ object AesImageDecryptor {
         synchronized(cacheLock) {
             count = bitmapCache.putCount()
             bitmapCache.evictAll()
+            fastBitmapIndex.clear()
         }
         failedUrlUntilMs.clear()
         runCatching {
@@ -268,9 +286,13 @@ object AesImageDecryptor {
     private fun decodeBase64Compat(input: String): ByteArray? {
         return runCatching {
             Base64.decode(input, Base64.DEFAULT)?.takeIf { it.isNotEmpty() }
-        }.getOrNull() ?: runCatching {
-            java.util.Base64.getMimeDecoder().decode(input)?.takeIf { it.isNotEmpty() }
-        }.getOrNull()
+        }.getOrNull() ?: if (android.os.Build.VERSION.SDK_INT == 0 || android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            runCatching {
+                java.util.Base64.getMimeDecoder().decode(input)?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        } else {
+            null
+        }
     }
 
     private fun stripPkcs7Padding(buf: ByteArray): ByteArray {
@@ -288,7 +310,8 @@ object AesImageDecryptor {
     suspend fun fetchAndDecodeBitmap(
         url: String,
         refererBase: String = AuraApiClient.currentBase,
-        requestedMaxDimPx: Int = maxDecodeDimensionPx
+        requestedMaxDimPx: Int = maxDecodeDimensionPx,
+        bypassCooldown: Boolean = false
     ): Bitmap? {
         val resolved = AuraApiClient.resolveMediaUrl(url)
         if (resolved.isBlank()) return null
@@ -345,10 +368,11 @@ object AesImageDecryptor {
                     }
                 }
 
-                // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling
+                // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling,
+                // unless caller explicitly requested a cooldown-bypassing retry.
                 val now = System.currentTimeMillis()
                 val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
-                if (blockedUntil > now) {
+                if (!bypassCooldown && blockedUntil > now) {
                     return@async null
                 }
 
@@ -398,6 +422,7 @@ object AesImageDecryptor {
 
     private fun putInMemoryCache(key: String, bitmap: Bitmap) {
         synchronized(cacheLock) {
+            fastBitmapIndex[key] = bitmap
             bitmapCache.put(key, bitmap)
         }
     }
@@ -445,7 +470,12 @@ object AesImageDecryptor {
             .mapNotNull { runCatching { URI(it.url).host?.lowercase() }.getOrNull() }
             .distinct()
         val normalizedLineHosts = lineHosts.map { it.removePrefix("www.") }.toSet()
-        val isKnownSiteHost = hostNoWww in normalizedLineHosts || hostNoWww.contains("huangguo")
+        val knownRootPrefix = AuraSecurityGuard.resolveUpstreamHost1()
+            .lowercase()
+            .removePrefix("www.")
+            .substringBefore('.')
+        val isKnownSiteHost = hostNoWww in normalizedLineHosts ||
+            (knownRootPrefix.length >= 4 && hostNoWww.contains(knownRootPrefix))
         if (isKnownSiteHost) {
             val orderedAlternates = buildList {
                 if (!activeHost.isNullOrBlank()) add(activeHost)
@@ -607,6 +637,7 @@ object AesImageDecryptor {
         synchronized(cacheLock) {
             count = bitmapCache.putCount()
             bitmapCache.evictAll()
+            fastBitmapIndex.clear()
         }
         return count
     }
@@ -614,8 +645,13 @@ object AesImageDecryptor {
     fun decryptIfNeeded(raw: ByteArray): ByteArray = decryptCoverBytes(raw)
     suspend fun loadBitmap(
         url: String,
-        requestedMaxDimPx: Int = maxDecodeDimensionPx
-    ): Bitmap? = fetchAndDecodeBitmap(url, requestedMaxDimPx = requestedMaxDimPx)
+        requestedMaxDimPx: Int = maxDecodeDimensionPx,
+        bypassCooldown: Boolean = false
+    ): Bitmap? = fetchAndDecodeBitmap(
+        url = url,
+        requestedMaxDimPx = requestedMaxDimPx,
+        bypassCooldown = bypassCooldown
+    )
 
     suspend fun loadBitmapFromCacheOnly(
         url: String,

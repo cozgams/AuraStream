@@ -34,6 +34,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurastream.app.R
+import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.Author
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.TagItem
@@ -49,6 +50,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.ContinueWatchingBar
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
@@ -95,9 +97,11 @@ fun CategoriesScreen(
             .take(5)
     }
 
-    val bgBrush = Brush.verticalGradient(
-        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-    )
+    val bgBrush = remember(auraColors) {
+        Brush.verticalGradient(
+            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+        )
+    }
 
     val listState = rememberPreservedLazyListState("tab:categories")
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -272,6 +276,12 @@ fun CategoriesScreen(
                 }
             }
 
+            if (AuraAdsManager.isAdsEnabled) {
+                item(key = "categories_banner_ad") {
+                    AuraBannerAd(placementKey = "categories")
+                }
+            }
+
             // Channel 1: Short Dramas
             item {
                 ChannelCarouselSection(
@@ -417,7 +427,7 @@ fun CategoriesScreen(
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(uiState.communityPosts, key = { it.id }) { post ->
+                        items(uiState.communityPosts.distinctBy { it.id }, key = { it.id }) { post ->
                             Column(
                                 modifier = Modifier
                                     .width(142.dp)
@@ -981,7 +991,7 @@ private fun ChannelCarouselSection(
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(items, key = { it.id }) { card ->
+                items(items.distinctBy { it.id }, key = { it.id }) { card ->
                     DramaPosterCard(
                         video = card,
                         isSaved = favIds.contains(card.id),
@@ -1039,7 +1049,7 @@ fun ChannelDetailScreen(
             else -> base
         }
     }
-    val rows = remember(filtered) { filtered.chunked(2) }
+    val rows = remember(filtered) { filtered.distinctBy { it.id }.chunked(2) }
     val hasMoreChannel = uiState.channelHasMoreByCate[cate] ?: (filtered.size >= 8)
     val showScrollTop by remember(listState) {
         derivedStateOf { listState.firstVisibleItemIndex >= 5 }
@@ -1174,7 +1184,10 @@ fun ChannelDetailScreen(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(rows, key = { row -> row.first().id }) { rowCards ->
+                        items(
+                            rows,
+                            key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                        ) { rowCards ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1266,6 +1279,12 @@ fun TopicsScreen(
             subtitle = "Handpicked drama collections by theme",
             onBack = onBack
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "topics",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
 
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingCatalog,
@@ -1281,13 +1300,14 @@ fun TopicsScreen(
                     onCtaClick = { viewModel.refreshDiscoveryCatalog() }
                 )
             } else {
+                val uniqueTopics = remember(uiState.topics) { uiState.topics.distinctBy { it.id } }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    items(uiState.topics, key = { it.id }) { topic ->
+                    items(uniqueTopics, key = { it.id }) { topic ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1382,14 +1402,17 @@ fun TopicDetailScreen(
                     onCtaClick = { viewModel.loadTopicVideos(topic.slug, pullRefresh = true) }
                 )
             } else {
+                val topicRows = remember(topicList) { topicList.distinctBy { it.id }.chunked(2) }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    val rows = topicList.chunked(2)
-                    items(rows, key = { row -> row.first().id }) { rowCards ->
+                    items(
+                        topicRows,
+                        key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                    ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1435,6 +1458,12 @@ fun TagsDirectoryScreen(
             subtitle = "Browse series by narrative archetype",
             onBack = onBack
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "tags",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingCatalog,
             onRefresh = { viewModel.refreshDiscoveryCatalog() },
@@ -1449,13 +1478,14 @@ fun TagsDirectoryScreen(
                     onCtaClick = { viewModel.refreshDiscoveryCatalog() }
                 )
             } else {
+                val uniqueTagGroups = remember(uiState.tagGroups) { uiState.tagGroups.distinctBy { it.id } }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                    items(uiState.tagGroups, key = { it.id }) { group ->
+                    items(uniqueTagGroups, key = { it.id }) { group ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1534,7 +1564,7 @@ fun TagDetailScreen(
                 }
         }
     }
-    val rows = remember(matches) { matches.chunked(2) }
+    val rows = remember(matches) { matches.distinctBy { it.id }.chunked(2) }
     val hasMoreTag = uiState.tagHasMoreBySlug[tag.slug] ?: ((loadedTagList?.size ?: 0) >= 8)
     InfiniteScrollTrigger(
         listState = listState,
@@ -1579,7 +1609,10 @@ fun TagDetailScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(rows, key = { row -> row.first().id }) { rowCards ->
+                    items(
+                        rows,
+                        key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                    ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1649,6 +1682,12 @@ fun CommunityPostsScreen(
             subtitle = "Viewer reviews, episode breakdowns & recommendations",
             onBack = onBack
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "community",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,
             onRefresh = { viewModel.refreshCommunityPosts() },
@@ -1663,13 +1702,14 @@ fun CommunityPostsScreen(
                     onCtaClick = { viewModel.refreshCommunityPosts() }
                 )
             } else {
+                val uniquePosts = remember(uiState.communityPosts) { uiState.communityPosts.distinctBy { it.id } }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    items(uiState.communityPosts, key = { it.id }) { post ->
+                    items(uniquePosts, key = { it.id }) { post ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1759,6 +1799,7 @@ fun CommunityPostsScreen(
                                             onClick = {
                                                 viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
                                             },
+                                            modifier = Modifier.minimumInteractiveComponentSize(),
                                             shape = RoundedCornerShape(6.dp),
                                             color = auraColors.accentSoft
                                         ) {
@@ -2051,7 +2092,9 @@ fun PostDetailScreen(
                     if (isFollowingAuthor) {
                         OutlinedButton(
                             onClick = { viewModel.toggleFollowAuthor(followAuthorId, authorDisplayName) },
-                            modifier = Modifier.testTag("post_follow_author_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("post_follow_author_button")
                         ) {
                             Text("Following")
                         }
@@ -2059,7 +2102,9 @@ fun PostDetailScreen(
                         Button(
                             onClick = { viewModel.toggleFollowAuthor(followAuthorId, authorDisplayName) },
                             colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
-                            modifier = Modifier.testTag("post_follow_author_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("post_follow_author_button")
                         ) {
                             Text("Follow", color = Color.White)
                         }
@@ -2167,7 +2212,8 @@ fun PostDetailScreen(
                             Button(
                                 onClick = {
                                     viewModel.openDramaInFeed(linkedDrama, uiState.homeCatalog)
-                                }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) {
                                 Text("Watch")
                             }
@@ -2288,7 +2334,9 @@ fun CreatorProfileScreen(
                         if (isFollowing) {
                             OutlinedButton(
                                 onClick = { viewModel.toggleFollowAuthor(resolvedId, displayName) },
-                                modifier = Modifier.testTag("creator_follow_button")
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("creator_follow_button")
                             ) {
                                 Text("Following")
                             }
@@ -2296,7 +2344,9 @@ fun CreatorProfileScreen(
                             Button(
                                 onClick = { viewModel.toggleFollowAuthor(resolvedId, displayName) },
                                 colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
-                                modifier = Modifier.testTag("creator_follow_button")
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("creator_follow_button")
                             ) {
                                 Text("Follow", color = Color.White)
                             }
@@ -2407,8 +2457,11 @@ fun CreatorProfileScreen(
                         )
                     }
                 } else {
-                    val rows = creatorDramas.chunked(2)
-                    items(rows, key = { row -> row.first().id }) { rowCards ->
+                    val rows = creatorDramas.distinctBy { it.id }.chunked(2)
+                    items(
+                        rows,
+                        key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                    ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -2443,7 +2496,7 @@ fun CreatorProfileScreen(
                         )
                     }
                 } else {
-                    items(creatorPosts, key = { it.id }) { post ->
+                    items(creatorPosts.distinctBy { it.id }, key = { it.id }) { post ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

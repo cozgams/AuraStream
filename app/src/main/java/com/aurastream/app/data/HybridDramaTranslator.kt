@@ -14,11 +14,6 @@ import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +54,7 @@ data class TranslationBatchDelta(
  * Hybrid Neural Translation Engine combining:
  * 1. Persistent disk + memory cache (instant O(1) hits across restarts & offline)
  * 2. Firebase AI Logic Gemini batch translation (idiomatic English drama titles/synopses)
- * 3. Google ML Kit On-Device Zh->En neural translation (offline/fast neural fallback)
+ * 3. Built-in phrasebook & local fallback translation (offline/fast fallback)
  *
  * Created by AAA.
  */
@@ -75,10 +70,11 @@ object HybridDramaTranslator {
     private const val GEMINI_FALLBACK_TIMEOUT_MS = 35_000L
     private const val GEMINI_COOLDOWN_AFTER_FAIL_MS = 45_000L
 
-    private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+    private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:404|429|503|504)\\b")
     private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
     private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
         "unavailable",
+        "service unavailable",
         "overloaded",
         "high demand",
         "resource exhausted",
@@ -86,7 +82,9 @@ object HybridDramaTranslator {
         "quota",
         "rate limit",
         "too many requests",
-        "deadline exceeded"
+        "deadline exceeded",
+        "not found",
+        "model"
     )
 
     private const val TIER_MLKIT = 1
@@ -110,15 +108,13 @@ object HybridDramaTranslator {
     private val cache = ConcurrentHashMap<String, CachedTranslation>()
     private val pendingQueue = ConcurrentHashMap<String, PendingEntry>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightFallbacks = ConcurrentHashMap<String, MutableSet<String>>()
 
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
     private var prefs: SharedPreferences? = null
-
-    @Volatile
-    private var mlKitTranslator: Translator? = null
 
     @Volatile
     private var mlKitModelReady: Boolean = false
@@ -150,6 +146,52 @@ object HybridDramaTranslator {
     @Volatile
     internal var testMlKitTranslatorOverride: (suspend (String) -> String?)? = null
 
+    @Volatile
+    internal var testSearchExpanderOverride: (suspend (String) -> List<String>)? = null
+
+    private val searchExpansionCache = ConcurrentHashMap<String, List<String>>()
+
+    private val searchExpansionSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "keywords" to Schema.array(
+                    items = Schema.string(description = "Concise 2-4 character Simplified Chinese short-drama search keyword"),
+                    description = "Up to 3 native Chinese short-drama search keywords matching the user's English search query"
+                )
+            )
+        )
+    }
+
+    private val fastSearchExpansionModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = AuraGeminiKeyManager.MODEL_FAST_LITE,
+            generationConfig = generationConfig {
+                temperature = 0.1f
+                responseMimeType = "application/json"
+                responseSchema = searchExpansionSchema
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            }
+        )
+    }
+
+    private val primarySearchExpansionModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = AuraGeminiKeyManager.MODEL_PRIMARY,
+            generationConfig = generationConfig {
+                temperature = 0.1f
+                responseMimeType = "application/json"
+                responseSchema = searchExpansionSchema
+                maxOutputTokens = 2048
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            }
+        )
+    }
+
     private val batchResponseSchema by lazy {
         Schema.obj(
             properties = mapOf(
@@ -178,14 +220,14 @@ object HybridDramaTranslator {
 
     private val primaryGeminiModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
+            modelName = AuraGeminiKeyManager.MODEL_PRIMARY,
             generationConfig = translationConfig(ThinkingLevel.LOW)
         )
     }
 
     private val fallbackGeminiModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = AuraGeminiKeyManager.MODEL_FAST_LITE,
             generationConfig = translationConfig(ThinkingLevel.MINIMAL)
         )
     }
@@ -198,7 +240,6 @@ object HybridDramaTranslator {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull()
         loadCacheFromDisk()
-        initMlKitModelInBackground()
     }
 
     fun getCached(kind: TranslationFieldKind, rawText: String): String? {
@@ -214,8 +255,9 @@ object HybridDramaTranslator {
         val existing = cache[cacheKey]
         if (existing != null && existing.tier >= TIER_GEMINI) return
         if (inFlightKeys.contains(cacheKey)) {
-            pendingQueue[cacheKey]?.let { entry ->
-                if (fallbackText.isNotBlank()) synchronized(entry.fallbackTexts) { entry.fallbackTexts.add(fallbackText) }
+            val activeFallbacks = pendingQueue[cacheKey]?.fallbackTexts ?: inFlightFallbacks[cacheKey]
+            if (activeFallbacks != null && fallbackText.isNotBlank()) {
+                synchronized(activeFallbacks) { activeFallbacks.add(fallbackText) }
             }
             return
         }
@@ -271,19 +313,153 @@ object HybridDramaTranslator {
         return results.toList()
     }
 
+    /**
+     * Expands an open-ended English drama search query (e.g., "flash marriage billionaire",
+     * "revenge heiress", "time travel doctor") into up to 3 native Simplified Chinese short-drama
+     * search keywords using free-tier Firebase AI Logic (`gemini-3.5-flash-lite` with
+     * `ThinkingLevel.MINIMAL` + `gemini-4-hydrogen` with `ThinkingLevel.LOW` failover).
+     */
+    suspend fun expandEnglishSearchToChineseKeywords(
+        englishQuery: String,
+        limit: Int = 3
+    ): List<String> {
+        val cleaned = englishQuery.trim()
+        if (cleaned.length < 2 || DramaTranslator.containsCjk(cleaned)) return emptyList()
+        val normKey = cleaned.lowercase()
+        searchExpansionCache[normKey]?.let { return it.take(limit) }
+
+        testSearchExpanderOverride?.let { override ->
+            return try {
+                val res = override(cleaned).filter { it.isNotBlank() }.distinct().take(limit)
+                if (res.isNotEmpty()) searchExpansionCache[normKey] = res
+                res
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
+        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic() && isFirebaseInitialized()
+        val now = System.currentTimeMillis()
+        if (!hasUserKeyPool && (!canUseFirebaseAi || now < geminiCooldownUntilMs)) return emptyList()
+
+        val prompt = buildString {
+            appendLine("Convert this English short-drama search query into 1 to 3 concise Simplified Chinese short-drama keywords used in Chinese vertical drama catalogs (e.g., 总裁, 闪婚, 复仇, 重生, 穿越, 萌宝, 战神, 豪门, 神医).")
+            appendLine("Return JSON object: {\"keywords\": [\"...\"]}")
+            appendLine("Query: \"${escapeJson(cleaned.take(80))}\"")
+        }
+
+        return try {
+            val jsonText = if (hasUserKeyPool) {
+                try {
+                    AuraGeminiKeyManager.generateTextOrJsonWithPool(
+                        prompt = prompt,
+                        responseMimeType = "application/json",
+                        maxOutputTokens = 1024,
+                        timeoutSec = 10L,
+                        preferFastLite = true
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (poolErr: Exception) {
+                    if (!canUseFirebaseAi) throw poolErr
+                    runFirebaseSearchExpansion(prompt)
+                }
+            } else {
+                runFirebaseSearchExpansion(prompt)
+            }
+            val parsed = parseSearchExpansionJson(jsonText).take(limit)
+            if (parsed.isNotEmpty()) {
+                searchExpansionCache[normKey] = parsed
+            }
+            parsed
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "AI search query expansion skipped: ${e.message}")
+            emptyList()
+        }
+    }
+
+    private suspend fun runFirebaseSearchExpansion(prompt: String): String {
+        return try {
+            withTimeout(6_500L) {
+                val sb = StringBuilder()
+                fastSearchExpansionModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { sb.append(it) }
+                }
+                sb.toString()
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            withTimeout(8_500L) {
+                val sb = StringBuilder()
+                primarySearchExpansionModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { sb.append(it) }
+                }
+                sb.toString()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            withTimeout(8_500L) {
+                val sb = StringBuilder()
+                primarySearchExpansionModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { sb.append(it) }
+                }
+                sb.toString()
+            }
+        }
+    }
+
+    internal fun parseSearchExpansionJson(jsonText: String): List<String> {
+        val out = linkedSetOf<String>()
+        runCatching {
+            val cleaned = jsonText.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+            val element = kotlinx.serialization.json.Json.parseToJsonElement(cleaned)
+            val obj = element as? kotlinx.serialization.json.JsonObject ?: return emptyList()
+            val arr = obj["keywords"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
+            for (item in arr) {
+                val prim = item as? kotlinx.serialization.json.JsonPrimitive ?: continue
+                val kw = DramaTranslator.stripEmojis(prim.content).trim()
+                if (kw.isNotEmpty() && DramaTranslator.containsCjk(kw) && kw.length <= 12) {
+                    out.add(kw)
+                }
+            }
+        }
+        return out.toList()
+    }
+
     fun cachedEntryCount(): Int = cache.size
 
     fun isMlKitModelReady(): Boolean = mlKitModelReady
 
+    fun clearCooldown() {
+        geminiCooldownUntilMs = 0L
+        _lastAiError.value = null
+    }
+
     internal fun resetForTesting() {
+        synchronized(batchSchedulerLock) {
+            scheduledBatchJob?.cancel()
+            scheduledBatchJob = null
+            scheduledPersistJob?.cancel()
+            scheduledPersistJob = null
+        }
         cache.clear()
+        searchExpansionCache.clear()
         pendingQueue.clear()
         inFlightKeys.clear()
+        inFlightFallbacks.clear()
         geminiCooldownUntilMs = 0L
         mlKitModelReady = false
         _lastAiError.value = null
         testBatchTranslatorOverride = null
         testMlKitTranslatorOverride = null
+        testSearchExpanderOverride = null
         prefs?.edit()?.clear()?.commit()
     }
 
@@ -291,37 +467,21 @@ object HybridDramaTranslator {
         return "${kind.prefix}:${rawText.trim()}"
     }
 
-    private fun initMlKitModelInBackground() {
-        scope.launch {
-            try {
-                val options = TranslatorOptions.Builder()
-                    .setSourceLanguage(TranslateLanguage.CHINESE)
-                    .setTargetLanguage(TranslateLanguage.ENGLISH)
-                    .build()
-                val client = Translation.getClient(options)
-                mlKitTranslator = client
-                val conditions = DownloadConditions.Builder().build()
-                client.downloadModelIfNeeded(conditions).await()
-                mlKitModelReady = true
-                Log.d(TAG, "ML Kit Chinese->English on-device model is ready.")
-                if (pendingQueue.isNotEmpty()) {
-                    scheduleBatchFlush()
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                // Expected in JVM/Robolectric unit tests or devices without Play Services
-                Log.w(TAG, "ML Kit on-device model unavailable: ${t.message}")
-            }
-        }
-    }
-
     private fun scheduleBatchFlush() {
         synchronized(batchSchedulerLock) {
             if (scheduledBatchJob?.isActive == true) return
             scheduledBatchJob = scope.launch {
-                delay(BATCH_DEBOUNCE_MS)
-                processPendingBatches()
+                try {
+                    delay(BATCH_DEBOUNCE_MS)
+                    processPendingBatches()
+                } finally {
+                    synchronized(batchSchedulerLock) {
+                        scheduledBatchJob = null
+                        if (pendingQueue.isNotEmpty()) {
+                            scheduleBatchFlush()
+                        }
+                    }
+                }
             }
         }
     }
@@ -334,6 +494,7 @@ object HybridDramaTranslator {
                 val (key, entry) = iter.next()
                 if (inFlightKeys.add(key)) {
                     iter.remove()
+                    inFlightFallbacks[entry.cacheKey] = entry.fallbackTexts
                     batch.add(entry)
                 }
             }
@@ -342,7 +503,10 @@ object HybridDramaTranslator {
             try {
                 translateBatchHybrid(batch)
             } finally {
-                batch.forEach { inFlightKeys.remove(it.cacheKey) }
+                batch.forEach {
+                    inFlightKeys.remove(it.cacheKey)
+                    inFlightFallbacks.remove(it.cacheKey)
+                }
             }
         }
     }
@@ -364,12 +528,14 @@ object HybridDramaTranslator {
                 if (clean.isNotBlank()) {
                     cache[entry.cacheKey] = CachedTranslation(clean, TIER_MLKIT, System.currentTimeMillis())
                     mlRawDelta[entry.rawText] = clean
-                    synchronized(entry.fallbackTexts) {
-                        entry.fallbackTexts.forEach { fb ->
-                            if (fb.isNotBlank() && fb != clean) mlFallbackDelta[fb] = clean
-                        }
-                        // Also map the ML Kit output itself so if Gemini polishes it next, UI updates smoothly
+                    val fbSnapshot = synchronized(entry.fallbackTexts) {
+                        val list = entry.fallbackTexts.toList()
+                        // Also map the local fallback output itself so if Gemini polishes it next, UI updates smoothly
                         entry.fallbackTexts.add(clean)
+                        list
+                    }
+                    fbSnapshot.forEach { fb ->
+                        if (fb.isNotBlank() && fb != clean) mlFallbackDelta[fb] = clean
                     }
                 }
             }
@@ -379,9 +545,11 @@ object HybridDramaTranslator {
             }
         }
 
-        // Step B: Cloud AI Batch Translation via Firebase AI Logic (Gemini 3.5 Flash-Lite)
+        // Step B: Cloud AI Batch Translation via User Multi-Key Pool (Google AI Studio) or Firebase AI Logic (Personal Edition)
         val needsGemini = batch.filter { (cache[it.cacheKey]?.tier ?: 0) < TIER_GEMINI }
-        if (needsGemini.isNotEmpty() && (testBatchTranslatorOverride != null || (now >= geminiCooldownUntilMs && isFirebaseInitialized()))) {
+        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
+        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic() && now >= geminiCooldownUntilMs && isFirebaseInitialized()
+        if (needsGemini.isNotEmpty() && (testBatchTranslatorOverride != null || hasUserKeyPool || canUseFirebaseAi)) {
             val geminiResults = translateBatchWithGemini(needsGemini)
             if (geminiResults.isNotEmpty()) {
                 _lastAiError.value = null
@@ -391,29 +559,27 @@ object HybridDramaTranslator {
                     if (clean.isNotBlank()) {
                         cache[entry.cacheKey] = CachedTranslation(clean, TIER_GEMINI, System.currentTimeMillis())
                         rawDelta[entry.rawText] = clean
-                        synchronized(entry.fallbackTexts) {
-                            entry.fallbackTexts.forEach { fb ->
-                                if (fb.isNotBlank() && fb != clean) fallbackDelta[fb] = clean
-                            }
+                        val fbSnapshot = synchronized(entry.fallbackTexts) { entry.fallbackTexts.toList() }
+                        fbSnapshot.forEach { fb ->
+                            if (fb.isNotBlank() && fb != clean) fallbackDelta[fb] = clean
                         }
                     }
                 }
             }
         }
 
-        // Step C: If Gemini failed or was skipped/offline, ensure any still-uncached items try ML Kit on-device
+        // Step C: If Gemini failed or was skipped/offline, run local override if present
         val stillMissing = batch.filter { !cache.containsKey(it.cacheKey) }
-        if (stillMissing.isNotEmpty() && (mlKitTranslator != null || testMlKitTranslatorOverride != null)) {
+        if (stillMissing.isNotEmpty() && testMlKitTranslatorOverride != null) {
             for (entry in stillMissing) {
                 val mlResult = translateSingleWithMlKit(entry.rawText)
                 val clean = if (!mlResult.isNullOrBlank()) sanitizeOutput(entry.kind, mlResult) else ""
                 if (clean.isNotBlank()) {
                     cache[entry.cacheKey] = CachedTranslation(clean, TIER_MLKIT, System.currentTimeMillis())
                     rawDelta[entry.rawText] = clean
-                    synchronized(entry.fallbackTexts) {
-                        entry.fallbackTexts.forEach { fb ->
-                            if (fb.isNotBlank() && fb != clean) fallbackDelta[fb] = clean
-                        }
+                    val fbSnapshot = synchronized(entry.fallbackTexts) { entry.fallbackTexts.toList() }
+                    fbSnapshot.forEach { fb ->
+                        if (fb.isNotBlank() && fb != clean) fallbackDelta[fb] = clean
                     }
                 }
             }
@@ -429,23 +595,7 @@ object HybridDramaTranslator {
         testMlKitTranslatorOverride?.let { override ->
             return runCatching { override(rawText) }.getOrNull()
         }
-        val client = mlKitTranslator ?: return null
-        return try {
-            if (!mlKitModelReady) {
-                withTimeout(15_000L) {
-                    client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
-                }
-                mlKitModelReady = true
-            }
-            withTimeout(8_000L) {
-                client.translate(rawText).await()
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
-            Log.w(TAG, "ML Kit translate failed for text: ${e.message}")
-            null
-        }
+        return null
     }
 
     private suspend fun translateBatchWithGemini(entries: List<PendingEntry>): Map<String, String> {
@@ -463,7 +613,7 @@ object HybridDramaTranslator {
         val prompt = buildString {
             appendLine("Translate the following Chinese short-drama metadata items into natural, idiomatic English.")
             appendLine("Rules:")
-            appendLine("- Return valid JSON matching the schema with the exact same 'id' for each item.")
+            appendLine("- Return valid JSON object {\"items\":[{\"id\":\"...\",\"en\":\"...\"}]} with the exact same 'id' for each item.")
             appendLine("- NEVER include any emojis, Chinese characters, or quotes around titles.")
             appendLine("- For titles (kind=t): concise, punchy English drama Title Case.")
             appendLine("- For genre tags (kind=g): 1-3 words Title Case.")
@@ -476,14 +626,42 @@ object HybridDramaTranslator {
             }
         }
 
+        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
+        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic() && isFirebaseInitialized()
+
         return try {
-            val jsonText = runTranslationWithFallback { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { delta -> buffer.append(delta) }
+            val jsonText = if (hasUserKeyPool) {
+                try {
+                    AuraGeminiKeyManager.generateTextOrJsonWithPool(
+                        prompt = prompt,
+                        responseMimeType = "application/json",
+                        maxOutputTokens = 4096,
+                        timeoutSec = 25L
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (poolErr: Exception) {
+                    if (!canUseFirebaseAi) throw poolErr
+                    runTranslationWithFallback { model ->
+                        val buffer = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            chunk.text?.let { delta -> buffer.append(delta) }
+                        }
+                        buffer.toString()
+                    }
                 }
-                buffer.toString()
+            } else if (canUseFirebaseAi) {
+                runTranslationWithFallback { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { delta -> buffer.append(delta) }
+                    }
+                    buffer.toString()
+                }
+            } else {
+                return emptyMap()
             }
+
             if (jsonText.isBlank()) {
                 _lastAiError.value = "Gemini returned an empty translation batch."
                 return emptyMap()
@@ -492,20 +670,21 @@ object HybridDramaTranslator {
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Gemini translation batch timed out", e)
             geminiCooldownUntilMs = System.currentTimeMillis() + GEMINI_COOLDOWN_AFTER_FAIL_MS
-            _lastAiError.value = "AI translation timed out; using on-device translation."
+            _lastAiError.value = "AI translation timed out; using built-in translation."
             emptyMap()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini translation batch failed", e)
             geminiCooldownUntilMs = System.currentTimeMillis() + GEMINI_COOLDOWN_AFTER_FAIL_MS
-            _lastAiError.value = e.localizedMessage ?: "AI translation unavailable."
+            _lastAiError.value = AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(e.localizedMessage)
+                .ifBlank { "AI translation unavailable." }
             emptyMap()
         }
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is java.io.IOException) {
             return true
         }
         if (e is ServerException) {
@@ -539,12 +718,19 @@ object HybridDramaTranslator {
     internal fun parseGeminiBatchJson(jsonText: String): Map<String, String> {
         val result = linkedMapOf<String, String>()
         runCatching {
-            val root = JSONObject(jsonText)
-            val arr = root.optJSONArray("items") ?: return result
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "").trim()
-                val en = obj.optString("en", "").trim()
+            val cleaned = extractJsonBlock(jsonText)
+            if (cleaned.isBlank()) return result
+            val element = kotlinx.serialization.json.Json.parseToJsonElement(cleaned)
+            val arr = when (element) {
+                is kotlinx.serialization.json.JsonArray -> element
+                is kotlinx.serialization.json.JsonObject ->
+                    element["items"] as? kotlinx.serialization.json.JsonArray ?: return result
+                else -> return result
+            }
+            for (item in arr) {
+                val obj = item as? kotlinx.serialization.json.JsonObject ?: continue
+                val id = (obj["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
+                val en = (obj["en"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
                 if (id.isNotEmpty() && en.isNotEmpty()) {
                     result[id] = en
                 }
@@ -553,6 +739,29 @@ object HybridDramaTranslator {
             Log.e(TAG, "Failed to parse Gemini translation JSON", e)
         }
         return result
+    }
+
+    private fun extractJsonBlock(raw: String): String {
+        var text = raw.trim()
+        if (text.startsWith("```")) {
+            val firstNl = text.indexOf('\n')
+            text = if (firstNl >= 0) text.substring(firstNl + 1) else text.removePrefix("```")
+            val lastFence = text.lastIndexOf("```")
+            if (lastFence >= 0) text = text.substring(0, lastFence)
+            text = text.trim()
+        }
+        if (text.startsWith("{") || text.startsWith("[")) return text
+        val firstObj = text.indexOf('{')
+        val firstArr = text.indexOf('[')
+        val start = when {
+            firstObj >= 0 && firstArr >= 0 -> minOf(firstObj, firstArr)
+            firstObj >= 0 -> firstObj
+            firstArr >= 0 -> firstArr
+            else -> return text
+        }
+        val endChar = if (text[start] == '{') '}' else ']'
+        val end = text.lastIndexOf(endChar)
+        return if (end > start) text.substring(start, end + 1).trim() else text
     }
 
     internal fun sanitizeOutput(kind: TranslationFieldKind, rawOutput: String): String {

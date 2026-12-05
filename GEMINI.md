@@ -55,5 +55,14 @@ Whenever ANY code, UI, feature, or bug-fix change is completed for the AuraStrea
 - Keep the player canvas strictly limited to: single clean top row (typographic feed tabs or back + title on context feed, with the subtle Clean View & Lock icon alongside the Mute icon on the top-right), single centered Play icon when paused, clean borderless right-side action icons (Fav, Comment, Save, More), clean bottom-left creator/title + single Episodes bar, and an ultra-slim hairline scrubber that reveals timecodes only while paused or scrubbing.
 - Keep all secondary playback controls (Speed, Quality, Aspect Fill/Fit, 1-EP Mode, merged Clean View & Lock, Skip Intro, Sleep Timer, CDN Mirror) inside the `More` bottom sheet, and do not include non-existent CC/Subtitle or Audio Sync controls.
 
+## 7. MANDATORY Smart Picture-in-Picture (PiP) Minimize Policy
+- Keep `android:supportsPictureInPicture="true"` enabled on `MainActivity` so pressing Home or switching apps automatically transitions active drama playback and active 30s/10s Adsterra & Monetag ad breaks into a floating Picture-in-Picture window.
+- Inside PiP mode, keep the 30s/10s ad countdown ticking while the window is visibly floating on screen and automatically resume the next episode once the ad break reaches `0s`.
+
+## 8. MANDATORY Full Player Features in Clean View Policy
+- Clean View mode must ONLY hide visual UI clutter — NEVER disable interactive player features or gestures.
+- Keep vertical feed swipe, pull-to-refresh, single-tap play/pause, hold for 2x speed, double-tap +/-10s seek, left/right edge brightness and volume drag gestures, two-finger pinch-to-zoom screen fit, and hairline timeline scrubbing fully working in Clean View mode.
+
+
 
 

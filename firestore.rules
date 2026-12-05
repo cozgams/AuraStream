@@ -52,6 +52,9 @@ service cloud.firestore {
         'watchLater',
         'follows',
         'searchHist',
+        'userGeminiApiKey',
+        'userGeminiApiKeys',
+        'apiKeyPromptDismissed',
         'createdAt',
         'updatedAt'
       ])
@@ -89,6 +92,9 @@ service cloud.firestore {
       && data.autoLine is bool
       && (!('stopAfterOneEp' in data) || data.stopAfterOneEp is bool)
       && (!('streamQualityMode' in data) || (data.streamQualityMode is string && isValidStreamQuality(data.streamQualityMode)))
+      && (!('userGeminiApiKey' in data) || (data.userGeminiApiKey is string && data.userGeminiApiKey.size() <= 256))
+      && (!('userGeminiApiKeys' in data) || (data.userGeminiApiKeys is list && data.userGeminiApiKeys.size() <= 20))
+      && (!('apiKeyPromptDismissed' in data) || data.apiKeyPromptDismissed is bool)
       && data.likes is list && data.likes.size() <= 500
       && data.favs is list && data.favs.size() <= 500
       && data.watchLater is list && data.watchLater.size() <= 500
@@ -167,6 +173,9 @@ service cloud.firestore {
           'watchLater',
           'follows',
           'searchHist',
+          'userGeminiApiKey',
+          'userGeminiApiKeys',
+          'apiKeyPromptDismissed',
           'updatedAt'
         ]);
       allow delete: if isOwner(userId);

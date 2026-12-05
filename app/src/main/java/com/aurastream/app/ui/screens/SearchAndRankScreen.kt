@@ -33,10 +33,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
@@ -75,9 +77,11 @@ fun SearchScreen(
         }
     }
 
-    val bgBrush = Brush.verticalGradient(
-        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-    )
+    val bgBrush = remember(auraColors) {
+        Brush.verticalGradient(
+            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -294,6 +298,12 @@ fun SearchScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                if (AuraAdsManager.isAdsEnabled) {
+                    item(key = "search_banner_ad") {
+                        AuraBannerAd(placementKey = "search")
                     }
                 }
 
@@ -624,7 +634,8 @@ fun SearchScreen(
                                         },
                                         shape = RoundedCornerShape(50),
                                         color = auraColors.surface2,
-                                        border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle)
+                                        border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                        modifier = Modifier.minimumInteractiveComponentSize()
                                     ) {
                                         Text(
                                             text = kw,
@@ -709,7 +720,7 @@ fun SearchScreen(
                             )
                         } else {
                             val rows = remember(uiState.searchResults) {
-                                uiState.searchResults.chunked(2)
+                                uiState.searchResults.distinctBy { it.id }.chunked(2)
                             }
                             val resultListState = rememberPreservedLazyListState("tab:search:dramas:${uiState.searchQuery.trim()}")
                             InfiniteScrollTrigger(
@@ -726,7 +737,10 @@ fun SearchScreen(
                                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 108.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(rows, key = { row -> row.first().id }) { rowCards ->
+                                items(
+                                    rows,
+                                    key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                                ) { rowCards ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -810,13 +824,16 @@ fun SearchScreen(
                                 itemCount = uiState.searchPostResults.size,
                                 onLoadMore = { viewModel.loadMoreSearchPosts() }
                             )
+                            val uniqueSearchPosts = remember(uiState.searchPostResults) {
+                                uiState.searchPostResults.distinctBy { it.id }
+                            }
                             LazyColumn(
                                 state = postListState,
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 108.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(uiState.searchPostResults, key = { it.id }) { post ->
+                                items(uniqueSearchPosts, key = { it.id }) { post ->
                                     val postAuthorName = post.author.name.ifBlank { "AuraStream Studio" }
                                     Row(
                                         modifier = Modifier
@@ -1018,7 +1035,16 @@ fun RankingsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        if (AuraAdsManager.isAdsEnabled) {
+            Spacer(modifier = Modifier.height(8.dp))
+            AuraBannerAd(
+                placementKey = "rankings",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+        } else {
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingCatalog,
@@ -1059,6 +1085,9 @@ fun RankingsScreen(
                         )
                     }
                 }
+                val uniqueRankItems = remember(uiState.rankingItems) {
+                    uiState.rankingItems.distinctBy { it.videoId }
+                }
                 val rankListState = rememberPreservedLazyListState("sub:rankings:${uiState.rankingType}")
                 LazyColumn(
                     state = rankListState,
@@ -1066,7 +1095,7 @@ fun RankingsScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(uiState.rankingItems, key = { it.videoId }) { rankItem ->
+                    items(uniqueRankItems, key = { it.videoId }) { rankItem ->
                         RankRowItem(
                             item = rankItem,
                             onClick = {

@@ -92,7 +92,7 @@ suspend fun signOutFromFirebase(
         } catch (e: Exception) {
             Log.w("Auth", "Credential clear failed: ${e.message}")
         }
-        Firebase.auth.signOut()
+        runCatching { Firebase.auth.signOut() }
     }
 }
 
@@ -134,8 +134,8 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
         null
     } catch (e: CancellationException) {
         throw e
-    } catch (e: Exception) {
-        Log.w("Auth", "Auto sign-in skipped: ${e.message}")
+    } catch (t: Throwable) {
+        Log.w("Auth", "Auto sign-in skipped: ${t.message}")
         null
     }
 }
@@ -172,9 +172,9 @@ internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
         e.localizedMessage ?: "Google Sign-In unavailable on this device. You can continue with Email or Guest mode below."
     } catch (e: CancellationException) {
         throw e
-    } catch (e: Exception) {
-        Log.e("Auth", "Firebase Google Sign-In failed", e)
-        e.localizedMessage ?: "Sign-in failed. Please check your connection."
+    } catch (t: Throwable) {
+        Log.e("Auth", "Firebase Google Sign-In failed", t)
+        t.localizedMessage ?: "Sign-in failed. Please check your connection."
     }
 }
 

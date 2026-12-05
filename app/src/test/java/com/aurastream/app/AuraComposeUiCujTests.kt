@@ -1,8 +1,19 @@
 package com.aurastream.app
 
 import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -11,6 +22,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.Author
@@ -142,29 +154,31 @@ class AuraComposeUiCujTests {
             composeRule.waitForIdle()
             assertTrue("1-Episode Home Mode switch should toggle on", viewModel.uiState.value.stopAfterOneEp)
 
-            // Verify Network & Wi-Fi Speed controls render and Wi-Fi Max Speed Mode toggles cleanly
-            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_status_row"))
-            composeRule.onNodeWithTag("settings_wifi_status_row").assertIsDisplayed()
-            assertTrue(viewModel.uiState.value.wifiTurboMode)
-            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_turbo_switch"))
-            composeRule.onNodeWithTag("settings_wifi_turbo_switch")
-                .assertIsDisplayed()
-                .performClick()
-            composeRule.waitForIdle()
-            assertFalse("Wi-Fi Max Speed Mode switch should toggle off", viewModel.uiState.value.wifiTurboMode)
-            composeRule.onNodeWithTag("settings_wifi_turbo_switch").performClick()
-            composeRule.waitForIdle()
-            assertTrue("Wi-Fi Max Speed Mode switch should toggle back on", viewModel.uiState.value.wifiTurboMode)
-            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_fastest_mirror_button"))
-            composeRule.onNodeWithTag("settings_fastest_mirror_button").assertIsDisplayed()
+            if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                // Verify Network & Wi-Fi Speed controls render and Wi-Fi Max Speed Mode toggles cleanly
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_status_row"))
+                composeRule.onNodeWithTag("settings_wifi_status_row").assertIsDisplayed()
+                assertTrue(viewModel.uiState.value.wifiTurboMode)
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_turbo_switch"))
+                composeRule.onNodeWithTag("settings_wifi_turbo_switch")
+                    .assertIsDisplayed()
+                    .performClick()
+                composeRule.waitForIdle()
+                assertFalse("Wi-Fi Max Speed Mode switch should toggle off", viewModel.uiState.value.wifiTurboMode)
+                composeRule.onNodeWithTag("settings_wifi_turbo_switch").performClick()
+                composeRule.waitForIdle()
+                assertTrue("Wi-Fi Max Speed Mode switch should toggle back on", viewModel.uiState.value.wifiTurboMode)
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_fastest_mirror_button"))
+                composeRule.onNodeWithTag("settings_fastest_mirror_button").assertIsDisplayed()
 
-            // Verify all Cache Manager controls render and Clean All purges stale updates without touching offline_media
-            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_video_prebuffer_button"))
-            composeRule.onNodeWithTag("clear_video_prebuffer_button").assertIsDisplayed()
-            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_cover_cache_button"))
-            composeRule.onNodeWithTag("clear_cover_cache_button").assertIsDisplayed()
-            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_api_cache_button"))
-            composeRule.onNodeWithTag("clear_api_cache_button").assertIsDisplayed()
+                // Verify Cache Bucket controls render on Personal Edition
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_video_prebuffer_button"))
+                composeRule.onNodeWithTag("clear_video_prebuffer_button").assertIsDisplayed()
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_cover_cache_button"))
+                composeRule.onNodeWithTag("clear_cover_cache_button").assertIsDisplayed()
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_api_cache_button"))
+                composeRule.onNodeWithTag("clear_api_cache_button").assertIsDisplayed()
+            }
             composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("clear_cache_button"))
             composeRule.onNodeWithTag("clear_cache_button")
                 .assertIsDisplayed()
@@ -701,5 +715,74 @@ class AuraComposeUiCujTests {
         composeRule.onNodeWithTag("downloads_tab_queue").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("downloads_tab_queue").assertIsDisplayed()
+    }
+
+    @Test
+    fun preservedLazyListState_waitsForAsyncItemsBeforeRestoringScrollPosition() {
+        val scrollStore = com.aurastream.app.ui.components.AuraScrollStateStore().apply {
+            save("sub:async_scroll_test", 12, 24)
+        }
+        val itemsState = mutableStateOf<List<Int>>(emptyList())
+        var capturedListState: androidx.compose.foundation.lazy.LazyListState? = null
+
+        composeRule.setContent {
+            CompositionLocalProvider(
+                com.aurastream.app.ui.components.LocalAuraScrollStates provides scrollStore
+            ) {
+                val listState = com.aurastream.app.ui.components.rememberPreservedLazyListState("sub:async_scroll_test")
+                capturedListState = listState
+                val currentItems = itemsState.value
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(currentItems, key = { it }) { id ->
+                        Box(modifier = Modifier.height(64.dp)) {
+                            Text("Row $id")
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Async items arrive after initial empty frame: restoration must still occur cleanly
+        composeRule.runOnUiThread {
+            itemsState.value = (0 until 50).toList()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "Saved scroll index must restore once async items populate",
+            12,
+            capturedListState?.firstVisibleItemIndex
+        )
+        assertEquals(
+            12 to 24,
+            scrollStore.get("sub:async_scroll_test")
+        )
+    }
+
+    @Test
+    fun offlineVoiceDubber_assemblesWavAtomicallyWithoutTmpLeftovers() {
+        val tempDir = java.nio.file.Files.createTempDirectory("aura_robo_dub_save").toFile()
+        try {
+            val episodeDir = com.aurastream.app.data.OfflineVoiceDubber.resolveEpisodeDir(tempDir, 777, 1).apply { mkdirs() }
+            val outWav = com.aurastream.app.data.OfflineVoiceDubber.dubAudioFile(tempDir, 777, 1)
+            val savedWav = com.aurastream.app.data.DubAudioTimelineProcessor.assembleSyncedDubWav(
+                lines = listOf(com.aurastream.app.data.DubLine(100L, 900L, "Hello world", "F1")),
+                synthesizedClips = listOf(ShortArray(12_000) { 12_000 }),
+                totalDurationMs = 2_000L,
+                outputWavFile = outWav
+            )
+            assertTrue(savedWav.exists() && savedWav.length() > 44L)
+            assertTrue(episodeDir.listFiles()?.none { it.name.endsWith(".tmp") } == true)
+            assertEquals(
+                savedWav.absolutePath,
+                com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tempDir, 777, 1)
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

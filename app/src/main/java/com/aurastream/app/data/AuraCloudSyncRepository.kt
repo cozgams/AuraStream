@@ -45,6 +45,9 @@ data class CloudUserVault(
     val watchLater: List<Long> = emptyList(),
     val follows: List<Long> = emptyList(),
     val searchHist: List<String> = emptyList(),
+    val userGeminiApiKey: String = "",
+    val userGeminiApiKeys: List<String> = emptyList(),
+    val apiKeyPromptDismissed: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -95,7 +98,20 @@ class AuraCloudSyncRepository(
                     snapshot.toObject(
                         CloudUserVault::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
+                    )?.let { vault ->
+                        val decodedPrimary = AuraSecurityGuard.decodeSecretTokenFromStorage(vault.userGeminiApiKey)
+                        val decodedPool = (vault.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
+                            listOfNotNull(decodedPrimary.takeIf { it.isNotBlank() }))
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .take(20)
+                        vault.copy(
+                            baseLineUrl = AuraSecurityGuard.decodeNodeAliasFromStorage(vault.baseLineUrl),
+                            userGeminiApiKey = decodedPool.firstOrNull().orEmpty(),
+                            userGeminiApiKeys = decodedPool
+                        )
+                    }
                 } else {
                     null
                 }
@@ -158,8 +174,17 @@ class AuraCloudSyncRepository(
                 .getOrDefault(DownloadQuality.AUTO.name)
             val safeStreamQuality = runCatching { StreamQualityMode.valueOf(state.streamQualityMode).name }
                 .getOrDefault(StreamQualityMode.AUTO.name)
-            val safeBaseLine = state.customBaseLineUrl.trim().take(300)
-                .ifBlank { AuraApiClient.DEFAULT_BASE_URL }
+            val safeBaseLine = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl)
+                .take(300)
+            val rawPool = (state.userGeminiApiKeys + listOfNotNull(state.userGeminiApiKey.takeIf { it.isNotBlank() }))
+                .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(20)
+            val encodedKeyPool = rawPool
+                .map { AuraSecurityGuard.encodeSecretTokenForStorage(it).take(256) }
+                .filter { it.isNotBlank() }
+            val encodedPrimaryKey = encodedKeyPool.firstOrNull().orEmpty().take(256)
 
             val mutableFields = mutableMapOf<String, Any?>(
                 "displayName" to safeName,
@@ -180,6 +205,9 @@ class AuraCloudSyncRepository(
                 "watchLater" to state.watchLater.asSequence().filter { it > 0 }.take(500).map { it.toLong() }.toList(),
                 "follows" to state.follows.asSequence().filter { it > 0 }.take(500).map { it.toLong() }.toList(),
                 "searchHist" to state.searchHist.asSequence().map { it.trim().take(80) }.filter { it.isNotEmpty() }.take(20).toList(),
+                "userGeminiApiKey" to encodedPrimaryKey,
+                "userGeminiApiKeys" to encodedKeyPool,
+                "apiKeyPromptDismissed" to state.apiKeyPromptDismissed,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
 
@@ -297,14 +325,40 @@ class AuraCloudSyncRepository(
         return try {
             requireSignedInUid(userId)
             val validEntries = entries.filter { it.id >= 1 }.distinctBy { it.id }.take(40)
-            var firstFailure: Throwable? = null
-            for (entry in validEntries) {
-                val res = upsertWatchHistory(userId, entry)
-                if (res.isFailure && firstFailure == null) {
-                    firstFailure = res.exceptionOrNull()
+            if (validEntries.isEmpty()) return Result.success(Unit)
+            val collectionRef = db.collection("users")
+                .document(userId)
+                .collection("watchHistory")
+            val existingIds = collectionRef.get().await().documents.mapTo(HashSet()) { it.id }
+            for (chunk in validEntries.chunked(400)) {
+                val batch = db.batch()
+                for (entry in chunk) {
+                    val docId = entry.id.toString()
+                    val docRef = collectionRef.document(docId)
+                    val updateFields = mapOf<String, Any>(
+                        "ep" to entry.ep.coerceIn(1, 5000),
+                        "positionSec" to entry.t.coerceIn(0, 86400),
+                        "durationSec" to entry.dur.coerceIn(1, 86400),
+                        "title" to entry.title.trim().take(200).ifBlank { "Series #${entry.id}" },
+                        "cover" to entry.cover.trim().take(500),
+                        "episodeCount" to entry.episodeCount.coerceIn(1, 5000),
+                        "finished" to entry.isFinished,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (existingIds.contains(docId)) {
+                        batch.update(docRef, updateFields)
+                    } else {
+                        val createPayload = updateFields + mapOf(
+                            "userId" to userId,
+                            "videoId" to entry.id,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.set(docRef, createPayload)
+                    }
                 }
+                batch.commit().await()
             }
-            if (firstFailure != null) Result.failure(firstFailure) else Result.success(Unit)
+            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

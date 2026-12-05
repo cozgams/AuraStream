@@ -15,9 +15,17 @@ import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -58,9 +66,24 @@ object EpisodePrebufferManager {
     @Volatile
     private var activeCacheDirPath: String? = null
     private val prebufferedUrls: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+    private val prebufferedCacheKeys: MutableMap<String, List<String>> = HashMap()
+
+    private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun cacheDir(context: Context): File =
         File(context.applicationContext.cacheDir, CACHE_DIR_NAME)
+
+    /**
+     * Initializes SimpleCache + StandaloneDatabaseProvider off the main thread during app startup
+     * so first-time ExoPlayer creation never blocks the UI thread on SQLite or disk scans.
+     */
+    fun warmUpCacheAsync(context: Context) {
+        if (simpleCache != null) return
+        val appCtx = context.applicationContext
+        warmupScope.launch {
+            getOrCreateCache(appCtx)
+        }
+    }
 
     fun maxCacheBytes(context: Context): Long {
         val budget = DeviceMemoryProfile.detect(context.applicationContext)
@@ -96,7 +119,10 @@ object EpisodePrebufferManager {
     }
 
     fun releaseCache() {
-        prebufferedUrls.clear()
+        synchronized(prebufferedUrls) {
+            prebufferedUrls.clear()
+            prebufferedCacheKeys.clear()
+        }
         synchronized(cacheLock) {
             runCatching { simpleCache?.release() }
             simpleCache = null
@@ -137,10 +163,10 @@ object EpisodePrebufferManager {
         if (cleanUrl.isBlank() || cleanUrl.startsWith("file://") || !cleanUrl.startsWith("http")) {
             return@withContext false
         }
-        if (prebufferedUrls.contains(cleanUrl)) {
+        val cache = getOrCreateCache(context) ?: return@withContext false
+        if (isTrackedAndStillCached(cache, cleanUrl)) {
             return@withContext true
         }
-        val cache = getOrCreateCache(context) ?: return@withContext false
         val cacheDataSource = buildPrebufferCacheDataSource(cache, headers)
 
         val turboActive = AuraApiClient.wifiTurboMode && !isLowRam
@@ -161,18 +187,44 @@ object EpisodePrebufferManager {
                         ?: return@withContext false
                     plan = parseHlsPrebufferPlan(variantUrl, variantText, maxSegments = maxSegments, preferLowerBandwidth = isLowRam)
                 }
-                var warmedAny = false
-                for (assetUrl in plan.assetUrls) {
-                    if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
-                    val cached = cacheWholeAssetWithCap(
-                        cacheDataSource = cacheDataSource,
-                        url = assetUrl,
-                        maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
-                    )
-                    if (cached) warmedAny = true
+                val warmedKeys = Collections.synchronizedList(mutableListOf<String>())
+                if (plan.assetUrls.size <= 1 || isLowRam) {
+                    for (assetUrl in plan.assetUrls) {
+                        if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
+                        val cached = cacheWholeAssetWithCap(
+                            cacheDataSource = cacheDataSource,
+                            url = assetUrl,
+                            maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
+                        )
+                        if (cached) warmedKeys.add(assetUrl)
+                    }
+                } else {
+                    // Pipeline up to 2 HLS assets concurrently (each with its own CacheDataSource instance)
+                    val concurrencyGate = Semaphore(permits = 2)
+                    coroutineScope {
+                        plan.assetUrls.map { assetUrl ->
+                            async(Dispatchers.IO) {
+                                concurrencyGate.withPermit {
+                                    if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
+                                    val assetSource = buildPrebufferCacheDataSource(cache, headers)
+                                    val cached = cacheWholeAssetWithCap(
+                                        cacheDataSource = assetSource,
+                                        url = assetUrl,
+                                        maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
+                                    )
+                                    if (cached) warmedKeys.add(assetUrl)
+                                }
+                            }
+                        }.awaitAll()
+                    }
                 }
-                if (warmedAny || plan.assetUrls.isEmpty()) {
-                    rememberPrebufferedUrl(cleanUrl)
+                if (warmedKeys.isNotEmpty() || plan.assetUrls.isEmpty()) {
+                    val trackedKeys = if (warmedKeys.isNotEmpty()) {
+                        warmedKeys
+                    } else {
+                        listOfNotNull(variantUrl?.takeIf { it.isNotBlank() }, cleanUrl)
+                    }
+                    rememberPrebufferedUrl(cleanUrl, trackedKeys)
                     return@withContext true
                 }
                 false
@@ -192,7 +244,7 @@ object EpisodePrebufferManager {
                     maxBytes = targetBytes
                 )
                 if (cached) {
-                    rememberPrebufferedUrl(cleanUrl)
+                    rememberPrebufferedUrl(cleanUrl, listOf(cleanUrl))
                 }
                 cached
             }
@@ -225,7 +277,10 @@ object EpisodePrebufferManager {
         val dir = cacheDir(context)
         val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
         val beforeBytes = cacheSizeBytes(context)
-        prebufferedUrls.clear()
+        synchronized(prebufferedUrls) {
+            prebufferedUrls.clear()
+            prebufferedCacheKeys.clear()
+        }
         synchronized(cacheLock) {
             val active = simpleCache
             if (active != null && activeCacheDirPath == dirPath && dir.exists()) {
@@ -249,16 +304,36 @@ object EpisodePrebufferManager {
         return (beforeBytes - afterBytes).coerceAtLeast(0L)
     }
 
-    private fun rememberPrebufferedUrl(url: String) {
+    private fun isTrackedAndStillCached(cache: SimpleCache, url: String): Boolean {
+        val keysToCheck: List<String>? = synchronized(prebufferedUrls) {
+            if (!prebufferedUrls.contains(url)) return false
+            prebufferedCacheKeys[url]?.toList() ?: listOf(url)
+        }
+        if (keysToCheck.isNullOrEmpty()) return false
+        val stillPresent = keysToCheck.any { key ->
+            runCatching { cache.getCachedBytes(key, 0L, 1L) > 0L }.getOrDefault(false)
+        }
+        if (!stillPresent) {
+            synchronized(prebufferedUrls) {
+                prebufferedUrls.remove(url)
+                prebufferedCacheKeys.remove(url)
+            }
+        }
+        return stillPresent
+    }
+
+    private fun rememberPrebufferedUrl(url: String, cacheKeys: List<String> = listOf(url)) {
         synchronized(prebufferedUrls) {
-            if (prebufferedUrls.size >= MAX_TRACKED_URLS) {
+            if (prebufferedUrls.size >= MAX_TRACKED_URLS && !prebufferedUrls.contains(url)) {
                 val iter = prebufferedUrls.iterator()
                 if (iter.hasNext()) {
-                    iter.next()
+                    val evicted = iter.next()
                     iter.remove()
+                    prebufferedCacheKeys.remove(evicted)
                 }
             }
             prebufferedUrls.add(url)
+            prebufferedCacheKeys[url] = cacheKeys
         }
     }
 
@@ -340,13 +415,14 @@ object EpisodePrebufferManager {
         val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
         writerRef = writer
         return try {
-            if (!ctx.isActive) return false
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             writer.cache()
             true
         } catch (ce: CancellationException) {
             writer.cancel()
             throw ce
         } catch (_: Exception) {
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             hitCap
         }
     }
@@ -371,13 +447,14 @@ object EpisodePrebufferManager {
         val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
         writerRef = writer
         return try {
-            if (!ctx.isActive) return false
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             writer.cache()
             true
         } catch (ce: CancellationException) {
             writer.cancel()
             throw ce
         } catch (_: Exception) {
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             false
         }
     }

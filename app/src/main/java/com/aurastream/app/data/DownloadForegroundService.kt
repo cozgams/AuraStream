@@ -48,8 +48,35 @@ class DownloadForegroundService : Service() {
             ACTION_CMD_PAUSE -> {
                 _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
                 releaseLocks()
-                val shouldStop = synchronized(stateLock) { !isServiceRunning && lastActiveCount == 0 }
-                if (shouldStop) {
+                val pausePlan = synchronized(stateLock) {
+                    val stop = !isServiceRunning && lastActiveCount == 0
+                    val needDummyForeground = if (stop) {
+                        shouldStopAfterForeground = false
+                        val needed = pendingForegroundStart && !isServiceRunning
+                        pendingForegroundStart = false
+                        isServiceRunning = false
+                        needed
+                    } else {
+                        false
+                    }
+                    Pair(stop, needDummyForeground)
+                }
+                if (pausePlan.first) {
+                    if (pausePlan.second) {
+                        ensureChannel(this)
+                        val dummy = buildNotification(
+                            context = this,
+                            title = "Pausing downloads",
+                            progress = 0,
+                            activeCount = 1,
+                            speedText = "",
+                            paused = true,
+                            waitingReason = "",
+                            failed = false
+                        )
+                        promoteForegroundCompat(dummy)
+                        stopForegroundCompat()
+                    }
                     runCatching {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                         nm?.cancel(NOTIFICATION_ID)

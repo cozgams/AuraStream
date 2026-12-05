@@ -7,6 +7,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -27,6 +29,7 @@ val JetBrainsMono = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Normal)
 )
 
+@Immutable
 data class AuraExtendedColors(
     val isDark: Boolean,
     val canvas: Color,
@@ -156,129 +159,133 @@ fun AuraStreamTheme(
         ThemePreference.SYSTEM -> systemDark
     }
 
-    val primaryColor = if (useDark) {
-        Color(accentColor.darkPrimaryHex)
-    } else {
-        Color(accentColor.lightPrimaryHex)
+    val extended = remember(useDark, accentColor) {
+        val primaryColor = if (useDark) {
+            Color(accentColor.darkPrimaryHex)
+        } else {
+            Color(accentColor.lightPrimaryHex)
+        }
+
+        val darkBg = Color(0xFF080B10)
+        val lightBg = Color(0xFFEFF3F9)
+
+        val topGlowColor = if (useDark) {
+            Color(
+                red = (darkBg.red * 0.85f + primaryColor.red * 0.15f).coerceIn(0f, 1f),
+                green = (darkBg.green * 0.85f + primaryColor.green * 0.15f).coerceIn(0f, 1f),
+                blue = (darkBg.blue * 0.85f + primaryColor.blue * 0.15f).coerceIn(0f, 1f),
+                alpha = 1f
+            )
+        } else {
+            Color(
+                red = (lightBg.red * 0.92f + primaryColor.red * 0.08f).coerceIn(0f, 1f),
+                green = (lightBg.green * 0.92f + primaryColor.green * 0.08f).coerceIn(0f, 1f),
+                blue = (lightBg.blue * 0.92f + primaryColor.blue * 0.08f).coerceIn(0f, 1f),
+                alpha = 1f
+            )
+        }
+
+        if (useDark) {
+            AuraExtendedColors(
+                isDark = true,
+                canvas = Color(0xFF06080C),
+                background = darkBg,
+                topGlow = topGlowColor,
+                surface1 = Color(0xFF10141D),
+                surface2 = Color(0xFF171D29),
+                surface3 = Color(0xFF212838),
+                glassBar = Color(0xE80C0F16),
+                borderSubtle = Color(0x22FFFFFF),
+                textPrimary = Color(0xFFF5F7FA),
+                textSecondary = Color(0xFFB3BCCB),
+                textMuted = Color(0xFF7A8396),
+                accent = primaryColor,
+                onAccent = Color.White,
+                accentSoft = primaryColor.copy(alpha = 0.18f),
+                danger = Color(0xFFFF4D4F),
+                success = Color(0xFF32D768),
+                warning = Color(0xFFFFB020)
+            )
+        } else {
+            AuraExtendedColors(
+                isDark = false,
+                canvas = lightBg,
+                background = lightBg,
+                topGlow = topGlowColor,
+                surface1 = Color(0xFFFFFFFF),
+                surface2 = Color(0xFFE7EDF6),
+                surface3 = Color(0xFFD9E2EF),
+                glassBar = Color(0xFAFFFFFF),
+                borderSubtle = Color(0x280F172A),
+                textPrimary = Color(0xFF0E131F),
+                textSecondary = Color(0xFF424B5E),
+                textMuted = Color(0xFF6B7487),
+                accent = primaryColor,
+                onAccent = Color.White,
+                accentSoft = primaryColor.copy(alpha = 0.12f),
+                danger = Color(0xFFE53935),
+                success = Color(0xFF12A150),
+                warning = Color(0xFFE68A00)
+            )
+        }
     }
 
-    val darkBg = Color(0xFF080B10)
-    val lightBg = Color(0xFFEFF3F9)
-
-    val topGlowColor = if (useDark) {
-        Color(
-            red = (darkBg.red * 0.85f + primaryColor.red * 0.15f).coerceIn(0f, 1f),
-            green = (darkBg.green * 0.85f + primaryColor.green * 0.15f).coerceIn(0f, 1f),
-            blue = (darkBg.blue * 0.85f + primaryColor.blue * 0.15f).coerceIn(0f, 1f),
-            alpha = 1f
-        )
-    } else {
-        Color(
-            red = (lightBg.red * 0.92f + primaryColor.red * 0.08f).coerceIn(0f, 1f),
-            green = (lightBg.green * 0.92f + primaryColor.green * 0.08f).coerceIn(0f, 1f),
-            blue = (lightBg.blue * 0.92f + primaryColor.blue * 0.08f).coerceIn(0f, 1f),
-            alpha = 1f
-        )
-    }
-
-    val extended = if (useDark) {
-        AuraExtendedColors(
-            isDark = true,
-            canvas = Color(0xFF06080C),
-            background = darkBg,
-            topGlow = topGlowColor,
-            surface1 = Color(0xFF10141D),
-            surface2 = Color(0xFF171D29),
-            surface3 = Color(0xFF212838),
-            glassBar = Color(0xE80C0F16),
-            borderSubtle = Color(0x22FFFFFF),
-            textPrimary = Color(0xFFF5F7FA),
-            textSecondary = Color(0xFFB3BCCB),
-            textMuted = Color(0xFF7A8396),
-            accent = primaryColor,
-            onAccent = Color.White,
-            accentSoft = primaryColor.copy(alpha = 0.18f),
-            danger = Color(0xFFFF4D4F),
-            success = Color(0xFF32D768),
-            warning = Color(0xFFFFB020)
-        )
-    } else {
-        AuraExtendedColors(
-            isDark = false,
-            canvas = lightBg,
-            background = lightBg,
-            topGlow = topGlowColor,
-            surface1 = Color(0xFFFFFFFF),
-            surface2 = Color(0xFFE7EDF6),
-            surface3 = Color(0xFFD9E2EF),
-            glassBar = Color(0xFAFFFFFF),
-            borderSubtle = Color(0x280F172A),
-            textPrimary = Color(0xFF0E131F),
-            textSecondary = Color(0xFF424B5E),
-            textMuted = Color(0xFF6B7487),
-            accent = primaryColor,
-            onAccent = Color.White,
-            accentSoft = primaryColor.copy(alpha = 0.12f),
-            danger = Color(0xFFE53935),
-            success = Color(0xFF12A150),
-            warning = Color(0xFFE68A00)
-        )
-    }
-
-    val colorScheme = if (useDark) {
-        darkColorScheme(
-            primary = primaryColor,
-            onPrimary = Color.White,
-            primaryContainer = primaryColor.copy(alpha = 0.22f),
-            onPrimaryContainer = extended.textPrimary,
-            secondary = primaryColor,
-            onSecondary = Color.White,
-            secondaryContainer = extended.surface2,
-            onSecondaryContainer = extended.textPrimary,
-            tertiary = extended.success,
-            background = extended.background,
-            onBackground = extended.textPrimary,
-            surface = extended.surface1,
-            onSurface = extended.textPrimary,
-            surfaceVariant = extended.surface2,
-            onSurfaceVariant = extended.textSecondary,
-            surfaceContainerLowest = extended.canvas,
-            surfaceContainerLow = extended.background,
-            surfaceContainer = extended.surface1,
-            surfaceContainerHigh = extended.surface2,
-            surfaceContainerHighest = extended.surface3,
-            outline = extended.borderSubtle,
-            outlineVariant = extended.borderSubtle,
-            error = extended.danger,
-            onError = Color.White
-        )
-    } else {
-        lightColorScheme(
-            primary = primaryColor,
-            onPrimary = Color.White,
-            primaryContainer = primaryColor.copy(alpha = 0.14f),
-            onPrimaryContainer = extended.textPrimary,
-            secondary = primaryColor,
-            onSecondary = Color.White,
-            secondaryContainer = extended.surface2,
-            onSecondaryContainer = extended.textPrimary,
-            tertiary = extended.success,
-            background = extended.background,
-            onBackground = extended.textPrimary,
-            surface = extended.surface1,
-            onSurface = extended.textPrimary,
-            surfaceVariant = extended.surface2,
-            onSurfaceVariant = extended.textSecondary,
-            surfaceContainerLowest = extended.surface1,
-            surfaceContainerLow = extended.background,
-            surfaceContainer = extended.surface1,
-            surfaceContainerHigh = extended.surface2,
-            surfaceContainerHighest = extended.surface3,
-            outline = extended.borderSubtle,
-            outlineVariant = extended.borderSubtle,
-            error = extended.danger,
-            onError = Color.White
-        )
+    val colorScheme = remember(extended) {
+        if (extended.isDark) {
+            darkColorScheme(
+                primary = extended.accent,
+                onPrimary = Color.White,
+                primaryContainer = extended.accent.copy(alpha = 0.22f),
+                onPrimaryContainer = extended.textPrimary,
+                secondary = extended.accent,
+                onSecondary = Color.White,
+                secondaryContainer = extended.surface2,
+                onSecondaryContainer = extended.textPrimary,
+                tertiary = extended.success,
+                background = extended.background,
+                onBackground = extended.textPrimary,
+                surface = extended.surface1,
+                onSurface = extended.textPrimary,
+                surfaceVariant = extended.surface2,
+                onSurfaceVariant = extended.textSecondary,
+                surfaceContainerLowest = extended.canvas,
+                surfaceContainerLow = extended.background,
+                surfaceContainer = extended.surface1,
+                surfaceContainerHigh = extended.surface2,
+                surfaceContainerHighest = extended.surface3,
+                outline = extended.borderSubtle,
+                outlineVariant = extended.borderSubtle,
+                error = extended.danger,
+                onError = Color.White
+            )
+        } else {
+            lightColorScheme(
+                primary = extended.accent,
+                onPrimary = Color.White,
+                primaryContainer = extended.accent.copy(alpha = 0.14f),
+                onPrimaryContainer = extended.textPrimary,
+                secondary = extended.accent,
+                onSecondary = Color.White,
+                secondaryContainer = extended.surface2,
+                onSecondaryContainer = extended.textPrimary,
+                tertiary = extended.success,
+                background = extended.background,
+                onBackground = extended.textPrimary,
+                surface = extended.surface1,
+                onSurface = extended.textPrimary,
+                surfaceVariant = extended.surface2,
+                onSurfaceVariant = extended.textSecondary,
+                surfaceContainerLowest = extended.surface1,
+                surfaceContainerLow = extended.background,
+                surfaceContainer = extended.surface1,
+                surfaceContainerHigh = extended.surface2,
+                surfaceContainerHighest = extended.surface3,
+                outline = extended.borderSubtle,
+                outlineVariant = extended.borderSubtle,
+                error = extended.danger,
+                onError = Color.White
+            )
+        }
     }
 
     CompositionLocalProvider(LocalAuraColors provides extended) {

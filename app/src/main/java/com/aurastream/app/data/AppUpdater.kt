@@ -1,6 +1,9 @@
 package com.aurastream.app.data
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -8,10 +11,17 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.aurastream.app.BuildConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -27,6 +37,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 /**
  * In-App One-Tap GitHub Release APK Auto-Updater.
@@ -133,7 +144,8 @@ object AppUpdater {
 
     internal fun selectBestApkAsset(
         assets: JsonArray,
-        supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS ?: emptyArray() }.getOrDefault(emptyArray())
+        supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS ?: emptyArray() }.getOrDefault(emptyArray()),
+        isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
     ): SelectedApkAsset? {
         var bestAsset: SelectedApkAsset? = null
         var bestScore = Int.MIN_VALUE
@@ -158,6 +170,21 @@ object AppUpdater {
                 !isDebug -> 80
                 else -> 10
             }
+            val isNamedPublic = lower.contains("public")
+            val isNamedPersonal = lower.contains("personal")
+            val editionAdjustment = if (isPublicEdition) {
+                when {
+                    isNamedPublic -> 40
+                    isNamedPersonal -> -80
+                    else -> -20
+                }
+            } else {
+                when {
+                    isNamedPersonal -> 40
+                    isNamedPublic -> -80
+                    else -> 15
+                }
+            }
             val abiAdjustment = when {
                 abiTag == null -> 0
                 normalizedAbis.isEmpty() -> -25
@@ -170,7 +197,7 @@ object AppUpdater {
                     }
                 }
             }
-            val score = baseScore + abiAdjustment
+            val score = baseScore + editionAdjustment + abiAdjustment
             if (score > bestScore) {
                 bestScore = score
                 bestAsset = SelectedApkAsset(name = name, downloadUrl = url, sizeBytes = size)
@@ -179,16 +206,21 @@ object AppUpdater {
         return bestAsset
     }
 
-    fun sanitizeReleaseNotes(rawNotes: String): String {
-        if (rawNotes.isBlank()) return "Performance improvements, smoother video playback, and stability fixes."
-        val noEmoji = buildString(rawNotes.length) {
-            for (ch in rawNotes) {
+    internal fun stripEmojis(raw: String): String {
+        if (raw.isEmpty()) return raw
+        return buildString(raw.length) {
+            for (ch in raw) {
                 val code = ch.code
                 if (!ch.isSurrogate() && code !in 0x2600..0x27BF && code != 0xFE0F && code != 0x200D) {
                     append(ch)
                 }
             }
         }
+    }
+
+    fun sanitizeReleaseNotes(rawNotes: String): String {
+        if (rawNotes.isBlank()) return "Performance improvements, smoother video playback, and stability fixes."
+        val noEmoji = stripEmojis(rawNotes)
         val cleaned = noEmoji
             .replace("\r\n", "\n")
             .lines()
@@ -219,8 +251,10 @@ object AppUpdater {
         val selected = selectBestApkAsset(assets) ?: return null
 
         val normalizedVersion = normalizeVersion(tagName)
-        val title = root["name"]?.jsonPrimitive?.contentOrNull?.trim()
-            ?.takeIf { it.isNotBlank() } ?: "AuraStream v$normalizedVersion"
+        val title = stripEmojis(root["name"]?.jsonPrimitive?.contentOrNull.orEmpty())
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .takeIf { it.isNotBlank() } ?: "AuraStream v$normalizedVersion"
         val body = root["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val publishedAt = root["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim()
@@ -255,6 +289,35 @@ object AppUpdater {
                 header[2] == 0x03.toByte() &&
                 header[3] == 0x04.toByte()
         }.getOrDefault(false)
+    }
+
+    /**
+     * Deeply verifies that an APK is a non-truncated ZIP archive containing a valid AndroidManifest.xml
+     * before handing it to the Android system package installer.
+     */
+    fun verifyInstallableApkArchive(
+        file: File,
+        minSizeBytes: Long = DEFAULT_MIN_APK_BYTES
+    ): Boolean {
+        if (!verifyApkFile(file, minSizeBytes)) return false
+        return runCatching {
+            ZipFile(file).use { zip ->
+                val manifest = zip.getEntry("AndroidManifest.xml") ?: return false
+                if (manifest.size == 0L) return false
+                val hasPayload = zip.getEntry("classes.dex") != null ||
+                    zip.getEntry("resources.arsc") != null ||
+                    zip.entries().asSequence().any { entry ->
+                        entry.name.startsWith("classes") && entry.name.endsWith(".dex")
+                    }
+                hasPayload
+            }
+        }.getOrDefault(false)
+    }
+
+    internal tailrec fun findActivity(context: Context?): Activity? = when (context) {
+        is Activity -> context
+        is ContextWrapper -> findActivity(context.baseContext)
+        else -> null
     }
 
     suspend fun checkForUpdate(
@@ -304,7 +367,7 @@ object AppUpdater {
         val finalFile = targetApkFile(context, update)
 
         val cachedSizeMatches = update.sizeBytes <= 0L || finalFile.length() == update.sizeBytes
-        if (cachedSizeMatches && verifyApkFile(finalFile)) {
+        if (cachedSizeMatches && verifyInstallableApkArchive(finalFile)) {
             val len = finalFile.length()
             onProgress(len, len, 100)
             return@withContext Result.success(finalFile)
@@ -356,26 +419,56 @@ object AppUpdater {
                 reqBuilder.header("Range", "bytes=$existingBytes-")
             }
             val call = downloadClient.newCall(reqBuilder.build())
-            val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    call.cancel()
-                }
-            }
+            val finished = AtomicBoolean(false)
+            var bodyCancelWatcher: Job? = null
             try {
+                val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
+                    cont.invokeOnCancellation { call.cancel() }
+                    call.enqueue(object : okhttp3.Callback {
+                        override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                            if (cont.isActive) {
+                                cont.resumeWith(Result.failure(e))
+                            }
+                        }
+
+                        override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                            if (cont.isActive) {
+                                cont.resumeWith(Result.success(response))
+                            } else {
+                                runCatching { response.close() }
+                            }
+                        }
+                    })
+                }
+                val callerJob = currentCoroutineContext()[Job]
+                bodyCancelWatcher = callerJob?.let { parentJob ->
+                    CoroutineScope(parentJob).launch(
+                        context = Dispatchers.Unconfined,
+                        start = CoroutineStart.UNDISPATCHED
+                    ) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            if (!finished.get()) {
+                                call.cancel()
+                            }
+                        }
+                    }
+                }
                 var retryImmediately = false
-                call.execute().use { response ->
-                    if (response.code == 416 && existingBytes > 0L && !rangeResetUsed) {
+                response.use { resp ->
+                    if (resp.code == 416 && existingBytes > 0L && !rangeResetUsed) {
                         rangeResetUsed = true
                         tempFile.delete()
                         existingBytes = 0L
                         retryImmediately = true
                         return@use
                     }
-                    if (!response.isSuccessful && response.code != 206) {
-                        throw IllegalStateException("Download failed (HTTP ${response.code})")
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("Download failed (HTTP ${resp.code})")
                     }
-                    val body = response.body ?: throw IllegalStateException("Empty APK response")
-                    val isAppend = response.code == 206 && existingBytes > 0L
+                    val body = resp.body ?: throw IllegalStateException("Empty APK response")
+                    val isAppend = resp.code == 206 && existingBytes > 0L
                     val remainingLen = body.contentLength()
                     val expectedTotalBytes = when {
                         isAppend && remainingLen > 0L -> existingBytes + remainingLen
@@ -419,7 +512,7 @@ object AppUpdater {
                     if (expectedTotalBytes > 0L && downloaded < expectedTotalBytes) {
                         throw java.io.IOException("Incomplete APK download ($downloaded / $expectedTotalBytes bytes)")
                     }
-                    if (!verifyApkFile(tempFile)) {
+                    if (!verifyInstallableApkArchive(tempFile)) {
                         tempFile.delete()
                         tempMetaFile.delete()
                         throw IllegalStateException("Downloaded APK failed integrity check")
@@ -450,7 +543,8 @@ object AppUpdater {
                     kotlinx.coroutines.delay(500L * attempt)
                 }
             } finally {
-                cancelHandle?.dispose()
+                finished.set(true)
+                bodyCancelWatcher?.cancel()
             }
         }
         if (tempFile.exists() && tempFile.length() == 0L) {
@@ -461,37 +555,60 @@ object AppUpdater {
     }
 
     fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
-        if (!verifyApkFile(apkFile)) return InstallLaunchResult.FILE_INVALID
+        if (!verifyInstallableApkArchive(apkFile)) return InstallLaunchResult.FILE_INVALID
         return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
+            val launchContext: Context = hostActivity ?: context
+            val needsNewTask = hostActivity == null
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !launchContext.packageManager.canRequestPackageInstalls()) {
                 val settingsIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${context.packageName}")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    Uri.parse("package:${launchContext.packageName}")
+                ).apply {
+                    if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
                 val openedUnknown = runCatching {
-                    context.startActivity(settingsIntent)
+                    launchContext.startActivity(settingsIntent)
                     true
                 }.getOrElse {
                     val detailsIntent = Intent(
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:${context.packageName}")
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(detailsIntent); true }.getOrDefault(false)
+                        Uri.parse("package:${launchContext.packageName}")
+                    ).apply {
+                        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { launchContext.startActivity(detailsIntent); true }.getOrDefault(false)
                 }
                 if (!openedUnknown) return InstallLaunchResult.FAILED
                 return InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
             }
             val apkUri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
+                launchContext,
+                "${launchContext.packageName}.fileprovider",
                 apkFile
             )
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
+                clipData = ClipData.newRawUri("AuraStream APK", apkUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(installIntent)
+            val launchedView = runCatching {
+                launchContext.startActivity(viewIntent)
+                true
+            }.getOrDefault(false)
+            if (launchedView) return InstallLaunchResult.LAUNCHED
+
+            @Suppress("DEPRECATION")
+            val installPackageIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                data = apkUri
+                clipData = ClipData.newRawUri("AuraStream APK", apkUri)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            launchContext.startActivity(installPackageIntent)
             InstallLaunchResult.LAUNCHED
         }.getOrDefault(InstallLaunchResult.FAILED)
     }

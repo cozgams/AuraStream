@@ -21,7 +21,7 @@ function validVaultPayload(uid, overrides = {}) {
     themePreference: "LIGHT",
     accentColor: "BLUE",
     downloadQuality: "AUTO",
-    baseLineUrl: "https://huangguoai.com",
+    baseLineUrl: "aura://node-alpha",
     autoSkipIntroSec: 0,
     audioSyncOffsetMs: 0,
     muteOnStartup: false,
@@ -49,7 +49,7 @@ function validHistoryPayload(uid, videoId, overrides = {}) {
     positionSec: 45,
     durationSec: 180,
     title: "Imperial Alliance",
-    cover: "https://pic.drleao.cn/cover.jpg",
+    cover: "https://cdn.example.com/cover.jpg",
     episodeCount: 10,
     finished: true,
     createdAt: now,
@@ -96,7 +96,7 @@ describe("AuraStream Firestore Security Rules", () => {
     );
   });
 
-  it("allows owner to create, read, and update their own UserVault", async () => {
+  it("allows owner to create, read, and update their own UserVault including multi-key Gemini pool", async () => {
     const aliceDb = testEnv.authenticatedContext("alice").firestore(DATABASE_ID);
     const ref = aliceDb.collection("users").doc("alice");
 
@@ -108,12 +108,15 @@ describe("AuraStream Firestore Security Rules", () => {
         themePreference: "DARK",
         stopAfterOneEp: true,
         streamQualityMode: "DATA_SAVER",
+        userGeminiApiKey: "obf1:3031323334",
+        userGeminiApiKeys: ["obf1:3031323334", "obf1:4142434445"],
+        apiKeyPromptDismissed: true,
         updatedAt: new Date(Date.now() - 500),
       })
     );
   });
 
-  it("supports legacy vault docs without optional fields and rejects invalid streamQualityMode or stopAfterOneEp", async () => {
+  it("supports legacy vault docs without optional fields and rejects invalid streamQualityMode, stopAfterOneEp, or oversized userGeminiApiKeys", async () => {
     const aliceDb = testEnv.authenticatedContext("alice").firestore(DATABASE_ID);
     const ref = aliceDb.collection("users").doc("alice");
 
@@ -131,6 +134,12 @@ describe("AuraStream Firestore Security Rules", () => {
     await assertFails(
       ref.update({
         stopAfterOneEp: "yes",
+        updatedAt: new Date(Date.now() - 500),
+      })
+    );
+    await assertFails(
+      ref.update({
+        userGeminiApiKeys: Array.from({ length: 25 }, (_, i) => `obf1:${i}`),
         updatedAt: new Date(Date.now() - 500),
       })
     );
