@@ -5,6 +5,8 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -66,6 +68,7 @@ object DubAudioTimelineProcessor {
             lowerName.endsWith(".m3u8") -> prepareHlsTimelineChunks(sourceFile, tempDir, allowRawTsFallback)
             lowerName.endsWith(".mp4") || lowerName.endsWith(".m4v") || lowerName.endsWith(".mov") -> {
                 val extracted = extractChunkedAudioTracksToM4a(sourceFile, tempDir)
+                    ?: extractChunkedWavViaMediaCodec(sourceFile, tempDir)
                 if (extracted != null && extracted.chunks.isNotEmpty()) {
                     extracted
                 } else {
@@ -87,14 +90,20 @@ object DubAudioTimelineProcessor {
                         chunks = listOf(TimelineAudioChunk(demuxFile, demuxed.mimeType, 0L, durMs)),
                         totalDurationMs = durMs
                     )
-                } else if (allowRawTsFallback && sourceFile.length() in 1L..MAX_INLINE_AUDIO_BYTES) {
-                    ExtractedAudioChunks(
-                        chunks = listOf(TimelineAudioChunk(sourceFile, "video/mp2t", 0L, 60_000L)),
-                        totalDurationMs = 60_000L
-                    )
-                } else null
+                } else {
+                    val decodedWav = extractChunkedWavViaMediaCodec(sourceFile, tempDir)
+                    if (decodedWav != null && decodedWav.chunks.isNotEmpty()) {
+                        decodedWav
+                    } else if (allowRawTsFallback && sourceFile.length() in 1L..MAX_INLINE_AUDIO_BYTES) {
+                        ExtractedAudioChunks(
+                            chunks = listOf(TimelineAudioChunk(sourceFile, "video/mp2t", 0L, 60_000L)),
+                            totalDurationMs = 60_000L
+                        )
+                    } else null
+                }
             }
-            else -> null
+            else -> extractChunkedAudioTracksToM4a(sourceFile, tempDir)
+                ?: extractChunkedWavViaMediaCodec(sourceFile, tempDir)
         }
     }
 
@@ -286,11 +295,11 @@ object DubAudioTimelineProcessor {
         val packet = ByteArray(188)
 
         return runCatching {
-            FileOutputStream(outputFile).use { out ->
+            BufferedOutputStream(FileOutputStream(outputFile), 64 * 1024).use { out ->
                 for (tsFile in tsFiles) {
                     if (totalWritten >= maxBytes) break
                     if (!tsFile.exists() || tsFile.length() < 188L) continue
-                    FileInputStream(tsFile).use { input ->
+                    BufferedInputStream(FileInputStream(tsFile), 64 * 1024).use { input ->
                         while (totalWritten < maxBytes) {
                             val first = input.read()
                             if (first < 0) break
@@ -354,10 +363,10 @@ object DubAudioTimelineProcessor {
                                             (packet[pos + 2].toInt() and 0xFF)
                                         val esInfoLen = ((packet[pos + 3].toInt() and 0x0F) shl 8) or
                                             (packet[pos + 4].toInt() and 0xFF)
-                                        if (sType == 0x0F || sType == 0x03 || sType == 0x04) {
+                                        if (sType == 0x0F || sType == 0x11 || sType == 0x03 || sType == 0x04) {
                                             audioPid = elemPid
                                             audioStreamType = sType
-                                            detectedMime = if (sType == 0x0F) "audio/aac" else "audio/mp3"
+                                            detectedMime = if (sType == 0x0F || sType == 0x11) "audio/aac" else "audio/mp3"
                                             break
                                         }
                                         pos += 5 + esInfoLen
@@ -585,6 +594,176 @@ object DubAudioTimelineProcessor {
         }
     }
 
+    private fun extractChunkedWavViaMediaCodec(
+        inputFile: File,
+        tempDir: File
+    ): ExtractedAudioChunks? {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        val chunks = mutableListOf<TimelineAudioChunk>()
+        val pcmChunkTargetRate = 16_000
+        val maxSamplesPerChunk = ((CHUNK_TARGET_MS * pcmChunkTargetRate) / 1000L).toInt()
+        val maxBytesPerChunk = maxSamplesPerChunk * 2
+        val chunkPcm = ByteArrayOutputStream(maxBytesPerChunk.coerceAtMost(2 * 1024 * 1024))
+        var chunkIdx = 0
+        var chunkStartMs = 0L
+
+        fun writeWavChunk(rawPcm16Mono: ByteArray, startMs: Long): File? {
+            if (rawPcm16Mono.size < 320) return null
+            val wavOut = File(tempDir, "decoded_audio_chunk_${chunkIdx++}.wav")
+            val dataLen = rawPcm16Mono.size
+            val hdr = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            hdr.put("RIFF".toByteArray(Charsets.US_ASCII))
+            hdr.putInt(36 + dataLen)
+            hdr.put("WAVE".toByteArray(Charsets.US_ASCII))
+            hdr.put("fmt ".toByteArray(Charsets.US_ASCII))
+            hdr.putInt(16)
+            hdr.putShort(1)
+            hdr.putShort(1)
+            hdr.putInt(pcmChunkTargetRate)
+            hdr.putInt(pcmChunkTargetRate * 2)
+            hdr.putShort(2)
+            hdr.putShort(16)
+            hdr.put("data".toByteArray(Charsets.US_ASCII))
+            hdr.putInt(dataLen)
+            FileOutputStream(wavOut).use { fos ->
+                fos.write(hdr.array())
+                fos.write(rawPcm16Mono)
+            }
+            val durMs = ((rawPcm16Mono.size / 2L) * 1000L / pcmChunkTargetRate).coerceAtLeast(500L)
+            chunks.add(TimelineAudioChunk(wavOut, "audio/wav", startMs, durMs))
+            return wavOut
+        }
+
+        return try {
+            extractor.setDataSource(inputFile.absolutePath)
+            var audioTrackIndex = -1
+            var videoTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            var durationUs = 0L
+
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    durationUs = maxOf(durationUs, fmt.getLong(MediaFormat.KEY_DURATION))
+                }
+                if (mime.startsWith("audio/") && audioTrackIndex < 0) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                } else if (mime.startsWith("video/") && videoTrackIndex < 0) {
+                    videoTrackIndex = i
+                }
+            }
+            if (audioTrackIndex < 0 || audioFormat == null) return null
+
+            var videoFirstPtsUs = 0L
+            if (videoTrackIndex >= 0) {
+                extractor.selectTrack(videoTrackIndex)
+                val vPts = extractor.sampleTime
+                if (vPts >= 0L) videoFirstPtsUs = vPts
+                extractor.unselectTrack(videoTrackIndex)
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            val audioFirstPtsUs = extractor.sampleTime.coerceAtLeast(0L)
+            val leadingSilenceMs = ((audioFirstPtsUs - videoFirstPtsUs).coerceIn(0L, 15_000_000L)) / 1000L
+            chunkStartMs = leadingSilenceMs
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            var srcRate = runCatching { audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44_100)
+            var srcChannels = runCatching { audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(1).coerceIn(1, 8)
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(audioFormat, null, null, 0)
+            codec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+            var iterations = 0
+
+            while (!sawOutputEos && iterations++ < 40_000) {
+                if (!sawInputEos) {
+                    val inIdx = codec.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val size = extractor.readSampleData(inBuf, 0)
+                            if (size < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime.coerceAtLeast(0L), 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+                val outIdx = codec.dequeueOutputBuffer(info, 5_000L)
+                when {
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            val raw = ByteArray(info.size)
+                            outBuf.position(info.offset)
+                            outBuf.get(raw)
+                            val frames = raw.size / (2 * srcChannels)
+                            if (frames > 0) {
+                                val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                                val mono = ShortArray(frames)
+                                for (i in 0 until frames) {
+                                    var sum = 0
+                                    for (c in 0 until srcChannels) {
+                                        sum += bb.short.toInt()
+                                    }
+                                    mono[i] = (sum / srcChannels).toShort()
+                                }
+                                val resampled = resampleMonoPcm(mono, srcRate, pcmChunkTargetRate)
+                                for (s in resampled) {
+                                    chunkPcm.write(s.toInt() and 0xFF)
+                                    chunkPcm.write((s.toInt() shr 8) and 0xFF)
+                                    if (chunkPcm.size() >= maxBytesPerChunk) {
+                                        val bytes = chunkPcm.toByteArray()
+                                        writeWavChunk(bytes, chunkStartMs)
+                                        chunkStartMs += (bytes.size / 2L) * 1000L / pcmChunkTargetRate
+                                        chunkPcm.reset()
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            sawOutputEos = true
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        srcRate = runCatching { outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(srcRate)
+                        srcChannels = runCatching { outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }
+                            .getOrDefault(srcChannels).coerceIn(1, 8)
+                    }
+                }
+            }
+
+            if (chunkPcm.size() >= 320) {
+                writeWavChunk(chunkPcm.toByteArray(), chunkStartMs)
+            }
+            val totalMs = maxOf(
+                durationUs / 1000L,
+                chunks.lastOrNull()?.let { it.startMs + it.durationMs } ?: 0L
+            ).coerceAtLeast(1_000L)
+            if (chunks.isEmpty()) null else ExtractedAudioChunks(chunks, totalMs)
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaCodec WAV chunk extraction failed: ${t.message}")
+            chunks.forEach { runCatching { it.file.delete() } }
+            null
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
     private fun probeMediaDurationMs(file: File): Long {
         val extractor = MediaExtractor()
         return try {
@@ -667,6 +846,7 @@ object DubAudioTimelineProcessor {
         if (wavBytes.size < 44) return ShortArray(0)
         val bb = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN)
         var offset = 12
+        var audioFormat = 1
         var channels = 1
         var sampleRate = OUTPUT_SAMPLE_RATE
         var bitsPerSample = 16
@@ -679,6 +859,7 @@ object DubAudioTimelineProcessor {
             val bodyStart = offset + 8
             val remainingBytes = (wavBytes.size - bodyStart).coerceAtLeast(0).toLong()
             if (id == "fmt " && bodyStart + 16 <= wavBytes.size) {
+                audioFormat = bb.getShort(bodyStart).toInt() and 0xFFFF
                 channels = bb.getShort(bodyStart + 2).toInt().coerceIn(1, 8)
                 sampleRate = bb.getInt(bodyStart + 4).coerceIn(8_000, 96_000)
                 bitsPerSample = bb.getShort(bodyStart + 14).toInt().coerceAtLeast(8)
@@ -698,21 +879,52 @@ object DubAudioTimelineProcessor {
             if (nextOffset <= offset.toLong() || nextOffset > wavBytes.size.toLong()) break
             offset = nextOffset.toInt()
         }
-        if (dataOffset < 0 || dataSize <= 0 || bitsPerSample != 16) return ShortArray(0)
+        val bytesPerSample = bitsPerSample / 8
+        if (dataOffset < 0 || dataSize <= 0 || bytesPerSample <= 0) return ShortArray(0)
 
         val availBytes = (wavBytes.size - dataOffset).coerceAtLeast(0)
         val safeDataBytes = min(dataSize, availBytes)
-        val frameCount = safeDataBytes / (2 * channels)
+        val frameCount = safeDataBytes / (bytesPerSample * channels)
         if (frameCount <= 0) return ShortArray(0)
         val mono = ShortArray(frameCount)
         var pos = dataOffset
-        for (i in 0 until frameCount) {
-            var sum = 0
-            for (c in 0 until channels) {
-                sum += bb.getShort(pos).toInt()
-                pos += 2
+        when {
+            audioFormat == 3 && bitsPerSample == 32 -> {
+                for (i in 0 until frameCount) {
+                    var sum = 0.0
+                    for (c in 0 until channels) {
+                        sum += bb.getFloat(pos).toDouble()
+                        pos += 4
+                    }
+                    val scaled = ((sum / channels).coerceIn(-1.0, 1.0) * Short.MAX_VALUE.toDouble()).roundToInt()
+                    mono[i] = scaled.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
             }
-            mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            bitsPerSample == 24 -> {
+                for (i in 0 until frameCount) {
+                    var sum = 0
+                    for (c in 0 until channels) {
+                        val b0 = wavBytes[pos].toInt() and 0xFF
+                        val b1 = wavBytes[pos + 1].toInt() and 0xFF
+                        val b2 = wavBytes[pos + 2].toInt()
+                        val sample24 = (b2 shl 16) or (b1 shl 8) or b0
+                        sum += (sample24 shr 8)
+                        pos += 3
+                    }
+                    mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+            }
+            bitsPerSample == 16 -> {
+                for (i in 0 until frameCount) {
+                    var sum = 0
+                    for (c in 0 until channels) {
+                        sum += bb.getShort(pos).toInt()
+                        pos += 2
+                    }
+                    mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+            }
+            else -> return ShortArray(0)
         }
         return resampleMonoPcm(mono, sampleRate, OUTPUT_SAMPLE_RATE)
     }

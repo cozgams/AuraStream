@@ -182,9 +182,18 @@ class AuraCloudSyncRepository(
                 .distinct()
                 .take(20)
             val encodedKeyPool = rawPool
-                .map { AuraSecurityGuard.encodeSecretTokenForStorage(it).take(256) }
-                .filter { it.isNotBlank() }
-            val encodedPrimaryKey = encodedKeyPool.firstOrNull().orEmpty().take(256)
+                .mapNotNull { raw ->
+                    val encoded = AuraSecurityGuard.encodeSecretTokenForStorage(raw)
+                    if (encoded.isNotBlank() &&
+                        encoded.length <= 512 &&
+                        AuraSecurityGuard.decodeSecretTokenFromStorage(encoded) == raw
+                    ) {
+                        encoded
+                    } else {
+                        null
+                    }
+                }
+            val encodedPrimaryKey = encodedKeyPool.firstOrNull { it.length <= 256 }.orEmpty()
 
             val mutableFields = mutableMapOf<String, Any?>(
                 "displayName" to safeName,

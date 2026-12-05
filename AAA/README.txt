@@ -1,25 +1,26 @@
-AuraStream for Android — v0.1.141 Release Bundle (versionCode 241)
+AuraStream for Android — v0.1.142 Release Bundle (versionCode 242)
 ==================================================================
 
 This App Created by AAA. All rights reserved.
 
 Included Release Artifacts (Strictly Two APKs Only)
 ---------------------------------------------------
-1. AuraStream_v0.1.141_personal_release.apk
+1. AuraStream_v0.1.142_personal_release.apk
    - Edition: Personal Edition (100% Ad-Free + Firebase AI Logic + Cloud Sync)
    - Package Name: com.aurastream.app
-   - Exact File Size: 9,202,950 bytes
-   - SHA-256: 934516dd59689c85d47ef3a349e62481e1d6c869d3ad1d3e46fe2a99e8290c97
+   - Exact File Size: 9,691,619 bytes
+   - SHA-256: 24025b0c6d47b3bb6696344e45b3700684ee32550d935e7f5af1f2f0de6ee209
 
-2. AuraStream_v0.1.141_public_ads_release.apk
+2. AuraStream_v0.1.142_public_ads_release.apk
    - Edition: Public Edition (Adsterra Primary + Backup Smartlink Rotation + User Google AI Studio API Key Pool)
    - Package Name: com.aurastream.publicapp
-   - Exact File Size: 9,202,962 bytes
-   - SHA-256: 692329ed933181bb6e572c1fb3641c0e215a192c12c6c1147e877df1f5d2a781
+   - Exact File Size: 9,691,631 bytes
+   - SHA-256: b54f20f9db6c72a25d0b42b2e173d3adca1d937a5b93512c79dcf762424a7a9b
    - Cloudflare R2 Public Mirror: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
-What Is New in v0.1.141
+What Is New in v0.1.142
 -----------------------
-- Fixed GitHub Actions Release Workflow (.github/workflows/release.yml): Restored direct Cloudflare R2 upload using only the encrypted repository secrets CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL, and CLOUDFLARE_ACCOUNT_ID (eliminating the missing R2_UPLOAD_TOKEN failure), enforced chmod +x ./gradlew, and restricted GitHub Release assets strictly to AuraStream_v0.1.141_personal_release.apk, AuraStream_v0.1.141_public_ads_release.apk, and SHA256SUMS.txt.
-- Zero Secret Footprint for GitHub Push Protection: Removed app/google-services.json from disk and constructed synthetic test key prefixes at runtime while preserving 100% of Firebase Auth, Firestore Cloud Sync, App Check, and Firebase AI Logic via XOR-masked runtime configuration.
-- Updated Release Automation Documentation (docs/release-automation.md): Synchronized documentation with the strict two-APK release workflow and Cloudflare R2 mirror.
+- Fixed Firebase Google Sign-In in Release APKs: Preserved Credential Manager, Play Services Auth, and Google Identity SDK classes in R8 ProGuard rules; added Activity context unwrapping, sequential GetGoogleIdOption fallback, Play Services availability verification, auto-sign-in cancellation race guard, and clear Firebase/GMS diagnostics.
+- Fixed App Check Attestation & Release Stability: Preserved reCAPTCHA Enterprise WebView JavascriptInterface, Protobuf, Play Core, and Firebase component registrars under R8, pre-warmed App Check tokens at startup, and added automatic single force-refresh retry on 403/App Check rejections.
+- Upgraded AI Voice Dubbing Pipeline: Fixed AQ. key TTS Vertex Express failover ordering, added MediaCodec chunked WAV audio fallback and buffered MPEG-TS 0x11 demuxing + float32/24-bit WAV decoding, chunked subtitle cue batches cleanly, enforced English TTS locale selection with multi-voice fallback on HTTP 401/403, cleared stale dub errors when keys verify active, and added 1-tap Setup Google AI Studio Key recovery inside Playback Options.
+- Improved Cloud Sync & Audio Sync Stability: Prevented mid-byte obf1 token truncation during Firestore vault writes and refined companion dub audio sync drift tolerance to reduce steady-playback micro-seeks.

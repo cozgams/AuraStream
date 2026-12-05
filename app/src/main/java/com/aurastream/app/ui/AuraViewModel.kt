@@ -3473,7 +3473,8 @@ class AuraViewModel(
                 st.copy(
                     userGeminiApiKey = primaryKey,
                     userGeminiApiKeys = updatedKeys,
-                    apiKeyPromptDismissed = st.apiKeyPromptDismissed || activeCount > 0
+                    apiKeyPromptDismissed = st.apiKeyPromptDismissed || activeCount > 0,
+                    dubbingErrorByKey = if (activeCount > 0) emptyMap() else st.dubbingErrorByKey
                 )
             }
             persistVault()
@@ -3491,6 +3492,9 @@ class AuraViewModel(
             val slot = AuraGeminiKeyManager.verifySingleKey(rawKey)
             if (slot.status == GeminiKeyStatus.ACTIVE_GREEN) {
                 HybridDramaTranslator.clearCooldown()
+                _uiState.update { st ->
+                    if (st.dubbingErrorByKey.isNotEmpty()) st.copy(dubbingErrorByKey = emptyMap()) else st
+                }
             }
             val msg = when (slot.status) {
                 GeminiKeyStatus.ACTIVE_GREEN -> "Key ${slot.maskedKey} is ACTIVE (${slot.latencyMs}ms)"
@@ -3510,6 +3514,9 @@ class AuraViewModel(
             val state = AuraGeminiKeyManager.verifyAllKeys()
             if (state.activeGreenCount > 0) {
                 HybridDramaTranslator.clearCooldown()
+                _uiState.update { st ->
+                    if (st.dubbingErrorByKey.isNotEmpty()) st.copy(dubbingErrorByKey = emptyMap()) else st
+                }
             }
             showToast("Health check complete: ${state.activeGreenCount}/${state.slots.size} key(s) active")
         }

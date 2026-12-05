@@ -1,6 +1,9 @@
 package com.aurastream.app.ui.screens
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -59,23 +62,36 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import com.aurastream.app.R
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.ui.theme.LocalAuraColors
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.api.ApiException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+
+private tailrec fun Context.findActivityOrNull(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivityOrNull()
+    else -> null
+}
 
 suspend fun signOutFromFirebase(
     context: Context,
@@ -88,7 +104,8 @@ suspend fun signOutFromFirebase(
             Log.w("Auth", "Pre-sign-out teardown failed: ${e.message}")
         }
         try {
-            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+            val uiCtx = context.findActivityOrNull() ?: context
+            CredentialManager.create(uiCtx).clearCredentialState(ClearCredentialStateRequest())
         } catch (e: Exception) {
             Log.w("Auth", "Credential clear failed: ${e.message}")
         }
@@ -101,6 +118,38 @@ private suspend fun exchangeGoogleIdToken(idToken: String) {
         ?: throw IllegalStateException("Google Cloud authentication is not configured on this build.")
     val credential = GoogleAuthProvider.getCredential(idToken, null)
     auth.signInWithCredential(credential).await()
+}
+
+private fun formatFirebaseOrGoogleSignInError(t: Throwable): String {
+    val msg = t.message.orEmpty()
+    val lower = msg.lowercase()
+    return when {
+        t is FirebaseAuthException -> when (t.errorCode) {
+            "ERROR_NETWORK_REQUEST_FAILED" ->
+                "Network error while signing in with Google. Check your internet connection and retry."
+            "ERROR_USER_DISABLED" ->
+                "This Google account has been disabled in Firebase Authentication."
+            "ERROR_INVALID_CREDENTIAL", "ERROR_INVALID_CUSTOM_TOKEN" ->
+                "Google Sign-In token could not be verified by Firebase. Please try again."
+            "ERROR_OPERATION_NOT_ALLOWED" ->
+                "Google Sign-In is not enabled in Firebase Authentication yet."
+            else -> t.localizedMessage ?: "Firebase Google Sign-In failed (${t.errorCode})."
+        }
+        t is ApiException -> when (t.statusCode) {
+            10 -> "Google Sign-In configuration mismatch on this device (SHA-1 / package check). Use Email Sign-In or Guest Mode below."
+            7 -> "Network error communicating with Google Play Services. Check your connection and retry."
+            16, 17, 12501 -> "Google Sign-In could not complete on this device. Please try again or use Email Sign-In."
+            else -> t.localizedMessage ?: "Google Play Services Sign-In failed (code ${t.statusCode})."
+        }
+        "network" in lower || "timeout" in lower || "unable to resolve host" in lower ->
+            "Network error while contacting Google Sign-In. Check your connection and retry."
+        "cannot find a matching credential" in lower || "no credentials available" in lower ->
+            "No Google account found on this device. Add a Google account in Android Settings or sign in with Email below."
+        "developer_error" in lower || "10:" in lower || "sha-1" in lower ->
+            "Google Sign-In OAuth verification failed for this APK build. Use Email Sign-In or Guest Mode below."
+        else -> t.localizedMessage?.takeIf { it.isNotBlank() }
+            ?: "Google Sign-In unavailable on this device. You can continue with Email or Guest mode below."
+    }
 }
 
 private fun resolveWebClientId(context: Context): String {
@@ -124,7 +173,17 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
     if (!isGoogleCloudAuthAvailable(context)) return null
     val webClientId = resolveWebClientId(context)
     if (webClientId.isBlank()) return null
-    val credentialManager = CredentialManager.create(context)
+    val uiContext: Context = context.findActivityOrNull() ?: context
+    val playStatus = runCatching {
+        GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(uiContext)
+    }.getOrDefault(ConnectionResult.SUCCESS)
+    if (playStatus == ConnectionResult.SERVICE_MISSING ||
+        playStatus == ConnectionResult.SERVICE_DISABLED ||
+        playStatus == ConnectionResult.SERVICE_INVALID
+    ) {
+        return null
+    }
+    val credentialManager = CredentialManager.create(uiContext)
     val googleIdOption = GetGoogleIdOption.Builder()
         .setServerClientId(webClientId)
         .setFilterByAuthorizedAccounts(true)
@@ -134,7 +193,7 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
         .addCredentialOption(googleIdOption)
         .build()
     return try {
-        val result = credentialManager.getCredential(context = context, request = request)
+        val result = credentialManager.getCredential(context = uiContext, request = request)
         val cred = result.credential
         if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
             val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
@@ -164,36 +223,106 @@ internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
     if (webClientId.isBlank()) {
         return "Google Sign-In is not configured on this build. Please use Email Sign-In or Guest Mode below."
     }
-    val credentialManager = CredentialManager.create(context)
-    val signInOption = GetSignInWithGoogleOption.Builder(webClientId)
-        .build()
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(signInOption)
-        .build()
-    return try {
-        val result = credentialManager.getCredential(context = context, request = request)
+    val uiContext: Context = context.findActivityOrNull() ?: context
+    val playStatus = runCatching {
+        GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(uiContext)
+    }.getOrDefault(ConnectionResult.SUCCESS)
+    if (playStatus == ConnectionResult.SERVICE_MISSING ||
+        playStatus == ConnectionResult.SERVICE_DISABLED ||
+        playStatus == ConnectionResult.SERVICE_INVALID
+    ) {
+        return "Google Play Services is unavailable or disabled on this device. Please use Email Sign-In or Guest Mode below."
+    }
+    val credentialManager = CredentialManager.create(uiContext)
+
+    suspend fun runCredentialFlow(request: GetCredentialRequest): String? {
+        val result = credentialManager.getCredential(context = uiContext, request = request)
         val cred = result.credential
-        if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-            val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-            exchangeGoogleIdToken(token)
-            null
+        return if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            GoogleIdTokenCredential.createFrom(cred.data).idToken
         } else {
-            "Unexpected credential type returned by Google Sign-In."
+            null
         }
-    } catch (e: GetCredentialCancellationException) {
-        Log.w("Auth", "User cancelled Google Sign-In")
-        null
-    } catch (e: NoCredentialException) {
-        Log.w("Auth", "No Google account configured on device", e)
-        "No Google account found on this device. Add a Google account in Android Settings or sign in with Email or Guest below."
-    } catch (e: GetCredentialException) {
-        Log.e("Auth", "Google Sign-In credential error", e)
-        e.localizedMessage ?: "Google Sign-In unavailable on this device. You can continue with Email or Guest mode below."
-    } catch (e: CancellationException) {
-        throw e
+    }
+
+    val primaryRequest = GetCredentialRequest.Builder()
+        .addCredentialOption(GetSignInWithGoogleOption.Builder(webClientId).build())
+        .build()
+    val fallbackRequest = GetCredentialRequest.Builder()
+        .addCredentialOption(
+            GetGoogleIdOption.Builder()
+                .setServerClientId(webClientId)
+                .setFilterByAuthorizedAccounts(false)
+                .setAutoSelectEnabled(false)
+                .build()
+        )
+        .build()
+
+    val primaryStartMs = SystemClock.elapsedRealtime()
+    var primaryError: Throwable? = null
+    val idToken: String? = try {
+        runCredentialFlow(primaryRequest)
+    } catch (ce: CancellationException) {
+        throw ce
     } catch (t: Throwable) {
-        Log.e("Auth", "Firebase Google Sign-In failed", t)
-        t.localizedMessage ?: "Sign-in failed. Please check your connection."
+        primaryError = t
+        val elapsedMs = SystemClock.elapsedRealtime() - primaryStartMs
+        val shouldTryGoogleIdFallback = t is NoCredentialException ||
+            t is GetCredentialProviderConfigurationException ||
+            t is GetCredentialUnsupportedException ||
+            (t is GetCredentialCancellationException && elapsedMs < 450L) ||
+            t is GetCredentialException
+        if (shouldTryGoogleIdFallback) {
+            Log.w("Auth", "Primary GetSignInWithGoogleOption failed (${t.javaClass.simpleName}), trying GetGoogleIdOption fallback")
+            val fallbackStartMs = SystemClock.elapsedRealtime()
+            try {
+                runCredentialFlow(fallbackRequest)
+            } catch (ce2: CancellationException) {
+                throw ce2
+            } catch (t2: Throwable) {
+                val fallbackElapsedMs = SystemClock.elapsedRealtime() - fallbackStartMs
+                if (t2 is GetCredentialCancellationException) {
+                    return if (fallbackElapsedMs >= 450L) {
+                        Log.w("Auth", "User cancelled Google Sign-In")
+                        null
+                    } else {
+                        Log.w("Auth", "Google Sign-In aborted quickly (${fallbackElapsedMs}ms)", t2)
+                        "Google Sign-In could not open the account chooser on this device. Check Play Services or use Email Sign-In below."
+                    }
+                }
+                if (t2 is NoCredentialException) {
+                    Log.w("Auth", "No Google account configured on device", t2)
+                    return "No Google account found on this device. Add a Google account in Android Settings or sign in with Email or Guest below."
+                }
+                if (t2 is GetCredentialProviderConfigurationException || t2 is GetCredentialUnsupportedException) {
+                    Log.w("Auth", "Credential provider unavailable on device", t2)
+                    return "Google Credential Provider is unavailable on this device. Update Google Play Services or use Email Sign-In below."
+                }
+                Log.e("Auth", "Fallback Google Sign-In credential error", t2)
+                return formatFirebaseOrGoogleSignInError(t2)
+            }
+        } else if (t is GetCredentialCancellationException) {
+            Log.w("Auth", "User cancelled Google Sign-In")
+            return null
+        } else {
+            Log.e("Auth", "Primary Google Sign-In failed", t)
+            return formatFirebaseOrGoogleSignInError(t)
+        }
+    }
+
+    if (idToken.isNullOrBlank()) {
+        return primaryError?.let { formatFirebaseOrGoogleSignInError(it) }
+            ?: "Unexpected credential type returned by Google Sign-In."
+    }
+
+    return try {
+        exchangeGoogleIdToken(idToken)
+        null
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Log.e("Auth", "Firebase Google Sign-In token exchange failed", t)
+        formatFirebaseOrGoogleSignInError(t)
     }
 }
 
@@ -250,10 +379,14 @@ fun AuthScreen(
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var savedAccounts by remember { mutableStateOf(accountStore.listSavedEmailAccounts()) }
     val googleAuthAvailable = remember(context) { isGoogleCloudAuthAvailable(context) }
+    var autoSignInJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(googleAuthAvailable) {
         if (googleAuthAvailable) {
-            attemptAutoSignIn(context)
+            autoSignInJob?.cancel()
+            autoSignInJob = launch {
+                attemptAutoSignIn(context)
+            }
         }
     }
 
@@ -413,6 +546,7 @@ fun AuthScreen(
                             OutlinedButton(
                                 onClick = {
                                     if (!isGoogleLoading && !isEmailLoading) {
+                                        autoSignInJob?.cancel()
                                         isGoogleLoading = true
                                         errorMessage = null
                                         infoMessage = null

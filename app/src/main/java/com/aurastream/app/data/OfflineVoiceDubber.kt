@@ -8,6 +8,8 @@ import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.appcheck.FirebaseAppCheck
+import kotlinx.coroutines.tasks.await
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.QuotaExceededException
@@ -370,6 +372,7 @@ object OfflineVoiceDubber {
             // Stage 2: Transcribe & translate foreign speech -> timed multi-speaker English script
             val allLines = mutableListOf<DubLine>()
             var lastContextLine = ""
+            var lastTranscriptionError: Throwable? = null
 
             if (extracted != null) {
                 val totalChunks = extracted.chunks.size
@@ -384,10 +387,8 @@ object OfflineVoiceDubber {
                         scriptOverride(chunk.file, chunk.mimeType, chunk.startMs)
                     } else {
                         if (chunk.mimeType == "video/mp2t") {
-                            if (effectiveSubtitleCues.isNotEmpty()) emptyList()
-                            else return@withContext Result.failure(
-                                IllegalStateException("Could not decode MPEG-TS audio stream for voice dubbing.")
-                            )
+                            lastTranscriptionError = IllegalStateException("Could not decode MPEG-TS audio stream for voice dubbing.")
+                            emptyList()
                         } else {
                             val audioBytes = chunk.file.readBytes()
                             if (audioBytes.isEmpty()) {
@@ -408,12 +409,9 @@ object OfflineVoiceDubber {
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (t: Throwable) {
-                                    if (effectiveSubtitleCues.isNotEmpty()) {
-                                        Log.w(TAG, "Chunk $idx audio transcription failed; using saved subtitle fallback: ${t.message}")
-                                        emptyList()
-                                    } else {
-                                        throw t
-                                    }
+                                    lastTranscriptionError = t
+                                    Log.w(TAG, "Chunk $idx audio transcription failed: ${t.message}")
+                                    emptyList()
                                 }
                             }
                         }
@@ -424,6 +422,10 @@ object OfflineVoiceDubber {
                         lastContextLine = anchored.last().text
                     }
                 }
+            }
+
+            if (allLines.isEmpty() && effectiveSubtitleCues.isEmpty() && lastTranscriptionError != null) {
+                throw lastTranscriptionError
             }
 
             // Fallback / Augmentation: If audio transcription returned no lines, build timed lines from subtitleCues
@@ -553,6 +555,27 @@ object OfflineVoiceDubber {
         }
     }
 
+    private fun isAppCheckOrAuthFailure(t: Throwable): Boolean {
+        val msg = t.message.orEmpty().lowercase(Locale.US)
+        return "app check" in msg ||
+            "appcheck" in msg ||
+            "attestation" in msg ||
+            "permission denied" in msg ||
+            Regex("\\b(?:401|403)\\b").containsMatchIn(msg)
+    }
+
+    private suspend fun ensureAppCheckReadyForAi(forceRefresh: Boolean = false) {
+        try {
+            withTimeout(5_000L) {
+                FirebaseAppCheck.getInstance().getAppCheckToken(forceRefresh).await()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "App Check token prefetch (forceRefresh=$forceRefresh) note: ${t.message}")
+        }
+    }
+
     private suspend fun transcribeAudioChunkWithPoolOrFirebase(
         audioBytes: ByteArray,
         mimeType: String,
@@ -584,17 +607,33 @@ object OfflineVoiceDubber {
 
         if (!canUseFirebaseAi) return emptyList()
 
+        ensureAppCheckReadyForAi(forceRefresh = false)
         val req = content {
             inlineData(audioBytes, mimeType)
             text(promptText)
         }
-        val rawJson = runScriptWithFallback { model ->
-            val sb = StringBuilder()
-            model.generateContentStream(req).collect { part ->
-                val delta = part.text
-                if (!delta.isNullOrEmpty()) sb.append(delta)
+        suspend fun runFirebaseScript(): String {
+            return runScriptWithFallback { model ->
+                val sb = StringBuilder()
+                model.generateContentStream(req).collect { part ->
+                    val delta = part.text
+                    if (!delta.isNullOrEmpty()) sb.append(delta)
+                }
+                sb.toString()
             }
-            sb.toString()
+        }
+        val rawJson = try {
+            runFirebaseScript()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (isAppCheckOrAuthFailure(t)) {
+                Log.w(TAG, "Firebase AI transcription hit App Check/auth rejection; forcing App Check refresh and retrying once")
+                ensureAppCheckReadyForAi(forceRefresh = true)
+                runFirebaseScript()
+            } else {
+                throw t
+            }
         }
         var parsed = parseDubLinesJson(rawJson)
         if (parsed.isEmpty() && rawJson.isBlank()) {
@@ -621,46 +660,80 @@ object OfflineVoiceDubber {
         if (cues.isEmpty()) return emptyList()
         val speakers = listOf("F1", "M1", "F2", "M2")
         val rawCues = cues.take(120)
-        // Batch-translate CJK cues via User Multi-Key Pool or Personal Edition Firebase AI Logic
+        // Batch-translate CJK cues in chunks of 30 via User Multi-Key Pool or Personal Edition Firebase AI Logic
         val translatedByIndex = mutableMapOf<Int, String>()
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
         val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable()
         val cjkIndices = rawCues.indices.filter { DramaTranslator.containsCjk(rawCues[it].text) }
         if (cjkIndices.isNotEmpty() && (hasUserKeyPool || canUseFirebaseAi)) {
-            val prompt = buildString {
-                appendLine("Translate these drama subtitle lines into concise spoken English dubbing lines.")
-                appendLine("Return JSON: {\"items\":[{\"id\":\"0\",\"en\":\"...\"}]}")
-                for (idx in cjkIndices) {
-                    val safe = rawCues[idx].text.replace("\"", "'").replace("\n", " ").take(160)
-                    appendLine("{\"id\":\"$idx\",\"text\":\"$safe\"}")
-                }
+            if (!hasUserKeyPool && canUseFirebaseAi) {
+                ensureAppCheckReadyForAi(forceRefresh = false)
             }
-            val rawBatchJson = try {
-                if (hasUserKeyPool) {
-                    AuraGeminiKeyManager.generateTextOrJsonWithPool(
-                        prompt = prompt,
-                        responseMimeType = "application/json",
-                        maxOutputTokens = 4096,
-                        timeoutSec = 25L
-                    )
-                } else {
-                    val sb = StringBuilder()
-                    runScriptWithFallback { model ->
-                        model.generateContentStream(prompt).collect { part ->
-                            part.text?.let { sb.append(it) }
-                        }
-                        sb.toString()
+            for (batch in cjkIndices.chunked(30)) {
+                currentCoroutineContext().ensureActive()
+                val prompt = buildString {
+                    appendLine("Translate these drama subtitle lines into concise spoken English dubbing lines.")
+                    appendLine("Return JSON: {\"items\":[{\"id\":\"0\",\"en\":\"...\"}]}")
+                    for (idx in batch) {
+                        val safe = rawCues[idx].text.replace("\"", "'").replace("\n", " ").take(160)
+                        appendLine("{\"id\":\"$idx\",\"text\":\"$safe\"}")
                     }
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                ""
-            }
-            if (rawBatchJson.isNotBlank()) {
-                val parsed = HybridDramaTranslator.parseGeminiBatchJson(rawBatchJson)
-                for ((k, v) in parsed) {
-                    k.toIntOrNull()?.let { translatedByIndex[it] = v }
+                val rawBatchJson = try {
+                    if (hasUserKeyPool) {
+                        try {
+                            AuraGeminiKeyManager.generateTextOrJsonWithPool(
+                                prompt = prompt,
+                                responseMimeType = "application/json",
+                                maxOutputTokens = 4096,
+                                timeoutSec = 25L
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (poolErr: Throwable) {
+                            if (!canUseFirebaseAi) throw poolErr
+                            ensureAppCheckReadyForAi(forceRefresh = false)
+                            val sb = StringBuilder()
+                            runScriptWithFallback { model ->
+                                model.generateContentStream(prompt).collect { part ->
+                                    part.text?.let { sb.append(it) }
+                                }
+                                sb.toString()
+                            }
+                        }
+                    } else {
+                        suspend fun callFbSub(): String {
+                            val sb = StringBuilder()
+                            return runScriptWithFallback { model ->
+                                model.generateContentStream(prompt).collect { part ->
+                                    part.text?.let { sb.append(it) }
+                                }
+                                sb.toString()
+                            }
+                        }
+                        try {
+                            callFbSub()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (fbErr: Throwable) {
+                            if (isAppCheckOrAuthFailure(fbErr)) {
+                                ensureAppCheckReadyForAi(forceRefresh = true)
+                                callFbSub()
+                            } else {
+                                throw fbErr
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (rawBatchJson.isNotBlank()) {
+                    val parsed = HybridDramaTranslator.parseGeminiBatchJson(rawBatchJson)
+                    for ((k, v) in parsed) {
+                        k.toIntOrNull()?.let { translatedByIndex[it] = v }
+                    }
                 }
             }
         }
@@ -715,15 +788,20 @@ object OfflineVoiceDubber {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: GeminiKeyHttpException) {
-                // If TTS model/modality is unsupported on this key/region (404 or non-key 400),
-                // short-circuit to fast on-device multi-pitch Android TTS for the rest of this episode.
-                if (e.httpCode == 404 || (e.httpCode == 400 && !AuraGeminiKeyManager.isApiKeyRejectionError(e.httpCode, e.message))) {
-                    if (!AuraGeminiKeyManager.isFirebaseAiAvailable()) {
-                        geminiTtsDisabledForRun.set(true)
-                    }
+                // Short-circuit to fast multi-voice Android TTS when key pool TTS is unsupported/rejected and Firebase AI is unavailable
+                val permanentPoolTtsFailure = e.httpCode == 404 ||
+                    AuraGeminiKeyManager.isApiKeyRejectionError(e.httpCode, e.message) ||
+                    e.httpCode == 400
+                if (permanentPoolTtsFailure && !AuraGeminiKeyManager.isFirebaseAiAvailable()) {
+                    geminiTtsDisabledForRun.set(true)
                 }
                 Log.w(TAG, "Key pool TTS failed (HTTP ${e.httpCode}): ${AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(e.message)}")
             } catch (e: Exception) {
+                if (!AuraGeminiKeyManager.isFirebaseAiAvailable() &&
+                    !AuraGeminiKeyManager.hasActiveOrUsableKey()
+                ) {
+                    geminiTtsDisabledForRun.set(true)
+                }
                 Log.w(TAG, "Key pool TTS failed: ${AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(e.message)}")
             }
         }
@@ -734,6 +812,7 @@ object OfflineVoiceDubber {
         }
 
         // 3. On Personal Edition, use Firebase AI Logic TTS (gemini-3.1-flash-tts-preview)
+        ensureAppCheckReadyForAi(forceRefresh = false)
         val model = getOrCreateTtsModel(voiceName)
         for (attempt in 0..1) {
             try {
@@ -761,12 +840,22 @@ object OfflineVoiceDubber {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (attempt == 0 && isTransientAiFailure(e)) {
+                if (attempt == 0 && isAppCheckOrAuthFailure(e)) {
+                    Log.w(TAG, "Gemini TTS hit App Check/auth error; refreshing App Check token and retrying once")
+                    ensureAppCheckReadyForAi(forceRefresh = true)
+                } else if (attempt == 0 && isTransientAiFailure(e)) {
                     Log.w(TAG, "Gemini TTS transient error on voice=$voiceName, retrying: ${e.message}")
                     delay(1_200L)
                 } else {
                     val msgLower = e.message.orEmpty().lowercase(Locale.US)
-                    if ("404" in msgLower || "not found" in msgLower || "400" in msgLower) {
+                    if ("404" in msgLower ||
+                        "not found" in msgLower ||
+                        "400" in msgLower ||
+                        "401" in msgLower ||
+                        "403" in msgLower ||
+                        "app check" in msgLower ||
+                        "permission" in msgLower
+                    ) {
                         geminiTtsDisabledForRun.set(true)
                     }
                     Log.w(TAG, "Gemini TTS failed for voice=$voiceName: ${e.message}")
@@ -787,6 +876,15 @@ object OfflineVoiceDubber {
         private val isClosed = AtomicBoolean(false)
         private var engine: TextToSpeech? = null
         private var initAttempted = false
+
+        private fun configureEnglishLocale(instance: TextToSpeech) {
+            for (loc in listOf(Locale.US, Locale.UK, Locale.ENGLISH)) {
+                val res = runCatching { instance.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                if (res >= TextToSpeech.LANG_AVAILABLE) {
+                    return
+                }
+            }
+        }
 
         private suspend fun getReadyEngine(): TextToSpeech? {
             val appCtx = context?.applicationContext ?: return null
@@ -814,7 +912,7 @@ object OfflineVoiceDubber {
                             }
                             if (instance != null) {
                                 if (status == TextToSpeech.SUCCESS && !isClosed.get()) {
-                                    runCatching { instance.language = Locale.US }
+                                    configureEnglishLocale(instance)
                                     if (cont.isActive) cont.resume(instance)
                                 } else {
                                     runCatching { instance.shutdown() }
@@ -828,7 +926,7 @@ object OfflineVoiceDubber {
                         }
                         if (!asyncHandled) {
                             if (syncStatus == TextToSpeech.SUCCESS && !isClosed.get()) {
-                                runCatching { tts.language = Locale.US }
+                                configureEnglishLocale(tts)
                                 if (cont.isActive) cont.resume(tts)
                             } else {
                                 runCatching { tts.shutdown() }
@@ -949,7 +1047,7 @@ object OfflineVoiceDubber {
         // Only treat timestamps as already global when they start near/after chunkStartMs AND extend beyond local clip duration
         val alreadyGlobal = chunkStartMs >= 10_000L &&
             rawLines.first().startMs >= (chunkStartMs - 2_000L) &&
-            rawLines.last().endMs > (safeChunkDurMs + 2_500L)
+            rawLines.maxOf { it.endMs } > maxOf(safeChunkDurMs + 2_500L, chunkStartMs + 1_000L)
         val upperBoundMs = chunkStartMs + safeChunkDurMs + 4_000L
         return rawLines.mapNotNull { line ->
             val clean = sanitizeEnglishLine(line.text)
@@ -1148,8 +1246,8 @@ object OfflineVoiceDubber {
                 "Your Google AI Studio API key was rejected or disabled. Check your keys in Settings."
             isPublic && (lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted")) ->
                 "Your Google AI Studio API keys hit their rate limit. Add another free key in Settings for rotation."
-            lower.contains("app check") || lower.contains("403") ->
-                "AI Voice service requires App Check verification. Please relaunch and try again."
+            lower.contains("app check") || lower.contains("appcheck") || lower.contains("attestation") || lower.contains("403") ->
+                "App Check verification failed on this device. Relaunch with Google Play Services active, or add a free Google AI Studio key in Settings to use AI Voice Dubbing immediately."
             lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted") ->
                 "AI Voice service is busy right now. Please retry in a moment."
             raw.isNotBlank() ->

@@ -64,9 +64,12 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     if (resId != 0) context.getString(resId).trim() else ""
                 }
             if (siteKey.isNotBlank()) {
-                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                val appCheck = FirebaseAppCheck.getInstance()
+                appCheck.installAppCheckProviderFactory(
                     RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                 )
+                // Warm initial reCAPTCHA App Check token asynchronously so first AI call has a cached token
+                runCatching { appCheck.getAppCheckToken(false) }
                 Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
             } else {
                 Log.e(TAG, "recaptcha_site_key resource string is missing or blank.")

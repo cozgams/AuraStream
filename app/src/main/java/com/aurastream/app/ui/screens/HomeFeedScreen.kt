@@ -29,6 +29,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -2473,7 +2474,7 @@ private fun DramaPlayerPage(
                         val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
                         val dubPosMs = dubPlayer.currentPosition.coerceAtLeast(0L)
                         if ((dubDurMs <= 0L || targetDubMs < dubDurMs - 140L) &&
-                            kotlin.math.abs(dubPosMs - targetDubMs) > 120L
+                            kotlin.math.abs(dubPosMs - targetDubMs) > 160L
                         ) {
                             dubPlayer.seekTo(targetDubMs)
                         }
@@ -5814,6 +5815,33 @@ private fun MoreControlsSheet(
                             Text(
                                 text = if (hasEnglishDub) "Re-dub English Voice" else "Dub to English Voice",
                                 fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    val errLower = dubErrorText.orEmpty().lowercase()
+                    if (!dubErrorText.isNullOrBlank() &&
+                        ("app check" in errLower || "api key" in errLower || "studio key" in errLower || "settings" in errLower)
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.openApiKeySetupModal() },
+                            border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("more_setup_api_key_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Setup Google AI Studio Key",
+                                fontSize = 12.sp,
+                                color = auraColors.accent
                             )
                         }
                     }

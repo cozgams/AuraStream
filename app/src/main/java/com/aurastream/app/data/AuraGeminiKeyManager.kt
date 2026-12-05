@@ -610,9 +610,9 @@ object AuraGeminiKeyManager {
                     )
                 } catch (e: GeminiKeyHttpException) {
                     lastModelError = e
-                    // On 404/503/504, fail over to the paired Gemini model on the same key before rotating keys;
-                    // on 429/401/403/key-400, rethrow immediately so executeWithKeyRotation rotates to the next key!
-                    val retryNextModel = hasFallbackModel && (e.httpCode == 404 || e.httpCode == 503 || e.httpCode == 504)
+                    // Retry alternate model on the same key unless the key/quota itself failed (429 / key rejection)
+                    val isKeyOrQuotaErr = e.httpCode == 429 || isApiKeyRejectionError(e.httpCode, e.message)
+                    val retryNextModel = hasFallbackModel && !isKeyOrQuotaErr
                     if (!retryNextModel) throw e
                 } catch (e: java.net.SocketTimeoutException) {
                     lastModelError = e
@@ -820,18 +820,26 @@ object AuraGeminiKeyManager {
                             val retryBody = retryResp.body?.string().orEmpty()
                             lastResult = retryResp.code to retryBody
                             if (retryResp.code in 200..299 || retryResp.code == 429) return lastResult
+                            if (hasNextBase && (retryResp.code == 401 || retryResp.code == 403 || isApiKeyRejectionError(retryResp.code, retryBody))) {
+                                break
+                            }
                             val shouldTryNextModel = index < probeModels.lastIndex &&
-                                (retryResp.code == 404 || retryResp.code == 503)
+                                (retryResp.code == 404 || retryResp.code == 503 || retryResp.code == 400)
                             if (!shouldTryNextModel && !hasNextBase && retryResp.code != 404) return lastResult
+                            if (!shouldTryNextModel) break
                         }
                     } else {
                         lastResult = response.code to bodyStr
                         if (response.code in 200..299 || response.code == 429) return lastResult
+                        if (hasNextBase && (response.code == 401 || response.code == 403 || isApiKeyRejectionError(response.code, bodyStr))) {
+                            break
+                        }
                         val shouldTryNextModel = index < probeModels.lastIndex &&
-                            (response.code == 404 || response.code == 503)
+                            (response.code == 404 || response.code == 503 || response.code == 400)
                         if (!shouldTryNextModel && !hasNextBase && response.code != 404) {
                             return lastResult
                         }
+                        if (!shouldTryNextModel) break
                     }
                 }
             }
@@ -920,7 +928,12 @@ object AuraGeminiKeyManager {
 
     private fun isThinkingConfigRejected(responseBody: String): Boolean {
         val lower = responseBody.lowercase(Locale.US)
-        return "thinkingconfig" in lower || "thinkinglevel" in lower || "thinking_config" in lower || "thinking_level" in lower
+        return "thinkingconfig" in lower ||
+            "thinkinglevel" in lower ||
+            "thinking_config" in lower ||
+            "thinking_level" in lower ||
+            "thinking_budget" in lower ||
+            ("thinking" in lower && ("unsupported" in lower || "unknown" in lower || "invalid" in lower))
     }
 
     private suspend fun callGenerateContentRest(
@@ -1118,16 +1131,6 @@ object AuraGeminiKeyManager {
         executeCancellableCall(client, request).use { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                if (response.code == 404 && modelName == MODEL_TTS) {
-                    return callTtsGenerateContentRest(
-                        apiKey = apiKey,
-                        promptText = promptText,
-                        voiceName = voiceName,
-                        timeoutSec = timeoutSec,
-                        modelName = MODEL_FALLBACK_TTS,
-                        apiBaseUrl = apiBaseUrl
-                    )
-                }
                 if (apiKey.startsWith(KEY_PREFIX_MODERN) &&
                     apiBaseUrl == GEMINI_API_BASE &&
                     (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 404)
@@ -1139,6 +1142,18 @@ object AuraGeminiKeyManager {
                         timeoutSec = timeoutSec,
                         modelName = modelName,
                         apiBaseUrl = VERTEX_EXPRESS_API_BASE
+                    )
+                }
+                if (modelName == MODEL_TTS &&
+                    (response.code == 404 || (response.code == 400 && !isApiKeyRejectionError(response.code, bodyStr)))
+                ) {
+                    return callTtsGenerateContentRest(
+                        apiKey = apiKey,
+                        promptText = promptText,
+                        voiceName = voiceName,
+                        timeoutSec = timeoutSec,
+                        modelName = MODEL_FALLBACK_TTS,
+                        apiBaseUrl = apiBaseUrl
                     )
                 }
                 val errMsg = sanitizeSensitiveKeyInfo(extractApiErrorMessage(bodyStr))

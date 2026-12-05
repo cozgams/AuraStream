@@ -9,6 +9,7 @@ import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.AuraGeminiKeyManager
 import com.aurastream.app.data.AuraRepository
+import com.aurastream.app.data.AuraSecurityGuard
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DubAudioTimelineProcessor
 import com.aurastream.app.data.DubLine
@@ -882,5 +883,77 @@ class AuditRegressionTests {
         )
         assertTrue("Relaxed cue rate ($relaxed) should stay natural near 1.0f", relaxed in 0.96f..1.05f)
         assertTrue("Dense cue rate ($dense) should speed up smoothly to fit window", dense > 1.25f && dense <= 1.45f)
+    }
+
+    @Test
+    fun auraSecurityGuard_roundTripsLongModernTokenIntact() {
+        val syntheticToken = "A" + "Q." + "x".repeat(90)
+        val encoded = AuraSecurityGuard.encodeSecretTokenForStorage(syntheticToken)
+        assertTrue("Encoded modern token should fit 256-char Firestore rule limit", encoded.length <= 256)
+        assertEquals(syntheticToken, AuraSecurityGuard.decodeSecretTokenFromStorage(encoded))
+    }
+
+    @Test
+    fun offlineVoiceDubber_formatsFriendlyAppCheck403WithoutEmojis() {
+        AuraGeminiKeyManager.testAdsEnabledOverride = false
+        try {
+            val msg = OfflineVoiceDubber.formatFriendlyDubError(
+                IllegalStateException("HTTP 403 App Check token invalid")
+            )
+            assertTrue("Message should mention App Check", msg.contains("App Check"))
+            assertTrue("Message should guide AI Studio key fallback", msg.contains("Google AI Studio key"))
+            assertFalse("Zero emojis allowed in error copy", msg.any { it.isSurrogate() })
+        } finally {
+            AuraGeminiKeyManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun dubAudioTimelineProcessor_parsesFloat32And24BitWavToPcm24k() {
+        val sr = 24_000
+        val sampleCount = 240
+        val dataSize = sampleCount * 4
+        val wavBuf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        wavBuf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(36 + dataSize)
+        wavBuf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        wavBuf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(16)
+        wavBuf.putShort(3) // IEEE float32
+        wavBuf.putShort(1)
+        wavBuf.putInt(sr)
+        wavBuf.putInt(sr * 4)
+        wavBuf.putShort(4)
+        wavBuf.putShort(32)
+        wavBuf.put("data".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(dataSize)
+        for (i in 0 until sampleCount) {
+            wavBuf.putFloat(kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / sr).toFloat() * 0.5f)
+        }
+        val decoded = DubAudioTimelineProcessor.parseWavToPcm24k(wavBuf.array())
+        assertEquals(sampleCount, decoded.size)
+        val peak = decoded.maxOf { kotlin.math.abs(it.toInt()) }
+        assertTrue("Decoded float32 WAV should produce non-zero PCM signal", peak > 5_000)
+    }
+
+    @Test
+    fun offlineVoiceDubber_anchorChunkLinesDistinguishesLocalVsGlobalTimestamps() {
+        val localAnchored = OfflineVoiceDubber.anchorChunkLines(
+            rawLines = listOf(DubLine(startMs = 500L, endMs = 2_000L, text = "Hello there", speaker = "F1")),
+            chunkStartMs = 45_000L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals(1, localAnchored.size)
+        assertEquals(45_500L, localAnchored[0].startMs)
+        assertEquals(47_000L, localAnchored[0].endMs)
+
+        val globalPreserved = OfflineVoiceDubber.anchorChunkLines(
+            rawLines = listOf(DubLine(startMs = 46_000L, endMs = 48_000L, text = "Look out", speaker = "M1")),
+            chunkStartMs = 45_000L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals(1, globalPreserved.size)
+        assertEquals(46_000L, globalPreserved[0].startMs)
+        assertEquals(48_000L, globalPreserved[0].endMs)
     }
 }
