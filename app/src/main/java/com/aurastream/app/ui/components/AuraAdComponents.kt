@@ -447,7 +447,7 @@ private fun AdsterraWebBannerCard(
 
     var adReady by remember(placementKey, provider) { mutableStateOf(false) }
     var adFailed by remember(placementKey, provider) { mutableStateOf(false) }
-    val baseUrl = remember { "https://${AuraAdsManager.adsterraScriptHost}/" }
+    val baseUrl = remember { com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL }
 
     val webView = remember(placementKey, provider, htmlPayload) {
         runCatching {
@@ -575,7 +575,7 @@ private fun AdsterraWebBannerCard(
 
     LaunchedEffect(webView, adReady, adFailed) {
         if (!adReady || adFailed) return@LaunchedEffect
-        delay(4_500L)
+        delay(2_000L)
         if (adFailed) return@LaunchedEffect
         runCatching {
             webView.evaluateJavascript(
@@ -664,7 +664,7 @@ private fun AdsterraWebBannerCard(
 }
 
 @Composable
-private fun DirectLinkNativeBannerCard(
+internal fun DirectLinkNativeBannerCard(
     placementKey: String,
     modifier: Modifier = Modifier
 ) {

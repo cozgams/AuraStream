@@ -685,4 +685,35 @@ class AuraAdsManagerTest {
             com.aurastream.app.data.AuraApiClient.clearApiCache()
         }
     }
+
+    @Test
+    fun allNineBrowsePlacementsHaveCompleteFailoverChainsAndVerifyLiveSmartlink() {
+        AuraAdsManager.testAdsEnabledOverride = true
+        val slots = listOf(
+            "categories",
+            "search",
+            "profile",
+            "settings",
+            "downloads",
+            "rankings",
+            "topics",
+            "tags",
+            "community"
+        )
+        for (slot in slots) {
+            val chain = AuraAdsManager.selectPlacementChain(
+                placementKey = slot,
+                adsEnabled = true,
+                admobAvailable = true,
+                admobNativeAvailable = true,
+                adsterraBannerAvailable = true,
+                adsterraSmartlinkAvailable = true
+            )
+            assertEquals("Slot '$slot' must have 4-stage failover chain", 4, chain.size)
+            assertTrue("Slot '$slot' chain must include ADSTERRA_SMARTLINK", chain.contains(AdProvider.ADSTERRA_SMARTLINK))
+            val copy = AuraAdsManager.directLinkBannerCopy(slot)
+            assertTrue(copy.title.isNotBlank())
+            assertTrue(copy.cta.isNotBlank())
+        }
+    }
 }

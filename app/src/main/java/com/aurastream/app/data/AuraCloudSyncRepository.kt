@@ -71,7 +71,7 @@ data class CloudWatchHistoryEntry(
 
 class AuraCloudSyncRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
 ) {
     constructor(context: Context) : this(
         configureBoundedCache(
@@ -82,7 +82,7 @@ class AuraCloudSyncRepository(
     )
 
     private fun requireSignedInUid(expectedUserId: String): String {
-        val uid = auth.currentUser?.uid
+        val uid = auth?.currentUser?.uid
         check(!uid.isNullOrBlank()) { "User must be signed in with Google before accessing cloud sync." }
         check(uid == expectedUserId) { "Signed-in user changed; refusing cross-user write." }
         return uid
@@ -369,6 +369,16 @@ class AuraCloudSyncRepository(
 
     companion object {
         const val FIRESTORE_DISK_CACHE_BYTES: Long = 20L * 1024L * 1024L // 20 MB bounded offline cache
+
+        fun createOrNull(context: Context): AuraCloudSyncRepository? = runCatching {
+            val appCtx = context.applicationContext ?: context
+            if (com.google.firebase.FirebaseApp.getApps(appCtx).isEmpty()) return null
+            val auth = runCatching { Firebase.auth }.getOrNull() ?: return null
+            val db = configureBoundedCache(
+                FirebaseFirestore.getInstance(appCtx.getString(R.string.firestore_database_id))
+            )
+            AuraCloudSyncRepository(db = db, auth = auth)
+        }.getOrNull()
 
         fun configureBoundedCache(db: FirebaseFirestore): FirebaseFirestore {
             runCatching {

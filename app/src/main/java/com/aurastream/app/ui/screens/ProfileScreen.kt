@@ -662,7 +662,7 @@ fun ProfileScreen(
                                         }
                                     }
                                 }
-                            } else {
+                            } else if (isGoogleCloudAuthAvailable(context)) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1618,6 +1618,7 @@ fun ProfileScreen(
             AuthMode.EMAIL -> listOf(Color(0xFF16A34A), Color(0xFF15803D))
             AuthMode.GUEST -> listOf(Color(0xFF475569), Color(0xFF1E293B))
         }
+        val googleAuthAvailable = remember(context) { isGoogleCloudAuthAvailable(context) }
         val syncSummaryText = when (uiState.authMode) {
             AuthMode.GOOGLE -> when {
                 uiState.cloudSyncError != null -> "Sync issue: ${uiState.cloudSyncError}"
@@ -1633,8 +1634,16 @@ fun ProfileScreen(
                 uiState.cloudSynced -> "Favorites, Watch Later, History & Settings synced to Cloud"
                 else -> "Connecting to Cloud sync..."
             }
-            AuthMode.EMAIL -> "Saved on this device. Connect Google anytime for cloud backup."
-            AuthMode.GUEST -> "Guest session stays on this device. Connect Google for cloud sync."
+            AuthMode.EMAIL -> if (googleAuthAvailable) {
+                "Saved on this device. Connect Google anytime for cloud backup."
+            } else {
+                "Saved locally in your private on-device vault."
+            }
+            AuthMode.GUEST -> if (googleAuthAvailable) {
+                "Guest session stays on this device. Connect Google for cloud sync."
+            } else {
+                "Guest session saved locally on this device."
+            }
         }
 
         ModalBottomSheet(
@@ -1771,7 +1780,7 @@ fun ProfileScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(if (uiState.isSyncingCloud) "Syncing Library..." else "Sync Library Now")
                     }
-                } else {
+                } else if (googleAuthAvailable) {
                     OutlinedButton(
                         enabled = !isSigningOut && !isLinkingGoogle,
                         onClick = {
@@ -1779,9 +1788,12 @@ fun ProfileScreen(
                             scope.launch {
                                 val err = performInteractiveGoogleSignIn(context)
                                 isLinkingGoogle = false
+                                val hasCurrentUser = runCatching {
+                                    com.google.firebase.auth.FirebaseAuth.getInstance().currentUser != null
+                                }.getOrDefault(false)
                                 if (!err.isNullOrBlank()) {
                                     viewModel.showToast(err)
-                                } else if (com.google.firebase.auth.FirebaseAuth.getInstance().currentUser != null) {
+                                } else if (hasCurrentUser) {
                                     showAccountSheet = false
                                 }
                             }

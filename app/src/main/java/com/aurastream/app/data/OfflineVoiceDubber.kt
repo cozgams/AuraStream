@@ -286,7 +286,7 @@ object OfflineVoiceDubber {
 
         val hasTestOverrides = testScriptTranscriberOverride != null || testVoiceSynthesizerOverride != null
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic()
+        val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable(context)
         val epDir = resolveEpisodeDir(mediaDir, videoId, epNum)
         val effectiveSubtitleCues = if (subtitleCues.isNotEmpty()) {
             if (epDir.exists()) saveSubtitleCues(mediaDir, videoId, epNum, subtitleCues)
@@ -436,7 +436,7 @@ object OfflineVoiceDubber {
             if (normalizedLines.isEmpty()) {
                 return@withContext Result.failure(
                     IllegalStateException(
-                        if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && !AuraGeminiKeyManager.shouldUseFirebaseAiLogic()) {
+                        if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && !AuraGeminiKeyManager.isFirebaseAiAvailable(context)) {
                             "Add your free Google AI Studio API key in Settings to translate spoken dialogue."
                         } else {
                             "No spoken dialogue detected in this episode."
@@ -559,7 +559,7 @@ object OfflineVoiceDubber {
         promptText: String
     ): List<DubLine> {
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic()
+        val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable()
 
         if (hasUserKeyPool) {
             try {
@@ -624,7 +624,7 @@ object OfflineVoiceDubber {
         // Batch-translate CJK cues via User Multi-Key Pool or Personal Edition Firebase AI Logic
         val translatedByIndex = mutableMapOf<Int, String>()
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic()
+        val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable()
         val cjkIndices = rawCues.indices.filter { DramaTranslator.containsCjk(rawCues[it].text) }
         if (cjkIndices.isNotEmpty() && (hasUserKeyPool || canUseFirebaseAi)) {
             val prompt = buildString {
@@ -718,7 +718,7 @@ object OfflineVoiceDubber {
                 // If TTS model/modality is unsupported on this key/region (404 or non-key 400),
                 // short-circuit to fast on-device multi-pitch Android TTS for the rest of this episode.
                 if (e.httpCode == 404 || (e.httpCode == 400 && !AuraGeminiKeyManager.isApiKeyRejectionError(e.httpCode, e.message))) {
-                    if (!AuraGeminiKeyManager.shouldUseFirebaseAiLogic()) {
+                    if (!AuraGeminiKeyManager.isFirebaseAiAvailable()) {
                         geminiTtsDisabledForRun.set(true)
                     }
                 }
@@ -728,8 +728,8 @@ object OfflineVoiceDubber {
             }
         }
 
-        // 2. On Public Edition, never call Firebase.ai; fall back cleanly to on-device Android TTS
-        if (!AuraGeminiKeyManager.shouldUseFirebaseAiLogic()) {
+        // 2. When Firebase AI Logic is unavailable (Public Edition or no google-services.json), fall back cleanly to on-device Android TTS
+        if (!AuraGeminiKeyManager.isFirebaseAiAvailable()) {
             return null
         }
 

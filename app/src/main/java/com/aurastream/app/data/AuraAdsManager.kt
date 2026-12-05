@@ -680,8 +680,8 @@ object AuraAdsManager {
         }
     }
 
-    private fun resolveActiveActivity(context: Context?): Activity? {
-        val candidate = (context as? Activity) ?: currentActivityRef?.get()
+    internal fun resolveActiveActivity(context: Context?): Activity? {
+        val candidate = AppUpdater.findActivity(context) ?: currentActivityRef?.get()
         return candidate?.takeIf { !it.isFinishing && !it.isDestroyed }
     }
 
@@ -825,18 +825,20 @@ object AuraAdsManager {
         )
         if (!eligible) return false
 
+        val resolvedActivity = resolveActiveActivity(activity)
         val canLaunch = testExternalBrowserLauncherOverride != null ||
-            (activity != null && !activity.isFinishing && !activity.isDestroyed)
+            resolvedActivity != null ||
+            appContext != null
         if (!canLaunch) return false
 
         val shownAdMob = if (
             testExternalBrowserLauncherOverride == null &&
-            activity != null &&
+            resolvedActivity != null &&
             isAdMobInterstitialConfigured &&
             (AuraAdMobBridge.hasReadyInterstitial() || !isProviderCoolingDown(AdProvider.ADMOB_INTERSTITIAL, nowMs))
         ) {
             AuraAdMobBridge.showInterstitialIfReady(
-                activity = activity,
+                activity = resolvedActivity,
                 unitId = admobInterstitialUnitId
             )
         } else {
@@ -844,7 +846,7 @@ object AuraAdsManager {
         }
 
         val launched = shownAdMob || openExternalAdUrl(
-            context = activity ?: appContext,
+            context = resolvedActivity ?: appContext,
             rawUrl = adsterraSmartlinkUrl,
             nowMs = nowMs
         )

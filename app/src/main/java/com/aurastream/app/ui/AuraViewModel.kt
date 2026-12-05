@@ -3543,9 +3543,12 @@ class AuraViewModel(
 
         val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
             OfflineVoiceDubber.testVoiceSynthesizerOverride != null
+        val hasSavedOrCachedSubtitles = !_uiState.value.playInfoCache[key]?.subtitles.isNullOrEmpty() ||
+            OfflineVoiceDubber.loadSavedSubtitleCues(repository.offlineMediaDir(), videoId, epNum).isNotEmpty()
         if (!hasTestOverrides &&
-            AuraGeminiKeyManager.isPublicAdsEdition() &&
-            !AuraGeminiKeyManager.hasActiveOrUsableKey()
+            !AuraGeminiKeyManager.isFirebaseAiAvailable(repository.appContext) &&
+            !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
+            !hasSavedOrCachedSubtitles
         ) {
             if (!silent) {
                 _uiState.update { it.copy(showApiKeySetupModal = true) }

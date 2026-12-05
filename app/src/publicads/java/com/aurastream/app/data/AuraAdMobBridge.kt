@@ -93,7 +93,7 @@ import java.util.concurrent.atomic.AtomicReference
 object AuraAdMobBridge {
     private const val TAG = "AuraAdMob"
     const val isSdkAvailable: Boolean = true
-    private const val AD_LOAD_STALL_TIMEOUT_MS: Long = 15_000L
+    private const val AD_LOAD_STALL_TIMEOUT_MS: Long = 6_000L
     private const val INTERSTITIAL_RETRY_DELAY_MS: Long = 45_000L
 
     private val sdkInitStarted = AtomicBoolean(false)
@@ -274,6 +274,10 @@ object AuraAdMobBridge {
                             Log.w(TAG, "Interstitial show failed (code=${adError.code}): ${adError.message}")
                             lastInterstitialStatus = "Show failed (code ${adError.code})"
                             AuraAdsManager.recordProviderFailure(AdProvider.ADMOB_INTERSTITIAL)
+                            AuraAdsManager.openExternalAdUrl(
+                                context = activity,
+                                rawUrl = AuraAdsManager.adsterraSmartlinkUrl
+                            )
                             dispatchDismissed()
                             preloadInterstitial(appCtx, unitId)
                         }
@@ -282,6 +286,10 @@ object AuraAdMobBridge {
                 }.onFailure { err ->
                     Log.w(TAG, "Interstitial show threw: ${err.message}")
                     AuraAdsManager.recordProviderFailure(AdProvider.ADMOB_INTERSTITIAL)
+                    AuraAdsManager.openExternalAdUrl(
+                        context = activity,
+                        rawUrl = AuraAdsManager.adsterraSmartlinkUrl
+                    )
                     dispatchDismissed()
                     preloadInterstitial(appCtx, unitId)
                 }
@@ -354,6 +362,7 @@ object AuraAdMobBridge {
 
             val adaptiveSize = remember(context, widthDp) {
                 runCatching {
+                    @Suppress("DEPRECATION")
                     AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(context, widthDp)
                 }.getOrDefault(AdSize.BANNER)
             }
@@ -448,46 +457,60 @@ object AuraAdMobBridge {
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (adReady) auraColors.surface1 else Color.Transparent,
-                border = if (adReady) BorderStroke(0.75.dp, auraColors.borderSubtle) else null,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("aura_banner_ad_$placementKey")
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = if (adReady) 6.dp else 0.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    if (adReady) {
-                        Text(
-                            text = "Sponsored · AdMob",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = auraColors.textMuted,
-                            modifier = Modifier.padding(horizontal = 8.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (!adReady) {
+                    com.aurastream.app.ui.components.DirectLinkNativeBannerCard(
+                        placementKey = placementKey,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (adReady) auraColors.surface1 else Color.Transparent,
+                    border = if (adReady) BorderStroke(0.75.dp, auraColors.borderSubtle) else null,
+                    modifier = if (adReady) {
+                        Modifier
+                            .fillMaxWidth()
+                            .testTag("aura_banner_ad_$placementKey")
+                    } else {
+                        Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
                     }
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        AndroidView(
-                            factory = {
-                                (adView.parent as? ViewGroup)?.removeView(adView)
-                                adView
-                            },
-                            update = { view ->
-                                if (adReady) {
-                                    view.requestLayout()
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = if (adReady) bannerHeightDp else 1.dp)
-                        )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = if (adReady) 6.dp else 0.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        if (adReady) {
+                            Text(
+                                text = "Sponsored · AdMob",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = auraColors.textMuted,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                        }
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            AndroidView(
+                                factory = {
+                                    (adView.parent as? ViewGroup)?.removeView(adView)
+                                    adView
+                                },
+                                update = { view ->
+                                    if (adReady) {
+                                        view.requestLayout()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = if (adReady) bannerHeightDp else 1.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -596,7 +619,14 @@ object AuraAdMobBridge {
             }
         }
 
-        val activeNativeAd = loadedNativeAd ?: return
+        val activeNativeAd = loadedNativeAd
+        if (activeNativeAd == null) {
+            com.aurastream.app.ui.components.DirectLinkNativeBannerCard(
+                placementKey = placementKey,
+                modifier = modifier
+            )
+            return
+        }
         val isDark = auraColors.isDark
 
         Surface(

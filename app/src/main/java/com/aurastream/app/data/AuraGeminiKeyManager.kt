@@ -205,6 +205,22 @@ object AuraGeminiKeyManager {
      */
     fun shouldUseFirebaseAiLogic(): Boolean = !isPublicAdsEdition()
 
+    /**
+     * Returns true only when `Firebase.ai` is permitted by edition rules AND a default
+     * `FirebaseApp` is initialized at runtime (i.e. `google-services.json` was present at build time).
+     */
+    fun isFirebaseAiAvailable(context: android.content.Context? = null): Boolean {
+        if (!shouldUseFirebaseAiLogic()) return false
+        return runCatching {
+            val apps = if (context != null) {
+                com.google.firebase.FirebaseApp.getApps(context)
+            } else {
+                listOfNotNull(runCatching { com.google.firebase.FirebaseApp.getInstance() }.getOrNull())
+            }
+            apps.isNotEmpty()
+        }.getOrDefault(false)
+    }
+
     fun hasActiveOrUsableKey(nowMs: Long = System.currentTimeMillis()): Boolean =
         _poolState.value.slots.any { it.isUsableForRotation(nowMs) }
 

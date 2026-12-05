@@ -1480,6 +1480,7 @@ fun HomeFeedScreen(
                                 append("\nGenres: ${topTags.joinToString(", ")}")
                             }
                             append("\nShared from AuraStream")
+                            append("\nDownload app: ${com.aurastream.app.data.AppUpdater.OFFICIAL_DOWNLOAD_PAGE_URL}")
                         }
                         val sendIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"

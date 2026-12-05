@@ -4091,6 +4091,75 @@ class AppUpdaterAndPlaybackTests {
         assertEquals(1, clearedAll)
         assertEquals(0, AuraApiClient.apiCacheEntryCount())
     }
+
+    @Test
+    fun firebaseFreeRuntimeGuardsHandleMissingGoogleServicesCleanly() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.google.firebase.FirebaseApp.clearInstancesForTest()
+
+        // 1. Without an initialized FirebaseApp, Google Cloud Auth and Firebase AI Logic must report unavailable
+        assertFalse(
+            "Google Cloud Auth must report unavailable when FirebaseApp is not initialized",
+            com.aurastream.app.ui.screens.isGoogleCloudAuthAvailable(ctx)
+        )
+        assertFalse(
+            "Firebase AI Logic must report unavailable when FirebaseApp is not initialized",
+            com.aurastream.app.data.AuraGeminiKeyManager.isFirebaseAiAvailable(ctx)
+        )
+
+        // 2. Cloud sync factory must safely return null instead of throwing when FirebaseApp is uninitialized
+        assertEquals(null, com.aurastream.app.data.AuraCloudSyncRepository.createOrNull(ctx))
+
+        // 3. Requesting voice dubbing without FirebaseApp or an API key must open the API key setup modal cleanly instead of crashing
+        com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = null
+        com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = null
+        com.aurastream.app.data.AuraGeminiKeyManager.syncKeysFromStorage("", emptyList())
+        val repo = AuraRepository(ctx, accountKey = "firebase_free_guard_test")
+        val vm = AuraViewModel(repo)
+        vm.dubOfflineEpisodeToEnglishVoice(videoId = 999888, epNum = 1, forceRegenerate = true, silent = false)
+        assertTrue(
+            "When FirebaseApp is absent and no user API key is configured, dubbing must prompt for a Google AI Studio API key",
+            vm.uiState.value.showApiKeySetupModal
+        )
+    }
+
+    @Test
+    fun officialStoreDownloadPageAndManifestFallbackWorkEndToEnd() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals(
+            "https://aurastream-app-store.pages.dev/download/",
+            com.aurastream.app.data.AppUpdater.OFFICIAL_DOWNLOAD_PAGE_URL
+        )
+        assertEquals(
+            "https://aurastream-app-store.pages.dev/",
+            com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL
+        )
+
+        val simplifiedStoreJson = """
+            {
+              "version": "9.9.10",
+              "name": "AuraStream Store Release",
+              "notes": "Store channel release",
+              "download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
+              "asset_name": "AuraStream_v9.9.10_release.apk",
+              "size": 11536720
+            }
+        """.trimIndent()
+        val parsed = com.aurastream.app.data.AppUpdater.parseLatestReleaseJson(simplifiedStoreJson, "0.1.137")
+        assertNotNull("Simplified store version.json must parse into AppUpdateInfo", parsed)
+        assertEquals("9.9.10", parsed?.versionName)
+        assertEquals(
+            "https://aurastream-app-store.pages.dev/download/",
+            parsed?.htmlUrl
+        )
+        assertEquals(
+            "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
+            parsed?.downloadUrl
+        )
+
+        assertTrue(com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(ctx))
+        assertTrue(com.aurastream.app.data.AppUpdater.shareOfficialAppStoreLink(ctx))
+    }
 }
 
 

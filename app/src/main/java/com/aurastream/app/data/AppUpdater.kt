@@ -81,6 +81,11 @@ enum class InstallLaunchResult {
 object AppUpdater {
     const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/cozgams/AuraStream/releases/latest"
     const val GITHUB_RELEASES_PAGE = "https://github.com/cozgams/AuraStream/releases/latest"
+    const val OFFICIAL_APP_STORE_URL = "https://aurastream-app-store.pages.dev/"
+    const val OFFICIAL_DOWNLOAD_PAGE_URL = "https://aurastream-app-store.pages.dev/download/"
+    const val OFFICIAL_STORE_VERSION_JSON_URL = "https://aurastream-app-store.pages.dev/version.json"
+    const val OFFICIAL_APP_ADS_TXT_URL = "https://aurastream-app-store.pages.dev/app-ads.txt"
+    const val CLOUDFLARE_R2_FALLBACK_APK_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
     const val DEFAULT_MIN_APK_BYTES = 1024L * 1024L // 1 MB minimum sanity threshold for real APKs
 
     private val json = Json {
@@ -243,23 +248,43 @@ object AppUpdater {
         if (root["draft"]?.jsonPrimitive?.booleanOrNull == true) return null
         if (root["prerelease"]?.jsonPrimitive?.booleanOrNull == true) return null
 
-        val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val tagName = (root["tag_name"]?.jsonPrimitive?.contentOrNull
+            ?: root["version"]?.jsonPrimitive?.contentOrNull)
+            ?.trim()
+            .orEmpty()
         if (tagName.isBlank()) return null
         if (!isNewerVersion(tagName, currentVersion)) return null
 
-        val assets = root["assets"]?.jsonArray ?: return null
-        val selected = selectBestApkAsset(assets) ?: return null
+        val assets = root["assets"]?.jsonArray
+        val selected = if (assets != null) {
+            selectBestApkAsset(assets)
+        } else {
+            val directUrl = (root["download_url"]?.jsonPrimitive?.contentOrNull
+                ?: root["browser_download_url"]?.jsonPrimitive?.contentOrNull)
+                ?.trim()
+                .orEmpty()
+            if (directUrl.startsWith("https://", ignoreCase = true)) {
+                val assetName = root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
+                    ?: "AuraStream_v${normalizeVersion(tagName)}_release.apk"
+                val sizeBytes = root["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                SelectedApkAsset(name = assetName, downloadUrl = directUrl, sizeBytes = sizeBytes)
+            } else {
+                null
+            }
+        } ?: return null
 
         val normalizedVersion = normalizeVersion(tagName)
         val title = stripEmojis(root["name"]?.jsonPrimitive?.contentOrNull.orEmpty())
             .replace(Regex("\\s+"), " ")
             .trim()
             .takeIf { it.isNotBlank() } ?: "AuraStream v$normalizedVersion"
-        val body = root["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val body = (root["body"]?.jsonPrimitive?.contentOrNull
+            ?: root["notes"]?.jsonPrimitive?.contentOrNull).orEmpty()
         val publishedAt = root["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim()
             ?.takeIf { it.startsWith("https://", ignoreCase = true) }
-            ?: GITHUB_RELEASES_PAGE
+            ?: OFFICIAL_DOWNLOAD_PAGE_URL
 
         return AppUpdateInfo(
             versionName = normalizedVersion,
@@ -272,6 +297,39 @@ object AppUpdater {
             publishedAt = publishedAt,
             htmlUrl = htmlUrl
         )
+    }
+
+    fun openOfficialDownloadPage(context: Context, url: String = OFFICIAL_DOWNLOAD_PAGE_URL): Boolean {
+        val safeUrl = url.trim().takeIf { it.startsWith("https://", ignoreCase = true) }
+            ?: OFFICIAL_DOWNLOAD_PAGE_URL
+        return runCatching {
+            val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
+            val launchContext: Context = hostActivity ?: context
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            launchContext.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun shareOfficialAppStoreLink(context: Context): Boolean {
+        return runCatching {
+            val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
+            val launchContext: Context = hostActivity ?: context
+            val shareText = "Download AuraStream for Android from the official store:\n$OFFICIAL_DOWNLOAD_PAGE_URL"
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "AuraStream for Android")
+                putExtra(Intent.EXTRA_TEXT, shareText)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share AuraStream").apply {
+                if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            launchContext.startActivity(chooser)
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -320,6 +378,22 @@ object AppUpdater {
         else -> null
     }
 
+    private fun fetchStoreManifestFallback(currentVersion: String): AppUpdateInfo? = runCatching {
+        val req = Request.Builder()
+            .url(OFFICIAL_STORE_VERSION_JSON_URL)
+            .header("Accept", "application/json")
+            .header("User-Agent", "AuraStream-Android/$currentVersion")
+            .get()
+            .build()
+        client(15L).newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) {
+                parseLatestReleaseJson(resp.body?.string().orEmpty(), currentVersion)
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+
     suspend fun checkForUpdate(
         currentVersion: String = BuildConfig.VERSION_NAME
     ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
@@ -337,11 +411,15 @@ object AppUpdater {
                         val body = response.body?.string().orEmpty()
                         parseLatestReleaseJson(body, currentVersion)
                     }
-                    404 -> null
-                    403 -> error("GitHub API rate limit reached. Try again in a moment.")
-                    else -> error("Update server returned HTTP ${response.code}")
+                    404 -> fetchStoreManifestFallback(currentVersion)
+                    403 -> fetchStoreManifestFallback(currentVersion)
+                        ?: error("GitHub API rate limit reached. Try again in a moment.")
+                    else -> fetchStoreManifestFallback(currentVersion)
+                        ?: error("Update server returned HTTP ${response.code}")
                 }
             }
+        }.recoverCatching { err ->
+            fetchStoreManifestFallback(currentVersion) ?: throw err
         }
     }
 

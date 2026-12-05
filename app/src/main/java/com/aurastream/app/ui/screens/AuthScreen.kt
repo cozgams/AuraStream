@@ -97,8 +97,10 @@ suspend fun signOutFromFirebase(
 }
 
 private suspend fun exchangeGoogleIdToken(idToken: String) {
+    val auth = runCatching { Firebase.auth }.getOrNull()
+        ?: throw IllegalStateException("Google Cloud authentication is not configured on this build.")
     val credential = GoogleAuthProvider.getCredential(idToken, null)
-    Firebase.auth.signInWithCredential(credential).await()
+    auth.signInWithCredential(credential).await()
 }
 
 private fun resolveWebClientId(context: Context): String {
@@ -108,7 +110,15 @@ private fun resolveWebClientId(context: Context): String {
     }.getOrDefault("")
 }
 
+fun isGoogleCloudAuthAvailable(context: Context): Boolean {
+    return runCatching {
+        com.google.firebase.FirebaseApp.getApps(context).isNotEmpty() &&
+            resolveWebClientId(context).isNotBlank()
+    }.getOrDefault(false)
+}
+
 private suspend fun attemptAutoSignIn(context: Context): String? {
+    if (!isGoogleCloudAuthAvailable(context)) return null
     val webClientId = resolveWebClientId(context)
     if (webClientId.isBlank()) return null
     val credentialManager = CredentialManager.create(context)
@@ -144,6 +154,9 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
 }
 
 internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
+    if (!isGoogleCloudAuthAvailable(context)) {
+        return "Google Cloud Sign-In is not configured on this build. Please use Email Sign-In or Guest Mode."
+    }
     val webClientId = resolveWebClientId(context)
     if (webClientId.isBlank()) {
         return "Google Sign-In is not configured on this build. Please use Email Sign-In or Guest Mode below."
@@ -233,9 +246,12 @@ fun AuthScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var savedAccounts by remember { mutableStateOf(accountStore.listSavedEmailAccounts()) }
+    val googleAuthAvailable = remember(context) { isGoogleCloudAuthAvailable(context) }
 
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(context)
+    LaunchedEffect(googleAuthAvailable) {
+        if (googleAuthAvailable) {
+            attemptAutoSignIn(context)
+        }
     }
 
     fun submitEmailAuth() {
@@ -389,79 +405,81 @@ fun AuthScreen(
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        // Official-style Google Sign-In Button
-                        OutlinedButton(
-                            onClick = {
-                                if (!isGoogleLoading && !isEmailLoading) {
-                                    isGoogleLoading = true
-                                    errorMessage = null
-                                    infoMessage = null
-                                    scope.launch {
-                                        val err = performInteractiveGoogleSignIn(context)
-                                        errorMessage = err
-                                        isGoogleLoading = false
+                        if (googleAuthAvailable) {
+                            // Official-style Google Sign-In Button
+                            OutlinedButton(
+                                onClick = {
+                                    if (!isGoogleLoading && !isEmailLoading) {
+                                        isGoogleLoading = true
+                                        errorMessage = null
+                                        infoMessage = null
+                                        scope.launch {
+                                            val err = performInteractiveGoogleSignIn(context)
+                                            errorMessage = err
+                                            isGoogleLoading = false
+                                        }
                                     }
+                                },
+                                enabled = !isGoogleLoading && !isEmailLoading,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    1.1.dp,
+                                    if (auraColors.isDark) Color.White.copy(alpha = 0.22f) else Color(0xFFCBD5E1)
+                                ),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (auraColors.isDark) Color.White else Color(0xFFFFFFFF),
+                                    contentColor = Color(0xFF0F172A)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                                    .testTag("google_sign_in_button")
+                            ) {
+                                if (isGoogleLoading) {
+                                    CircularProgressIndicator(
+                                        color = auraColors.accent,
+                                        strokeWidth = 2.4.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Signing in...",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF0F172A)
+                                    )
+                                } else {
+                                    GoogleGMark(modifier = Modifier.size(20.dp))
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Continue with Google",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF0F172A)
+                                    )
                                 }
-                            },
-                            enabled = !isGoogleLoading && !isEmailLoading,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(
-                                1.1.dp,
-                                if (auraColors.isDark) Color.White.copy(alpha = 0.22f) else Color(0xFFCBD5E1)
-                            ),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (auraColors.isDark) Color.White else Color(0xFFFFFFFF),
-                                contentColor = Color(0xFF0F172A)
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                                .testTag("google_sign_in_button")
-                        ) {
-                            if (isGoogleLoading) {
-                                CircularProgressIndicator(
-                                    color = auraColors.accent,
-                                    strokeWidth = 2.4.dp,
-                                    modifier = Modifier.size(18.dp)
+                            }
+
+                            // Clean Divider
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                HorizontalDivider(
+                                    modifier = Modifier.weight(1f),
+                                    color = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
                                 )
-                                Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = "Signing in...",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF0F172A)
+                                    text = "or with email",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = auraColors.textMuted,
+                                    modifier = Modifier.padding(horizontal = 12.dp)
                                 )
-                            } else {
-                                GoogleGMark(modifier = Modifier.size(20.dp))
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = "Continue with Google",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF0F172A)
+                                HorizontalDivider(
+                                    modifier = Modifier.weight(1f),
+                                    color = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
                                 )
                             }
-                        }
-
-                        // Clean Divider
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            HorizontalDivider(
-                                modifier = Modifier.weight(1f),
-                                color = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
-                            )
-                            Text(
-                                text = "or with email",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = auraColors.textMuted,
-                                modifier = Modifier.padding(horizontal = 12.dp)
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.weight(1f),
-                                color = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
-                            )
                         }
 
                         // Saved Accounts Quick-Switch Strip (shown only when saved accounts exist)

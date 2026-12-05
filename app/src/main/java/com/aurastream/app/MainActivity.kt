@@ -555,7 +555,7 @@ fun AuraStreamApp(
                         lastAdTrackedSceneKey = sceneKey
                         if (prev != null && prev != sceneKey && !isOverVideo) {
                             AuraAdsManager.onMeaningfulNavigation(
-                                activity = context as? Activity,
+                                activity = AuraAdsManager.resolveActiveActivity(context),
                                 isVideoScreen = false,
                                 isCleanViewOrLocked = isVideoSceneHidden
                             )

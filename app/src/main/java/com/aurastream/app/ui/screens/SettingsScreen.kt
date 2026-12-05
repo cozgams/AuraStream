@@ -575,6 +575,28 @@ fun SettingsScreen(
                     )
                     GroupDivider()
                     SettingsDisclosureRow(
+                        title = "Official Download Page",
+                        value = "aurastream-app-store.pages.dev/download/",
+                        testTag = "official_store_button",
+                        onClick = {
+                            if (!com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(context)) {
+                                viewModel.showToast("Could not open browser")
+                            }
+                        }
+                    )
+                    GroupDivider()
+                    SettingsDisclosureRow(
+                        title = "Share AuraStream",
+                        value = "Send official store link",
+                        testTag = "share_app_store_button",
+                        onClick = {
+                            if (!com.aurastream.app.data.AppUpdater.shareOfficialAppStoreLink(context)) {
+                                viewModel.showToast("No share app available")
+                            }
+                        }
+                    )
+                    GroupDivider()
+                    SettingsDisclosureRow(
                         title = "About AuraStream",
                         value = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
                             "v${BuildConfig.VERSION_NAME}"
@@ -636,6 +658,11 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = auraColors.textSecondary
                     )
+                    Text(
+                        text = "Official Download: ${com.aurastream.app.data.AppUpdater.OFFICIAL_DOWNLOAD_PAGE_URL}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textMuted
+                    )
                     if (AuraAdsManager.isAdsEnabled) {
                         Text(
                             text = "Ad Status: ${AuraAdsManager.adMobDiagnosticsSummary()}",
@@ -651,6 +678,19 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(onClick = { showAboutDialog = false }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAboutDialog = false
+                        com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(context)
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("about_visit_store_button")
+                ) {
+                    Text("Visit Store")
+                }
             }
         )
     }
@@ -751,11 +791,23 @@ fun SettingsScreen(
             },
             dismissButton = {
                 if (!updateState.isDownloading) {
-                    TextButton(
-                        onClick = { showUpdateDialog = false },
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("Later")
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = {
+                                com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(context)
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_update_store_button")
+                        ) {
+                            Text("Store Page")
+                        }
+                        TextButton(
+                            onClick = { showUpdateDialog = false },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Later")
+                        }
                     }
                 }
             }

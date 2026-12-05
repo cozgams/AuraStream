@@ -151,6 +151,7 @@ jobs:
           PUB_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
           if [ -n "$PUB_APK" ] && [ -f "$PUB_APK" ]; then
             cp "$PUB_APK" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
+            cp "$PUB_APK" "artifacts/AuraStream_public_latest.apk"
           fi
 
       - name: Generate Checksums and Verify Artifacts
