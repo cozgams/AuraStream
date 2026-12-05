@@ -168,6 +168,42 @@ jobs:
           cat artifacts/SHA256SUMS.txt
           cat artifacts/release.json
 
+      - name: Generate release summary with Cloudflare Workers AI
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          SIZE_LABEL="$(python3 -c 'import json; print(json.load(open("artifacts/release.json"))["size_label"])')"
+          PROMPT="Write one concise release-note sentence for AuraStream public Android release v${VERSION} (${SIZE_LABEL}). Mention that it is the latest public build for mature viewers. Do not mention infrastructure, secrets, AI, or internal tooling."
+          BODY="$(python3 -c 'import json,sys; print(json.dumps({"prompt":sys.argv[1]}))' "$PROMPT")"
+          AI_URL="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+          AI_RESPONSE=""
+          if [ -n "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            AI_RESPONSE="$(curl -fsS --max-time 30 "$AI_URL" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' --data "$BODY" || true)"
+          elif [ -n "${CLOUDFLARE_API_KEY:-}" ] && [ -n "${CLOUDFLARE_EMAIL:-}" ]; then
+            AI_RESPONSE="$(curl -fsS --max-time 30 "$AI_URL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY" -H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H 'Content-Type: application/json' --data "$BODY" || true)"
+          fi
+          SUMMARY="$(python3 - "$AI_RESPONSE" "$VERSION" "$SIZE_LABEL" <<'PY'
+          import json, sys
+          raw, version, size = sys.argv[1:]
+          summary = "AuraStream public release v%s is ready for mature viewers (%s)." % (version, size)
+          if raw:
+              try:
+                  candidate = json.loads(raw).get("result", {}).get("response", "").strip()
+                  if candidate:
+                      summary = " ".join(candidate.split())
+              except Exception:
+                  pass
+          print(summary[:400])
+          PY
+          )"
+          printf '%s\n' "$SUMMARY" > artifacts/release-summary.md
+          printf '%s\n' "$SUMMARY"
+
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -181,6 +217,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "AuraStream ${{ steps.meta.outputs.tag }}"
           files: artifacts/*
+          body_path: artifacts/release-summary.md
           generate_release_notes: true
           make_latest: "true"
 
