@@ -231,13 +231,18 @@ jobs:
             echo "Missing CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL, or CLOUDFLARE_ACCOUNT_ID GitHub Actions secret." >&2
             exit 1
           fi
+          cat > wrangler-r2.toml <<EOF
+          account_id = "${CLOUDFLARE_ACCOUNT_ID}"
+          EOF
           npx --yes wrangler@4.171.0 r2 object put \
             aurastream-app-files/aurastream.apk \
             --file "artifacts/AuraStream_v${{ steps.meta.outputs.version }}_public_ads_release.apk" \
             --content-type application/vnd.android.package-archive \
-            --remote
+            --remote \
+            --config wrangler-r2.toml
           npx --yes wrangler@4.171.0 r2 object put \
             aurastream-app-files/release.json \
             --file artifacts/release.json \
             --content-type application/json \
-            --remote
+            --remote \
+            --config wrangler-r2.toml
