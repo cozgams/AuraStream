@@ -119,28 +119,16 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved version=$VER tag=$TAG"
 
-      - name: Build Personal Release and Debug APKs
+      - name: Build Personal Release APK
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          gradle :app:assembleRelease :app:assembleDebug --no-daemon
+          gradle :app:assembleRelease --no-daemon
           REL_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
-          DBG_APK="$(find app/build/outputs/apk/debug -name '*.apk' | head -n1)"
-          if [ -n "$REL_APK" ] && [ -f "$REL_APK" ]; then
-            cp "$REL_APK" "artifacts/AuraStream_v${VERSION}.apk"
-            cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_release.apk"
-            cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_personal_release.apk"
-            cp "$REL_APK" "artifacts/AuraStream_latest.apk"
-          fi
-          if [ -n "$DBG_APK" ] && [ -f "$DBG_APK" ]; then
-            cp "$DBG_APK" "artifacts/AuraStream_v${VERSION}_debug.apk"
-            if [ ! -f "artifacts/AuraStream_v${VERSION}.apk" ]; then
-              cp "$DBG_APK" "artifacts/AuraStream_v${VERSION}.apk"
-              cp "$DBG_APK" "artifacts/AuraStream_latest.apk"
-            fi
-          fi
+          test -n "$REL_APK" && test -f "$REL_APK"
+          cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_personal_release.apk"
 
       - name: Build Public Ads Release APK
         env:
@@ -157,6 +145,7 @@ jobs:
       - name: Generate Checksums and Verify Artifacts
         run: |
           set -euo pipefail
+          test "$(find artifacts -maxdepth 1 -type f -name '*.apk' | wc -l)" -eq 2
           (cd artifacts && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh artifacts/
           cat artifacts/SHA256SUMS.txt
