@@ -234,6 +234,8 @@ jobs:
           cat > wrangler-r2.toml <<EOF
           account_id = "${CLOUDFLARE_ACCOUNT_ID}"
           EOF
+          npx --yes wrangler@4.171.0 whoami --config wrangler-r2.toml
+          npx --yes wrangler@4.171.0 r2 bucket list --config wrangler-r2.toml
           npx --yes wrangler@4.171.0 r2 object put \
             aurastream-app-files/aurastream.apk \
             --file "artifacts/AuraStream_v${{ steps.meta.outputs.version }}_public_ads_release.apk" \
