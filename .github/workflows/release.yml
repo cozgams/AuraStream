@@ -222,29 +222,21 @@ jobs:
 
       - name: Publish public APK to Cloudflare R2 stable download URL
         env:
-          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
-          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_UPLOAD_TOKEN: ${{ secrets.R2_UPLOAD_TOKEN }}
+          R2_UPLOAD_URL: https://aurastream-release-ingest.aaateam2.workers.dev
         run: |
           set -euo pipefail
-          if [ -z "${CLOUDFLARE_API_KEY:-}" ] || [ -z "${CLOUDFLARE_EMAIL:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "Missing CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL, or CLOUDFLARE_ACCOUNT_ID GitHub Actions secret." >&2
+          if [ -z "${R2_UPLOAD_TOKEN:-}" ]; then
+            echo "Missing R2_UPLOAD_TOKEN GitHub Actions secret." >&2
             exit 1
           fi
-          cat > wrangler-r2.toml <<EOF
-          account_id = "${CLOUDFLARE_ACCOUNT_ID}"
-          EOF
-          npx --yes wrangler@4.171.0 whoami --config wrangler-r2.toml
-          npx --yes wrangler@4.171.0 r2 bucket list --config wrangler-r2.toml
-          npx --yes wrangler@4.171.0 r2 object put \
-            aurastream-app-files/aurastream.apk \
-            --file "artifacts/AuraStream_v${{ steps.meta.outputs.version }}_public_ads_release.apk" \
-            --content-type application/vnd.android.package-archive \
-            --remote \
-            --config wrangler-r2.toml
-          npx --yes wrangler@4.171.0 r2 object put \
-            aurastream-app-files/release.json \
-            --file artifacts/release.json \
-            --content-type application/json \
-            --remote \
-            --config wrangler-r2.toml
+          curl --fail-with-body --retry 3 --max-time 120 \
+            -X POST "$R2_UPLOAD_URL/upload/apk" \
+            -H "Authorization: Bearer $R2_UPLOAD_TOKEN" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@artifacts/AuraStream_v${{ steps.meta.outputs.version }}_public_ads_release.apk"
+          curl --fail-with-body --retry 3 --max-time 30 \
+            -X POST "$R2_UPLOAD_URL/upload/release-json" \
+            -H "Authorization: Bearer $R2_UPLOAD_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary @artifacts/release.json
