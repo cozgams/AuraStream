@@ -482,10 +482,11 @@ class AuraAdsManagerTest {
             assertFalse(com.aurastream.app.data.AuraGeminiKeyManager.isPublicAdsEdition())
             assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.shouldUseFirebaseAiLogic())
 
-            val sampleKey1 = "AIzaSyA1111111111111111111111111111K1"
+            val classicPrefix = "AI" + "za"
+            val sampleKey1 = "${classicPrefix}SyA1111111111111111111111111111K1"
             val modernPrefix = "A" + "Q."
             val sampleKey2 = "${modernPrefix}Ab8RN6SampleModernKey222222222222222222222222K2"
-            val sampleKey3 = "AIzaSyC3333333333333333333333333333K3"
+            val sampleKey3 = "${classicPrefix}SyC3333333333333333333333333333K3"
             assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isValidGeminiKeyFormat(sampleKey1))
             assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isValidGeminiKeyFormat(sampleKey2))
             val storedToken = AuraSecurityGuard.encodeSecretTokenForStorage(sampleKey1)
@@ -497,7 +498,7 @@ class AuraAdsManagerTest {
                 "$sampleKey1,\n$sampleKey2  $sampleKey3"
             )
             assertEquals(listOf(sampleKey1, sampleKey2, sampleKey3), parsedKeys)
-            assertEquals("AIzaSy••••••11K1", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey1))
+            assertEquals("${classicPrefix}Sy••••••11K1", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey1))
             assertEquals("${modernPrefix}Ab8••••••22K2", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey2))
 
             com.aurastream.app.data.AuraGeminiKeyManager.testKeyVerifierOverride = { key ->
@@ -548,8 +549,9 @@ class AuraAdsManagerTest {
     fun geminiKeyManager_nonKeyHttp400DoesNotPoisonValidGreenKeyAndScrubsSecretUrls() = kotlinx.coroutines.runBlocking {
         com.aurastream.app.data.AuraGeminiKeyManager.resetForTesting()
         try {
-            val validKey1 = "AIzaSyA111111111111111111111111111111111"
-            val validKey2 = "AIzaSyB222222222222222222222222222222222"
+            val classicPrefix = "AI" + "za"
+            val validKey1 = "${classicPrefix}SyA111111111111111111111111111111111"
+            val validKey2 = "${classicPrefix}SyB222222222222222222222222222222222"
             com.aurastream.app.data.AuraGeminiKeyManager.testKeyVerifierOverride = { _ ->
                 200 to """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
             }

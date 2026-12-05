@@ -1,8 +1,11 @@
 # AuraStream release automation
 
-The `Build and Release Android APK` workflow builds the personal release, personal debug, and public ads APKs, publishes all artifacts to the GitHub release, and publishes `AuraStream_public_latest.apk` to the stable Cloudflare R2 object `aurastream-app-files/aurastream.apk`.
+The `Build and Release Android APK` workflow (`.github/workflows/release.yml`) builds and publishes strictly two APK files:
 
-The website already downloads that stable R2 URL, so future public APK releases do not require editing or redeploying the website.
+1. `AuraStream_v<VERSION>_personal_release.apk` (Personal Edition, `com.aurastream.app`, Ad-Free)
+2. `AuraStream_v<VERSION>_public_ads_release.apk` (Public Edition, `com.aurastream.publicapp`, Adsterra)
+
+Before publishing, the workflow verifies that `find artifacts -maxdepth 1 -type f -name '*.apk' | wc -l` is strictly `2`, generates `artifacts/SHA256SUMS.txt`, publishes only those three files to the GitHub Release, and uploads `artifacts/AuraStream_v<VERSION>_public_ads_release.apk` to the Cloudflare R2 object `aurastream-app-files/aurastream.apk` (`https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk`).
 
 ## One-time repository secrets
 
@@ -12,4 +15,4 @@ The repository stores these values as encrypted GitHub Actions secrets:
 - `CLOUDFLARE_EMAIL`
 - `CLOUDFLARE_ACCOUNT_ID`
 
-The workflow uses them only during the R2 upload step. A scoped Cloudflare API token is preferable to a global API key; rotate the current key and replace the repository secret with a scoped token when available. After the secrets are present, pushing a version bump to `main` or running the release workflow manually will build all APKs, publish the GitHub release, and replace the stable public download object automatically.
+The workflow uses them only during the Cloudflare R2 upload step, and uses GitHub's built-in `GITHUB_TOKEN` for publishing the GitHub Release.

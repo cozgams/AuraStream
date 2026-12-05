@@ -54,12 +54,10 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Prepare signing keystore and optional google-services configuration
-        env:
-          GOOGLE_SERVICES_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
-          GOOGLE_SERVICES_SECRET_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+      - name: Prepare signing keystore
         run: |
           set -euo pipefail
+          chmod +x ./gradlew
           if [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           elif [ ! -f "debug.keystore" ]; then
@@ -73,16 +71,9 @@ jobs:
               -validity 10000 \
               -dname "CN=AuraStream,O=AAA,C=US"
           fi
-          if [ -n "${GOOGLE_SERVICES_SECRET_B64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_SECRET_B64" | base64 -d > app/google-services.json
-          elif [ -n "${GOOGLE_SERVICES_SECRET:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_SECRET" > app/google-services.json
-          else
-            echo "No GOOGLE_SERVICES_JSON secret configured; building cleanly without Google Services plugin."
-          fi
 
       - name: Run Unit Tests and Assemble Personal Debug APK
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
       - name: Run Unit Tests and Assemble Public Debug APK
-        run: gradle :app:testDebugUnitTest :app:assembleDebug -PaurastreamEdition=public --no-daemon
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PaurastreamEdition=public --no-daemon

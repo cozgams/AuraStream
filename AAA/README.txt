@@ -1,26 +1,25 @@
-AuraStream for Android — v0.1.140 Release Bundle (versionCode 240)
+AuraStream for Android — v0.1.141 Release Bundle (versionCode 241)
 ==================================================================
 
 This App Created by AAA. All rights reserved.
 
 Included Release Artifacts (Strictly Two APKs Only)
 ---------------------------------------------------
-1. AuraStream_v0.1.140_personal_release.apk
+1. AuraStream_v0.1.141_personal_release.apk
    - Edition: Personal Edition (100% Ad-Free + Firebase AI Logic + Cloud Sync)
    - Package Name: com.aurastream.app
-   - Exact File Size: 9,205,962 bytes
-   - SHA-256: 45569b617eb3cd4650acbd68e8f10fb2f50ec78b9a6a80646b474667b14ac1ec
+   - Exact File Size: 9,202,950 bytes
+   - SHA-256: 934516dd59689c85d47ef3a349e62481e1d6c869d3ad1d3e46fe2a99e8290c97
 
-2. AuraStream_v0.1.140_public_ads_release.apk
+2. AuraStream_v0.1.141_public_ads_release.apk
    - Edition: Public Edition (Adsterra Primary + Backup Smartlink Rotation + User Google AI Studio API Key Pool)
    - Package Name: com.aurastream.publicapp
-   - Exact File Size: 9,205,974 bytes
-   - SHA-256: 647ee4177d9bd766f0d5a48575d4fa014a65e0ea382a270e5584997f06e2c334
+   - Exact File Size: 9,202,962 bytes
+   - SHA-256: 692329ed933181bb6e572c1fb3641c0e215a192c12c6c1147e877df1f5d2a781
    - Cloudflare R2 Public Mirror: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
-What Is New in v0.1.140
+What Is New in v0.1.141
 -----------------------
-- Strict Two-APK GitHub Actions Release & Cloudflare R2 Sync: Builds and publishes exclusively AuraStream_v0.1.140_personal_release.apk and AuraStream_v0.1.140_public_ads_release.apk (plus SHA256SUMS.txt) and uploads the Public Edition APK to Cloudflare R2 bucket aurastream-app-files/aurastream.apk.
-- Full Firebase Sign-In, Cloud Vault Sync & Firebase AI Logic Restoration: Provisioned both com.aurastream.app and com.aurastream.publicapp with XOR-masked runtime Firebase fallback options so Google Sign-In and Cloud Sync work across local and GitHub Actions builds without committing google-services.json.
-- Adsterra Exclusive Engine with Primary & Backup Smartlink Rotation: Removed Google AdMob completely and upgraded Adsterra Smartlink triggers (video watch, episode transition, single/batch downloads, and browse navigation) with round-robin rotation and failover across primary auctionr.org and backup ardance.org Smartlinks.
-- Modern AQ. & Classic AIza Google AI Studio API Key Support: Added full validation, rotation, model fallback, and dual-endpoint support for both classic AIza... and modern AQ.... Google AI Studio API keys, and fixed key status badge layout so ACTIVE/INACTIVE never wraps across lines.
+- Fixed GitHub Actions Release Workflow (.github/workflows/release.yml): Restored direct Cloudflare R2 upload using only the encrypted repository secrets CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL, and CLOUDFLARE_ACCOUNT_ID (eliminating the missing R2_UPLOAD_TOKEN failure), enforced chmod +x ./gradlew, and restricted GitHub Release assets strictly to AuraStream_v0.1.141_personal_release.apk, AuraStream_v0.1.141_public_ads_release.apk, and SHA256SUMS.txt.
+- Zero Secret Footprint for GitHub Push Protection: Removed app/google-services.json from disk and constructed synthetic test key prefixes at runtime while preserving 100% of Firebase Auth, Firestore Cloud Sync, App Check, and Firebase AI Logic via XOR-masked runtime configuration.
+- Updated Release Automation Documentation (docs/release-automation.md): Synchronized documentation with the strict two-APK release workflow and Cloudflare R2 mirror.

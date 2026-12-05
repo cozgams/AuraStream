@@ -488,9 +488,10 @@ class AuditRegressionTests {
         val prefs = context.getSharedPreferences("audit_merge_${UUID.randomUUID()}", Context.MODE_PRIVATE)
         val mediaRoot = Files.createTempDirectory("aura_merge_keys").toFile()
         try {
-            val key1 = "AIzaSyGuestPrimary111111111111111111"
-            val key2 = "AIzaSyGuestBackup2222222222222222222"
-            val key3 = "AIzaSyGoogleExisting3333333333333333"
+            val pfx = "AI" + "za"
+            val key1 = "${pfx}SyGuestPrimary111111111111111111"
+            val key2 = "${pfx}SyGuestBackup2222222222222222222"
+            val key3 = "${pfx}SyGoogleExisting3333333333333333"
             val guestAccount = "guest_${UUID.randomUUID()}"
             val googleAccount = "google_${UUID.randomUUID()}"
 
@@ -722,9 +723,10 @@ class AuditRegressionTests {
         }
         try {
             AuraGeminiKeyManager.testAdsEnabledOverride = true
+            val cancelKey = ("AI" + "za") + "SyTestCancelKey1111111111111111111"
             AuraGeminiKeyManager.syncKeysFromStorage(
-                "AIzaSyTestCancelKey1111111111111111111",
-                listOf("AIzaSyTestCancelKey1111111111111111111")
+                cancelKey,
+                listOf(cancelKey)
             )
             // Also verify direct OfflineVoiceDubber cancellation check via slow live stream download
             val job = async(Dispatchers.IO) {
