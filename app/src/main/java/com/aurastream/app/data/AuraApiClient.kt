@@ -256,7 +256,20 @@ object AuraApiClient {
     private var sharedBaseClient: OkHttpClient = createBaseHttpClient()
     @Volatile
     private var sharedStreamingClient: OkHttpClient? = null
+    @Volatile
+    private var sharedDownloadClient: OkHttpClient? = null
     private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
+
+    private fun applyProxyConfig(builder: OkHttpClient.Builder): OkHttpClient.Builder {
+        when (proxyMode) {
+            ProxyMode.OFF -> builder.proxy(Proxy.NO_PROXY)
+            ProxyMode.CUSTOM -> {
+                parseProxy(customProxyUrl)?.let { builder.proxy(it) }
+            }
+            ProxyMode.SYSTEM -> Unit
+        }
+        return builder
+    }
 
     private fun createBaseHttpClient(): OkHttpClient {
         val turbo = wifiTurboMode
@@ -280,14 +293,41 @@ object AuraApiClient {
             .followRedirects(true)
             .followSslRedirects(true)
 
-        when (proxyMode) {
-            ProxyMode.OFF -> builder.proxy(Proxy.NO_PROXY)
-            ProxyMode.CUSTOM -> {
-                parseProxy(customProxyUrl)?.let { builder.proxy(it) }
-            }
-            ProxyMode.SYSTEM -> Unit
+        return applyProxyConfig(builder).build()
+    }
+
+    private fun createDownloadHttpClient(): OkHttpClient {
+        val turbo = wifiTurboMode
+        val isLowRam = DeviceMemoryProfile.current().isLowRamDevice
+        val maxReqs = when {
+            isLowRam -> 48
+            turbo -> 96
+            else -> 64
         }
-        return builder.build()
+        val maxPerHost = when {
+            isLowRam -> 16
+            turbo -> 32
+            else -> 20
+        }
+        val poolIdle = when {
+            isLowRam -> 12
+            turbo -> 32
+            else -> 20
+        }
+        val builder = OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = maxReqs
+                maxRequestsPerHost = maxPerHost
+            })
+            .connectionPool(ConnectionPool(poolIdle, 90L, TimeUnit.SECONDS))
+            .connectTimeout(12L, TimeUnit.SECONDS)
+            .readTimeout(30L, TimeUnit.SECONDS)
+            .writeTimeout(20L, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+
+        return applyProxyConfig(builder).build()
     }
 
     fun buildHttpClient(timeoutSec: Long = 10L): OkHttpClient {
@@ -310,6 +350,42 @@ object AuraApiClient {
                 .build()
                 .also { sharedStreamingClient = it }
         }
+    }
+
+    /**
+     * Dedicated high-throughput HTTP client for background/offline episode downloads.
+     * Isolated Dispatcher + ConnectionPool prevents API, cover-art, and player traffic
+     * from starving concurrent segment/range downloads and keeps CDN sockets warm.
+     */
+    fun downloadHttpClient(): OkHttpClient {
+        sharedDownloadClient?.let { return it }
+        return synchronized(this) {
+            sharedDownloadClient ?: createDownloadHttpClient().also { sharedDownloadClient = it }
+        }
+    }
+
+    internal fun resolveHlsWorkerPermits(isLowRam: Boolean, turbo: Boolean): Int = when {
+        isLowRam -> 4
+        turbo -> 8
+        else -> 6
+    }
+
+    internal fun resolveMp4ParallelParts(totalBytes: Long, isLowRam: Boolean, turbo: Boolean): Int = when {
+        isLowRam -> if (totalBytes >= 8L * 1024L * 1024L) 3 else 2
+        turbo -> if (totalBytes >= 6L * 1024L * 1024L) 6 else 4
+        else -> if (totalBytes >= 6L * 1024L * 1024L) 4 else 3
+    }
+
+    internal fun resolveDownloadReadBufferBytes(isLowRam: Boolean, turbo: Boolean): Int = when {
+        isLowRam -> 32 * 1024
+        turbo -> 128 * 1024
+        else -> 64 * 1024
+    }
+
+    internal fun resolveDownloadWriteBufferBytes(isLowRam: Boolean, turbo: Boolean): Int = when {
+        isLowRam -> 64 * 1024
+        turbo -> 256 * 1024
+        else -> 128 * 1024
     }
 
     private fun parseProxy(raw: String): Proxy? {
@@ -366,6 +442,7 @@ object AuraApiClient {
         wifiTurboMode = enabled
         sharedBaseClient = createBaseHttpClient()
         sharedStreamingClient = null
+        sharedDownloadClient = null
         timeoutClients.clear()
     }
 
@@ -374,6 +451,7 @@ object AuraApiClient {
         customProxyUrl = url.trim()
         sharedBaseClient = createBaseHttpClient()
         sharedStreamingClient = null
+        sharedDownloadClient = null
         timeoutClients.clear()
         memoryCache.clear()
         dxSessions.clear()
@@ -382,12 +460,21 @@ object AuraApiClient {
 
     fun apiCacheEntryCount(): Int = memoryCache.size
 
-    fun clearApiCache(): Int {
-        val size = memoryCache.size
-        memoryCache.clear()
-        dxSessions.clear()
-        hostCooldownUntilMs.clear()
-        return size
+    fun clearApiCache(preserveActiveSessions: Boolean = false): Int {
+        if (!preserveActiveSessions) {
+            val size = memoryCache.size
+            memoryCache.clear()
+            dxSessions.clear()
+            hostCooldownUntilMs.clear()
+            return size
+        }
+        var removed = 0
+        memoryCache.keys.forEach { key ->
+            if (!key.startsWith("play:")) {
+                if (memoryCache.remove(key) != null) removed++
+            }
+        }
+        return removed
     }
 
     fun invalidateTranslatedMemoryCache() {
@@ -1928,7 +2015,10 @@ object AuraApiClient {
         if (usable in 1L until (25L * 1024L * 1024L)) {
             error("Low phone storage (<25 MB free) — free up space to continue downloading")
         }
-        val client = buildHttpClient(30L)
+        val client = downloadHttpClient()
+        val isLowRamDevice = DeviceMemoryProfile.current().isLowRamDevice
+        val readBufSize = resolveDownloadReadBufferBytes(isLowRamDevice, wifiTurboMode)
+        val writeBufSize = resolveDownloadWriteBufferBytes(isLowRamDevice, wifiTurboMode)
 
         suspend fun <T> executeCancellable(req: Request, block: suspend (okhttp3.Response) -> T): T {
             currentCoroutineContext().ensureActive()
@@ -2107,6 +2197,17 @@ object AuraApiClient {
             currentCoroutineContext().ensureActive()
         }
 
+        suspend fun waitIfPausedFast(checkNetworkNow: Boolean) {
+            if (shouldYieldSlot()) {
+                throw DownloadSlotYieldedException()
+            }
+            if (isPaused() || (checkNetworkNow && !canUseNetwork())) {
+                waitIfPaused()
+            } else {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+
         fun isNonRetryableHttpCode(code: Int): Boolean {
             return code in 400..499 && code != 408 && code != 429 && code != 416
         }
@@ -2211,7 +2312,7 @@ object AuraApiClient {
             val partFile = File(destFile.parentFile ?: targetDir, "${destFile.name}.part")
             var lastErr: Exception? = null
             var includeOriginHeaders = true
-            val ioBuf = ByteArray(if (wifiTurboMode) 64 * 1024 else 32 * 1024)
+            val ioBuf = ByteArray(readBufSize)
             val maxAttempts = 5
             repeat(maxAttempts) { attempt ->
                 waitIfPaused()
@@ -2253,19 +2354,25 @@ object AuraApiClient {
                                 } else {
                                     null
                                 }
-                                BufferedOutputStream(FileOutputStream(partFile), if (wifiTurboMode) 128 * 1024 else 64 * 1024).use { bos ->
+                                var bytesSinceNetCheck = 0L
+                                BufferedOutputStream(FileOutputStream(partFile), writeBufSize).use { bos ->
                                     body.byteStream().use { ins ->
                                         if (maxRangeBytes != null) {
                                             var toSkip = maxRangeBytes.first
                                             while (toSkip > 0L) {
-                                                waitIfPaused()
+                                                val checkNet = bytesSinceNetCheck >= 256L * 1024L
+                                                if (checkNet) bytesSinceNetCheck = 0L
+                                                waitIfPausedFast(checkNet)
                                                 val skipped = ins.read(ioBuf, 0, minOf(ioBuf.size.toLong(), toSkip).toInt())
                                                 if (skipped == -1) break
                                                 toSkip -= skipped
+                                                bytesSinceNetCheck += skipped
                                             }
                                             var remaining = maxRangeBytes.second
                                             while (remaining > 0L) {
-                                                waitIfPaused()
+                                                val checkNet = bytesSinceNetCheck >= 256L * 1024L
+                                                if (checkNet) bytesSinceNetCheck = 0L
+                                                waitIfPausedFast(checkNet)
                                                 val r = ins.read(ioBuf, 0, minOf(ioBuf.size.toLong(), remaining).toInt())
                                                 if (r == -1) break
                                                 if (!checkedPrefix) {
@@ -2277,10 +2384,13 @@ object AuraApiClient {
                                                 bos.write(ioBuf, 0, r)
                                                 written += r
                                                 remaining -= r
+                                                bytesSinceNetCheck += r
                                             }
                                         } else {
                                             while (true) {
-                                                waitIfPaused()
+                                                val checkNet = bytesSinceNetCheck >= 256L * 1024L
+                                                if (checkNet) bytesSinceNetCheck = 0L
+                                                waitIfPausedFast(checkNet)
                                                 val r = ins.read(ioBuf)
                                                 if (r == -1) break
                                                 if (!checkedPrefix) {
@@ -2291,6 +2401,7 @@ object AuraApiClient {
                                                 }
                                                 bos.write(ioBuf, 0, r)
                                                 written += r
+                                                bytesSinceNetCheck += r
                                             }
                                         }
                                     }
@@ -2435,10 +2546,10 @@ object AuraApiClient {
             clearHlsArtifacts(targetDir)
             runCatching { mp4SigFile.writeText(currentMp4Sig) }
 
-            // Multi-connection HTTP Range parallel download when Wi-Fi Turbo Mode is enabled & CDN supports 206
+            // Multi-connection HTTP Range parallel download whenever CDN supports 206 (both standard & Wi-Fi Turbo)
             val streamHost = runCatching { URI(streamUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
-            if (wifiTurboMode && !tempFile.exists() && (streamHost.isEmpty() || !parallelRangeDisabledHosts.contains(streamHost))) {
-                val minParallelSize = 4L * 1024L * 1024L
+            if (!tempFile.exists() && (streamHost.isEmpty() || !parallelRangeDisabledHosts.contains(streamHost))) {
+                val minParallelSize = 2L * 1024L * 1024L
                 val existingPartsMeta = runCatching { partsMetaFile.readText() }.getOrNull()
                 var parallelTotal = -1L
                 var parallelNumParts = 0
@@ -2452,7 +2563,7 @@ object AuraApiClient {
                     }
                 }
 
-                if (parallelTotal < minParallelSize || parallelNumParts !in 2..4) {
+                if (parallelTotal < minParallelSize || parallelNumParts !in 2..6) {
                     for (probeTry in 0..1) {
                         var retryWithoutOrigin = false
                         try {
@@ -2482,8 +2593,11 @@ object AuraApiClient {
                                     val totalFromHeader = contentRange.substringAfterLast('/', "").trim().toLongOrNull() ?: -1L
                                     if (!looksLikeHlsOrError && totalFromHeader >= minParallelSize) {
                                         parallelTotal = totalFromHeader
-                                        // Use 3 parallel range chunks for larger MP4s in Turbo mode (2 otherwise)
-                                        parallelNumParts = if (wifiTurboMode && totalFromHeader >= 6L * 1024L * 1024L) 3 else 2
+                                        parallelNumParts = resolveMp4ParallelParts(
+                                            totalBytes = totalFromHeader,
+                                            isLowRam = isLowRamDevice,
+                                            turbo = wifiTurboMode
+                                        )
                                         runCatching { partsMetaFile.writeText("$currentMp4Sig|$parallelTotal|$parallelNumParts") }
                                     }
                                 }
@@ -2500,7 +2614,7 @@ object AuraApiClient {
                     }
                 }
 
-                if (parallelTotal >= minParallelSize && parallelNumParts in 2..4) {
+                if (parallelTotal >= minParallelSize && parallelNumParts in 2..6) {
                     data class Mp4PartRange(val index: Int, val start: Long, val end: Long, val file: File)
                     val chunkSize = parallelTotal / parallelNumParts
                     val ranges = (0 until parallelNumParts).map { idx ->
@@ -2531,7 +2645,7 @@ object AuraApiClient {
                         var partDone = if (part.file.exists()) part.file.length() else 0L
                         if (partDone == expectedPartLen) return
 
-                        val ioBuf = ByteArray(64 * 1024)
+                        val ioBuf = ByteArray(readBufSize)
                         var partSuccess = false
                         var lastPartErr: Exception? = null
                         var partUseOrigin = probeOriginHeaders.get()
@@ -2577,15 +2691,19 @@ object AuraApiClient {
                                     }
                                     val body = resp.body ?: throw IllegalStateException("Empty body on part ${part.index}")
                                     val isAppend = partDone > 0L
-                                    BufferedOutputStream(FileOutputStream(part.file, isAppend), 128 * 1024).use { bos ->
+                                    var bytesSinceNetCheck = 0L
+                                    BufferedOutputStream(FileOutputStream(part.file, isAppend), writeBufSize).use { bos ->
                                         body.byteStream().use { ins ->
                                             while (partDone < expectedPartLen) {
-                                                waitIfPaused()
+                                                val checkNet = bytesSinceNetCheck >= 256L * 1024L
+                                                if (checkNet) bytesSinceNetCheck = 0L
+                                                waitIfPausedFast(checkNet)
                                                 val maxToRead = minOf(ioBuf.size.toLong(), expectedPartLen - partDone).toInt()
                                                 val r = ins.read(ioBuf, 0, maxToRead)
                                                 if (r == -1) break
                                                 bos.write(ioBuf, 0, r)
                                                 partDone += r
+                                                bytesSinceNetCheck += r
                                                 val agg = totalDownloadedParts.addAndGet(r.toLong())
                                                 val fresh = newlyDownloadedParts.addAndGet(r.toLong())
                                                 val now = System.currentTimeMillis()
@@ -2666,8 +2784,8 @@ object AuraApiClient {
                         val headSample = ByteArray(48)
                         val headRead = runCatching { ranges[0].file.inputStream().use { it.read(headSample) } }.getOrDefault(0)
                         if (!isRejectedErrorBytesPrefix(headSample, headRead)) {
-                            val mergeBuf = ByteArray(128 * 1024)
-                            BufferedOutputStream(FileOutputStream(tempFile, false), 128 * 1024).use { out ->
+                            val mergeBuf = ByteArray(256 * 1024)
+                            BufferedOutputStream(FileOutputStream(tempFile, false), 256 * 1024).use { out ->
                                 for (part in ranges) {
                                     part.file.inputStream().use { ins ->
                                         while (true) {
@@ -2781,13 +2899,16 @@ object AuraApiClient {
                                 val resumePct = ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
                                 onProgress(downloaded, maxOf(total, downloaded), resumePct, 0L)
                             }
-                            val buf = ByteArray(32 * 1024)
+                            val buf = ByteArray(readBufSize)
                             var checkedPrefix = isAppend
                             var emittedFirstChunk = false
-                            BufferedOutputStream(FileOutputStream(tempFile, isAppend), 64 * 1024).use { fos ->
+                            var bytesSinceNetCheck = 0L
+                            BufferedOutputStream(FileOutputStream(tempFile, isAppend), writeBufSize).use { fos ->
                                 body.byteStream().use { ins ->
                                     while (true) {
-                                        waitIfPaused()
+                                        val checkNet = bytesSinceNetCheck >= 256L * 1024L
+                                        if (checkNet) bytesSinceNetCheck = 0L
+                                        waitIfPausedFast(checkNet)
                                         val read = ins.read(buf)
                                         if (read == -1) break
                                         if (!checkedPrefix) {
@@ -2810,6 +2931,7 @@ object AuraApiClient {
                                         }
                                         fos.write(buf, 0, read)
                                         downloaded += read
+                                        bytesSinceNetCheck += read
                                         val now = System.currentTimeMillis()
                                         val prevEmit = lastProgressEmitMs.get()
                                         if (!emittedFirstChunk || (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now))) {
@@ -3117,21 +3239,19 @@ object AuraApiClient {
         }
 
         if (pendingSegJobs.size >= 4) {
-            val isLowRam = DeviceMemoryProfile.current().isLowRamDevice
-            // Per-episode HLS concurrency tuned for 2 parallel downloads at full throughput without CDN 429s
-            val workerPermits = when {
-                isLowRam -> 2
-                wifiTurboMode -> 4
-                else -> 3
-            }
+            val workerPermits = resolveHlsWorkerPermits(isLowRamDevice, wifiTurboMode)
             val sem = Semaphore(workerPermits)
             val deferredRetries = java.util.Collections.synchronizedList(mutableListOf<HlsSegJob>())
             val waveError = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
             val hardAuthMissCount = AtomicInteger(0)
+            val rateLimitHits = AtomicInteger(0)
             coroutineScope {
                 pendingSegJobs.map { job ->
                     async(Dispatchers.IO) {
                         sem.withPermit {
+                            if (rateLimitHits.get() >= 2) {
+                                delay(180L)
+                            }
                             waitIfPaused()
                             try {
                                 val (segBytes, fresh) = streamToFileWithRetry(
@@ -3147,6 +3267,9 @@ object AuraApiClient {
                             } catch (e: Exception) {
                                 if (e is kotlinx.coroutines.CancellationException || e is DownloadSlotYieldedException) throw e
                                 val msg = e.message.orEmpty()
+                                if (msg.contains("HTTP 429") || msg.contains("HTTP 503")) {
+                                    rateLimitHits.incrementAndGet()
+                                }
                                 val isImmediateAbort = msg.startsWith("Unexpected ") ||
                                     msg.startsWith("Upstream returned") ||
                                     msg.contains("HTTP 401") ||

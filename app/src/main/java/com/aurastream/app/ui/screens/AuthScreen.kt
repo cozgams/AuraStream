@@ -102,7 +102,10 @@ private suspend fun exchangeGoogleIdToken(idToken: String) {
 }
 
 private fun resolveWebClientId(context: Context): String {
-    return runCatching { context.getString(R.string.default_web_client_id).trim() }.getOrDefault("")
+    return runCatching {
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (resId != 0) context.getString(resId).trim() else ""
+    }.getOrDefault("")
 }
 
 private suspend fun attemptAutoSignIn(context: Context): String? {

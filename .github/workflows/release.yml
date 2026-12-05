@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag override (e.g. v0.1.75)"
+        description: "Optional release tag override (e.g. v0.1.135)"
         required: false
         default: ""
         type: string
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build Signed Android APK and Publish Release
+    name: Build Signed Android APKs and Publish Release
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -39,11 +39,21 @@ jobs:
 
       - name: Set up Android SDK 36
         run: |
+          set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM="$(find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n1 || true)"
+          fi
+          if [ -z "$SDKM" ] || [ ! -x "$SDKM" ]; then
+            echo "sdkmanager not found under $SDK" >&2
+            exit 1
+          fi
+          set +o pipefail
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          set -o pipefail
           "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Set up Gradle 9.3.1
@@ -51,21 +61,22 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Prepare signing keystore and google-services configuration
+      - name: Prepare signing keystore and optional google-services configuration
         env:
           KEYSTORE_SECRET_B64: ${{ secrets.ANDROID_KEY_BASE64 }}
           GOOGLE_SERVICES_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_SECRET_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
           if [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           elif [ -n "${KEYSTORE_SECRET_B64:-}" ]; then
-            echo "$KEYSTORE_SECRET_B64" | base64 -d > debug.keystore
+            printf '%s' "$KEYSTORE_SECRET_B64" | base64 -d > debug.keystore
           fi
 
           if [ ! -f "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1; then
             rm -f debug.keystore
-            keytool -genkey -v \
+            keytool -genkeypair -noprompt \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
@@ -76,50 +87,12 @@ jobs:
               -dname "CN=AuraStream,O=AAA,C=US"
           fi
 
-          if [ -n "${GOOGLE_SERVICES_SECRET:-}" ]; then
-            echo "$GOOGLE_SERVICES_SECRET" > app/google-services.json
-          elif [ ! -f "app/google-services.json" ]; then
-            cat << 'EOF' > app/google-services.json
-          {
-            "project_info": {
-              "project_number": "000000000000",
-              "project_id": "aurastream-local",
-              "storage_bucket": "aurastream-local.appspot.com"
-            },
-            "client": [
-              {
-                "client_info": {
-                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
-                  "android_client_info": {
-                    "package_name": "com.aurastream.app"
-                  }
-                },
-                "oauth_client": [
-                  {
-                    "client_id": "000000000000-ci.apps.googleusercontent.com",
-                    "client_type": 3
-                  }
-                ],
-                "api_key": [
-                  {
-                    "current_key": "placeholder_api_key_for_ci_build_000000"
-                  }
-                ],
-                "services": {
-                  "appinvite_service": {
-                    "other_platform_oauth_client": [
-                      {
-                        "client_id": "000000000000-ci.apps.googleusercontent.com",
-                        "client_type": 3
-                      }
-                    ]
-                  }
-                }
-              }
-            ],
-            "configuration_version": "1"
-          }
-          EOF
+          if [ -n "${GOOGLE_SERVICES_SECRET_B64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_SECRET_B64" | base64 -d > app/google-services.json
+          elif [ -n "${GOOGLE_SERVICES_SECRET:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_SECRET" > app/google-services.json
+          else
+            echo "No GOOGLE_SERVICES_JSON secret configured; building cleanly without Google Services plugin."
           fi
 
       - name: Resolve version and release tag
@@ -130,7 +103,7 @@ jobs:
           set -euo pipefail
           APP_VER="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ -z "$APP_VER" ]; then
-            APP_VER="0.1.76"
+            APP_VER="0.1.135"
           fi
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
@@ -146,20 +119,19 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved version=$VER tag=$TAG"
 
-      - name: Build Release and Debug APKs
-        run: |
-          gradle :app:assembleRelease :app:assembleDebug --no-daemon
-
-      - name: Collect and verify signed APKs
+      - name: Build Personal Release and Debug APKs
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
+          gradle :app:assembleRelease :app:assembleDebug --no-daemon
           REL_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
           DBG_APK="$(find app/build/outputs/apk/debug -name '*.apk' | head -n1)"
           if [ -n "$REL_APK" ] && [ -f "$REL_APK" ]; then
             cp "$REL_APK" "artifacts/AuraStream_v${VERSION}.apk"
+            cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_release.apk"
+            cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_personal_release.apk"
             cp "$REL_APK" "artifacts/AuraStream_latest.apk"
           fi
           if [ -n "$DBG_APK" ] && [ -f "$DBG_APK" ]; then
@@ -169,13 +141,30 @@ jobs:
               cp "$DBG_APK" "artifacts/AuraStream_latest.apk"
             fi
           fi
+
+      - name: Build Public Ads Release APK
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          gradle :app:assembleRelease -PaurastreamEdition=public --no-daemon
+          PUB_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
+          if [ -n "$PUB_APK" ] && [ -f "$PUB_APK" ]; then
+            cp "$PUB_APK" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
+          fi
+
+      - name: Generate Checksums and Verify Artifacts
+        run: |
+          set -euo pipefail
+          (cd artifacts && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh artifacts/
+          cat artifacts/SHA256SUMS.txt
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
           name: AuraStream-APK-${{ steps.meta.outputs.tag }}
-          path: artifacts/*.apk
+          path: artifacts/*
           if-no-files-found: error
 
       - name: Publish GitHub Release with APK assets
@@ -183,6 +172,6 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "AuraStream ${{ steps.meta.outputs.tag }}"
-          files: artifacts/*.apk
+          files: artifacts/*
           generate_release_notes: true
           make_latest: "true"

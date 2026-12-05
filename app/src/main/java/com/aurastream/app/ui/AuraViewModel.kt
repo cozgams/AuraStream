@@ -237,6 +237,7 @@ class AuraViewModel(
     private val retryAttemptByKey = ConcurrentHashMap<String, Int>()
     private val retryCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val retryWakeJobs = ConcurrentHashMap<String, Job>()
+    private val prefetchingPlayInfoKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val dubJobs = ConcurrentHashMap<String, Job>()
     private val dubPipelineMutex = Mutex()
     private var batchDubJob: Job? = null
@@ -4812,6 +4813,43 @@ class AuraViewModel(
                     }
                     job.cancel()
                 }
+            }
+            prefetchNextQueuedPlayInfo(_uiState.value)
+        }
+    }
+
+    /**
+     * Proactively resolves stream metadata for the next waiting episode in the download queue while
+     * current episodes are transferring, eliminating the inter-episode API gap in background mode.
+     */
+    private fun prefetchNextQueuedPlayInfo(state: AuraUiState) {
+        if (state.isDownloadQueuePaused || !canUseDownloadNetwork()) return
+        val nextItem = synchronized(downloadSchedulerLock) {
+            pickNextRunnableDownloadsLocked(state, maxToPick = 1, nowMs = System.currentTimeMillis()).firstOrNull()
+        } ?: return
+        val nextKey = nextItem.key
+        if (state.playInfoCache.containsKey(nextKey) || !prefetchingPlayInfoKeys.add(nextKey)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(nextKey) || !canUseDownloadNetwork()) {
+                    return@launch
+                }
+                val fetched = runCatching { api.fetchPlayInfo(nextItem.videoId, nextItem.epNum, forceRefresh = false) }.getOrNull()
+                if (fetched != null) {
+                    _uiState.update { st ->
+                        if (st.playInfoCache.containsKey(nextKey)) st
+                        else st.copy(
+                            playInfoCache = boundedMapPut(
+                                st.playInfoCache,
+                                nextKey,
+                                fetched,
+                                DeviceMemoryProfile.current().maxVideoCacheEntries
+                            )
+                        )
+                    }
+                }
+            } finally {
+                prefetchingPlayInfoKeys.remove(nextKey)
             }
         }
     }

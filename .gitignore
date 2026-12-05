@@ -28,6 +28,7 @@ Thumbs.db
 .signing/
 .env
 .env.*
+app/google-services.json
 
 # API
 docs/API.md

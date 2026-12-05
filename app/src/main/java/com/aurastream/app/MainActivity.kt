@@ -77,6 +77,7 @@ import com.aurastream.app.data.AuraCloudSyncRepository
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
+import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
@@ -229,10 +230,13 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 AesImageDecryptor.clearMemoryCache()
-                AuraApiClient.clearApiCache()
+                AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                AesImageDecryptor.clearMemoryCache()
+                AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
                 level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {

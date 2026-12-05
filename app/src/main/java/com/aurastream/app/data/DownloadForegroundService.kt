@@ -310,12 +310,13 @@ class DownloadForegroundService : Service() {
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (wm != null) {
+                // WIFI_MODE_FULL_LOW_LATENCY is silently deactivated by Android 10+ whenever the app
+                // is backgrounded or the screen turns off, allowing the Wi-Fi radio to enter DTIM
+                // power-save sleep and throttling background download throughput.
+                // WIFI_MODE_FULL_HIGH_PERF keeps Wi-Fi active at high throughput while backgrounded
+                // or screen-off, and is released immediately on pause/idle/completion.
                 @Suppress("DEPRECATION")
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
+                val mode = backgroundWifiLockMode()
                 val wfl = wifiLock ?: wm.createWifiLock(mode, "AuraStream:OfflineDownloadWifiLock").apply {
                     setReferenceCounted(false)
                 }.also { wifiLock = it }
@@ -409,6 +410,17 @@ class DownloadForegroundService : Service() {
 
         @Volatile
         private var lastNotification: Notification? = null
+
+        @Suppress("DEPRECATION")
+        internal fun backgroundWifiLockMode(): Int = WifiManager.WIFI_MODE_FULL_HIGH_PERF
+
+        fun hasActiveDownloads(): Boolean {
+            synchronized(stateLock) {
+                return (isServiceRunning || pendingForegroundStart) &&
+                    lastActiveCount > 0 &&
+                    lastHoldLocksState == true
+            }
+        }
 
         private fun isNetworkWaitReason(reason: String?): Boolean {
             if (reason.isNullOrBlank()) return false
@@ -606,7 +618,7 @@ class DownloadForegroundService : Service() {
                     if ((isServiceRunning || pendingForegroundStart) &&
                         !stateChanged &&
                         !needsWakeLockRefresh &&
-                        now - lastUpdateSentMs < 850L &&
+                        now - lastUpdateSentMs < 1_100L &&
                         displayItem.progressPercent in 1..99
                     ) {
                         syncMode = 0
@@ -674,6 +686,11 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                         }
                         runCatching { appCtx.startService(syncLockIntent) }
+                            .onFailure {
+                                if (holdLocksNow) {
+                                    runCatching { ContextCompat.startForegroundService(appCtx, syncLockIntent) }
+                                }
+                            }
                     }
                     3 -> {
                         val intent = Intent(appCtx, DownloadForegroundService::class.java).apply {

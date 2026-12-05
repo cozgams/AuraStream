@@ -2,7 +2,6 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
-    alias(libs.plugins.google.services)
 }
 
 val editionProp = (project.findProperty("aurastreamEdition") as? String)
@@ -11,6 +10,24 @@ val editionProp = (project.findProperty("aurastreamEdition") as? String)
     ?.takeIf { it == "public" || it == "personal" }
     ?: "personal"
 val isPublicAdsEdition = editionProp == "public"
+val targetApplicationId = if (isPublicAdsEdition) "com.aurastream.publicapp" else "com.aurastream.app"
+
+val googleServicesFile = file("google-services.json")
+val hasMatchingGoogleServices = googleServicesFile.isFile && runCatching {
+    val raw = googleServicesFile.readText()
+    raw.contains("\"package_name\"") &&
+        raw.contains("\"$targetApplicationId\"") &&
+        raw.contains("\"project_id\"")
+}.getOrDefault(false)
+
+if (hasMatchingGoogleServices) {
+    apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.lifecycle(
+        "AuraStream: app/google-services.json missing or lacks client for '$targetApplicationId'; " +
+            "skipping Google Services plugin so APK builds cleanly without Firebase credentials."
+    )
+}
 
 android {
     namespace = "com.aurastream.app"
@@ -83,11 +100,11 @@ android {
         ?: "www.highperformanceformat.com"
 
     defaultConfig {
-        applicationId = if (isPublicAdsEdition) "com.aurastream.publicapp" else "com.aurastream.app"
+        applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 233
-        versionName = "0.1.133"
+        versionCode = 235
+        versionName = "0.1.135"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

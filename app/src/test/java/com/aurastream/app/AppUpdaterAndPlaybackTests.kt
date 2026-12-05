@@ -4026,6 +4026,71 @@ class AppUpdaterAndPlaybackTests {
             mediaRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun backgroundDownloadSpeedOptimizationsUseHighPerfWifiLockDedicatedPoolAndPreservedSessions() {
+        // 1. Background download foreground service must hold WIFI_MODE_FULL_HIGH_PERF (not foreground-only LOW_LATENCY)
+        @Suppress("DEPRECATION")
+        assertEquals(
+            "Background download WifiLock must use WIFI_MODE_FULL_HIGH_PERF so Android 10+ keeps Wi-Fi active when backgrounded/screen-off",
+            android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            com.aurastream.app.data.DownloadForegroundService.backgroundWifiLockMode()
+        )
+
+        // 2. Download HTTP client must have its own isolated Dispatcher with higher per-host concurrency
+        val prevTurbo = AuraApiClient.wifiTurboMode
+        try {
+            AuraApiClient.setWifiTurboEnabled(true)
+            val baseClient = AuraApiClient.buildHttpClient(30L)
+            val dlClientTurbo = AuraApiClient.downloadHttpClient()
+            assertTrue(
+                "Download client must use a dedicated Dispatcher isolated from UI/API traffic",
+                dlClientTurbo.dispatcher !== baseClient.dispatcher
+            )
+            assertTrue(
+                "Turbo download client must allow >= 32 requests per host",
+                dlClientTurbo.dispatcher.maxRequestsPerHost >= 32
+            )
+            assertTrue(
+                "Turbo download client must allow >= 96 total concurrent requests",
+                dlClientTurbo.dispatcher.maxRequests >= 96
+            )
+
+            AuraApiClient.setWifiTurboEnabled(false)
+            val dlClientStandard = AuraApiClient.downloadHttpClient()
+            assertTrue(
+                "Standard download client must allow >= 20 requests per host",
+                dlClientStandard.dispatcher.maxRequestsPerHost >= 20
+            )
+        } finally {
+            AuraApiClient.setWifiTurboEnabled(prevTurbo)
+        }
+
+        // 3. HLS & MP4 parallel scaling and I/O buffers must scale across Turbo / Standard / Low-RAM
+        assertEquals(8, AuraApiClient.resolveHlsWorkerPermits(isLowRam = false, turbo = true))
+        assertEquals(6, AuraApiClient.resolveHlsWorkerPermits(isLowRam = false, turbo = false))
+        assertEquals(4, AuraApiClient.resolveHlsWorkerPermits(isLowRam = true, turbo = true))
+
+        assertEquals(6, AuraApiClient.resolveMp4ParallelParts(8L * 1024L * 1024L, isLowRam = false, turbo = true))
+        assertEquals(4, AuraApiClient.resolveMp4ParallelParts(3L * 1024L * 1024L, isLowRam = false, turbo = true))
+        assertEquals(4, AuraApiClient.resolveMp4ParallelParts(8L * 1024L * 1024L, isLowRam = false, turbo = false))
+        assertEquals(3, AuraApiClient.resolveMp4ParallelParts(3L * 1024L * 1024L, isLowRam = false, turbo = false))
+        assertEquals(2, AuraApiClient.resolveMp4ParallelParts(3L * 1024L * 1024L, isLowRam = true, turbo = true))
+
+        assertEquals(128 * 1024, AuraApiClient.resolveDownloadReadBufferBytes(isLowRam = false, turbo = true))
+        assertEquals(256 * 1024, AuraApiClient.resolveDownloadWriteBufferBytes(isLowRam = false, turbo = true))
+
+        // 4. Background memory trim with preserveActiveSessions=true must keep play:* stream entries while clearing catalog entries
+        AuraApiClient.clearApiCache()
+        AuraApiClient.putMemoryCache("catalog:home:1", 60_000L, "catalog_entry")
+        AuraApiClient.putMemoryCache("play:901:1", 60_000L, "play_entry")
+        val removed = AuraApiClient.clearApiCache(preserveActiveSessions = true)
+        assertEquals(1, removed)
+        assertEquals("play:* entry must remain cached during background trim", 1, AuraApiClient.apiCacheEntryCount())
+        val clearedAll = AuraApiClient.clearApiCache(preserveActiveSessions = false)
+        assertEquals(1, clearedAll)
+        assertEquals(0, AuraApiClient.apiCacheEntryCount())
+    }
 }
 
 
