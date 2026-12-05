@@ -143,12 +143,30 @@ jobs:
           fi
 
       - name: Generate Checksums and Verify Artifacts
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           test "$(find artifacts -maxdepth 1 -type f -name '*.apk' | wc -l)" -eq 2
           (cd artifacts && sha256sum *.apk > SHA256SUMS.txt)
+          PUBLIC_SIZE="$(stat -c '%s' artifacts/AuraStream_public_latest.apk)"
+          python3 - "$VERSION" "$PUBLIC_SIZE" <<'PY'
+          import json, sys
+          version, size = sys.argv[1], int(sys.argv[2])
+          payload = {
+              "version": version,
+              "filename": "AuraStream-public.apk",
+              "size_bytes": size,
+              "size_label": f"{size / 1048576:.1f} MB",
+              "channel": "public",
+          }
+          with open("artifacts/release.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, separators=(",", ":"))
+              f.write("\n")
+          PY
           ls -lh artifacts/
           cat artifacts/SHA256SUMS.txt
+          cat artifacts/release.json
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
@@ -181,4 +199,9 @@ jobs:
             aurastream-app-files/aurastream.apk \
             --file artifacts/AuraStream_public_latest.apk \
             --content-type application/vnd.android.package-archive \
+            --remote
+          npx --yes wrangler@4.171.0 r2 object put \
+            aurastream-app-files/release.json \
+            --file artifacts/release.json \
+            --content-type application/json \
             --remote
