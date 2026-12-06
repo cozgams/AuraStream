@@ -809,7 +809,7 @@ object DramaTranslator {
     fun stripEmojis(text: String): String {
         return text
             .replace(Regex("[\\uD83C-\\uDBFF\\uDC00-\\uDFFF]+"), "")
-            .replace(Regex("[\\u2600-\\u27BF\\uFE0F\\u200D]+"), "")
+            .replace(Regex("[\\u2300-\\u23FF\\u2600-\\u27BF\\u2B00-\\u2BFF\\uFE0F\\u200D]+"), "")
             .trim()
     }
 

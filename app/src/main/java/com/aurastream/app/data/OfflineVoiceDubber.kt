@@ -1191,7 +1191,13 @@ object OfflineVoiceDubber {
         val noEmoji = buildString(noForeign.length) {
             for (ch in noForeign) {
                 val code = ch.code
-                if (!ch.isSurrogate() && code !in 0x2600..0x27BF && code != 0xFE0F && code != 0x200D) {
+                if (!ch.isSurrogate() &&
+                    code !in 0x2300..0x23FF &&
+                    code !in 0x2600..0x27BF &&
+                    code !in 0x2B00..0x2BFF &&
+                    code != 0xFE0F &&
+                    code != 0x200D
+                ) {
                     append(ch)
                 }
             }

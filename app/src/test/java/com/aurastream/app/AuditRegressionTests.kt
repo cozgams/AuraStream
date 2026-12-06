@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.Context
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
+import com.aurastream.app.data.AdProvider
+import com.aurastream.app.data.AppUpdateInfo
+import com.aurastream.app.data.AppUpdater
 import com.aurastream.app.data.AuraAdMobBridge
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
@@ -11,14 +14,17 @@ import com.aurastream.app.data.AuraGeminiKeyManager
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.AuraSecurityGuard
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.DubAudioTimelineProcessor
 import com.aurastream.app.data.DubLine
 import com.aurastream.app.data.EpisodePrebufferManager
+import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.OfflineVoiceDubber
 import com.aurastream.app.data.PendingDownloadTask
 import com.aurastream.app.data.PersistedVaultState
 import com.aurastream.app.data.SubtitleCue
+import com.aurastream.app.data.TranslationFieldKind
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
@@ -51,13 +57,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [36])
 class AuditRegressionTests {
 
     @After
@@ -955,5 +962,379 @@ class AuditRegressionTests {
         assertEquals(1, globalPreserved.size)
         assertEquals(46_000L, globalPreserved[0].startMs)
         assertEquals(48_000L, globalPreserved[0].endMs)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun selectEpisode_preservesExistingUnfinishedResumeTimestamp() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vmStore = ViewModelStore()
+        try {
+            val repo = AuraRepository(context)
+            val viewModel = AuraViewModel(repo)
+            vmStore.put("testVm", viewModel)
+
+            val drama = VideoCard(
+                id = 9921,
+                title = "Silent Oath",
+                cover = "",
+                episodeCount = 5
+            )
+            viewModel.recordWatchProgress(drama, epNum = 2, positionSec = 42, durationSec = 120, syncToCloud = false)
+            assertEquals(42, viewModel.getResumePositionSec(9921, 2))
+
+            viewModel.selectEpisode(drama, epNum = 2)
+            assertEquals(
+                "Re-selecting an episode with saved progress must preserve resume position",
+                42,
+                viewModel.getResumePositionSec(9921, 2)
+            )
+        } finally {
+            vmStore.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun submitSearch_retainsUpToTwentyEntriesConsistentWithCloudVault() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vmStore = ViewModelStore()
+        try {
+            val repo = AuraRepository(context)
+            val viewModel = AuraViewModel(repo)
+            vmStore.put("testVm", viewModel)
+
+            for (i in 1..22) {
+                viewModel.submitSearch("drama_query_$i")
+            }
+            val hist = viewModel.uiState.value.searchHist
+            assertEquals(20, hist.size)
+            assertEquals("drama_query_22", hist.first())
+            assertEquals("drama_query_3", hist.last())
+        } finally {
+            vmStore.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun emojiSanitizers_stripSurrogatesTechnicalAndArrowSymbols() {
+        val sample = "Star \u2B50 Timer \u23F3 Sparkle \u2728 Rocket \uD83D\uDE80 Clear"
+        assertEquals("Star Timer Sparkle Rocket Clear", OfflineVoiceDubber.sanitizeEnglishLine(sample))
+        assertEquals("Star  Timer  Sparkle  Rocket  Clear", DramaTranslator.stripEmojis(sample))
+        assertFalse(AppUpdater.stripEmojis(sample).contains('\u2B50'))
+        assertFalse(AppUpdater.stripEmojis(sample).contains('\u23F3'))
+    }
+
+    @Test
+    fun hybridDramaTranslator_skipsEnqueueWhenNoBackendConfigured() {
+        HybridDramaTranslator.resetForTesting()
+        AuraGeminiKeyManager.resetForTesting()
+        AuraGeminiKeyManager.testAdsEnabledOverride = true
+        try {
+            HybridDramaTranslator.enqueue(
+                kind = TranslationFieldKind.TITLE,
+                rawText = "闪婚总裁",
+                fallbackText = "Flash Marriage CEO"
+            )
+            assertEquals(null, HybridDramaTranslator.getCached(TranslationFieldKind.TITLE, "闪婚总裁"))
+        } finally {
+            HybridDramaTranslator.resetForTesting()
+            AuraGeminiKeyManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun auraAdsManager_bannerHtmlChecksRenderedDimensionsAndWatchCooldown() {
+        AuraAdsManager.resetForTesting()
+        AuraAdsManager.testAdsEnabledOverride = true
+        AuraAdsManager.testAdsterraBannerKeyOverride = "a31294850c38d8989496b84e96560174"
+        AuraAdsManager.testAdsterraSmartlinkUrlOverride = AuraAdsManager.DEFAULT_ADSTERRA_SMARTLINK_URL
+        val launched = AtomicInteger(0)
+        AuraAdsManager.testExternalBrowserLauncherOverride = {
+            launched.incrementAndGet()
+            true
+        }
+        try {
+            val html = AuraAdsManager.buildAdsterraHtml(AdProvider.ADSTERRA_BANNER)
+            assertTrue(html.contains("getBoundingClientRect"))
+            assertTrue(html.contains("w >= 50 && h >= 20"))
+
+            assertTrue(AuraAdsManager.onVideoWatchRequested(nowMs = 10_000L))
+            assertFalse(
+                "Watch ad cooldown should block immediate repeat trigger",
+                AuraAdsManager.onVideoWatchRequested(nowMs = 20_000L)
+            )
+            assertTrue(
+                "Watch ad should re-enable after cooldown",
+                AuraAdsManager.onVideoWatchRequested(nowMs = 10_000L + AuraAdsManager.VIDEO_WATCH_AD_COOLDOWN_MS + 1L)
+            )
+            assertEquals(2, launched.get())
+        } finally {
+            AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun auraApiClient_reportsHttp503AndClearsInFlightOnLineSwitchAndFailsEmptyHlsMaster() = runBlocking {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val serverThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    runCatching {
+                        sock.soTimeout = 2_000
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                        val reqLine = reader.readLine().orEmpty()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = sock.getOutputStream()
+                        when {
+                            path == "/master.m3u8" -> {
+                                val body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000\n/variant_404.m3u8\n"
+                                val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                out.write(resp.toByteArray())
+                            }
+                            path == "/variant_404.m3u8" -> {
+                                val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                out.write(resp.toByteArray())
+                            }
+                            else -> {
+                                val resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                out.write(resp.toByteArray())
+                            }
+                        }
+                        out.flush()
+                        sock.close()
+                    }
+                }
+            }
+        }
+        val mediaRoot = Files.createTempDirectory("aura_hls_fail").toFile()
+        val prevStrict = AuraApiClient.strictSecurity
+        val prevFailover = AuraApiClient.autoLineFailover
+        try {
+            AuraApiClient.strictSecurity = false
+            AuraApiClient.autoLineFailover = false
+            AuraApiClient.clearApiCache(preserveActiveSessions = false)
+            AuraApiClient.setLine("http://127.0.0.1:${server.localPort}", custom = true)
+
+            // 1. Upstream HTTP 503 must be surfaced in lastNetworkError (not "empty catalog response")
+            val results = AuraApiClient.searchVideos("test_503")
+            assertTrue(results.isEmpty())
+            val err = AuraApiClient.lastNetworkError.orEmpty()
+            assertTrue("Expected HTTP 503 in lastNetworkError, got: $err", err.contains("HTTP 503"))
+
+            // 2. setLine() must cancel/clear in-flight coalesced requests so node switch never returns stale work
+            val startedFirst = CountDownLatch(1)
+            val firstTask = async(Dispatchers.IO) {
+                AuraApiClient.coalesceInFlight("audit_line_key") {
+                    startedFirst.countDown()
+                    delay(5_000L)
+                    "stale_node"
+                }
+            }
+            assertTrue(startedFirst.await(2, TimeUnit.SECONDS))
+            AuraApiClient.setLine("http://127.0.0.1:${server.localPort}/switched", custom = true)
+            val switchedResult = AuraApiClient.coalesceInFlight("audit_line_key") { "fresh_node" }
+            assertEquals("fresh_node", switchedResult)
+            firstTask.cancel()
+
+            // 3. HLS master playlist whose variants all fail 404 must throw explicitly
+            var hlsFailed = false
+            try {
+                AuraApiClient.downloadEpisodeMedia(
+                    streamUrl = "http://127.0.0.1:${server.localPort}/master.m3u8",
+                    headers = emptyMap(),
+                    targetDir = mediaRoot,
+                    onProgress = { _, _, _, _ -> }
+                )
+            } catch (_: Exception) {
+                hlsFailed = true
+            }
+            assertTrue("HLS master playlist with failing variants must throw explicitly", hlsFailed)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            serverThread.join(1000L)
+            AuraApiClient.strictSecurity = prevStrict
+            AuraApiClient.autoLineFailover = prevFailover
+            AuraApiClient.resetLine()
+            AuraApiClient.clearApiCache(preserveActiveSessions = false)
+            mediaRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun auraAdsManager_concurrentTriggersAllowOnlyOneLaunchWithinCooldown() {
+        AuraAdsManager.resetForTesting()
+        AuraAdsManager.testAdsEnabledOverride = true
+        AuraAdsManager.testAdsterraSmartlinkUrlOverride = AuraAdsManager.DEFAULT_ADSTERRA_SMARTLINK_URL
+        val launched = AtomicInteger(0)
+        AuraAdsManager.testExternalBrowserLauncherOverride = {
+            Thread.sleep(20L)
+            launched.incrementAndGet()
+            true
+        }
+        try {
+            val gate = CountDownLatch(1)
+            val done = CountDownLatch(8)
+            repeat(8) { idx ->
+                thread(isDaemon = true) {
+                    runCatching {
+                        gate.await(2, TimeUnit.SECONDS)
+                        when (idx % 2) {
+                            0 -> AuraAdsManager.onVideoWatchRequested(nowMs = 100_000L)
+                            else -> AuraAdsManager.onDownloadTriggered(nowMs = 100_000L)
+                        }
+                    }
+                    done.countDown()
+                }
+            }
+            gate.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals("pacingLock must ensure only one external ad launch within cooldown", 1, launched.get())
+        } finally {
+            AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun appUpdater_downloadApkCleansUpPartAndMetaOnHttp416Failure() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val server = ServerSocket(0, 6, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val serverThread = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    runCatching {
+                        sock.soTimeout = 2_000
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.flush()
+                        sock.close()
+                    }
+                }
+            }
+        }
+        val updatesDir = AppUpdater.updateCacheDir(context)
+        try {
+            val update = AppUpdateInfo(
+                versionName = "9.9.9-test",
+                tagName = "v9.9.9-test",
+                title = "Test",
+                releaseNotes = "Notes",
+                downloadUrl = "http://127.0.0.1:${server.localPort}/AuraStream_test_416.apk",
+                assetName = "AuraStream_test_416.apk",
+                sizeBytes = 2048L,
+                publishedAt = "",
+                htmlUrl = ""
+            )
+            val target = AppUpdater.targetApkFile(context, update)
+            val partFile = File(updatesDir, "${target.name}.part").apply { writeBytes(ByteArray(128) { 0x01 }) }
+            val metaFile = File(updatesDir, "${target.name}.part.meta").apply { writeText("${update.downloadUrl}|${update.sizeBytes}") }
+
+            val result = AppUpdater.downloadApk(context, update) { _, _, _ -> }
+            assertTrue("HTTP 416 across attempts should fail cleanly", result.isFailure)
+            assertFalse("Stale .part file must be deleted on HTTP 416 failure", partFile.exists())
+            assertFalse("Stale .part.meta file must be deleted on HTTP 416 failure", metaFile.exists())
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            serverThread.join(1000L)
+            updatesDir.listFiles()?.forEach { if (it.name.contains("test_416")) it.delete() }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun dubAllDownloadedEpisodes_shortCircuitsWhenAlreadyDubbedAndAllowsSavedSubtitlesWithoutKey() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mediaRoot = Files.createTempDirectory("aura_batch_dub_gate").toFile()
+        val vmStore = ViewModelStore()
+        try {
+            AuraGeminiKeyManager.testAdsEnabledOverride = true
+            AuraGeminiKeyManager.clearAllKeys()
+
+            val epDir = File(mediaRoot, "7701_ep1").apply { mkdirs() }
+            val epFile = File(epDir, "episode.mp4").apply { writeBytes(ByteArray(2048) { 0x22 }) }
+            val preDub = File(epDir, "dub_en.wav").apply { writeBytes(ByteArray(128) { 0x44 }) }
+
+            val prefs = context.getSharedPreferences("audit_dub_gate_${UUID.randomUUID()}", Context.MODE_PRIVATE)
+            val repo = AuraRepository(context, prefs, mediaDirOverride = mediaRoot, accountKey = "dub_gate_${UUID.randomUUID()}")
+            repo.saveVaultState(
+                PersistedVaultState(
+                    offlineEpisodes = listOf(
+                        OfflineEpisode(7701, 1, "Dubbed Drama", "Ep 1", "", "file://${epFile.absolutePath}", 2048L)
+                    )
+                )
+            )
+
+            // 1. All downloaded episodes already have dub_en.wav -> must NOT open API key modal
+            val vmAlreadyDubbed = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            vmStore.put("vm_already", vmAlreadyDubbed)
+            delay(150L)
+            vmAlreadyDubbed.dubAllDownloadedEpisodes(forceRegenerate = false)
+            assertFalse(
+                "Already-dubbed library must not trigger API key modal",
+                vmAlreadyDubbed.uiState.value.showApiKeySetupModal
+            )
+            assertTrue(
+                vmAlreadyDubbed.uiState.value.toastMessage.orEmpty().contains("already have English voice dubs")
+            )
+
+            // 2. Undubbed episode with saved download-time subtitle cues -> allowed without Gemini key
+            preDub.delete()
+            OfflineVoiceDubber.saveSubtitleCues(
+                mediaRoot,
+                7701,
+                1,
+                listOf(SubtitleCue(startMs = 200L, endMs = 1_200L, text = "We need to talk."))
+            )
+            val sr = DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
+            OfflineVoiceDubber.testVoiceSynthesizerOverride = { _, _ ->
+                ShortArray(sr / 3) { idx ->
+                    (kotlin.math.sin(2.0 * kotlin.math.PI * 300.0 * idx / sr) * 8000.0).toInt().toShort()
+                }
+            }
+            val vmWithSubs = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            vmStore.put("vm_subs", vmWithSubs)
+            delay(150L)
+            vmWithSubs.dubAllDownloadedEpisodes(forceRegenerate = false)
+            for (i in 0 until 40) {
+                if (!vmWithSubs.uiState.value.isBatchDubbing && vmWithSubs.uiState.value.dubbedAudioPathsByKey.containsKey("7701:1")) {
+                    break
+                }
+                delay(50L)
+            }
+            assertFalse(
+                "Saved subtitle cues should dub offline without opening API key modal",
+                vmWithSubs.uiState.value.showApiKeySetupModal
+            )
+            assertTrue(
+                "Batch dub with saved cues should produce dubbedAudioPathsByKey entry",
+                vmWithSubs.uiState.value.dubbedAudioPathsByKey["7701:1"]?.isNotBlank() == true
+            )
+        } finally {
+            OfflineVoiceDubber.testVoiceSynthesizerOverride = null
+            vmStore.clear()
+            delay(120L)
+            Dispatchers.resetMain()
+            mediaRoot.deleteRecursively()
+        }
     }
 }

@@ -501,8 +501,21 @@ private fun AdsterraWebBannerCard(
                                     runCatching { popup?.destroy() }
                                     return true
                                 }
+
+                                override fun onReceivedError(
+                                    popup: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    runCatching { popup?.destroy() }
+                                }
+
+                                override fun onPageFinished(popup: WebView?, url: String?) {
+                                    popup?.postDelayed({ runCatching { popup.destroy() } }, 1_500L)
+                                }
                             }
                         }
+                        view?.postDelayed({ runCatching { popupWebView.destroy() } }, 5_000L)
                         transport.webView = popupWebView
                         resultMsg.sendToTarget()
                         return true
@@ -579,7 +592,7 @@ private fun AdsterraWebBannerCard(
         if (adFailed) return@LaunchedEffect
         runCatching {
             webView.evaluateJavascript(
-                "(function(){try{if(window.__auraScriptError)return 'ERR';var wrap=document.getElementById('ad-wrap');var hasCreative=wrap&&wrap.querySelector('iframe, ins, img')!==null;return hasCreative?'OK':'NO_CREATIVE';}catch(e){return 'OK';}})();"
+                "(function(){try{if(window.__auraScriptError)return 'ERR';var wrap=document.getElementById('ad-wrap');if(!wrap)return 'NO_CREATIVE';var els=wrap.querySelectorAll('iframe, ins, img');for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect?el.getBoundingClientRect():null;var w=Math.max(el.offsetWidth||0,r?r.width:0);var h=Math.max(el.offsetHeight||0,r?r.height:0);if(w>=50&&h>=20)return 'OK';}return 'NO_CREATIVE';}catch(e){return 'OK';}})();"
             ) { result ->
                 val cleaned = result?.trim()?.trim('"')
                 if (!adFailed && (cleaned == "ERR" || cleaned == "NO_CREATIVE")) {

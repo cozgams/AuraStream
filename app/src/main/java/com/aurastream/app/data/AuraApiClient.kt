@@ -415,6 +415,7 @@ object AuraApiClient {
             if (changed) {
                 memoryCache.clear()
                 hostCooldownUntilMs.clear()
+                cancelAndClearInFlightRequests()
             }
         }
     }
@@ -424,6 +425,14 @@ object AuraApiClient {
         isCustomLine = false
         memoryCache.clear()
         hostCooldownUntilMs.clear()
+        cancelAndClearInFlightRequests()
+    }
+
+    private fun cancelAndClearInFlightRequests() {
+        val keys = inFlightRequests.keys.toList()
+        for (k in keys) {
+            inFlightRequests.remove(k)?.cancel()
+        }
     }
 
     fun setStrictSecurityEnabled(enabled: Boolean) {
@@ -438,24 +447,28 @@ object AuraApiClient {
     }
 
     fun setWifiTurboEnabled(enabled: Boolean) {
-        if (wifiTurboMode == enabled) return
-        wifiTurboMode = enabled
-        sharedBaseClient = createBaseHttpClient()
-        sharedStreamingClient = null
-        sharedDownloadClient = null
-        timeoutClients.clear()
+        synchronized(this) {
+            if (wifiTurboMode == enabled) return
+            wifiTurboMode = enabled
+            sharedBaseClient = createBaseHttpClient()
+            sharedStreamingClient = null
+            sharedDownloadClient = null
+            timeoutClients.clear()
+        }
     }
 
     fun setProxyConfig(mode: ProxyMode, url: String) {
-        proxyMode = mode
-        customProxyUrl = url.trim()
-        sharedBaseClient = createBaseHttpClient()
-        sharedStreamingClient = null
-        sharedDownloadClient = null
-        timeoutClients.clear()
-        memoryCache.clear()
-        dxSessions.clear()
-        hostCooldownUntilMs.clear()
+        synchronized(this) {
+            proxyMode = mode
+            customProxyUrl = url.trim()
+            sharedBaseClient = createBaseHttpClient()
+            sharedStreamingClient = null
+            sharedDownloadClient = null
+            timeoutClients.clear()
+            memoryCache.clear()
+            dxSessions.clear()
+            hostCooldownUntilMs.clear()
+        }
     }
 
     fun apiCacheEntryCount(): Int = memoryCache.size
@@ -466,6 +479,7 @@ object AuraApiClient {
             memoryCache.clear()
             dxSessions.clear()
             hostCooldownUntilMs.clear()
+            cancelAndClearInFlightRequests()
             return size
         }
         var removed = 0
@@ -888,7 +902,8 @@ object AuraApiClient {
         base: String,
         method: String,
         path: String,
-        bodyJson: JSONObject?
+        bodyJson: JSONObject?,
+        httpStatusOut: IntArray? = null
     ): Any? {
         return try {
             val encodedBody = if (bodyJson != null) {
@@ -909,7 +924,12 @@ object AuraApiClient {
                 .post(envelope.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    if (httpStatusOut != null && httpStatusOut.isNotEmpty()) {
+                        httpStatusOut[0] = resp.code
+                    }
+                    return null
+                }
                 val text = resp.body?.string().orEmpty()
                 parseEnvelopeData(text)
             }
@@ -923,7 +943,8 @@ object AuraApiClient {
         base: String,
         method: String,
         path: String,
-        bodyJson: JSONObject?
+        bodyJson: JSONObject?,
+        httpStatusOut: IntArray? = null
     ): Any? {
         return try {
             val reqBuilder = Request.Builder()
@@ -939,7 +960,12 @@ object AuraApiClient {
                 reqBuilder.get()
             }
             client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    if (httpStatusOut != null && httpStatusOut.isNotEmpty()) {
+                        httpStatusOut[0] = resp.code
+                    }
+                    return null
+                }
                 val text = resp.body?.string().orEmpty()
                 parseEnvelopeData(text)
             }
@@ -973,13 +999,14 @@ object AuraApiClient {
             var lastErr: String? = null
             for (base in candidates) {
                 try {
+                    val lastStatus = intArrayOf(0)
                     val result = if (preferDx150) {
                         tryDx150Call(client, base, method, path, bodyJson)
-                            ?: tryEdgeEnvelopeCall(client, base, method, path, bodyJson)
-                            ?: tryDirectCall(client, base, method, path, bodyJson)
+                            ?: tryEdgeEnvelopeCall(client, base, method, path, bodyJson, lastStatus)
+                            ?: tryDirectCall(client, base, method, path, bodyJson, lastStatus)
                     } else {
-                        tryEdgeEnvelopeCall(client, base, method, path, bodyJson)
-                            ?: tryDirectCall(client, base, method, path, bodyJson)
+                        tryEdgeEnvelopeCall(client, base, method, path, bodyJson, lastStatus)
+                            ?: tryDirectCall(client, base, method, path, bodyJson, lastStatus)
                             ?: tryDx150Call(client, base, method, path, bodyJson)
                     }
                     if (result != null) {
@@ -994,7 +1021,12 @@ object AuraApiClient {
                             hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
                         }
                         val nodeLabel = AuraSecurityGuard.publicSafeNodeName(base)
-                        lastErr = "$nodeLabel returned an empty catalog response"
+                        val failedCode = lastStatus[0]
+                        lastErr = if (failedCode >= 400) {
+                            "$nodeLabel returned HTTP $failedCode"
+                        } else {
+                            "$nodeLabel returned an empty catalog response"
+                        }
                     }
                 } catch (e: Exception) {
                     if (candidates.size > 1) {
@@ -2918,11 +2950,17 @@ object AuraApiClient {
                                             if (prefix.startsWith("#EXTM3U")) {
                                                 sniffedAsHls = true
                                                 initialPlaylistFinalUrl = resp.request.url.toString()
-                                                val rest = ins.readBytes()
-                                                val combined = ByteArray(read + rest.size)
-                                                System.arraycopy(buf, 0, combined, 0, read)
-                                                System.arraycopy(rest, 0, combined, read, rest.size)
-                                                initialPlaylistText = String(combined, Charsets.UTF_8)
+                                                val maxPlaylistBytes = 4 * 1024 * 1024
+                                                val out = java.io.ByteArrayOutputStream(minOf(maxPlaylistBytes, maxOf(read, 16 * 1024)))
+                                                out.write(buf, 0, read)
+                                                var playlistBytesTotal = read
+                                                while (playlistBytesTotal < maxPlaylistBytes) {
+                                                    val n = ins.read(buf, 0, minOf(buf.size, maxPlaylistBytes - playlistBytesTotal))
+                                                    if (n <= 0) break
+                                                    out.write(buf, 0, n)
+                                                    playlistBytesTotal += n
+                                                }
+                                                initialPlaylistText = String(out.toByteArray(), Charsets.UTF_8)
                                                 break
                                             }
                                             if (isRejectedErrorBytesPrefix(buf, read)) {
@@ -3015,6 +3053,9 @@ object AuraApiClient {
         }
         if (playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
             val variants = orderedVariants(mediaPlaylistUrl, playlistText)
+            if (variants.isEmpty()) {
+                error("HLS master playlist contained no variant streams")
+            }
             var resolvedVariantText: String? = null
             var resolvedVariantUrl: String? = null
             var lastVariantErr: Exception? = null
@@ -3035,8 +3076,8 @@ object AuraApiClient {
             if (resolvedVariantUrl != null && resolvedVariantText != null) {
                 mediaPlaylistUrl = resolvedVariantUrl
                 playlistText = resolvedVariantText
-            } else if (lastVariantErr != null) {
-                throw lastVariantErr
+            } else {
+                throw (lastVariantErr ?: IllegalStateException("All ${variants.size} HLS variant playlists failed validation"))
             }
         }
 

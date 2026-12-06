@@ -247,6 +247,15 @@ object HybridDramaTranslator {
         return cache[key]?.text?.takeIf { it.isNotBlank() }
     }
 
+    private fun canRunTranslationPipeline(): Boolean {
+        val now = System.currentTimeMillis()
+        if (testBatchTranslatorOverride != null || testMlKitTranslatorOverride != null) return true
+        if (AuraGeminiKeyManager.hasActiveOrUsableKey()) return true
+        return AuraGeminiKeyManager.shouldUseFirebaseAiLogic() &&
+            now >= geminiCooldownUntilMs &&
+            isFirebaseInitialized()
+    }
+
     fun enqueue(kind: TranslationFieldKind, rawText: String, fallbackText: String) {
         val cleanRaw = rawText.trim()
         if (cleanRaw.isEmpty() || !DramaTranslator.containsCjk(cleanRaw)) return
@@ -254,6 +263,7 @@ object HybridDramaTranslator {
         val cacheKey = buildCacheKey(kind, cleanRaw)
         val existing = cache[cacheKey]
         if (existing != null && existing.tier >= TIER_GEMINI) return
+        if (!canRunTranslationPipeline()) return
         if (inFlightKeys.contains(cacheKey)) {
             val activeFallbacks = pendingQueue[cacheKey]?.fallbackTexts ?: inFlightFallbacks[cacheKey]
             if (activeFallbacks != null && fallbackText.isNotBlank()) {

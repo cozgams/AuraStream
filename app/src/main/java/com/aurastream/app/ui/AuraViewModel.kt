@@ -250,6 +250,8 @@ class AuraViewModel(
     private var cloudVaultJob: Job? = null
     private var cloudHistoryJob: Job? = null
     private var cloudSyncPushJob: Job? = null
+    @Volatile
+    private var lastLocalVaultMutationAtMs: Long = 0L
     private var localSaveJob: Job? = null
     private val localSaveRevision = java.util.concurrent.atomic.AtomicLong(0L)
     private val localPersistMutex = Mutex()
@@ -730,18 +732,38 @@ class AuraViewModel(
                         }
                     } else {
                         val curSnapshot = _uiState.value
+                        val hasPendingLocalPush = initialVaultMerged && (
+                            cloudSyncPushJob?.isActive == true ||
+                                (System.currentTimeMillis() - lastLocalVaultMutationAtMs) in 0L..2_500L
+                            )
                         val remoteLikes = remote.likes.map { it.toInt() }.toSet()
                         val remoteFavs = remote.favs.map { it.toInt() }.toSet()
                         val remoteWatchLater = remote.watchLater.map { it.toInt() }.toSet()
                         val remoteFollows = remote.follows.map { it.toInt() }.toSet()
-                        val mergedLikes = if (!initialVaultMerged) (remoteLikes + curSnapshot.likes) else remoteLikes
-                        val mergedFavs = if (!initialVaultMerged) (remoteFavs + curSnapshot.favs) else remoteFavs
-                        val mergedWatchLater = if (!initialVaultMerged) (remoteWatchLater + curSnapshot.watchLater) else remoteWatchLater
-                        val mergedFollows = if (!initialVaultMerged) (remoteFollows + curSnapshot.follows) else remoteFollows
-                        val mergedSearchHist = if (!initialVaultMerged) {
-                            (remote.searchHist + curSnapshot.searchHist).distinctBy { it.lowercase() }.take(20)
-                        } else {
-                            remote.searchHist
+                        val mergedLikes = when {
+                            !initialVaultMerged -> (remoteLikes + curSnapshot.likes)
+                            hasPendingLocalPush -> curSnapshot.likes
+                            else -> remoteLikes
+                        }
+                        val mergedFavs = when {
+                            !initialVaultMerged -> (remoteFavs + curSnapshot.favs)
+                            hasPendingLocalPush -> curSnapshot.favs
+                            else -> remoteFavs
+                        }
+                        val mergedWatchLater = when {
+                            !initialVaultMerged -> (remoteWatchLater + curSnapshot.watchLater)
+                            hasPendingLocalPush -> curSnapshot.watchLater
+                            else -> remoteWatchLater
+                        }
+                        val mergedFollows = when {
+                            !initialVaultMerged -> (remoteFollows + curSnapshot.follows)
+                            hasPendingLocalPush -> curSnapshot.follows
+                            else -> remoteFollows
+                        }
+                        val mergedSearchHist = when {
+                            !initialVaultMerged -> (remote.searchHist + curSnapshot.searchHist).distinctBy { it.lowercase() }.take(20)
+                            hasPendingLocalPush -> curSnapshot.searchHist
+                            else -> remote.searchHist
                         }
                         val remoteKeyPool = (remote.userGeminiApiKeys + listOf(remote.userGeminiApiKey))
                             .map { it.trim() }
@@ -751,10 +773,10 @@ class AuraViewModel(
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
                             .distinct()
-                        val mergedApiKeys = if (!initialVaultMerged) {
-                            (localKeyPool + remoteKeyPool).distinct().take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-                        } else {
-                            remoteKeyPool.take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+                        val mergedApiKeys = when {
+                            !initialVaultMerged -> (localKeyPool + remoteKeyPool).distinct().take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+                            hasPendingLocalPush -> localKeyPool.take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+                            else -> remoteKeyPool.take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
                         }
                         val mergedPrimaryApiKey = mergedApiKeys.firstOrNull().orEmpty()
                         val mergedApiKeyPromptDismissed =
@@ -771,7 +793,7 @@ class AuraViewModel(
 
                         val remoteTheme = runCatching { ThemePreference.valueOf(remote.themePreference) }
                             .getOrDefault(ThemePreference.LIGHT)
-                        val resolvedTheme = if (!initialVaultMerged && userExplicitlyChangedThemeInSession) {
+                        val resolvedTheme = if ((!initialVaultMerged && userExplicitlyChangedThemeInSession) || hasPendingLocalPush) {
                             curSnapshot.themePreference
                         } else {
                             remoteTheme
@@ -788,13 +810,15 @@ class AuraViewModel(
                             )
                         initialVaultMerged = true
 
-                        api.preferHevc = remote.preferHevc
-                        api.autoLineFailover = remote.autoLine
-                        val syncedBaseUrl = remote.baseLineUrl.trim().trimEnd('/')
-                        val allowSyncedBase = syncedBaseUrl.startsWith("https://", ignoreCase = true) ||
-                            (!api.strictSecurity && syncedBaseUrl.startsWith("http://", ignoreCase = true))
-                        if (allowSyncedBase && api.currentBase != syncedBaseUrl) {
-                            api.baseLineUrl = syncedBaseUrl
+                        if (!hasPendingLocalPush) {
+                            api.preferHevc = remote.preferHevc
+                            api.autoLineFailover = remote.autoLine
+                            val syncedBaseUrl = remote.baseLineUrl.trim().trimEnd('/')
+                            val allowSyncedBase = syncedBaseUrl.startsWith("https://", ignoreCase = true) ||
+                                (!api.strictSecurity && syncedBaseUrl.startsWith("http://", ignoreCase = true))
+                            if (allowSyncedBase && api.currentBase != syncedBaseUrl) {
+                                api.baseLineUrl = syncedBaseUrl
+                            }
                         }
                         _uiState.update { cur ->
                             val existingBio = cur.userProfile?.desc?.trim().orEmpty()
@@ -810,34 +834,52 @@ class AuraViewModel(
                                 nickname = remote.displayName.ifBlank { cur.userProfile.nickname },
                                 desc = cleanBio
                             )
-                            cur.copy(
-                                likes = mergedLikes,
-                                favs = mergedFavs,
-                                watchLater = mergedWatchLater,
-                                follows = mergedFollows,
-                                searchHist = mergedSearchHist,
-                                themePreference = resolvedTheme,
-                                accentColor = runCatching { AccentColor.valueOf(remote.accentColor) }
-                                    .getOrDefault(cur.accentColor),
-                                downloadQuality = runCatching { DownloadQuality.valueOf(remote.downloadQuality) }
-                                    .getOrDefault(cur.downloadQuality),
-                                streamQualityMode = runCatching { StreamQualityMode.valueOf(remote.streamQualityMode) }
-                                    .getOrDefault(cur.streamQualityMode),
-                                baseLineUrl = api.currentBase,
-                                autoSkipIntroSec = remote.autoSkipIntroSec.toInt().coerceIn(0, 90),
-                                audioSyncOffsetMs = remote.audioSyncOffsetMs.toInt().coerceIn(-500, 500),
-                                muteOnStartup = remote.muteOnStartup,
-                                preferHevc = remote.preferHevc,
-                                autoLine = remote.autoLine,
-                                stopAfterOneEp = remote.stopAfterOneEp,
-                                userProfile = updatedProfile,
-                                userGeminiApiKey = mergedPrimaryApiKey,
-                                userGeminiApiKeys = mergedApiKeys,
-                                apiKeyPromptDismissed = mergedApiKeyPromptDismissed,
-                                cloudSynced = true,
-                                lastCloudSyncAtMs = System.currentTimeMillis(),
-                                cloudSyncError = null
-                            )
+                            if (hasPendingLocalPush) {
+                                cur.copy(
+                                    likes = mergedLikes,
+                                    favs = mergedFavs,
+                                    watchLater = mergedWatchLater,
+                                    follows = mergedFollows,
+                                    searchHist = mergedSearchHist,
+                                    themePreference = resolvedTheme,
+                                    userProfile = updatedProfile,
+                                    userGeminiApiKey = mergedPrimaryApiKey,
+                                    userGeminiApiKeys = mergedApiKeys,
+                                    apiKeyPromptDismissed = mergedApiKeyPromptDismissed,
+                                    cloudSynced = true,
+                                    lastCloudSyncAtMs = System.currentTimeMillis(),
+                                    cloudSyncError = null
+                                )
+                            } else {
+                                cur.copy(
+                                    likes = mergedLikes,
+                                    favs = mergedFavs,
+                                    watchLater = mergedWatchLater,
+                                    follows = mergedFollows,
+                                    searchHist = mergedSearchHist,
+                                    themePreference = resolvedTheme,
+                                    accentColor = runCatching { AccentColor.valueOf(remote.accentColor) }
+                                        .getOrDefault(cur.accentColor),
+                                    downloadQuality = runCatching { DownloadQuality.valueOf(remote.downloadQuality) }
+                                        .getOrDefault(cur.downloadQuality),
+                                    streamQualityMode = runCatching { StreamQualityMode.valueOf(remote.streamQualityMode) }
+                                        .getOrDefault(cur.streamQualityMode),
+                                    baseLineUrl = api.currentBase,
+                                    autoSkipIntroSec = remote.autoSkipIntroSec.toInt().coerceIn(0, 90),
+                                    audioSyncOffsetMs = remote.audioSyncOffsetMs.toInt().coerceIn(-500, 500),
+                                    muteOnStartup = remote.muteOnStartup,
+                                    preferHevc = remote.preferHevc,
+                                    autoLine = remote.autoLine,
+                                    stopAfterOneEp = remote.stopAfterOneEp,
+                                    userProfile = updatedProfile,
+                                    userGeminiApiKey = mergedPrimaryApiKey,
+                                    userGeminiApiKeys = mergedApiKeys,
+                                    apiKeyPromptDismissed = mergedApiKeyPromptDismissed,
+                                    cloudSynced = true,
+                                    lastCloudSyncAtMs = System.currentTimeMillis(),
+                                    cloudSyncError = null
+                                )
+                            }
                         }
                         saveLocalOnly()
                         if (needsCloudPushBack) {
@@ -1027,6 +1069,7 @@ class AuraViewModel(
     }
 
     private fun persistVault() {
+        lastLocalVaultMutationAtMs = System.currentTimeMillis()
         saveLocalOnly()
         pushVaultToCloud(immediate = false)
     }
@@ -2548,7 +2591,8 @@ class AuraViewModel(
         val knownDur = _uiState.value.detailCache[video.id]?.episodes?.firstOrNull { it.epNum == clamped }?.duration
             ?: _uiState.value.playInfoCache["${video.id}:$clamped"]?.duration
             ?: 0
-        if (knownDur > 0) {
+        val existingResumeSec = getResumePositionSec(video.id, clamped)
+        if (knownDur > 0 && existingResumeSec <= 0) {
             recordWatchProgress(video, clamped, 0, knownDur, syncToCloud = !isTargetOffline)
         }
         if (!isTargetOffline && _uiState.value.nextEpisodePreload && clamped < total && repository.isNetworkAvailable()) {
@@ -3222,7 +3266,7 @@ class AuraViewModel(
         val localPool = if (!online) filterLocalPoolForQuery(snap, cleaned) else emptyList()
         val localPosts = if (!online) filterLocalPostsForQuery(snap, cleaned) else emptyList()
         _uiState.update { state ->
-            val updatedHist = (listOf(cleaned) + state.searchHist.filterNot { it.equals(cleaned, ignoreCase = true) }).take(14)
+            val updatedHist = (listOf(cleaned) + state.searchHist.filterNot { it.equals(cleaned, ignoreCase = true) }).take(20)
             state.copy(
                 searchQuery = cleaned,
                 searchHist = updatedHist,
@@ -3792,16 +3836,6 @@ class AuraViewModel(
             showToast("English voice dubbing is already running")
             return
         }
-        val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
-            OfflineVoiceDubber.testVoiceSynthesizerOverride != null
-        if (!hasTestOverrides &&
-            AuraGeminiKeyManager.isPublicAdsEdition() &&
-            !AuraGeminiKeyManager.hasActiveOrUsableKey()
-        ) {
-            _uiState.update { it.copy(showApiKeySetupModal = true) }
-            showToast("Add your free Google AI Studio API key to dub downloaded episodes")
-            return
-        }
         val targets = _uiState.value.offlineEpisodes.filter { ep ->
             val key = "${ep.videoId}:${ep.epNum}"
             !dubJobs.containsKey(key) &&
@@ -3809,6 +3843,23 @@ class AuraViewModel(
         }
         if (targets.isEmpty()) {
             showToast("All downloaded episodes already have English voice dubs")
+            return
+        }
+        val mediaRoot = repository.offlineMediaDir()
+        val hasAnyTargetSubtitles = targets.any { ep ->
+            val key = "${ep.videoId}:${ep.epNum}"
+            !_uiState.value.playInfoCache[key]?.subtitles.isNullOrEmpty() ||
+                OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, ep.videoId, ep.epNum).isNotEmpty()
+        }
+        val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
+            OfflineVoiceDubber.testVoiceSynthesizerOverride != null
+        if (!hasTestOverrides &&
+            !AuraGeminiKeyManager.isFirebaseAiAvailable(repository.appContext) &&
+            !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
+            !hasAnyTargetSubtitles
+        ) {
+            _uiState.update { it.copy(showApiKeySetupModal = true) }
+            showToast("Add your free Google AI Studio API key to dub downloaded episodes")
             return
         }
 

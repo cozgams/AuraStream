@@ -36,8 +36,11 @@ class AuraOkHttpDataSource private constructor(
     private var dataSpec: DataSpec? = null
     @Volatile
     private var activeCall: Call? = null
+    @Volatile
     private var response: Response? = null
+    @Volatile
     private var responseByteStream: InputStream? = null
+    @Volatile
     private var opened = false
     private var bytesToRead: Long = 0L
     private var bytesRead: Long = 0L
@@ -330,12 +333,14 @@ class AuraOkHttpDataSource private constructor(
 
     private fun closeConnectionQuietly() {
         val callToCancel = activeCall
+        val streamToClose = responseByteStream
+        val respToClose = response
         activeCall = null
-        runCatching { callToCancel?.cancel() }
-        runCatching { responseByteStream?.close() }
-        runCatching { response?.close() }
         responseByteStream = null
         response = null
+        runCatching { callToCancel?.cancel() }
+        runCatching { streamToClose?.close() }
+        runCatching { respToClose?.close() }
     }
 
     private fun parseContentRangeDocumentSize(header: String?): Long {

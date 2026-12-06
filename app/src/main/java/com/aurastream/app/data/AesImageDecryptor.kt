@@ -348,7 +348,9 @@ object AesImageDecryptor {
             return bitmap
         }
 
-        val existingDeferred = inFlight[resolved]
+        val sizeBucket = if (targetDim > 240) "lg" else "sm"
+        val inFlightKey = "$sizeBucket:$resolved"
+        val existingDeferred = inFlight[inFlightKey]
         if (existingDeferred != null && !existingDeferred.isCancelled) {
             return existingDeferred.await()
         }
@@ -408,10 +410,10 @@ object AesImageDecryptor {
             }
         }
 
-        val activeDeferred = inFlight.putIfAbsent(resolved, candidate) ?: candidate
+        val activeDeferred = inFlight.putIfAbsent(inFlightKey, candidate) ?: candidate
         if (activeDeferred === candidate) {
             candidate.invokeOnCompletion {
-                inFlight.remove(resolved, candidate)
+                inFlight.remove(inFlightKey, candidate)
             }
             candidate.start()
         } else {
@@ -587,7 +589,7 @@ object AesImageDecryptor {
     }
 
     private fun pruneDiskCacheIfNeeded(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") } ?: return
         var total = files.sumOf { it.length() }
         if (total <= maxDiskCacheBytes) return
         val target = (maxDiskCacheBytes * 0.75).toLong()

@@ -69,6 +69,7 @@ object AuraAdsManager {
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
 
     private val initialized = AtomicBoolean(false)
+    private val pacingLock = Any()
     private val providerFailureTimestamps = ConcurrentHashMap<AdProvider, Long>()
     private val smartlinkRotationCursor = java.util.concurrent.atomic.AtomicInteger(0)
 
@@ -536,7 +537,18 @@ object AuraAdsManager {
                     var wrap = document.getElementById('ad-wrap');
                     var fb = document.getElementById('aura-fallback-link');
                     if (!wrap || !fb) return;
-                    var hasCreative = wrap.querySelector('iframe, ins, img') !== null;
+                    var creatives = wrap.querySelectorAll('iframe, ins, img');
+                    var hasCreative = false;
+                    for (var i = 0; i < creatives.length; i++) {
+                      var el = creatives[i];
+                      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                      var w = Math.max(el.offsetWidth || 0, rect ? rect.width : 0);
+                      var h = Math.max(el.offsetHeight || 0, rect ? rect.height : 0);
+                      if (w >= 50 && h >= 20) {
+                        hasCreative = true;
+                        break;
+                      }
+                    }
                     fb.style.display = hasCreative ? 'none' : 'flex';
                   } catch (e) {}
                 }
@@ -661,11 +673,18 @@ object AuraAdsManager {
         ) {
             return false
         }
-        val prevClick = lastExternalAdClickAtMs
-        if (prevClick > 0L && (nowMs - prevClick) in 0 until SMARTLINK_CLICK_DEBOUNCE_MS) {
+        val allowedToOpen = synchronized(pacingLock) {
+            val prevClick = lastExternalAdClickAtMs
+            if (prevClick > 0L && (nowMs - prevClick) in 0 until SMARTLINK_CLICK_DEBOUNCE_MS) {
+                false
+            } else {
+                lastExternalAdClickAtMs = nowMs
+                true
+            }
+        }
+        if (!allowedToOpen) {
             return false
         }
-        lastExternalAdClickAtMs = nowMs
 
         testExternalBrowserLauncherOverride?.let { launcher ->
             return launcher(resolved)
@@ -726,13 +745,15 @@ object AuraAdsManager {
         val ctx = context.applicationContext
         appContext = ctx
         if (!isAdsEnabled) return
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        pacingPrefs = prefs
-        episodeTransitionsSinceLastAd = prefs.getInt(KEY_EPISODE_COUNTER, 0).coerceAtLeast(0)
+        if (!initialized.compareAndSet(false, true)) return
+        synchronized(pacingLock) {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            pacingPrefs = prefs
+            episodeTransitionsSinceLastAd = prefs.getInt(KEY_EPISODE_COUNTER, 0).coerceAtLeast(0)
+        }
         if (isAdMobAppConfigured) {
             AuraAdMobBridge.initialize(ctx, admobAppId)
         }
-        initialized.set(true)
     }
 
     fun shouldShowInterstitial(
@@ -780,22 +801,22 @@ object AuraAdsManager {
     fun onVideoWatchRequested(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
+    ): Boolean = synchronized(pacingLock) {
         if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
-            return false
+            return@synchronized false
         }
         if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) < VIDEO_WATCH_AD_COOLDOWN_MS) {
-            return false
+            return@synchronized false
         }
         if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < VIDEO_WATCH_AD_COOLDOWN_MS) {
-            return false
+            return@synchronized false
         }
         val activeActivity = resolveActiveActivity(context)
         val canLaunch = testExternalBrowserLauncherOverride != null ||
             activeActivity != null ||
             context != null ||
             appContext != null
-        if (!canLaunch) return false
+        if (!canLaunch) return@synchronized false
 
         val launched = launchRotatedSmartlinkWithFailover(
             context = activeActivity ?: context ?: appContext,
@@ -805,7 +826,7 @@ object AuraAdsManager {
             lastVideoWatchAdAtMs = nowMs
             lastShownAtMs = nowMs
         }
-        return launched
+        launched
     }
 
     /**
@@ -815,15 +836,19 @@ object AuraAdsManager {
     fun onEpisodeTransition(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
-        if (!isAdsEnabled || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) return false
+    ): Boolean = synchronized(pacingLock) {
+        if (!isAdsEnabled || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
+            return@synchronized false
+        }
         val nextCount = episodeTransitionsSinceLastAd + 1
         episodeTransitionsSinceLastAd = nextCount
         pacingPrefs?.edit()?.putInt(KEY_EPISODE_COUNTER, nextCount)?.apply()
 
-        if (_isInPipModeFlow.value) return false
-        if (nextCount < EPISODES_PER_AD_BREAK) return false
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) return false
+        if (_isInPipModeFlow.value) return@synchronized false
+        if (nextCount < EPISODES_PER_AD_BREAK) return@synchronized false
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) {
+            return@synchronized false
+        }
 
         val activeActivity = resolveActiveActivity(context)
         val launched = launchRotatedSmartlinkWithFailover(
@@ -835,7 +860,7 @@ object AuraAdsManager {
             pacingPrefs?.edit()?.putInt(KEY_EPISODE_COUNTER, 0)?.apply()
             lastShownAtMs = nowMs
         }
-        return launched
+        launched
     }
 
     /**
@@ -845,11 +870,13 @@ object AuraAdsManager {
     fun onDownloadTriggered(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
+    ): Boolean = synchronized(pacingLock) {
         if (!isAdsEnabled || _isInPipModeFlow.value || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
-            return false
+            return@synchronized false
         }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) return false
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) {
+            return@synchronized false
+        }
 
         val activeActivity = resolveActiveActivity(context)
         val launched = launchRotatedSmartlinkWithFailover(
@@ -859,7 +886,7 @@ object AuraAdsManager {
         if (launched) {
             lastShownAtMs = nowMs
         }
-        return launched
+        launched
     }
 
     /**
@@ -871,11 +898,11 @@ object AuraAdsManager {
         isVideoScreen: Boolean,
         isCleanViewOrLocked: Boolean,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
+    ): Boolean = synchronized(pacingLock) {
         if (!isAdsEnabled || _isInPipModeFlow.value || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
-            return false
+            return@synchronized false
         }
-        if (isVideoScreen || isCleanViewOrLocked) return false
+        if (isVideoScreen || isCleanViewOrLocked) return@synchronized false
 
         val nextCount = transitionsSinceLastAd + 1
         transitionsSinceLastAd = nextCount
@@ -888,13 +915,13 @@ object AuraAdsManager {
             lastShownAtMs = lastShownAtMs,
             nowMs = nowMs
         )
-        if (!eligible) return false
+        if (!eligible) return@synchronized false
 
         val resolvedActivity = resolveActiveActivity(activity)
         val canLaunch = testExternalBrowserLauncherOverride != null ||
             resolvedActivity != null ||
             appContext != null
-        if (!canLaunch) return false
+        if (!canLaunch) return@synchronized false
 
         val launched = launchRotatedSmartlinkWithFailover(
             context = resolvedActivity ?: appContext,
@@ -904,7 +931,7 @@ object AuraAdsManager {
             transitionsSinceLastAd = 0
             lastShownAtMs = nowMs
         }
-        return launched
+        launched
     }
 
     fun adMobDiagnosticsSummary(): String {
