@@ -30,6 +30,7 @@ import java.io.IOException
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 enum class GeminiKeyStatus {
@@ -191,8 +192,10 @@ object AuraGeminiKeyManager {
             "api key is required" in lower
     }
 
+    const val FIREBASE_APP_CHECK_COOLDOWN_MS = 10 * 60_000L
     private val roundRobinCursor = AtomicInteger(0)
     private val poolLock = Any()
+    private val firebaseAppCheckBlockedUntilMs = AtomicLong(0L)
 
     private val _poolState = MutableStateFlow(GeminiKeyPoolState())
     val poolState: StateFlow<GeminiKeyPoolState> = _poolState.asStateFlow()
@@ -236,6 +239,25 @@ object AuraGeminiKeyManager {
             apps.isNotEmpty()
         }.getOrDefault(false)
     }
+
+    fun markFirebaseAppCheckFailed(
+        cooldownMs: Long = FIREBASE_APP_CHECK_COOLDOWN_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        firebaseAppCheckBlockedUntilMs.set(nowMs + cooldownMs.coerceAtLeast(1_000L))
+    }
+
+    fun clearFirebaseAppCheckCooldown() {
+        firebaseAppCheckBlockedUntilMs.set(0L)
+    }
+
+    fun isFirebaseAppCheckBlocked(nowMs: Long = System.currentTimeMillis()): Boolean =
+        firebaseAppCheckBlockedUntilMs.get() > nowMs
+
+    fun canCallFirebaseAiNow(
+        context: android.content.Context? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = isFirebaseAiAvailable(context) && !isFirebaseAppCheckBlocked(nowMs)
 
     fun hasActiveOrUsableKey(nowMs: Long = System.currentTimeMillis()): Boolean =
         _poolState.value.slots.any { it.isUsableForRotation(nowMs) }
@@ -1221,6 +1243,7 @@ object AuraGeminiKeyManager {
     internal fun resetForTesting() {
         testKeyVerifierOverride = null
         testAdsEnabledOverride = null
+        clearFirebaseAppCheckCooldown()
         clearAllKeys()
     }
 }

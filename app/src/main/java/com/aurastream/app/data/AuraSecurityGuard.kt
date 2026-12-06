@@ -374,8 +374,15 @@ object AuraSecurityGuard {
                 // Robolectric / JVM unit test environment has no APK signer attached
                 true
             } else {
+                val allowedFingerprints = buildSet {
+                    add(AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
+                    val customSha256 = BuildConfig.RELEASE_CERT_SHA256.trim().lowercase(Locale.US)
+                    if (customSha256.length == 64) {
+                        add(customSha256)
+                    }
+                }
                 certBytesList.any { bytes ->
-                    sha256Hex(bytes).equals(AUTHORIZED_CERT_SHA256, ignoreCase = true)
+                    sha256Hex(bytes).lowercase(Locale.US) in allowedFingerprints
                 }
             }
         }.getOrDefault(true)

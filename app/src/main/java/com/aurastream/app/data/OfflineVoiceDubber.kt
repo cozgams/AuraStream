@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice as AndroidTtsVoice
 import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -287,27 +288,46 @@ object OfflineVoiceDubber {
         }
 
         val hasTestOverrides = testScriptTranscriberOverride != null || testVoiceSynthesizerOverride != null
-        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable(context)
         val epDir = resolveEpisodeDir(mediaDir, videoId, epNum)
-        val effectiveSubtitleCues = if (subtitleCues.isNotEmpty()) {
-            if (epDir.exists()) saveSubtitleCues(mediaDir, videoId, epNum, subtitleCues)
-            subtitleCues
-        } else {
-            loadSavedSubtitleCues(mediaDir, videoId, epNum)
-        }
-
-        if (!hasTestOverrides && !hasUserKeyPool && !canUseFirebaseAi && effectiveSubtitleCues.isEmpty()) {
-            return@withContext Result.failure(
-                IllegalStateException("Add your free Google AI Studio API key in Settings to enable AI Voice Dubbing.")
-            )
-        }
-
-        val tempDir = File(mediaDir, "dub_tmp_${videoId}_${epNum}_${System.currentTimeMillis()}").apply { mkdirs() }
         var sourceFile = AuraRepository.resolveLocalFile(localPath)
             ?: File(localPath.removePrefix("file://")).takeIf { it.exists() && it.isFile }
             ?: listOf(File(epDir, "index.m3u8"), File(epDir, "episode.mp4"), File(epDir, "video.mp4"))
                 .firstOrNull { it.exists() && it.length() > 0L }
+
+        val effectiveSubtitleCues = if (subtitleCues.isNotEmpty()) {
+            if (epDir.exists()) saveSubtitleCues(mediaDir, videoId, epNum, subtitleCues)
+            subtitleCues
+        } else {
+            val saved = loadSavedSubtitleCues(mediaDir, videoId, epNum)
+            if (saved.isNotEmpty()) {
+                saved
+            } else {
+                val localExtracted = DubAudioTimelineProcessor.extractLocalSubtitleCues(sourceFile, epDir)
+                if (localExtracted.isNotEmpty() && epDir.exists()) {
+                    saveSubtitleCues(mediaDir, videoId, epNum, localExtracted)
+                }
+                localExtracted
+            }
+        }
+
+        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
+        val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow(context)
+
+        if (!hasTestOverrides && !hasUserKeyPool && !canUseFirebaseAi && effectiveSubtitleCues.isEmpty()) {
+            val blockedByAppCheck = AuraGeminiKeyManager.isFirebaseAiAvailable(context) &&
+                AuraGeminiKeyManager.isFirebaseAppCheckBlocked()
+            return@withContext Result.failure(
+                IllegalStateException(
+                    if (blockedByAppCheck) {
+                        "App Check verification failed on this device. Relaunch with Google Play Services active, or add a free Google AI Studio key in Settings to use AI Voice Dubbing immediately."
+                    } else {
+                        "Add your free Google AI Studio API key in Settings to enable AI Voice Dubbing."
+                    }
+                )
+            )
+        }
+
+        val tempDir = File(mediaDir, "dub_tmp_${videoId}_${epNum}_${System.currentTimeMillis()}").apply { mkdirs() }
         var downloadedLiveStreamToTemp = false
         var liveStreamDownloadError: Throwable? = null
 
@@ -339,6 +359,16 @@ object OfflineVoiceDubber {
                     downloadedLiveStreamToTemp = true
                 }
             }
+
+            var resolvedSubtitles = effectiveSubtitleCues
+            if (resolvedSubtitles.isEmpty() && sourceFile != null && sourceFile.exists()) {
+                val postDownloadCues = DubAudioTimelineProcessor.extractLocalSubtitleCues(sourceFile, epDir)
+                if (postDownloadCues.isNotEmpty()) {
+                    resolvedSubtitles = postDownloadCues
+                    if (epDir.exists()) saveSubtitleCues(mediaDir, videoId, epNum, postDownloadCues)
+                }
+            }
+
             // Stage 1: Extract & chunk audio with exact video timeline anchors (if sourceFile exists)
             val extracted = if (sourceFile != null && sourceFile.exists()) {
                 onProgress("Extracting audio track...")
@@ -351,7 +381,7 @@ object OfflineVoiceDubber {
                 null
             }
 
-            if (extracted == null && effectiveSubtitleCues.isEmpty()) {
+            if (extracted == null && resolvedSubtitles.isEmpty()) {
                 val liveErr = liveStreamDownloadError
                 if (liveErr != null) {
                     return@withContext Result.failure(
@@ -373,8 +403,11 @@ object OfflineVoiceDubber {
             val allLines = mutableListOf<DubLine>()
             var lastContextLine = ""
             var lastTranscriptionError: Throwable? = null
+            val hasCloudTranscription = testScriptTranscriberOverride != null ||
+                AuraGeminiKeyManager.hasActiveOrUsableKey() ||
+                AuraGeminiKeyManager.canCallFirebaseAiNow(context)
 
-            if (extracted != null) {
+            if (extracted != null && (hasCloudTranscription || resolvedSubtitles.isEmpty())) {
                 val totalChunks = extracted.chunks.size
                 for ((idx, chunk) in extracted.chunks.withIndex()) {
                     currentCoroutineContext().ensureActive()
@@ -383,6 +416,7 @@ object OfflineVoiceDubber {
                         else "Translating speech to English..."
                     )
                     val scriptOverride = testScriptTranscriberOverride
+                    var abortOnAppCheck = false
                     val localLines = if (scriptOverride != null) {
                         scriptOverride(chunk.file, chunk.mimeType, chunk.startMs)
                     } else {
@@ -410,6 +444,9 @@ object OfflineVoiceDubber {
                                     throw ce
                                 } catch (t: Throwable) {
                                     lastTranscriptionError = t
+                                    if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && isAppCheckOrAuthFailure(t)) {
+                                        abortOnAppCheck = true
+                                    }
                                     Log.w(TAG, "Chunk $idx audio transcription failed: ${t.message}")
                                     emptyList()
                                 }
@@ -421,24 +458,26 @@ object OfflineVoiceDubber {
                         allLines.addAll(anchored)
                         lastContextLine = anchored.last().text
                     }
+                    if (abortOnAppCheck) break
                 }
             }
 
-            if (allLines.isEmpty() && effectiveSubtitleCues.isEmpty() && lastTranscriptionError != null) {
+            if (allLines.isEmpty() && resolvedSubtitles.isEmpty() && lastTranscriptionError != null) {
                 throw lastTranscriptionError
             }
 
-            // Fallback / Augmentation: If audio transcription returned no lines, build timed lines from subtitleCues
-            if (allLines.isEmpty() && effectiveSubtitleCues.isNotEmpty()) {
-                onProgress("Translating episode subtitles to English voice script...")
-                allLines.addAll(buildDubLinesFromSubtitleCues(effectiveSubtitleCues))
+            // Fallback / Local-First Path: Build timed, acoustically differentiated English lines from subtitle cues
+            if (allLines.isEmpty() && resolvedSubtitles.isNotEmpty()) {
+                onProgress("Building English voice script from subtitles...")
+                val acousticHints = DubAudioTimelineProcessor.estimateCueAcoustics(extracted, resolvedSubtitles)
+                allLines.addAll(buildDubLinesFromSubtitleCues(resolvedSubtitles, acousticHints))
             }
 
             val normalizedLines = normalizeDubLines(allLines)
             if (normalizedLines.isEmpty()) {
                 return@withContext Result.failure(
                     IllegalStateException(
-                        if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && !AuraGeminiKeyManager.isFirebaseAiAvailable(context)) {
+                        if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && !AuraGeminiKeyManager.canCallFirebaseAiNow(context)) {
                             "Add your free Google AI Studio API key in Settings to translate spoken dialogue."
                         } else {
                             "No spoken dialogue detected in this episode."
@@ -519,7 +558,8 @@ object OfflineVoiceDubber {
             val speakerCount = normalizedLines.map { it.speaker }.distinct().size.coerceAtLeast(1)
             val engineLabel = when {
                 geminiSuccessCount.get() > 0 && androidFallbackCount.get() == 0 -> "Gemini AI Multi-Voice"
-                geminiSuccessCount.get() > 0 -> "Gemini AI + Device Voice"
+                geminiSuccessCount.get() > 0 -> "Gemini AI + Device Multi-Voice"
+                androidTtsSession.hasDistinctVoices() || speakerCount > 1 -> "Device Multi-Voice"
                 else -> "Device English Voice"
             }
             val meta = DubMeta(
@@ -582,7 +622,7 @@ object OfflineVoiceDubber {
         promptText: String
     ): List<DubLine> {
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable()
+        val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow()
 
         if (hasUserKeyPool) {
             try {
@@ -630,7 +670,16 @@ object OfflineVoiceDubber {
             if (isAppCheckOrAuthFailure(t)) {
                 Log.w(TAG, "Firebase AI transcription hit App Check/auth rejection; forcing App Check refresh and retrying once")
                 ensureAppCheckReadyForAi(forceRefresh = true)
-                runFirebaseScript()
+                try {
+                    runFirebaseScript()
+                } catch (ce2: CancellationException) {
+                    throw ce2
+                } catch (t2: Throwable) {
+                    if (isAppCheckOrAuthFailure(t2)) {
+                        AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                    }
+                    throw t2
+                }
             } else {
                 throw t
             }
@@ -656,14 +705,16 @@ object OfflineVoiceDubber {
         return parsed
     }
 
-    private suspend fun buildDubLinesFromSubtitleCues(cues: List<SubtitleCue>): List<DubLine> {
+    internal suspend fun buildDubLinesFromSubtitleCues(
+        cues: List<SubtitleCue>,
+        acousticHints: Map<Int, DubAudioTimelineProcessor.CueAcousticHint> = emptyMap()
+    ): List<DubLine> {
         if (cues.isEmpty()) return emptyList()
-        val speakers = listOf("F1", "M1", "F2", "M2")
         val rawCues = cues.take(120)
         // Batch-translate CJK cues in chunks of 30 via User Multi-Key Pool or Personal Edition Firebase AI Logic
         val translatedByIndex = mutableMapOf<Int, String>()
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.isFirebaseAiAvailable()
+        val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow()
         val cjkIndices = rawCues.indices.filter { DramaTranslator.containsCjk(rawCues[it].text) }
         if (cjkIndices.isNotEmpty() && (hasUserKeyPool || canUseFirebaseAi)) {
             if (!hasUserKeyPool && canUseFirebaseAi) {
@@ -671,6 +722,7 @@ object OfflineVoiceDubber {
             }
             for (batch in cjkIndices.chunked(30)) {
                 currentCoroutineContext().ensureActive()
+                if (!hasUserKeyPool && !AuraGeminiKeyManager.canCallFirebaseAiNow()) break
                 val prompt = buildString {
                     appendLine("Translate these drama subtitle lines into concise spoken English dubbing lines.")
                     appendLine("Return JSON: {\"items\":[{\"id\":\"0\",\"en\":\"...\"}]}")
@@ -691,7 +743,7 @@ object OfflineVoiceDubber {
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (poolErr: Throwable) {
-                            if (!canUseFirebaseAi) throw poolErr
+                            if (!AuraGeminiKeyManager.canCallFirebaseAiNow()) throw poolErr
                             ensureAppCheckReadyForAi(forceRefresh = false)
                             val sb = StringBuilder()
                             runScriptWithFallback { model ->
@@ -718,7 +770,16 @@ object OfflineVoiceDubber {
                         } catch (fbErr: Throwable) {
                             if (isAppCheckOrAuthFailure(fbErr)) {
                                 ensureAppCheckReadyForAi(forceRefresh = true)
-                                callFbSub()
+                                try {
+                                    callFbSub()
+                                } catch (ce2: CancellationException) {
+                                    throw ce2
+                                } catch (fbErr2: Throwable) {
+                                    if (isAppCheckOrAuthFailure(fbErr2)) {
+                                        AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                                    }
+                                    throw fbErr2
+                                }
                             } else {
                                 throw fbErr
                             }
@@ -738,17 +799,61 @@ object OfflineVoiceDubber {
             }
         }
 
+        val femaleSpeakers = listOf("F1", "F2")
+        val maleSpeakers = listOf("M1", "M2", "M3")
+        var femaleIdx = 0
+        var maleIdx = 0
+        var lastGender = ""
+        var lastEndMs = 0L
+
         return rawCues.mapIndexedNotNull { idx, cue ->
-            val translated = translatedByIndex[idx]
-                ?: if (DramaTranslator.containsCjk(cue.text)) DramaTranslator.formatCommentText(cue.text) else cue.text
+            val cloudLine = translatedByIndex[idx]
+            val translated = if (!cloudLine.isNullOrBlank()) {
+                cloudLine
+            } else if (DramaTranslator.containsCjk(cue.text)) {
+                val localEn = LocalDialogueTranslator.translateSpokenDialogueToEnglish(cue.text)
+                if (localEn.isNotBlank()) localEn else DramaTranslator.formatCommentText(cue.text)
+            } else {
+                LocalDialogueTranslator.translateSpokenDialogueToEnglish(cue.text).ifBlank { cue.text }
+            }
             val clean = sanitizeEnglishLine(translated)
             if (clean.isBlank()) return@mapIndexedNotNull null
+
+            val hint = acousticHints[idx]
+            val gapMs = (cue.startMs - lastEndMs).coerceAtLeast(0L)
+            val gender = when (hint?.estimatedGender) {
+                "F", "M" -> hint.estimatedGender
+                else -> when {
+                    lastGender.isEmpty() -> "F"
+                    gapMs > 1_100L -> if (lastGender == "F") "M" else "F"
+                    else -> lastGender
+                }
+            }
+            val speaker = if (gender == "M") {
+                if (lastGender == "M" && gapMs > 1_400L) {
+                    maleIdx = (maleIdx + 1) % maleSpeakers.size
+                }
+                maleSpeakers[maleIdx]
+            } else {
+                if (lastGender == "F" && gapMs > 1_400L) {
+                    femaleIdx = (femaleIdx + 1) % femaleSpeakers.size
+                }
+                femaleSpeakers[femaleIdx]
+            }
+            lastGender = gender
+            lastEndMs = maxOf(cue.endMs, cue.startMs + 1_200L)
+
+            val emotion = LocalDialogueTranslator.inferDialogueEmotion(
+                rawText = cue.text,
+                translatedEnglish = clean,
+                acousticEnergyRatio = hint?.energyRatio ?: 1.0f
+            )
             DubLine(
                 startMs = cue.startMs.coerceAtLeast(0L),
-                endMs = maxOf(cue.endMs, cue.startMs + 1_200L),
+                endMs = lastEndMs,
                 text = clean,
-                speaker = speakers[idx % speakers.size],
-                emotion = "neutral"
+                speaker = speaker,
+                emotion = emotion
             )
         }
     }
@@ -792,12 +897,12 @@ object OfflineVoiceDubber {
                 val permanentPoolTtsFailure = e.httpCode == 404 ||
                     AuraGeminiKeyManager.isApiKeyRejectionError(e.httpCode, e.message) ||
                     e.httpCode == 400
-                if (permanentPoolTtsFailure && !AuraGeminiKeyManager.isFirebaseAiAvailable()) {
+                if (permanentPoolTtsFailure && !AuraGeminiKeyManager.canCallFirebaseAiNow()) {
                     geminiTtsDisabledForRun.set(true)
                 }
                 Log.w(TAG, "Key pool TTS failed (HTTP ${e.httpCode}): ${AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(e.message)}")
             } catch (e: Exception) {
-                if (!AuraGeminiKeyManager.isFirebaseAiAvailable() &&
+                if (!AuraGeminiKeyManager.canCallFirebaseAiNow() &&
                     !AuraGeminiKeyManager.hasActiveOrUsableKey()
                 ) {
                     geminiTtsDisabledForRun.set(true)
@@ -806,8 +911,8 @@ object OfflineVoiceDubber {
             }
         }
 
-        // 2. When Firebase AI Logic is unavailable (Public Edition or no google-services.json), fall back cleanly to on-device Android TTS
-        if (!AuraGeminiKeyManager.isFirebaseAiAvailable()) {
+        // 2. When Firebase AI Logic is unavailable or in App Check cooldown, fall back cleanly to on-device multi-voice Android TTS
+        if (!AuraGeminiKeyManager.canCallFirebaseAiNow()) {
             return null
         }
 
@@ -847,6 +952,9 @@ object OfflineVoiceDubber {
                     Log.w(TAG, "Gemini TTS transient error on voice=$voiceName, retrying: ${e.message}")
                     delay(1_200L)
                 } else {
+                    if (isAppCheckOrAuthFailure(e)) {
+                        AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                    }
                     val msgLower = e.message.orEmpty().lowercase(Locale.US)
                     if ("404" in msgLower ||
                         "not found" in msgLower ||
@@ -867,23 +975,62 @@ object OfflineVoiceDubber {
     }
 
     /**
-     * Reusable lazy Android TextToSpeech session for seamless per-line fallback when Gemini TTS
-     * is rate-limited or unreachable, avoiding repeated Binder setup/teardown overhead.
+     * Reusable lazy Android TextToSpeech session with distinct per-speaker English `Voice`
+     * assignment and emotion-aware prosody for high-quality local dubbing.
      */
     private class AndroidTtsFallbackSession(private val context: Context?) {
         private val lock = Mutex()
         private val stateLock = Any()
         private val isClosed = AtomicBoolean(false)
+        private val speakerVoiceMap = ConcurrentHashMap<String, AndroidTtsVoice>()
         private var engine: TextToSpeech? = null
         private var initAttempted = false
 
-        private fun configureEnglishLocale(instance: TextToSpeech) {
+        fun hasDistinctVoices(): Boolean =
+            speakerVoiceMap.values.map { it.name }.distinct().size > 1
+
+        private fun configureEnglishLocaleAndVoices(instance: TextToSpeech) {
             for (loc in listOf(Locale.US, Locale.UK, Locale.ENGLISH)) {
                 val res = runCatching { instance.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
                 if (res >= TextToSpeech.LANG_AVAILABLE) {
-                    return
+                    break
                 }
             }
+            val voices = runCatching { instance.voices }.getOrNull().orEmpty()
+            if (voices.isEmpty()) return
+
+            val englishOffline = voices.filter { v ->
+                v.locale?.language.equals("en", ignoreCase = true) && !v.isNetworkConnectionRequired
+            }
+            val pool = (if (englishOffline.isNotEmpty()) englishOffline else voices.filter {
+                it.locale?.language.equals("en", ignoreCase = true)
+            }).sortedWith(
+                compareByDescending<AndroidTtsVoice> { it.quality }
+                    .thenBy { it.latency }
+                    .thenBy { it.name }
+            )
+            if (pool.isEmpty()) return
+
+            fun looksFemale(v: AndroidTtsVoice): Boolean {
+                val desc = (v.name + " " + v.features.joinToString(" ")).lowercase(Locale.US)
+                return "female" in desc || "sfg" in desc || "tpd" in desc || "iol" in desc || "woman" in desc
+            }
+
+            fun looksMale(v: AndroidTtsVoice): Boolean {
+                val desc = (v.name + " " + v.features.joinToString(" ")).lowercase(Locale.US)
+                return ("male" in desc && "female" !in desc) || "sfb" in desc || "tpf" in desc || "iob" in desc || "iom" in desc || "rjs" in desc || "man" in desc
+            }
+
+            val femaleCandidates = pool.filter(::looksFemale).ifEmpty { pool }
+            val maleCandidates = pool.filter(::looksMale).ifEmpty {
+                pool.filter { it !in femaleCandidates }.ifEmpty { pool.reversed() }
+            }
+
+            speakerVoiceMap["F1"] = femaleCandidates[0]
+            speakerVoiceMap["F2"] = femaleCandidates[1 % femaleCandidates.size]
+            speakerVoiceMap["M1"] = maleCandidates[0]
+            speakerVoiceMap["M2"] = maleCandidates[1 % maleCandidates.size]
+            speakerVoiceMap["M3"] = maleCandidates[2 % maleCandidates.size]
         }
 
         private suspend fun getReadyEngine(): TextToSpeech? {
@@ -912,7 +1059,7 @@ object OfflineVoiceDubber {
                             }
                             if (instance != null) {
                                 if (status == TextToSpeech.SUCCESS && !isClosed.get()) {
-                                    configureEnglishLocale(instance)
+                                    configureEnglishLocaleAndVoices(instance)
                                     if (cont.isActive) cont.resume(instance)
                                 } else {
                                     runCatching { instance.shutdown() }
@@ -926,7 +1073,7 @@ object OfflineVoiceDubber {
                         }
                         if (!asyncHandled) {
                             if (syncStatus == TextToSpeech.SUCCESS && !isClosed.get()) {
-                                configureEnglishLocale(tts)
+                                configureEnglishLocaleAndVoices(tts)
                                 if (cont.isActive) cont.resume(tts)
                             } else {
                                 runCatching { tts.shutdown() }
@@ -958,13 +1105,18 @@ object OfflineVoiceDubber {
             val tts = getReadyEngine() ?: return@withLock ShortArray(0)
             if (isClosed.get()) return@withLock ShortArray(0)
             val outWav = File(tempDir, "android_tts_${System.nanoTime()}.wav")
+            val speakerKey = line.speaker.uppercase(Locale.US)
+            val emotionKey = line.emotion.lowercase(Locale.US)
             val ok = runCatching {
                 withTimeout(12_000L) {
                     suspendCancellableCoroutine<Boolean> { cont ->
                         val uttId = "aura_dub_${System.nanoTime()}"
                         cont.invokeOnCancellation { runCatching { tts.stop() } }
                         runCatching {
-                            val pitch = when (line.speaker.uppercase(Locale.US)) {
+                            speakerVoiceMap[speakerKey]?.let { chosenVoice ->
+                                runCatching { tts.voice = chosenVoice }
+                            }
+                            val basePitch = when (speakerKey) {
                                 "F1" -> 1.12f
                                 "F2" -> 1.22f
                                 "M1" -> 0.84f
@@ -972,8 +1124,19 @@ object OfflineVoiceDubber {
                                 "M3" -> 0.76f
                                 else -> 1.0f
                             }
-                            tts.setPitch(pitch)
-                            tts.setSpeechRate(computeTtsSpeechRate(line.text, line.endMs - line.startMs))
+                            val (emotionPitchMul, emotionRateMul) = when (emotionKey) {
+                                "angry" -> 1.06f to 1.08f
+                                "excited" -> 1.08f to 1.06f
+                                "sad" -> 0.93f to 0.90f
+                                "whisper" -> 0.95f to 0.88f
+                                "gentle" -> 0.98f to 0.94f
+                                else -> 1.0f to 1.0f
+                            }
+                            tts.setPitch((basePitch * emotionPitchMul).coerceIn(0.65f, 1.45f))
+                            tts.setSpeechRate(
+                                (computeTtsSpeechRate(line.text, line.endMs - line.startMs) * emotionRateMul)
+                                    .coerceIn(0.85f, 1.50f)
+                            )
                             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(utteranceId: String?) {}
                                 override fun onDone(utteranceId: String?) {
@@ -1006,7 +1169,12 @@ object OfflineVoiceDubber {
 
             try {
                 if (ok && outWav.exists() && outWav.length() > 44L) {
-                    DubAudioTimelineProcessor.parseWavToPcm24k(outWav.readBytes())
+                    val pcm = DubAudioTimelineProcessor.parseWavToPcm24k(outWav.readBytes())
+                    if (emotionKey == "whisper" && pcm.isNotEmpty()) {
+                        ShortArray(pcm.size) { i -> (pcm[i] * 0.55f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort() }
+                    } else {
+                        pcm
+                    }
                 } else ShortArray(0)
             } finally {
                 runCatching { outWav.delete() }
@@ -1015,6 +1183,7 @@ object OfflineVoiceDubber {
 
         fun close() {
             isClosed.set(true)
+            speakerVoiceMap.clear()
             val instance = synchronized(stateLock) {
                 engine.also { engine = null }
             }

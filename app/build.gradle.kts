@@ -70,13 +70,21 @@ android {
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
         ?: "www.highperformanceformat.com"
+    val releaseCertSha256 = ((project.findProperty("aurastreamReleaseCertSha256") as? String)
+        ?: System.getenv("AURASTREAM_RELEASE_CERT_SHA256"))
+        ?.replace(":", "")
+        ?.replace(" ", "")
+        ?.trim()
+        ?.lowercase()
+        ?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+        .orEmpty()
 
     defaultConfig {
         applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 243
-        versionName = "0.1.143"
+        versionCode = 245
+        versionName = "0.1.145"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -99,6 +107,7 @@ android {
         buildConfigField("String", "ADSTERRA_BACKUP_SMARTLINK_URL", "\"$adsterraBackupSmartlinkUrl\"")
         buildConfigField("String", "ADSTERRA_PLACEMENT_ID", "\"$adsterraPlacementId\"")
         buildConfigField("String", "ADSTERRA_SCRIPT_HOST", "\"$adsterraScriptHost\"")
+        buildConfigField("String", "RELEASE_CERT_SHA256", "\"$releaseCertSha256\"")
     }
 
     signingConfigs {

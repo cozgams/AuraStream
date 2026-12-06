@@ -69,7 +69,12 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                 )
                 // Warm initial reCAPTCHA App Check token asynchronously so first AI call has a cached token
-                runCatching { appCheck.getAppCheckToken(false) }
+                runCatching {
+                    appCheck.getAppCheckToken(false)
+                        .addOnFailureListener { err ->
+                            Log.w(TAG, "Initial reCAPTCHA App Check token warm-up failed: ${err.message}")
+                        }
+                }
                 Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
             } else {
                 Log.e(TAG, "recaptcha_site_key resource string is missing or blank.")

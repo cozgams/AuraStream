@@ -27,7 +27,11 @@ object DeviceMemoryProfile {
     @Volatile
     private var cachedBudget: MemoryBudget? = null
 
+    @Volatile
+    internal var testBudgetOverride: MemoryBudget? = null
+
     fun detect(context: Context): MemoryBudget {
+        testBudgetOverride?.let { return it }
         cachedBudget?.let { return it }
         val budget = runCatching {
             val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -44,7 +48,7 @@ object DeviceMemoryProfile {
     }
 
     fun current(): MemoryBudget {
-        return cachedBudget ?: buildBudget(isLowRamFlag = false, totalRamMb = 4096L)
+        return testBudgetOverride ?: cachedBudget ?: buildBudget(isLowRamFlag = false, totalRamMb = 4096L)
     }
 
     fun buildBudget(isLowRamFlag: Boolean, totalRamMb: Long): MemoryBudget {

@@ -251,9 +251,8 @@ object HybridDramaTranslator {
         val now = System.currentTimeMillis()
         if (testBatchTranslatorOverride != null || testMlKitTranslatorOverride != null) return true
         if (AuraGeminiKeyManager.hasActiveOrUsableKey()) return true
-        return AuraGeminiKeyManager.shouldUseFirebaseAiLogic() &&
-            now >= geminiCooldownUntilMs &&
-            isFirebaseInitialized()
+        return AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now) &&
+            now >= geminiCooldownUntilMs
     }
 
     fun enqueue(kind: TranslationFieldKind, rawText: String, fallbackText: String) {
@@ -350,9 +349,9 @@ object HybridDramaTranslator {
             }
         }
 
-        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic() && isFirebaseInitialized()
         val now = System.currentTimeMillis()
+        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
+        val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now)
         if (!hasUserKeyPool && (!canUseFirebaseAi || now < geminiCooldownUntilMs)) return emptyList()
 
         val prompt = buildString {
@@ -388,6 +387,9 @@ object HybridDramaTranslator {
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            if (!hasUserKeyPool && isAppCheckOrAuthFailure(e)) {
+                AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+            }
             Log.w(TAG, "AI search query expansion skipped: ${e.message}")
             emptyList()
         }
@@ -558,7 +560,7 @@ object HybridDramaTranslator {
         // Step B: Cloud AI Batch Translation via User Multi-Key Pool (Google AI Studio) or Firebase AI Logic (Personal Edition)
         val needsGemini = batch.filter { (cache[it.cacheKey]?.tier ?: 0) < TIER_GEMINI }
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic() && now >= geminiCooldownUntilMs && isFirebaseInitialized()
+        val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now) && now >= geminiCooldownUntilMs
         if (needsGemini.isNotEmpty() && (testBatchTranslatorOverride != null || hasUserKeyPool || canUseFirebaseAi)) {
             val geminiResults = translateBatchWithGemini(needsGemini)
             if (geminiResults.isNotEmpty()) {
@@ -637,7 +639,7 @@ object HybridDramaTranslator {
         }
 
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
-        val canUseFirebaseAi = AuraGeminiKeyManager.shouldUseFirebaseAiLogic() && isFirebaseInitialized()
+        val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow(appContext)
 
         return try {
             val jsonText = if (hasUserKeyPool) {
@@ -686,11 +688,23 @@ object HybridDramaTranslator {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini translation batch failed", e)
+            if (isAppCheckOrAuthFailure(e)) {
+                AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+            }
             geminiCooldownUntilMs = System.currentTimeMillis() + GEMINI_COOLDOWN_AFTER_FAIL_MS
             _lastAiError.value = AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(e.localizedMessage)
                 .ifBlank { "AI translation unavailable." }
             emptyMap()
         }
+    }
+
+    private fun isAppCheckOrAuthFailure(t: Throwable): Boolean {
+        val msg = t.message.orEmpty().lowercase()
+        return "app check" in msg ||
+            "appcheck" in msg ||
+            "attestation" in msg ||
+            "permission denied" in msg ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {

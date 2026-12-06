@@ -86,34 +86,109 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
+      - name: Prepare Firebase config from GitHub Secret
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > app/google-services.json
+          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          fi
+          if [ -f "app/google-services.json" ]; then
+            python3 - <<'PY'
+          import json, sys
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          project_id = data.get("project_info", {}).get("project_id", "")
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+              for c in data.get("client", [])
+          ]
+          if not project_id or not pkgs:
+              print("ERROR: Decoded app/google-services.json is missing project_id or Android clients", file=sys.stderr)
+              sys.exit(1)
+          print(f"Firebase google-services.json ready for project={project_id}, clients={pkgs}")
+          PY
+          else
+            echo "NOTE: GOOGLE_SERVICES_JSON_BASE64 secret not set; building with runtime Firebase fallback."
+          fi
+
       - name: Prepare signing keystore
+        id: signing
+        env:
+          AURASTREAM_KEYSTORE_BASE64: ${{ secrets.AURASTREAM_KEYSTORE_BASE64 }}
+          AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
+          AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
+          AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          if [ -f "debug.keystore.base64" ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-          fi
-          if [ ! -f "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1; then
-            rm -f debug.keystore
-            keytool -genkeypair -noprompt \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=AuraStream,O=AAA,C=US"
+          if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ] && [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ]; then
+            KS_PATH="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            echo "mode=custom" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "Using custom release keystore from GitHub Secrets (alias=${AURASTREAM_KEY_ALIAS}):"
+            KEY_INFO="$(keytool -list -v -keystore "$KS_PATH" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS")"
+            printf '%s\n' "$KEY_INFO" | grep -E "SHA1:|SHA256:" || true
+            CUSTOM_SHA256="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA256:' '/SHA256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
+            echo "cert_sha256=${CUSTOM_SHA256}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=default" >> "$GITHUB_OUTPUT"
+            echo "cert_sha256=" >> "$GITHUB_OUTPUT"
+            if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ]; then
+              printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
+              chmod 600 debug.keystore
+            elif [ -f "debug.keystore.base64" ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+              chmod 600 debug.keystore
+            fi
+            if [ ! -f "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1; then
+              rm -f debug.keystore
+              keytool -genkeypair -noprompt \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=AuraStream,O=AAA,C=US"
+            fi
+            echo "Using project signing keystore:"
+            keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
           fi
 
       - name: Build normal personal release APK
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          CUSTOM_KS: ${{ steps.signing.outputs.keystore_path }}
+          CUSTOM_CERT_SHA256: ${{ steps.signing.outputs.cert_sha256 }}
+          AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
+          AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
+          AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: |
           set -euo pipefail
           rm -rf artifacts
           mkdir -p artifacts
-          ./gradlew :app:assembleRelease --no-daemon
+          SIGN_ARGS=()
+          if [ "${SIGN_MODE:-default}" = "custom" ]; then
+            SIGN_ARGS=(
+              "-Pandroid.injected.signing.store.file=${CUSTOM_KS}"
+              "-Pandroid.injected.signing.store.password=${AURASTREAM_KEYSTORE_PASS}"
+              "-Pandroid.injected.signing.key.alias=${AURASTREAM_KEY_ALIAS}"
+              "-Pandroid.injected.signing.key.password=${AURASTREAM_KEY_PASS:-$AURASTREAM_KEYSTORE_PASS}"
+            )
+            if [ -n "${CUSTOM_CERT_SHA256:-}" ]; then
+              SIGN_ARGS+=("-PaurastreamReleaseCertSha256=${CUSTOM_CERT_SHA256}")
+            fi
+          fi
+          ./gradlew :app:assembleRelease --no-daemon ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}
           REL_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
           if [ -z "$REL_APK" ] || [ ! -f "$REL_APK" ]; then
             echo "ERROR: Personal release APK was not generated" >&2
@@ -124,9 +199,27 @@ jobs:
       - name: Build public ads release APK
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          CUSTOM_KS: ${{ steps.signing.outputs.keystore_path }}
+          CUSTOM_CERT_SHA256: ${{ steps.signing.outputs.cert_sha256 }}
+          AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
+          AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
+          AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleRelease -PaurastreamEdition=public --no-daemon
+          SIGN_ARGS=()
+          if [ "${SIGN_MODE:-default}" = "custom" ]; then
+            SIGN_ARGS=(
+              "-Pandroid.injected.signing.store.file=${CUSTOM_KS}"
+              "-Pandroid.injected.signing.store.password=${AURASTREAM_KEYSTORE_PASS}"
+              "-Pandroid.injected.signing.key.alias=${AURASTREAM_KEY_ALIAS}"
+              "-Pandroid.injected.signing.key.password=${AURASTREAM_KEY_PASS:-$AURASTREAM_KEYSTORE_PASS}"
+            )
+            if [ -n "${CUSTOM_CERT_SHA256:-}" ]; then
+              SIGN_ARGS+=("-PaurastreamReleaseCertSha256=${CUSTOM_CERT_SHA256}")
+            fi
+          fi
+          ./gradlew :app:assembleRelease -PaurastreamEdition=public --no-daemon ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}
           PUB_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
           if [ -z "$PUB_APK" ] || [ ! -f "$PUB_APK" ]; then
             echo "ERROR: Public ads release APK was not generated" >&2
@@ -245,3 +338,7 @@ jobs:
           echo "Cloudflare R2 Worker uploads succeeded for v${VERSION}:"
           echo "  - https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
           echo "  - https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json"
+
+      - name: Clean up temporary credentials
+        if: always()
+        run: rm -f app/google-services.json debug.keystore "${RUNNER_TEMP}/release.keystore"

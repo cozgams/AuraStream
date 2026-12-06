@@ -50,6 +50,11 @@ object DubAudioTimelineProcessor {
         val durationMs: Long
     )
 
+    internal data class CueAcousticHint(
+        val estimatedGender: String, // "F", "M", or "U"
+        val energyRatio: Float       // Relative RMS loudness vs episode baseline (~1.0f = normal)
+    )
+
     private data class HlsSegmentEntry(
         val file: File,
         val durationMs: Long,
@@ -1396,5 +1401,399 @@ object DubAudioTimelineProcessor {
             iv[15 - i] = ((seq ushr (i * 8)) and 0xFF).toByte()
         }
         return iv
+    }
+
+    /**
+     * Quick non-blocking check whether any sidecar subtitle file (`.srt`/`.vtt`), local HLS subtitle
+     * entry (`#EXT-X-MEDIA:TYPE=SUBTITLES`), or embedded container subtitle track exists locally.
+     */
+    internal fun hasLocalSubtitleTrackOrSidecar(sourceFile: File?, epDir: File?): Boolean {
+        if (findSidecarSubtitleFile(sourceFile, epDir) != null) return true
+        if (sourceFile != null && sourceFile.exists() && sourceFile.isFile) {
+            val lower = sourceFile.name.lowercase()
+            if (lower.endsWith(".m3u8")) {
+                val lines = runCatching { sourceFile.readLines() }.getOrDefault(emptyList())
+                val baseDir = sourceFile.parentFile
+                for (line in lines) {
+                    if (line.startsWith("#EXT-X-MEDIA:") && line.contains("TYPE=SUBTITLES", ignoreCase = true)) {
+                        val uri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                        val resolved = if (baseDir != null && !uri.isNullOrBlank()) resolveLocalHlsEntry(baseDir, uri) else null
+                        if (resolved != null && resolved.exists() && resolved.length() > 0L) return true
+                    }
+                }
+            } else if (lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov") || lower.endsWith(".mkv")) {
+                if (hasEmbeddedContainerSubtitleTrack(sourceFile)) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Extracts timed subtitle cues 100% locally from:
+     * 1) Sidecar `.srt` / `.vtt` files in [epDir] or next to [sourceFile]
+     * 2) Local HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` playlists / `.vtt` files
+     * 3) Embedded container subtitle tracks (`tx3g`, `subrip`, `vtt`, `text/`) via `MediaExtractor`.
+     */
+    internal fun extractLocalSubtitleCues(sourceFile: File?, epDir: File?): List<SubtitleCue> {
+        val sidecar = findSidecarSubtitleFile(sourceFile, epDir)
+        if (sidecar != null) {
+            val parsed = runCatching { parseSrtOrVttContent(sidecar.readText()) }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        if (sourceFile != null && sourceFile.exists() && sourceFile.isFile) {
+            val lower = sourceFile.name.lowercase()
+            if (lower.endsWith(".m3u8")) {
+                val hlsCues = extractLocalHlsSubtitleCues(sourceFile)
+                if (hlsCues.isNotEmpty()) return hlsCues
+            } else if (lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov") || lower.endsWith(".mkv")) {
+                val embedded = extractEmbeddedContainerSubtitleCues(sourceFile)
+                if (embedded.isNotEmpty()) return embedded
+            }
+        }
+        return emptyList()
+    }
+
+    private fun findSidecarSubtitleFile(sourceFile: File?, epDir: File?): File? {
+        val candidateDirs = listOfNotNull(epDir, sourceFile?.parentFile).distinctBy { it.absolutePath }
+        for (dir in candidateDirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            val files = dir.listFiles().orEmpty()
+            val match = files
+                .filter { it.isFile && it.length() in 10L..(4L * 1024L * 1024L) }
+                .sortedBy { it.name.lowercase() }
+                .firstOrNull { f ->
+                    val name = f.name.lowercase()
+                    name.endsWith(".srt") || name.endsWith(".vtt")
+                }
+            if (match != null) return match
+        }
+        return null
+    }
+
+    private fun extractLocalHlsSubtitleCues(playlistFile: File): List<SubtitleCue> {
+        val baseDir = playlistFile.parentFile ?: return emptyList()
+        val lines = runCatching { playlistFile.readLines() }.getOrDefault(emptyList())
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-MEDIA:") && line.contains("TYPE=SUBTITLES", ignoreCase = true)) {
+                val uri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1) ?: continue
+                val subEntry = resolveLocalHlsEntry(baseDir, uri) ?: continue
+                if (!subEntry.exists() || !subEntry.isFile) continue
+                val subText = runCatching { subEntry.readText() }.getOrDefault("")
+                if (subEntry.name.lowercase().endsWith(".m3u8")) {
+                    val subBase = subEntry.parentFile ?: baseDir
+                    val combined = buildList {
+                        for (subLine in subText.lines()) {
+                            val t = subLine.trim()
+                            if (t.isNotEmpty() && !t.startsWith("#")) {
+                                val seg = resolveLocalHlsEntry(subBase, t)
+                                if (seg != null && seg.exists() && seg.length() > 0L) {
+                                    addAll(runCatching { parseSrtOrVttContent(seg.readText()) }.getOrDefault(emptyList()))
+                                }
+                            }
+                        }
+                    }
+                    if (combined.isNotEmpty()) return combined.sortedBy { it.startMs }
+                } else {
+                    val parsed = parseSrtOrVttContent(subText)
+                    if (parsed.isNotEmpty()) return parsed
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    private fun hasEmbeddedContainerSubtitleTrack(sourceFile: File): Boolean {
+        if (sourceFile.length() < 64L) return false
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(sourceFile.absolutePath)
+            (0 until extractor.trackCount).any { idx ->
+                val mime = extractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+                isSupportedSubtitleMime(mime)
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun extractEmbeddedContainerSubtitleCues(sourceFile: File): List<SubtitleCue> {
+        if (sourceFile.length() < 64L) return emptyList()
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(sourceFile.absolutePath)
+            var subTrackIdx = -1
+            var subMime = ""
+            for (idx in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(idx)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+                if (isSupportedSubtitleMime(mime)) {
+                    subTrackIdx = idx
+                    subMime = mime
+                    break
+                }
+            }
+            if (subTrackIdx < 0) return emptyList()
+
+            extractor.selectTrack(subTrackIdx)
+            val buf = ByteBuffer.allocate(64 * 1024)
+            val rawSamples = mutableListOf<Pair<Long, String>>()
+            var iterations = 0
+            while (iterations++ < 2_500) {
+                buf.clear()
+                val sampleSize = extractor.readSampleData(buf, 0)
+                if (sampleSize < 0) break
+                val startUs = extractor.sampleTime.coerceAtLeast(0L)
+                if (sampleSize > 0) {
+                    val rawBytes = ByteArray(sampleSize)
+                    buf.position(0)
+                    buf.get(rawBytes)
+                    val decoded = decodeSubtitleSamplePayload(rawBytes, subMime)
+                    if (decoded.isNotBlank()) {
+                        rawSamples.add((startUs / 1000L) to decoded)
+                    }
+                }
+                if (!extractor.advance()) break
+            }
+            val sortedSamples = rawSamples.sortedBy { it.first }
+            sortedSamples.mapIndexed { idx, (startMs, text) ->
+                val nextStartMs = sortedSamples.getOrNull(idx + 1)?.first
+                val endMs = if (nextStartMs != null && nextStartMs > startMs + 600L) {
+                    (nextStartMs - 40L).coerceIn(startMs + 600L, startMs + 5_000L)
+                } else {
+                    startMs + 2_200L
+                }
+                SubtitleCue(startMs = startMs, endMs = endMs, text = text)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Embedded subtitle extraction skipped: ${t.message}")
+            emptyList()
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun isSupportedSubtitleMime(mime: String): Boolean {
+        return mime.startsWith("text/") ||
+            mime == "application/x-subrip" ||
+            mime == "application/ttml+xml" ||
+            mime == "application/tx3g" ||
+            mime == "text/vtt"
+    }
+
+    private fun decodeSubtitleSamplePayload(bytes: ByteArray, mime: String): String {
+        val rawStr = if (mime.contains("tx3g") && bytes.size >= 2) {
+            // MP4 3GPP timed-text samples prefix UTF-8 text with a 2-byte big-endian char/byte length
+            val len = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+            if (len in 1..(bytes.size - 2)) {
+                String(bytes, 2, len, Charsets.UTF_8)
+            } else {
+                String(bytes, Charsets.UTF_8)
+            }
+        } else {
+            String(bytes, Charsets.UTF_8)
+        }
+        return cleanSubtitleMarkup(rawStr)
+    }
+
+    internal fun parseSrtOrVttContent(raw: String): List<SubtitleCue> {
+        if (raw.isBlank()) return emptyList()
+        val normalized = raw
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        val lines = normalized.lines()
+        val cues = mutableListOf<SubtitleCue>()
+        val timeLineRegex = Regex(
+            """^\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3}).*$"""
+        )
+
+        var idx = 0
+        while (idx < lines.size) {
+            val match = timeLineRegex.matchEntire(lines[idx].trim())
+            if (match == null) {
+                idx++
+                continue
+            }
+            val startMs = parseTimestampGroupsMs(
+                hrs = match.groupValues[1],
+                min = match.groupValues[2],
+                sec = match.groupValues[3],
+                ms = match.groupValues[4]
+            )
+            val endMs = parseTimestampGroupsMs(
+                hrs = match.groupValues[5],
+                min = match.groupValues[6],
+                sec = match.groupValues[7],
+                ms = match.groupValues[8]
+            )
+            idx++
+            val bodyLines = mutableListOf<String>()
+            while (idx < lines.size && lines[idx].isNotBlank()) {
+                val candidate = lines[idx].trim()
+                if (timeLineRegex.matches(candidate)) break
+                if (!candidate.startsWith("NOTE ", ignoreCase = true)) {
+                    bodyLines.add(candidate)
+                }
+                idx++
+            }
+            val cleaned = cleanSubtitleMarkup(bodyLines.joinToString(" "))
+            if (cleaned.isNotBlank() && endMs >= 0L && startMs >= 0L) {
+                cues.add(
+                    SubtitleCue(
+                        startMs = startMs,
+                        endMs = maxOf(endMs, startMs + 600L),
+                        text = cleaned
+                    )
+                )
+            }
+        }
+        return cues.sortedBy { it.startMs }
+    }
+
+    private fun parseTimestampGroupsMs(hrs: String, min: String, sec: String, ms: String): Long {
+        val h = hrs.toLongOrNull() ?: 0L
+        val m = min.toLongOrNull() ?: 0L
+        val s = sec.toLongOrNull() ?: 0L
+        val millis = ms.padEnd(3, '0').take(3).toLongOrNull() ?: 0L
+        return ((h * 3600L) + (m * 60L) + s) * 1000L + millis
+    }
+
+    private fun cleanSubtitleMarkup(raw: String): String {
+        return raw
+            .replace(Regex("\\{[^}]*\\}"), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    /**
+     * Computes pure-Kotlin acoustic pitch (female vs male fundamental band) and loudness hints
+     * from any available `audio/wav` chunks produced during audio extraction.
+     */
+    internal fun estimateCueAcoustics(
+        extracted: ExtractedAudioChunks?,
+        cues: List<SubtitleCue>
+    ): Map<Int, CueAcousticHint> {
+        if (extracted == null || cues.isEmpty()) return emptyMap()
+        val wavChunks = extracted.chunks.filter { it.mimeType == "audio/wav" && it.file.exists() && it.file.length() > 44L }
+        if (wavChunks.isEmpty()) return emptyMap()
+
+        val pcmByChunk = wavChunks.mapNotNull { chunk ->
+            val samples = runCatching { parseWavToPcm24k(chunk.file.readBytes()) }.getOrNull()
+            if (samples != null && samples.isNotEmpty()) Triple(chunk.startMs, chunk.durationMs, samples) else null
+        }
+        if (pcmByChunk.isEmpty()) return emptyMap()
+
+        // Compute episode median RMS for relative loud/soft energy ratio
+        val rawSlices = mutableMapOf<Int, ShortArray>()
+        val rmsList = mutableListOf<Double>()
+        cues.forEachIndexed { idx, cue ->
+            val chunkTriple = pcmByChunk.firstOrNull { (cStart, cDur, _) ->
+                cue.startMs >= cStart && cue.startMs < cStart + cDur
+            } ?: return@forEachIndexed
+            val (cStart, _, samples) = chunkTriple
+            val relStartSample = (((cue.startMs - cStart).coerceAtLeast(0L) * OUTPUT_SAMPLE_RATE) / 1000L).toInt()
+            val relEndSample = (((cue.endMs - cStart).coerceAtLeast(cue.startMs - cStart + 400L) * OUTPUT_SAMPLE_RATE) / 1000L)
+                .toInt()
+                .coerceAtMost(samples.size)
+            if (relEndSample - relStartSample >= OUTPUT_SAMPLE_RATE / 10) {
+                val slice = samples.copyOfRange(relStartSample.coerceAtLeast(0), min(relEndSample, relStartSample + OUTPUT_SAMPLE_RATE * 4))
+                rawSlices[idx] = slice
+                rmsList.add(computeRms(slice))
+            }
+        }
+        if (rawSlices.isEmpty()) return emptyMap()
+        val sortedRms = rmsList.sorted()
+        val baselineRms = sortedRms[sortedRms.size / 2].coerceAtLeast(150.0)
+
+        val hints = mutableMapOf<Int, CueAcousticHint>()
+        for ((idx, slice) in rawSlices) {
+            hints[idx] = estimateGenderAndEnergyFromPcm(slice, OUTPUT_SAMPLE_RATE, baselineRms)
+        }
+        return hints
+    }
+
+    internal fun estimateGenderAndEnergyFromPcm(
+        samples: ShortArray,
+        sampleRate: Int = OUTPUT_SAMPLE_RATE,
+        baselineRms: Double = 2_000.0
+    ): CueAcousticHint {
+        if (samples.size < sampleRate / 12) return CueAcousticHint("U", 1.0f)
+        val rms = computeRms(samples)
+        val energyRatio = (rms / baselineRms.coerceAtLeast(120.0)).toFloat().coerceIn(0.2f, 3.0f)
+        if (rms < 120.0) return CueAcousticHint("U", energyRatio)
+
+        // Autocorrelation pitch estimate across up to 3 voiced 40ms frames (80 Hz .. 310 Hz fundamental range)
+        val winSize = ((sampleRate * 40) / 1000).coerceAtMost(samples.size)
+        val minLag = (sampleRate / 310).coerceAtLeast(12)
+        val maxLag = (sampleRate / 80).coerceAtMost(winSize - 1)
+        if (maxLag <= minLag) return CueAcousticHint("U", energyRatio)
+
+        val f0Estimates = mutableListOf<Double>()
+        val step = (samples.size / 3).coerceAtLeast(winSize)
+        var start = 0
+        while (start + winSize <= samples.size && f0Estimates.size < 3) {
+            var frameEnergy = 0.0
+            for (i in 0 until winSize) {
+                val s = samples[start + i].toDouble()
+                frameEnergy += s * s
+            }
+            if (frameEnergy > 1e6) {
+                var bestLag = -1
+                var bestCorr = 0.0
+                for (lag in minLag..maxLag) {
+                    var num = 0.0
+                    var denA = 0.0
+                    var denB = 0.0
+                    val limit = winSize - lag
+                    var i = 0
+                    while (i < limit) {
+                        val a = samples[start + i].toDouble()
+                        val b = samples[start + i + lag].toDouble()
+                        num += a * b
+                        denA += a * a
+                        denB += b * b
+                        i += 2
+                    }
+                    val denom = kotlin.math.sqrt(denA * denB)
+                    if (denom > 1.0) {
+                        val normCorr = num / denom
+                        if (normCorr > bestCorr) {
+                            bestCorr = normCorr
+                            bestLag = lag
+                        }
+                    }
+                }
+                if (bestLag > 0 && bestCorr >= 0.42) {
+                    f0Estimates.add(sampleRate.toDouble() / bestLag.toDouble())
+                }
+            }
+            start += step
+        }
+
+        val gender = if (f0Estimates.isEmpty()) {
+            "U"
+        } else {
+            val medianF0 = f0Estimates.sorted()[f0Estimates.size / 2]
+            when {
+                medianF0 >= 170.0 -> "F"
+                medianF0 <= 155.0 -> "M"
+                else -> "U"
+            }
+        }
+        return CueAcousticHint(gender, energyRatio)
+    }
+
+    private fun computeRms(samples: ShortArray): Double {
+        if (samples.isEmpty()) return 0.0
+        var sumSq = 0.0
+        for (s in samples) {
+            val d = s.toDouble()
+            sumSq += d * d
+        }
+        return kotlin.math.sqrt(sumSq / samples.size.toDouble())
     }
 }

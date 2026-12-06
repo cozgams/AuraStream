@@ -807,10 +807,21 @@ object DramaTranslator {
     }
 
     fun stripEmojis(text: String): String {
-        return text
-            .replace(Regex("[\\uD83C-\\uDBFF\\uDC00-\\uDFFF]+"), "")
-            .replace(Regex("[\\u2300-\\u23FF\\u2600-\\u27BF\\u2B00-\\u2BFF\\uFE0F\\u200D]+"), "")
-            .trim()
+        if (text.isEmpty()) return ""
+        return buildString(text.length) {
+            for (ch in text) {
+                val code = ch.code
+                if (!ch.isSurrogate() &&
+                    code !in 0x2300..0x23FF &&
+                    code !in 0x2600..0x27BF &&
+                    code !in 0x2B00..0x2BFF &&
+                    code != 0xFE0F &&
+                    code != 0x200D
+                ) {
+                    append(ch)
+                }
+            }
+        }.trim()
     }
 
     private fun cleanPunctuation(text: String): String {

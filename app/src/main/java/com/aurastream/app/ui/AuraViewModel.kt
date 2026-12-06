@@ -3603,14 +3603,27 @@ class AuraViewModel(
             return
         }
 
+        val offlineEp = _uiState.value.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }
+        val mediaRoot = repository.offlineMediaDir()
+        val epDir = OfflineVoiceDubber.resolveEpisodeDir(mediaRoot, videoId, epNum)
+        val localPath: String? = offlineEp?.videoUrl?.takeIf { it.isNotBlank() }
+            ?: listOf(File(epDir, "index.m3u8"), File(epDir, "episode.mp4"), File(epDir, "video.mp4"))
+                .firstOrNull { it.exists() && it.length() > 0L }?.absolutePath
+        val localSourceFile = localPath?.let { path ->
+            AuraRepository.resolveLocalFile(path)
+                ?: File(path.removePrefix("file://")).takeIf { it.exists() && it.isFile }
+        }
+        val startedFromOfflineDownload = !localPath.isNullOrBlank()
+
         val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
             OfflineVoiceDubber.testVoiceSynthesizerOverride != null
-        val hasSavedOrCachedSubtitles = !_uiState.value.playInfoCache[key]?.subtitles.isNullOrEmpty() ||
-            OfflineVoiceDubber.loadSavedSubtitleCues(repository.offlineMediaDir(), videoId, epNum).isNotEmpty()
+        val hasSavedOrLocalSubtitles = !_uiState.value.playInfoCache[key]?.subtitles.isNullOrEmpty() ||
+            OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, videoId, epNum).isNotEmpty() ||
+            com.aurastream.app.data.DubAudioTimelineProcessor.hasLocalSubtitleTrackOrSidecar(localSourceFile, epDir)
         if (!hasTestOverrides &&
-            !AuraGeminiKeyManager.isFirebaseAiAvailable(repository.appContext) &&
+            !AuraGeminiKeyManager.canCallFirebaseAiNow(repository.appContext) &&
             !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
-            !hasSavedOrCachedSubtitles
+            !hasSavedOrLocalSubtitles
         ) {
             if (!silent) {
                 _uiState.update { it.copy(showApiKeySetupModal = true) }
@@ -3618,15 +3631,6 @@ class AuraViewModel(
             }
             return
         }
-
-        val offlineEp = _uiState.value.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }
-        val localPath: String? = offlineEp?.videoUrl?.takeIf { it.isNotBlank() }
-            ?: run {
-                val epDir = OfflineVoiceDubber.resolveEpisodeDir(repository.offlineMediaDir(), videoId, epNum)
-                listOf(File(epDir, "index.m3u8"), File(epDir, "episode.mp4"), File(epDir, "video.mp4"))
-                    .firstOrNull { it.exists() && it.length() > 0L }?.absolutePath
-            }
-        val startedFromOfflineDownload = !localPath.isNullOrBlank()
 
         dubJobs.remove(key)?.cancel()
         val job = viewModelScope.launch(Dispatchers.IO) {
@@ -3848,13 +3852,17 @@ class AuraViewModel(
         val mediaRoot = repository.offlineMediaDir()
         val hasAnyTargetSubtitles = targets.any { ep ->
             val key = "${ep.videoId}:${ep.epNum}"
+            val epDir = OfflineVoiceDubber.resolveEpisodeDir(mediaRoot, ep.videoId, ep.epNum)
+            val src = AuraRepository.resolveLocalFile(ep.videoUrl)
+                ?: File(ep.videoUrl.removePrefix("file://")).takeIf { it.exists() && it.isFile }
             !_uiState.value.playInfoCache[key]?.subtitles.isNullOrEmpty() ||
-                OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, ep.videoId, ep.epNum).isNotEmpty()
+                OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, ep.videoId, ep.epNum).isNotEmpty() ||
+                com.aurastream.app.data.DubAudioTimelineProcessor.hasLocalSubtitleTrackOrSidecar(src, epDir)
         }
         val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
             OfflineVoiceDubber.testVoiceSynthesizerOverride != null
         if (!hasTestOverrides &&
-            !AuraGeminiKeyManager.isFirebaseAiAvailable(repository.appContext) &&
+            !AuraGeminiKeyManager.canCallFirebaseAiNow(repository.appContext) &&
             !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
             !hasAnyTargetSubtitles
         ) {

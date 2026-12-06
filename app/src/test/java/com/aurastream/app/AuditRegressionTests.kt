@@ -1337,4 +1337,140 @@ class AuditRegressionTests {
             mediaRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun localDialogueTranslator_handlesDramaLinesPunctuationAndEmotion() {
+        val line1 = com.aurastream.app.data.LocalDialogueTranslator.translateSpokenDialogueToEnglish("你终于来了！")
+        assertTrue("Expected natural English ending with !, got: $line1", line1.endsWith("!") && !DramaTranslator.containsCjk(line1))
+        assertTrue("Expected meaning preserved, got: $line1", line1.contains("finally", ignoreCase = true) || line1.contains("here", ignoreCase = true))
+
+        val line2 = com.aurastream.app.data.LocalDialogueTranslator.translateSpokenDialogueToEnglish("你到底是谁？")
+        assertTrue("Question punctuation must survive stripEmojis & translation: $line2", line2.endsWith("?") && !DramaTranslator.containsCjk(line2))
+
+        val angryEmotion = com.aurastream.app.data.LocalDialogueTranslator.inferDialogueEmotion(
+            rawText = "给我滚开！",
+            translatedEnglish = "Get out right now!",
+            acousticEnergyRatio = 1.6f
+        )
+        assertEquals("angry", angryEmotion)
+
+        val whisperEmotion = com.aurastream.app.data.LocalDialogueTranslator.inferDialogueEmotion(
+            rawText = "小声点...",
+            translatedEnglish = "Keep your voice down...",
+            acousticEnergyRatio = 0.35f
+        )
+        assertEquals("whisper", whisperEmotion)
+    }
+
+    @Test
+    fun dubAudioTimelineProcessor_parsesSidecarSrtAndClassifiesMaleFemalePitchFromPcm() {
+        val srt = """
+            1
+            00:00:00,500 --> 00:00:02,200
+            <i>不要走！</i>
+
+            2
+            00:00:03,000 --> 00:00:04,500
+            对不起
+        """.trimIndent()
+        val cues = DubAudioTimelineProcessor.parseSrtOrVttContent(srt)
+        assertEquals(2, cues.size)
+        assertEquals(500L, cues[0].startMs)
+        assertEquals("不要走！", cues[0].text)
+        assertEquals(3_000L, cues[1].startMs)
+
+        val sr = DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
+        // ~225 Hz harmonic tone -> female fundamental band (>= 170 Hz)
+        val femalePcm = ShortArray(sr / 2) { i ->
+            val t = i.toDouble() / sr
+            ((kotlin.math.sin(2.0 * kotlin.math.PI * 225.0 * t) * 0.7 +
+                kotlin.math.sin(2.0 * kotlin.math.PI * 450.0 * t) * 0.3) * 9000.0).toInt().toShort()
+        }
+        val femaleHint = DubAudioTimelineProcessor.estimateGenderAndEnergyFromPcm(femalePcm, sr, 4000.0)
+        assertEquals("F", femaleHint.estimatedGender)
+
+        // ~115 Hz harmonic tone -> male fundamental band (<= 155 Hz)
+        val malePcm = ShortArray(sr / 2) { i ->
+            val t = i.toDouble() / sr
+            ((kotlin.math.sin(2.0 * kotlin.math.PI * 115.0 * t) * 0.7 +
+                kotlin.math.sin(2.0 * kotlin.math.PI * 230.0 * t) * 0.3) * 9000.0).toInt().toShort()
+        }
+        val maleHint = DubAudioTimelineProcessor.estimateGenderAndEnergyFromPcm(malePcm, sr, 4000.0)
+        assertEquals("M", maleHint.estimatedGender)
+    }
+
+    @Test
+    fun offlineVoiceDubber_respectsAppCheckCooldownAndDubsLocalSidecarSubtitlesWithoutCloudKeys() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mediaRoot = Files.createTempDirectory("aura_sidecar_dub").toFile()
+        val prevOverride = AuraGeminiKeyManager.testAdsEnabledOverride
+        try {
+            // Verify 10-minute App Check cooldown gating helper on Personal Edition
+            AuraGeminiKeyManager.testAdsEnabledOverride = false
+            AuraGeminiKeyManager.clearAllKeys()
+            AuraGeminiKeyManager.clearFirebaseAppCheckCooldown()
+            AuraGeminiKeyManager.markFirebaseAppCheckFailed(cooldownMs = 600_000L, nowMs = 1_000L)
+            assertTrue(AuraGeminiKeyManager.isFirebaseAppCheckBlocked(nowMs = 2_000L))
+            assertFalse(AuraGeminiKeyManager.canCallFirebaseAiNow(context, nowMs = 2_000L))
+            AuraGeminiKeyManager.clearFirebaseAppCheckCooldown()
+
+            // Verify sidecar .srt discovery + local translation + acoustic speaker hint pipeline with NO cloud keys
+            AuraGeminiKeyManager.testAdsEnabledOverride = true
+            val epDir = File(mediaRoot, "8801_ep1").apply { mkdirs() }
+            val epFile = File(epDir, "episode.mp4").apply { writeBytes(ByteArray(2048) { 0x33 }) }
+            val srtFile = File(epDir, "subtitles.srt").apply {
+                writeText(
+                    """
+                    1
+                    00:00:00,200 --> 00:00:01,500
+                    你终于来了！
+
+                    2
+                    00:00:02,000 --> 00:00:03,400
+                    别碰我！
+                    """.trimIndent()
+                )
+            }
+            assertTrue(DubAudioTimelineProcessor.hasLocalSubtitleTrackOrSidecar(epFile, epDir))
+            val cues = DubAudioTimelineProcessor.extractLocalSubtitleCues(epFile, epDir)
+            assertEquals(2, cues.size)
+
+            val hints = mapOf(
+                0 to DubAudioTimelineProcessor.CueAcousticHint("F", 1.0f),
+                1 to DubAudioTimelineProcessor.CueAcousticHint("M", 1.6f)
+            )
+            val lines = OfflineVoiceDubber.buildDubLinesFromSubtitleCues(cues, hints)
+            assertEquals(2, lines.size)
+            assertTrue(lines[0].speaker.startsWith("F"))
+            assertTrue(lines[1].speaker.startsWith("M"))
+            assertEquals("angry", lines[1].emotion)
+            assertFalse(DramaTranslator.containsCjk(lines[0].text))
+            assertFalse(DramaTranslator.containsCjk(lines[1].text))
+
+            val sr = DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
+            OfflineVoiceDubber.testVoiceSynthesizerOverride = { _, _ ->
+                ShortArray(sr / 4) { idx ->
+                    (kotlin.math.sin(2.0 * kotlin.math.PI * 260.0 * idx / sr) * 7000.0).toInt().toShort()
+                }
+            }
+            val res = OfflineVoiceDubber.dubDownloadedEpisode(
+                context = context,
+                mediaDir = mediaRoot,
+                videoId = 8801,
+                epNum = 1,
+                localPath = epFile.absolutePath,
+                forceRegenerate = true
+            )
+            assertTrue("Expected local sidecar dub success without keys, got: ${res.exceptionOrNull()}", res.isSuccess)
+            val dub = res.getOrThrow()
+            assertTrue(dub.wavFile.exists() && dub.wavFile.length() > 44L)
+            assertEquals(2, dub.lineCount)
+            assertTrue(srtFile.exists())
+        } finally {
+            OfflineVoiceDubber.testVoiceSynthesizerOverride = null
+            AuraGeminiKeyManager.clearFirebaseAppCheckCooldown()
+            AuraGeminiKeyManager.testAdsEnabledOverride = prevOverride
+            mediaRoot.deleteRecursively()
+        }
+    }
 }

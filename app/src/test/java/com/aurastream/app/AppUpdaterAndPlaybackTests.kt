@@ -4039,7 +4039,11 @@ class AppUpdaterAndPlaybackTests {
 
         // 2. Download HTTP client must have its own isolated Dispatcher with higher per-host concurrency
         val prevTurbo = AuraApiClient.wifiTurboMode
+        val prevBudgetOverride = com.aurastream.app.data.DeviceMemoryProfile.testBudgetOverride
         try {
+            com.aurastream.app.data.DeviceMemoryProfile.testBudgetOverride =
+                com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
+            AuraApiClient.setWifiTurboEnabled(false)
             AuraApiClient.setWifiTurboEnabled(true)
             val baseClient = AuraApiClient.buildHttpClient(30L)
             val dlClientTurbo = AuraApiClient.downloadHttpClient()
@@ -4063,6 +4067,7 @@ class AppUpdaterAndPlaybackTests {
                 dlClientStandard.dispatcher.maxRequestsPerHost >= 20
             )
         } finally {
+            com.aurastream.app.data.DeviceMemoryProfile.testBudgetOverride = prevBudgetOverride
             AuraApiClient.setWifiTurboEnabled(prevTurbo)
         }
 
