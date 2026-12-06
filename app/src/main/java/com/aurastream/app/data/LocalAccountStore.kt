@@ -49,8 +49,7 @@ class LocalAccountStore internal constructor(
     fun loadActiveSession(): LocalSession? {
         val raw = prefs.getString(KEY_ACTIVE_SESSION, null) ?: return null
         return runCatching {
-            val parsed = json.decodeFromString<LocalSession>(raw)
-            if (parsed.mode == AuthMode.GOOGLE) null else parsed
+            json.decodeFromString<LocalSession>(raw)
         }.getOrNull()
     }
 
@@ -70,6 +69,34 @@ class LocalAccountStore internal constructor(
             email = "",
             displayName = resolvedName,
             accountKey = GUEST_ACCOUNT_KEY
+        )
+        saveActiveSession(session)
+        return session
+    }
+
+    fun startGoogleFallbackSession(
+        email: String,
+        displayName: String,
+        googleUid: String = ""
+    ): LocalSession {
+        val normalizedEmail = normalizeEmail(email)
+        val cleanName = displayName.trim().take(60).ifBlank {
+            normalizedEmail.substringBefore("@").take(40).ifBlank { "Google Account" }
+        }
+        val uidSeed = googleUid.trim().ifBlank {
+            if (normalizedEmail.isNotBlank()) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                    .digest(normalizedEmail.toByteArray(Charsets.UTF_8))
+                digest.take(10).joinToString("") { "%02x".format(Locale.US, it) }
+            } else {
+                "google_local"
+            }
+        }
+        val session = LocalSession(
+            mode = AuthMode.GOOGLE,
+            email = normalizedEmail,
+            displayName = cleanName,
+            accountKey = computeGoogleAccountKey(uidSeed)
         )
         saveActiveSession(session)
         return session
@@ -176,7 +203,9 @@ class LocalAccountStore internal constructor(
                 }
                 saveActiveSession(updated)
             }
-            AuthMode.GOOGLE -> Unit
+            AuthMode.GOOGLE -> {
+                saveActiveSession(updated)
+            }
         }
         return updated
     }

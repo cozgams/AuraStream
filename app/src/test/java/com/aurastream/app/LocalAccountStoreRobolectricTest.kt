@@ -172,6 +172,29 @@ class LocalAccountStoreRobolectricTest {
         }
     }
 
+    @Test
+    fun googleFallbackSession_persistsAcrossRestartsAndSupportsRename() {
+        val session = store.startGoogleFallbackSession(
+            email = "Creator@Example.com",
+            displayName = "Creator User",
+            googleUid = "sub_998877"
+        )
+        assertEquals(AuthMode.GOOGLE, session.mode)
+        assertEquals("creator@example.com", session.email)
+        assertEquals("Creator User", session.displayName)
+        assertEquals(LocalAccountStore.computeGoogleAccountKey("sub_998877"), session.accountKey)
+
+        val reloaded = LocalAccountStore(accountPrefs).loadActiveSession()
+        assertNotNull("Google fallback session must persist across app restarts", reloaded)
+        assertEquals(AuthMode.GOOGLE, reloaded?.mode)
+        assertEquals("creator@example.com", reloaded?.email)
+        assertEquals("Creator User", reloaded?.displayName)
+
+        val renamed = store.updateDisplayName(reloaded!!, "Updated Creator")
+        assertEquals("Updated Creator", renamed.displayName)
+        assertEquals("Updated Creator", LocalAccountStore(accountPrefs).loadActiveSession()?.displayName)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = linkedMapOf<String, Any?>()
 

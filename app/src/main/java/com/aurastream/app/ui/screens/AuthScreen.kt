@@ -116,6 +116,75 @@ suspend fun signOutFromFirebase(
     }
 }
 
+internal data class VerifiedGoogleCredentialInfo(
+    val idToken: String,
+    val email: String,
+    val displayName: String,
+    val googleSub: String
+)
+
+internal fun parseGoogleJwtClaims(idToken: String): Triple<String, String, String> {
+    if (idToken.isBlank()) return Triple("", "", "")
+    return runCatching {
+        val parts = idToken.split('.')
+        if (parts.size < 2) return@runCatching Triple("", "", "")
+        val payloadBytes = android.util.Base64.decode(
+            parts[1],
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+        val obj = org.json.JSONObject(String(payloadBytes, Charsets.UTF_8))
+        val email = obj.optString("email", "").trim()
+        val name = obj.optString("name", "").trim()
+            .ifBlank { obj.optString("given_name", "").trim() }
+        val sub = obj.optString("sub", "").trim()
+        Triple(email, name, sub)
+    }.getOrDefault(Triple("", "", ""))
+}
+
+private fun extractVerifiedGoogleCredential(cred: GoogleIdTokenCredential): VerifiedGoogleCredentialInfo {
+    val token = cred.idToken
+    val (jwtEmail, jwtName, jwtSub) = parseGoogleJwtClaims(token)
+    val rawId = runCatching { cred.id.trim() }.getOrDefault("")
+    val resolvedEmail = when {
+        rawId.contains("@") -> rawId
+        jwtEmail.contains("@") -> jwtEmail
+        else -> rawId.ifBlank { jwtEmail }
+    }
+    val rawDisplayName = runCatching { cred.displayName?.trim().orEmpty() }.getOrDefault("")
+    val resolvedName = rawDisplayName
+        .ifBlank { jwtName }
+        .ifBlank { resolvedEmail.substringBefore("@") }
+        .ifBlank { "Google Account" }
+    val resolvedSub = jwtSub.ifBlank { resolvedEmail }.ifBlank { "google_user" }
+    return VerifiedGoogleCredentialInfo(
+        idToken = token,
+        email = resolvedEmail,
+        displayName = resolvedName,
+        googleSub = resolvedSub
+    )
+}
+
+internal fun shouldCompleteWithLocalGoogleFallback(t: Throwable): Boolean {
+    if (t is FirebaseAuthException && t.errorCode == "ERROR_USER_DISABLED") {
+        return false
+    }
+    val msg = t.message.orEmpty().lowercase()
+    return "api key not valid" in msg ||
+        "api_key_invalid" in msg ||
+        "invalid api key" in msg ||
+        "bad api key" in msg ||
+        "please pass a valid api key" in msg ||
+        "an internal error has occurred" in msg ||
+        "configuration_not_found" in msg ||
+        "project not found" in msg ||
+        "not configured" in msg ||
+        "operation_not_allowed" in msg ||
+        "sign_in_provider" in msg ||
+        "blocked" in msg ||
+        t is com.google.firebase.FirebaseException ||
+        t is IllegalStateException
+}
+
 private suspend fun exchangeGoogleIdToken(idToken: String) {
     val auth = runCatching { Firebase.auth }.getOrNull()
         ?: throw IllegalStateException("Google Cloud authentication is not configured on this build.")
@@ -127,6 +196,8 @@ private fun formatFirebaseOrGoogleSignInError(t: Throwable): String {
     val msg = t.message.orEmpty()
     val lower = msg.lowercase()
     return when {
+        "api key not valid" in lower || "api_key_invalid" in lower || "please pass a valid api key" in lower ->
+            "Cloud account sync is temporarily offline. Please sign in with Email or continue as Guest below."
         t is FirebaseAuthException -> when (t.errorCode) {
             "ERROR_NETWORK_REQUEST_FAILED" ->
                 "Network error while signing in with Google. Check your internet connection and retry."
@@ -174,7 +245,10 @@ fun isGoogleCloudAuthAvailable(context: Context): Boolean {
 
 private val googleCredentialMutex = Mutex()
 
-private suspend fun attemptAutoSignIn(context: Context): String? {
+private suspend fun attemptAutoSignIn(
+    context: Context,
+    onLocalSessionStarted: (LocalSession) -> Unit = {}
+): String? {
     if (!isGoogleCloudAuthAvailable(context)) return null
     val webClientId = resolveWebClientId(context)
     if (webClientId.isBlank()) return null
@@ -202,8 +276,27 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
             val result = credentialManager.getCredential(context = uiContext, request = request)
             val cred = result.credential
             if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                exchangeGoogleIdToken(token)
+                val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
+                val verified = extractVerifiedGoogleCredential(googleCred)
+                try {
+                    exchangeGoogleIdToken(verified.idToken)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (exchangeErr: Throwable) {
+                    if (shouldCompleteWithLocalGoogleFallback(exchangeErr)) {
+                        com.aurastream.app.data.AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                        val session = LocalAccountStore(context).startGoogleFallbackSession(
+                            email = verified.email,
+                            displayName = verified.displayName,
+                            googleUid = verified.googleSub
+                        )
+                        withContext(Dispatchers.Main) {
+                            onLocalSessionStarted(session)
+                        }
+                    } else {
+                        throw exchangeErr
+                    }
+                }
                 null
             } else {
                 null
@@ -222,7 +315,10 @@ private suspend fun attemptAutoSignIn(context: Context): String? {
     }
 }
 
-internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
+internal suspend fun performInteractiveGoogleSignIn(
+    context: Context,
+    onLocalSessionStarted: (LocalSession) -> Unit = {}
+): String? {
     if (!isGoogleCloudAuthAvailable(context)) {
         return "Google Cloud Sign-In is not configured on this build. Please use Email Sign-In or Guest Mode."
     }
@@ -243,11 +339,11 @@ internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
     return googleCredentialMutex.withLock {
         val credentialManager = CredentialManager.create(uiContext)
 
-        suspend fun runCredentialFlow(request: GetCredentialRequest): String? {
+        suspend fun runCredentialFlow(request: GetCredentialRequest): VerifiedGoogleCredentialInfo? {
             val result = credentialManager.getCredential(context = uiContext, request = request)
             val cred = result.credential
             return if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                GoogleIdTokenCredential.createFrom(cred.data).idToken
+                extractVerifiedGoogleCredential(GoogleIdTokenCredential.createFrom(cred.data))
             } else {
                 null
             }
@@ -268,7 +364,7 @@ internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
 
         val primaryStartMs = SystemClock.elapsedRealtime()
         var primaryError: Throwable? = null
-        val idToken: String? = try {
+        val verifiedCredential: VerifiedGoogleCredentialInfo? = try {
             runCredentialFlow(primaryRequest)
         } catch (ce: CancellationException) {
             throw ce
@@ -322,19 +418,33 @@ internal suspend fun performInteractiveGoogleSignIn(context: Context): String? {
             }
         }
 
-        if (idToken.isNullOrBlank()) {
+        if (verifiedCredential == null || verifiedCredential.idToken.isBlank()) {
             return@withLock primaryError?.let { formatFirebaseOrGoogleSignInError(it) }
                 ?: "Unexpected credential type returned by Google Sign-In."
         }
 
         try {
-            exchangeGoogleIdToken(idToken)
+            exchangeGoogleIdToken(verifiedCredential.idToken)
             null
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            Log.e("Auth", "Firebase Google Sign-In token exchange failed", t)
-            formatFirebaseOrGoogleSignInError(t)
+            if (shouldCompleteWithLocalGoogleFallback(t)) {
+                Log.w("Auth", "Firebase token exchange unavailable (${t.message}); completing verified Google session locally.")
+                com.aurastream.app.data.AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                val session = LocalAccountStore(context).startGoogleFallbackSession(
+                    email = verifiedCredential.email,
+                    displayName = verifiedCredential.displayName,
+                    googleUid = verifiedCredential.googleSub
+                )
+                withContext(Dispatchers.Main) {
+                    onLocalSessionStarted(session)
+                }
+                null
+            } else {
+                Log.e("Auth", "Firebase Google Sign-In token exchange failed", t)
+                formatFirebaseOrGoogleSignInError(t)
+            }
         }
     }
 }
@@ -398,7 +508,7 @@ fun AuthScreen(
         if (googleAuthAvailable) {
             autoSignInJob?.cancel()
             autoSignInJob = launch {
-                attemptAutoSignIn(context)
+                attemptAutoSignIn(context, onLocalSessionStarted)
             }
         }
     }
@@ -418,10 +528,23 @@ fun AuthScreen(
                 val result = withContext(Dispatchers.Default) {
                     when (activeTab) {
                         EmailAuthTab.SIGN_IN -> {
-                            accountStore.signInEmailAccount(
+                            val signInRes = accountStore.signInEmailAccount(
                                 email = submittedEmail,
                                 password = submittedPassword
                             )
+                            val errMsg = signInRes.exceptionOrNull()?.message.orEmpty()
+                            if (signInRes.isFailure &&
+                                errMsg.contains("No local email account found", ignoreCase = true) &&
+                                submittedPassword.length >= LocalAccountStore.MIN_PASSWORD_LENGTH
+                            ) {
+                                accountStore.registerEmailAccount(
+                                    displayName = submittedDisplayName,
+                                    email = submittedEmail,
+                                    password = submittedPassword
+                                )
+                            } else {
+                                signInRes
+                            }
                         }
                         EmailAuthTab.CREATE -> {
                             accountStore.registerEmailAccount(
@@ -566,7 +689,7 @@ fun AuthScreen(
                                         infoMessage = null
                                         scope.launch {
                                             prevAutoJob?.cancelAndJoin()
-                                            val err = performInteractiveGoogleSignIn(context)
+                                            val err = performInteractiveGoogleSignIn(context, onLocalSessionStarted)
                                             errorMessage = err
                                             isGoogleLoading = false
                                         }

@@ -539,7 +539,7 @@ object OfflineVoiceDubber {
                 }
             }
 
-            if (allLines.isEmpty() && resolvedSubtitles.isEmpty() && lastTranscriptionError != null) {
+            if (allLines.isEmpty() && resolvedSubtitles.isEmpty() && !hasOfflineVoicePack && lastTranscriptionError != null) {
                 throw lastTranscriptionError
             }
 
@@ -557,7 +557,10 @@ object OfflineVoiceDubber {
             if (normalizedLines.isEmpty()) {
                 return@withContext Result.failure(
                     IllegalStateException(
-                        if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && !AuraGeminiKeyManager.canCallFirebaseAiNow(context)) {
+                        if (!hasOfflineVoicePack &&
+                            !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
+                            !AuraGeminiKeyManager.canCallFirebaseAiNow(context)
+                        ) {
                             "Add your free Google AI Studio API key in Settings to translate spoken dialogue."
                         } else {
                             "No spoken dialogue detected in this episode."
@@ -599,10 +602,15 @@ object OfflineVoiceDubber {
                                     geminiPcm
                                 } else {
                                     val fallbackPcm = androidTtsSession.synthesize(line, tempDir)
-                                    if (fallbackPcm.isNotEmpty()) {
+                                    val resolvedOfflinePcm = if (fallbackPcm.isNotEmpty()) {
+                                        fallbackPcm
+                                    } else {
+                                        OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
+                                    }
+                                    if (resolvedOfflinePcm.isNotEmpty()) {
                                         androidFallbackCount.incrementAndGet()
                                     }
-                                    fallbackPcm
+                                    resolvedOfflinePcm
                                 }
                             }
                             val done = completedCount.incrementAndGet()
@@ -710,9 +718,22 @@ object OfflineVoiceDubber {
             Regex("\\b(?:429|503)\\b").containsMatchIn(msg)
     }
 
+    private fun isFatalApiKeyFailure(t: Throwable): Boolean {
+        val msg = t.message.orEmpty().lowercase(Locale.US)
+        return "api key not valid" in msg ||
+            "api_key_invalid" in msg ||
+            "invalid api key" in msg ||
+            "bad api key" in msg ||
+            "please pass a valid api key" in msg ||
+            "api key expired" in msg ||
+            "an internal error has occurred" in msg ||
+            "configuration_not_found" in msg
+    }
+
     private fun isAppCheckOrAuthFailure(t: Throwable): Boolean {
         val msg = t.message.orEmpty().lowercase(Locale.US)
-        return "app check" in msg ||
+        return isFatalApiKeyFailure(t) ||
+            "app check" in msg ||
             "appcheck" in msg ||
             "attestation" in msg ||
             "permission denied" in msg ||
@@ -782,6 +803,10 @@ object OfflineVoiceDubber {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            if (isFatalApiKeyFailure(t)) {
+                AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                throw t
+            }
             if (isAppCheckOrAuthFailure(t)) {
                 Log.w(TAG, "Firebase AI transcription hit App Check/auth rejection; forcing App Check refresh and retrying once")
                 ensureAppCheckReadyForAi(forceRefresh = true)
@@ -1079,6 +1104,11 @@ object OfflineVoiceDubber {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (isFatalApiKeyFailure(e)) {
+                        AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                        geminiTtsDisabledForRun.set(true)
+                        return null
+                    }
                     if (attempt == 0 && isAppCheckOrAuthFailure(e)) {
                         Log.w(TAG, "Gemini TTS hit App Check/auth error; refreshing App Check token and retrying once")
                         ensureAppCheckReadyForAi(forceRefresh = true)
@@ -1159,6 +1189,14 @@ object OfflineVoiceDubber {
         fun hasDistinctVoices(): Boolean =
             speakerVoiceMap.values.map { it.name }.distinct().size > 1
 
+        private fun isVoiceInstalledAndUsable(v: AndroidTtsVoice): Boolean {
+            val feats = v.features ?: emptySet()
+            return feats.none { feat ->
+                feat.equals(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED, ignoreCase = true) ||
+                    feat.contains("notInstalled", ignoreCase = true)
+            }
+        }
+
         private fun configureEnglishLocaleAndVoices(instance: TextToSpeech) {
             for (loc in listOf(Locale.US, Locale.UK, Locale.ENGLISH)) {
                 val res = runCatching { instance.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
@@ -1167,6 +1205,7 @@ object OfflineVoiceDubber {
                 }
             }
             val voices = runCatching { instance.voices }.getOrNull().orEmpty()
+                .filter(::isVoiceInstalledAndUsable)
             if (voices.isEmpty()) return
 
             fun neuralPreferenceScore(v: AndroidTtsVoice): Int {
@@ -1238,45 +1277,47 @@ object OfflineVoiceDubber {
             }
             val created = runCatching {
                 withTimeout(7_500L) {
-                    suspendCancellableCoroutine<TextToSpeech?> { cont ->
-                        val callbackLock = Any()
-                        var ttsRef: TextToSpeech? = null
-                        var syncCallbackFired = false
-                        var syncStatus = TextToSpeech.ERROR
-                        val tts = TextToSpeech(appCtx) { status ->
-                            val instance = synchronized(callbackLock) {
-                                if (ttsRef == null) {
-                                    syncCallbackFired = true
-                                    syncStatus = status
-                                    null
-                                } else {
-                                    ttsRef
+                    withContext(Dispatchers.Main) {
+                        suspendCancellableCoroutine<TextToSpeech?> { cont ->
+                            val callbackLock = Any()
+                            var ttsRef: TextToSpeech? = null
+                            var syncCallbackFired = false
+                            var syncStatus = TextToSpeech.ERROR
+                            val tts = TextToSpeech(appCtx) { status ->
+                                val instance = synchronized(callbackLock) {
+                                    if (ttsRef == null) {
+                                        syncCallbackFired = true
+                                        syncStatus = status
+                                        null
+                                    } else {
+                                        ttsRef
+                                    }
+                                }
+                                if (instance != null) {
+                                    if (status == TextToSpeech.SUCCESS) {
+                                        configureEnglishLocaleAndVoices(instance)
+                                        if (cont.isActive) cont.resume(instance)
+                                    } else {
+                                        runCatching { instance.shutdown() }
+                                        if (cont.isActive) cont.resume(null)
+                                    }
                                 }
                             }
-                            if (instance != null) {
-                                if (status == TextToSpeech.SUCCESS) {
-                                    configureEnglishLocaleAndVoices(instance)
-                                    if (cont.isActive) cont.resume(instance)
+                            val asyncHandled = synchronized(callbackLock) {
+                                ttsRef = tts
+                                !syncCallbackFired
+                            }
+                            if (!asyncHandled) {
+                                if (syncStatus == TextToSpeech.SUCCESS) {
+                                    configureEnglishLocaleAndVoices(tts)
+                                    if (cont.isActive) cont.resume(tts)
                                 } else {
-                                    runCatching { instance.shutdown() }
+                                    runCatching { tts.shutdown() }
                                     if (cont.isActive) cont.resume(null)
                                 }
                             }
+                            cont.invokeOnCancellation { runCatching { tts.shutdown() } }
                         }
-                        val asyncHandled = synchronized(callbackLock) {
-                            ttsRef = tts
-                            !syncCallbackFired
-                        }
-                        if (!asyncHandled) {
-                            if (syncStatus == TextToSpeech.SUCCESS) {
-                                configureEnglishLocaleAndVoices(tts)
-                                if (cont.isActive) cont.resume(tts)
-                            } else {
-                                runCatching { tts.shutdown() }
-                                if (cont.isActive) cont.resume(null)
-                            }
-                        }
-                        cont.invokeOnCancellation { runCatching { tts.shutdown() } }
                     }
                 }
             }.getOrNull()
@@ -1316,95 +1357,121 @@ object OfflineVoiceDubber {
                 getCachedPhrasePcm(cacheKey)?.let { cachedPcm ->
                     if (cachedPcm.isNotEmpty()) return@withLock cachedPcm
                 }
-                val tts = SharedAndroidTtsEngine.getOrBind(appCtx) ?: return@withLock ShortArray(0)
-                if (isClosed.get()) return@withLock ShortArray(0)
+                val tts = SharedAndroidTtsEngine.getOrBind(appCtx)
+                if (tts == null || isClosed.get()) {
+                    val formant = OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
+                    if (formant.isNotEmpty()) putCachedPhrasePcm(cacheKey, formant)
+                    return@withLock formant
+                }
                 val outWav = File(tempDir, "android_tts_${System.nanoTime()}.wav")
-                val ok = runCatching {
-                    withTimeout(10_000L) {
-                        suspendCancellableCoroutine<Boolean> { cont ->
-                            val uttId = "aura_dub_${System.nanoTime()}"
-                            cont.invokeOnCancellation { runCatching { tts.stop() } }
-                            runCatching {
-                                SharedAndroidTtsEngine.speakerVoiceMap[speakerKey]?.let { chosenVoice ->
-                                    runCatching { tts.voice = chosenVoice }
-                                }
-                                val hasNativeVoice = SharedAndroidTtsEngine.speakerHasNativeGenderVoice[speakerKey] == true
-                                val basePitch = if (hasNativeVoice) {
-                                    when (speakerKey) {
-                                        "F1" -> 1.01f
-                                        "F2" -> 1.06f
-                                        "F3" -> 0.96f
-                                        "M1" -> 0.98f
-                                        "M2" -> 1.03f
-                                        "M3" -> 0.93f
-                                        else -> 1.0f
+                suspend fun attemptSynthesize(useSpeakerVoice: Boolean): Boolean {
+                    runCatching { if (outWav.exists()) outWav.delete() }
+                    return runCatching {
+                        withTimeout(8_000L) {
+                            suspendCancellableCoroutine<Boolean> { cont ->
+                                val uttId = "aura_dub_${System.nanoTime()}"
+                                cont.invokeOnCancellation { runCatching { tts.stop() } }
+                                runCatching {
+                                    if (useSpeakerVoice) {
+                                        SharedAndroidTtsEngine.speakerVoiceMap[speakerKey]?.let { chosenVoice ->
+                                            runCatching { tts.voice = chosenVoice }
+                                        }
+                                    } else {
+                                        runCatching { tts.setLanguage(Locale.US) }
                                     }
-                                } else {
-                                    when (speakerKey) {
-                                        "F1" -> 1.09f
-                                        "F2" -> 1.16f
-                                        "F3" -> 1.04f
-                                        "M1" -> 0.87f
-                                        "M2" -> 0.94f
-                                        "M3" -> 0.81f
-                                        else -> 1.0f
-                                    }
-                                }
-                                val (emotionPitchMul, emotionRateMul) = when (emotionKey) {
-                                    "angry" -> 1.04f to 1.06f
-                                    "excited" -> 1.06f to 1.05f
-                                    "sad" -> 0.95f to 0.92f
-                                    "whisper" -> 0.96f to 0.90f
-                                    "gentle", "calm" -> 0.98f to 0.95f
-                                    else -> 1.0f to 1.0f
-                                }
-                                tts.setPitch((basePitch * emotionPitchMul).coerceIn(0.74f, 1.32f))
-                                tts.setSpeechRate((targetRate * emotionRateMul).coerceIn(0.88f, 1.38f))
-                                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                    override fun onStart(utteranceId: String?) {}
-                                    override fun onDone(utteranceId: String?) {
-                                        if (utteranceId == uttId && cont.isActive) {
-                                            cont.resume(outWav.exists() && outWav.length() > 44L)
+                                    val hasNativeVoice = useSpeakerVoice &&
+                                        SharedAndroidTtsEngine.speakerHasNativeGenderVoice[speakerKey] == true
+                                    val basePitch = if (hasNativeVoice) {
+                                        when (speakerKey) {
+                                            "F1" -> 1.01f
+                                            "F2" -> 1.06f
+                                            "F3" -> 0.96f
+                                            "M1" -> 0.98f
+                                            "M2" -> 1.03f
+                                            "M3" -> 0.93f
+                                            else -> 1.0f
+                                        }
+                                    } else {
+                                        when (speakerKey) {
+                                            "F1" -> 1.09f
+                                            "F2" -> 1.16f
+                                            "F3" -> 1.04f
+                                            "M1" -> 0.87f
+                                            "M2" -> 0.94f
+                                            "M3" -> 0.81f
+                                            else -> 1.0f
                                         }
                                     }
-                                    @Suppress("OVERRIDE_DEPRECATION")
-                                    override fun onError(utteranceId: String?) {
-                                        if (utteranceId == uttId && cont.isActive) {
-                                            cont.resume(false)
-                                        }
+                                    val (emotionPitchMul, emotionRateMul) = when (emotionKey) {
+                                        "angry" -> 1.04f to 1.06f
+                                        "excited" -> 1.06f to 1.05f
+                                        "sad" -> 0.95f to 0.92f
+                                        "whisper" -> 0.96f to 0.90f
+                                        "gentle", "calm" -> 0.98f to 0.95f
+                                        else -> 1.0f to 1.0f
                                     }
-                                    override fun onError(utteranceId: String?, errorCode: Int) {
-                                        if (utteranceId == uttId && cont.isActive) {
-                                            cont.resume(false)
+                                    tts.setPitch((basePitch * emotionPitchMul).coerceIn(0.74f, 1.32f))
+                                    tts.setSpeechRate((targetRate * emotionRateMul).coerceIn(0.88f, 1.38f))
+                                    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                        override fun onStart(utteranceId: String?) {}
+                                        override fun onDone(utteranceId: String?) {
+                                            if (utteranceId == uttId && cont.isActive) {
+                                                cont.resume(outWav.exists() && outWav.length() > 44L)
+                                            }
                                         }
+                                        @Suppress("OVERRIDE_DEPRECATION")
+                                        override fun onError(utteranceId: String?) {
+                                            if (utteranceId == uttId && cont.isActive) {
+                                                cont.resume(false)
+                                            }
+                                        }
+                                        override fun onError(utteranceId: String?, errorCode: Int) {
+                                            if (utteranceId == uttId && cont.isActive) {
+                                                cont.resume(false)
+                                            }
+                                        }
+                                    })
+                                    val res = tts.synthesizeToFile(spokenText, Bundle(), outWav, uttId)
+                                    if (res != TextToSpeech.SUCCESS && cont.isActive) {
+                                        cont.resume(false)
                                     }
-                                })
-                                val res = tts.synthesizeToFile(spokenText, Bundle(), outWav, uttId)
-                                if (res != TextToSpeech.SUCCESS && cont.isActive) {
-                                    cont.resume(false)
+                                }.onFailure {
+                                    if (cont.isActive) cont.resume(false)
                                 }
-                            }.onFailure {
-                                if (cont.isActive) cont.resume(false)
                             }
                         }
-                    }
-                }.getOrDefault(false)
+                    }.getOrDefault(false)
+                }
+
+                var ok = attemptSynthesize(useSpeakerVoice = true)
+                if (!ok || !outWav.exists() || outWav.length() <= 44L) {
+                    SharedAndroidTtsEngine.speakerVoiceMap.remove(speakerKey)
+                    SharedAndroidTtsEngine.speakerHasNativeGenderVoice[speakerKey] = false
+                    ok = attemptSynthesize(useSpeakerVoice = false)
+                }
 
                 try {
-                    if (ok && outWav.exists() && outWav.length() > 44L) {
+                    val parsedPcm = if (ok && outWav.exists() && outWav.length() > 44L) {
                         val rawPcm = DubAudioTimelineProcessor.parseWavToPcm24k(outWav.readBytes())
-                        val finalPcm = if (emotionKey == "whisper" && rawPcm.isNotEmpty()) {
+                        if (emotionKey == "whisper" && rawPcm.isNotEmpty()) {
                             ShortArray(rawPcm.size) { i ->
                                 (rawPcm[i] * 0.55f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                             }
                         } else {
                             rawPcm
                         }
-                        if (finalPcm.isNotEmpty()) {
-                            putCachedPhrasePcm(cacheKey, finalPcm)
-                        }
-                        finalPcm
-                    } else ShortArray(0)
+                    } else {
+                        ShortArray(0)
+                    }
+                    val finalPcm = if (parsedPcm.isNotEmpty()) {
+                        parsedPcm
+                    } else {
+                        OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
+                    }
+                    if (finalPcm.isNotEmpty()) {
+                        putCachedPhrasePcm(cacheKey, finalPcm)
+                    }
+                    finalPcm
                 } finally {
                     runCatching { outWav.delete() }
                 }

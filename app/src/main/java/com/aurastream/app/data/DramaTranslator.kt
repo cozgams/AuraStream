@@ -114,7 +114,18 @@ object DramaTranslator {
         "无奸道" to "Path of Deception",
         "潘金莲" to "Golden Lotus Chronicles",
         "黄瓜短剧" to "Emerald Short Drama",
-        "冬情" to "Winter Passion"
+        "冬情" to "Winter Passion",
+        "妈妈陪儿高考" to "Mom Accompanies Son to College Exam",
+        "陪儿高考" to "Accompanying Son to College Exam",
+        "艳风流" to "Passionate Romance",
+        "恨风流" to "Bitter Romance",
+        "风流" to "Passionate Romance",
+        "宁负苍天不负卿" to "Defying Heaven for You",
+        "催眠" to "Hypnosis",
+        "催眠系统" to "Hypnosis System",
+        "时停" to "Time-Stop",
+        "催眠时停" to "Hypnosis & Time-Stop",
+        "母子" to "Mother and Son"
     )
 
     private val KEYWORD_MAP: List<Pair<Regex, String>> = listOf(
@@ -126,6 +137,19 @@ object DramaTranslator {
         Regex("潘金莲") to "Golden Lotus Chronicles ",
         Regex("黄瓜短剧") to "Emerald Short Drama ",
         Regex("冬情") to "Winter Passion ",
+        Regex("妈妈") to "Mom ",
+        Regex("母亲") to "Mother ",
+        Regex("陪儿") to "Accompanies Son ",
+        Regex("高考") to "College Exam ",
+        Regex("宁负苍天不负卿") to "Defying Heaven for You ",
+        Regex("苍天") to "Heaven ",
+        Regex("风流") to "Romance ",
+        Regex("艳情|春宵") to "Passionate Night ",
+        Regex("催眠") to "Hypnosis ",
+        Regex("时停") to "Time-Stop ",
+        Regex("母子") to "Mother & Son ",
+        Regex("父子") to "Father & Son ",
+        Regex("夫妻") to "Couple ",
         Regex("植物娘") to "Botanical Girl ",
         Regex("植物") to "Botanical ",
         Regex("榨干") to "Drain ",
@@ -334,7 +358,10 @@ object DramaTranslator {
         '剧' to "Drama", '场' to "Theater", '社' to "Studio", '馆' to "Hall", '室' to "Room",
         '妇' to "Lady", '科' to "Clinic", '植' to "Botanical", '物' to "Spirit", '道' to "Path",
         '奸' to "Deception", '囧' to "Lost", '泰' to "Thai", '篇' to "Chapter", '短' to "Short",
-        '莲' to "Lotus", '瓜' to "Melon", '榨' to "Drain", '干' to "Dry"
+        '莲' to "Lotus", '瓜' to "Melon", '榨' to "Drain", '干' to "Dry",
+        '艳' to "Passionate", '妈' to "Mom", '陪' to "Accompany", '考' to "Exam",
+        '宁' to "Rather", '负' to "Betray", '苍' to "Azure", '卿' to "Beloved",
+        '停' to "Stop", '儿' to "Son", '闺' to "Boudoir"
     )
 
     private val STOPWORD_CHARS = setOf('在', '的', '了', '吧', '呢', '啊', '呀', '吗', '之', '与', '和', '是', '我', '你', '他', '她')
@@ -680,7 +707,7 @@ object DramaTranslator {
         }
         val coverage = matchedChars.toFloat() / totalCjk.toFloat()
         if (coverage >= 0.38f) {
-            val cleaned = cleanPunctuation(CJK_REGEX.replace(mappedPass, " "))
+            val cleaned = collapseDuplicateWords(cleanPunctuation(CJK_REGEX.replace(mappedPass, " ")))
             if (cleaned.isNotEmpty() && !isGenericPlaceholderTitle(cleaned, title)) {
                 return cleaned
             }
@@ -691,12 +718,12 @@ object DramaTranslator {
             val piece = transliterateHanToLatin(matchResult.value)
             if (piece.isNotBlank()) " $piece " else " "
         }
-        val hybridCleaned = cleanPunctuation(hybridPass)
+        val hybridCleaned = collapseDuplicateWords(cleanPunctuation(hybridPass))
         if (hybridCleaned.isNotEmpty() && !CJK_REGEX.containsMatchIn(hybridCleaned) && !isGenericPlaceholderTitle(hybridCleaned, title)) {
             return hybridCleaned
         }
 
-        val pinyin = transliterateHanToLatin(title)
+        val pinyin = collapseDuplicateWords(transliterateHanToLatin(title))
         if (pinyin.isNotEmpty() && !CJK_REGEX.containsMatchIn(pinyin)) {
             return pinyin
         }
@@ -822,6 +849,35 @@ object DramaTranslator {
                 }
             }
         }.trim()
+    }
+
+    private fun collapseDuplicateWords(text: String): String {
+        val tokens = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.size <= 1) return text
+        val result = ArrayList<String>(tokens.size)
+        for (token in tokens) {
+            val normCur = token.trim(':', '.', ',', ';', '-', '!', '?').lowercase()
+            val prevNorm = result.lastOrNull()?.trim(':', '.', ',', ';', '-', '!', '?')?.lowercase()
+            if (normCur.isNotEmpty() && normCur == prevNorm) continue
+            result.add(token)
+        }
+        // Also collapse repeated 2-word sequences like "Heaven Mortal Heaven Mortal" -> "Heaven Mortal"
+        var i = 0
+        val dedupedBigrams = ArrayList<String>(result.size)
+        while (i < result.size) {
+            if (i + 3 < result.size &&
+                result[i].trim(':', '.', ',', ';', '-', '!', '?').equals(result[i + 2].trim(':', '.', ',', ';', '-', '!', '?'), ignoreCase = true) &&
+                result[i + 1].trim(':', '.', ',', ';', '-', '!', '?').equals(result[i + 3].trim(':', '.', ',', ';', '-', '!', '?'), ignoreCase = true)
+            ) {
+                dedupedBigrams.add(result[i])
+                dedupedBigrams.add(result[i + 1])
+                i += 4
+            } else {
+                dedupedBigrams.add(result[i])
+                i++
+            }
+        }
+        return dedupedBigrams.joinToString(" ").trim()
     }
 
     private fun cleanPunctuation(text: String): String {

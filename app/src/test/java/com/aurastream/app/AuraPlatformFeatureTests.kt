@@ -1106,6 +1106,24 @@ class AuraPlatformFeatureTests {
         }
     }
 
+    @Test
+    fun dramaTranslator_cleanlyTranslatesReportedTitlesWithoutDuplicateWords() {
+        val t1 = DramaTranslator.formatDramaTitle("妈妈陪儿高考")
+        val t2 = DramaTranslator.formatDramaTitle("艳风流")
+        val t3 = DramaTranslator.formatDramaTitle("恨风流")
+        val t4 = DramaTranslator.formatDramaTitle("宁负苍天不负卿")
+
+        assertEquals("Mom Accompanies Son to College Exam", t1)
+        assertFalse("Must not contain raw pinyin Pei", t1.contains("Pei", ignoreCase = true))
+        assertEquals("Passionate Romance", t2)
+        assertEquals("Bitter Romance", t3)
+        assertEquals("Defying Heaven for You", t4)
+
+        val collapsed = DramaTranslator.formatDramaTitle("天凡天凡")
+        val words = collapsed.split(" ").filter { it.isNotBlank() }
+        assertTrue("Duplicate repeated words must be collapsed: $collapsed", words.size < 4)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
 

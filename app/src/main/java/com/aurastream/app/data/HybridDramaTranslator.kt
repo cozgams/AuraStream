@@ -704,6 +704,14 @@ object HybridDramaTranslator {
             "appcheck" in msg ||
             "attestation" in msg ||
             "permission denied" in msg ||
+            "api key not valid" in msg ||
+            "api_key_invalid" in msg ||
+            "invalid api key" in msg ||
+            "bad api key" in msg ||
+            "please pass a valid api key" in msg ||
+            "api key expired" in msg ||
+            "an internal error has occurred" in msg ||
+            "configuration_not_found" in msg ||
             NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)
     }
 

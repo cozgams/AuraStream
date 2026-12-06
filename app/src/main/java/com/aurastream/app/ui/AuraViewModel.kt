@@ -320,9 +320,20 @@ class AuraViewModel(
         if (api.wifiTurboMode != vault.wifiTurboMode) {
             api.setWifiTurboEnabled(vault.wifiTurboMode)
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             DramaTranslator.translationUpdates.collect { delta ->
                 applyTranslationDelta(delta)
+            }
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            var wasInstalled = com.aurastream.app.data.OfflineVoicePackManager.state.value.isInstalled
+            com.aurastream.app.data.OfflineVoicePackManager.state.collect { packState ->
+                if (packState.isInstalled && !wasInstalled) {
+                    _uiState.update { st ->
+                        if (st.dubbingErrorByKey.isNotEmpty()) st.copy(dubbingErrorByKey = emptyMap()) else st
+                    }
+                }
+                wasInstalled = packState.isInstalled
             }
         }
 
@@ -1470,13 +1481,23 @@ class AuraViewModel(
             }
             try {
                 var rawItems = fetchHomePageItems(filter, page = 1, forceRefresh = userInitiatedRefresh)
-                if (rawItems.isEmpty() && api.lastNetworkError != null && repository.isNetworkAvailable()) {
-                    delay(650)
+                if (rawItems.isEmpty() && repository.isNetworkAvailable()) {
+                    if (api.lastNetworkError != null) {
+                        delay(450)
+                    }
                     rawItems = fetchHomePageItems(filter, page = 1, forceRefresh = true)
+                }
+                if (rawItems.isEmpty() && repository.isNetworkAvailable()) {
+                    rawItems = fetchFallbackHomeDiscovery(filter, emptySet())
+                }
+                if (rawItems.isEmpty()) {
+                    val existingFallback = _uiState.value
+                    rawItems = (existingFallback.shortDramas + existingFallback.animeDramas + existingFallback.knownVideos.values)
+                        .distinctBy { it.id }
                 }
                 if (_uiState.value.homeFilter != filter) return@launch
 
-                val candidatePool = ArrayList<VideoCard>(rawItems.size * 2)
+                val candidatePool = ArrayList<VideoCard>(maxOf(rawItems.size * 2, 16))
                 candidatePool.addAll(rawItems)
 
                 // Opportunistically blend a varied discovery page on boot/pull-to-refresh so Home stays fresh & randomized
@@ -1513,27 +1534,30 @@ class AuraViewModel(
                 }
 
                 indexVideos(candidatePool)
-                val snap = _uiState.value
-                val mixed = mixHomeDiscoveryOrder(
-                    candidates = candidatePool,
-                    snap = snap,
-                    filter = filter,
-                    shufflePool = randomized
-                )
-                val dedupedItems = dedupeHomeFeedSeries(mixed)
-                val items = if (randomized && previousLeadId != null && dedupedItems.size > 1 && dedupedItems.first().id == previousLeadId) {
-                    val swapIdx = dedupedItems.indexOfFirst { it.id != previousLeadId }
-                    if (swapIdx > 0) {
-                        val mutable = dedupedItems.toMutableList()
-                        val picked = mutable.removeAt(swapIdx)
-                        mutable.add(0, picked)
-                        mutable
+                val items = withContext(Dispatchers.Default) {
+                    val snap = _uiState.value
+                    val mixed = mixHomeDiscoveryOrder(
+                        candidates = candidatePool,
+                        snap = snap,
+                        filter = filter,
+                        shufflePool = randomized
+                    )
+                    val dedupedItems = dedupeHomeFeedSeries(mixed)
+                    if (randomized && previousLeadId != null && dedupedItems.size > 1 && dedupedItems.first().id == previousLeadId) {
+                        val swapIdx = dedupedItems.indexOfFirst { it.id != previousLeadId }
+                        if (swapIdx > 0) {
+                            val mutable = dedupedItems.toMutableList()
+                            val picked = mutable.removeAt(swapIdx)
+                            mutable.add(0, picked)
+                            mutable
+                        } else {
+                            dedupedItems
+                        }
                     } else {
                         dedupedItems
                     }
-                } else {
-                    dedupedItems
                 }
+                val snap = _uiState.value
                 if (items.isNotEmpty()) {
                     if (recentlyShownHomeIds.size > 120) {
                         val keepRecent = recentlyShownHomeIds.toList().takeLast(40)
@@ -1741,7 +1765,15 @@ class AuraViewModel(
                 _uiState.update { state ->
                     val seedShort = shortList.isNotEmpty() && state.channelVideos["ai-duanju"].isNullOrEmpty()
                     val seedAnime = animeList.isNotEmpty() && state.channelVideos["ai-manju"].isNullOrEmpty()
+                    val fallbackHome = if (state.homeCatalog.isEmpty() && !state.isLoadingFeed) {
+                        (shortList + animeList).distinctBy { it.id }
+                    } else {
+                        state.homeCatalog
+                    }
                     state.copy(
+                        homeCatalog = fallbackHome,
+                        feedError = if (fallbackHome.isNotEmpty()) null else state.feedError,
+                        hasMoreHome = if (fallbackHome.isNotEmpty()) true else state.hasMoreHome,
                         shortDramas = shortList.ifEmpty { state.shortDramas },
                         animeDramas = animeList.ifEmpty { state.animeDramas },
                         topics = topics.ifEmpty { state.topics },
@@ -1822,7 +1854,15 @@ class AuraViewModel(
                         it.channelSortByCate["ai-duanju"] == null &&
                         !it.isLoadingChannel &&
                         shortList.isNotEmpty()
+                    val fallbackHome = if (it.homeCatalog.isEmpty() && !it.isLoadingFeed && shortList.isNotEmpty()) {
+                        shortList.distinctBy { card -> card.id }
+                    } else {
+                        it.homeCatalog
+                    }
                     it.copy(
+                        homeCatalog = fallbackHome,
+                        feedError = if (fallbackHome.isNotEmpty()) null else it.feedError,
+                        hasMoreHome = if (fallbackHome.isNotEmpty()) true else it.hasMoreHome,
                         shortDramas = shortList,
                         isLoadingShortDramas = false,
                         channelVideos = if (shouldSeed) it.channelVideos + ("ai-duanju" to shortList) else it.channelVideos,
@@ -1853,7 +1893,15 @@ class AuraViewModel(
                         it.channelSortByCate["ai-manju"] == null &&
                         !it.isLoadingChannel &&
                         animeList.isNotEmpty()
+                    val fallbackHome = if (it.homeCatalog.isEmpty() && !it.isLoadingFeed && animeList.isNotEmpty()) {
+                        animeList.distinctBy { card -> card.id }
+                    } else {
+                        it.homeCatalog
+                    }
                     it.copy(
+                        homeCatalog = fallbackHome,
+                        feedError = if (fallbackHome.isNotEmpty()) null else it.feedError,
+                        hasMoreHome = if (fallbackHome.isNotEmpty()) true else it.hasMoreHome,
                         animeDramas = animeList,
                         isLoadingAnimeDramas = false,
                         channelVideos = if (shouldSeed) it.channelVideos + ("ai-manju" to animeList) else it.channelVideos,

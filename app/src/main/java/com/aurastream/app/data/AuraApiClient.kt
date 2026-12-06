@@ -1017,11 +1017,11 @@ object AuraApiClient {
                         lastNetworkError = null
                         return@withContext result
                     } else {
-                        if (candidates.size > 1) {
+                        val failedCode = lastStatus[0]
+                        if (candidates.size > 1 && (failedCode == 0 || failedCode >= 500 || failedCode == 403 || failedCode == 429)) {
                             hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
                         }
                         val nodeLabel = AuraSecurityGuard.publicSafeNodeName(base)
-                        val failedCode = lastStatus[0]
                         lastErr = if (failedCode >= 400) {
                             "$nodeLabel returned HTTP $failedCode"
                         } else {
@@ -1284,9 +1284,63 @@ object AuraApiClient {
             } else {
                 "/api/videos/category/$cate?page=$page&size=24&sort=$sort"
             }
-            val remote = requestUpstream("GET", path)
-                ?: if (cate != "original") requestUpstream("GET", "/api/videos?cate=$cate&page=$page&size=24&sort=$sort") else null
-            val parsed = parseVideoCards(remote, fallbackCate = cate)
+            var parsed = parseVideoCards(requestUpstream("GET", path), fallbackCate = cate)
+            if (parsed.isEmpty() && cate != "original") {
+                parsed = parseVideoCards(
+                    requestUpstream("GET", "/api/videos?cate=$cate&page=$page&size=24&sort=$sort"),
+                    fallbackCate = cate
+                )
+            }
+            if (parsed.isEmpty() && cate == "ai-manju") {
+                for (altSlug in listOf("manju", "dongman", "anime")) {
+                    val alt = parseVideoCards(
+                        requestUpstream("GET", "/api/videos/category/$altSlug?page=$page&size=24&sort=$sort"),
+                        fallbackCate = cate
+                    ).ifEmpty {
+                        parseVideoCards(
+                            requestUpstream("GET", "/api/videos?cate=$altSlug&page=$page&size=24&sort=$sort"),
+                            fallbackCate = cate
+                        )
+                    }
+                    if (alt.isNotEmpty()) {
+                        parsed = alt
+                        break
+                    }
+                }
+            }
+            if (parsed.isEmpty() && sort != "hot") {
+                val hotFallbackPath = if (cate == "original") {
+                    "/api/videos?is_original=1&page=$page&size=24&sort=hot"
+                } else {
+                    "/api/videos/category/$cate?page=$page&size=24&sort=hot"
+                }
+                parsed = parseVideoCards(requestUpstream("GET", hotFallbackPath), fallbackCate = cate)
+            }
+            if (parsed.isEmpty() && (cate == "ai-manju" || cate == "ai-duanju")) {
+                val feedFallbackPage = if (cate == "ai-manju") page + 1 else page
+                val feedRaw = requestUpstream("GET", "/api/videos?page=$feedFallbackPage&size=24&sort=hot_window")
+                    ?: requestUpstream("GET", "/api/videos?page=$page&size=24")
+                val feedCards = parseVideoCards(feedRaw, fallbackCate = cate)
+                if (feedCards.isNotEmpty()) {
+                    parsed = if (cate == "ai-manju") {
+                        val animeFiltered = feedCards.filter { card ->
+                            card.cate.contains("manju", ignoreCase = true) ||
+                                card.tags.any { tag ->
+                                    tag.contains("Fantasy", ignoreCase = true) ||
+                                        tag.contains("Immortal", ignoreCase = true) ||
+                                        tag.contains("Cultivation", ignoreCase = true) ||
+                                        tag.contains("Sci-Fi", ignoreCase = true) ||
+                                        tag.contains("Superpowers", ignoreCase = true) ||
+                                        tag.contains("System", ignoreCase = true) ||
+                                        tag.contains("Time Travel", ignoreCase = true)
+                                }
+                        }
+                        (if (animeFiltered.size >= 4) animeFiltered else feedCards).map { it.copy(cate = "ai-manju") }
+                    } else {
+                        feedCards
+                    }
+                }
+            }
             if (parsed.isNotEmpty()) {
                 putMemoryCache(cacheKey, 3 * 60 * 1000L, parsed)
             }

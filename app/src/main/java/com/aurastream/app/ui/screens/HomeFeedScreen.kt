@@ -5925,7 +5925,8 @@ private fun MoreControlsSheet(
                     }
 
                     val errLower = dubErrorText.orEmpty().lowercase()
-                    if (!dubErrorText.isNullOrBlank() &&
+                    if (!offlinePackState.isInstalled &&
+                        !dubErrorText.isNullOrBlank() &&
                         ("app check" in errLower || "api key" in errLower || "studio key" in errLower || "settings" in errLower)
                     ) {
                         OutlinedButton(

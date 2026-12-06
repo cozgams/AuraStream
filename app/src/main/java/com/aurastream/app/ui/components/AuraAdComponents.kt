@@ -445,11 +445,57 @@ private fun AdsterraWebBannerCard(
         return
     }
 
+    var webRuntimeReady by remember(placementKey, provider) { mutableStateOf(false) }
     var adReady by remember(placementKey, provider) { mutableStateOf(false) }
     var adFailed by remember(placementKey, provider) { mutableStateOf(false) }
     val baseUrl = remember { com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL }
 
-    val webView = remember(placementKey, provider, htmlPayload) {
+    LaunchedEffect(placementKey, provider) {
+        val fp = android.os.Build.FINGERPRINT.lowercase()
+        val hw = android.os.Build.HARDWARE.lowercase()
+        val prod = android.os.Build.PRODUCT.lowercase()
+        val isEmulatorEnv = "generic" in fp || "emulator" in fp || "ranchu" in hw || "goldfish" in hw || "sdk_gphone" in prod
+        if (isEmulatorEnv) {
+            // Avoid heavy Chromium renderer cold-start ANR on emulators; fail over immediately to native card.
+            if (!adFailed) {
+                adFailed = true
+                onAdFailed()
+            }
+            return@LaunchedEffect
+        }
+        // Let initial LazyColumn composition and layout settle cleanly before initializing WebView.
+        delay(250L)
+        val warmOk = kotlinx.coroutines.withTimeoutOrNull(1_600L) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                runCatching {
+                    val pkg = android.webkit.WebView.getCurrentWebViewPackage()
+                    if (pkg == null) return@runCatching false
+                    CookieManager.getInstance()
+                    true
+                }.getOrDefault(false)
+            }
+        } ?: false
+        if (!warmOk) {
+            if (!adFailed) {
+                adFailed = true
+                onAdFailed()
+            }
+        } else {
+            webRuntimeReady = true
+        }
+    }
+
+    if (!webRuntimeReady) {
+        if (!adFailed && AuraAdsManager.isAdsterraSmartlinkConfigured) {
+            DirectLinkNativeBannerCard(
+                placementKey = placementKey,
+                modifier = modifier
+            )
+        }
+        return
+    }
+
+    val webView = remember(placementKey, provider, htmlPayload, webRuntimeReady) {
         runCatching {
             WebView(context).apply {
                 layoutParams = ViewGroup.LayoutParams(
@@ -584,6 +630,15 @@ private fun AdsterraWebBannerCard(
             }
         }
         return
+    }
+
+    LaunchedEffect(webView, adFailed) {
+        if (adFailed) return@LaunchedEffect
+        delay(4_000L)
+        if (!adReady && !adFailed) {
+            adFailed = true
+            onAdFailed()
+        }
     }
 
     LaunchedEffect(webView, adReady, adFailed) {
