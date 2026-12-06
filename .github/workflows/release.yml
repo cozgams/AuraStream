@@ -126,25 +126,42 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ] && [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ]; then
-            rm -f debug.keystore
-            KS_PATH="${RUNNER_TEMP}/release.keystore"
-            printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
-            chmod 600 "$KS_PATH"
-            echo "mode=custom" >> "$GITHUB_OUTPUT"
-            echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
-            echo "Using permanent release keystore from GitHub Secrets (alias=${AURASTREAM_KEY_ALIAS}):"
-            KEY_INFO="$(keytool -list -v -keystore "$KS_PATH" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS")"
-            printf '%s\n' "$KEY_INFO" | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:" || true
-            CUSTOM_SHA256="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA-?256:' '/SHA-?256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
-            echo "cert_sha256=${CUSTOM_SHA256}" >> "$GITHUB_OUTPUT"
+          if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ]; then
+            CANDIDATE_KS="${RUNNER_TEMP}/candidate.keystore"
+            printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$CANDIDATE_KS"
+            chmod 600 "$CANDIDATE_KS"
+
+            if [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ] && \
+               keytool -list -keystore "$CANDIDATE_KS" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS" > /dev/null 2>&1; then
+              rm -f debug.keystore
+              KS_PATH="${RUNNER_TEMP}/release.keystore"
+              mv "$CANDIDATE_KS" "$KS_PATH"
+              chmod 600 "$KS_PATH"
+              echo "mode=custom" >> "$GITHUB_OUTPUT"
+              echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+              echo "Using custom permanent release keystore from GitHub Secrets (alias=${AURASTREAM_KEY_ALIAS}):"
+              KEY_INFO="$(keytool -list -v -keystore "$KS_PATH" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS")"
+              printf '%s\n' "$KEY_INFO" | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:" || true
+              CUSTOM_SHA256="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA-?256:' '/SHA-?256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
+              echo "cert_sha256=${CUSTOM_SHA256}" >> "$GITHUB_OUTPUT"
+            elif keytool -list -keystore "$CANDIDATE_KS" -storepass android -alias androiddebugkey > /dev/null 2>&1; then
+              mv "$CANDIDATE_KS" debug.keystore
+              chmod 600 debug.keystore
+              echo "mode=default" >> "$GITHUB_OUTPUT"
+              echo "keystore_path=" >> "$GITHUB_OUTPUT"
+              echo "cert_sha256=" >> "$GITHUB_OUTPUT"
+              echo "Using permanent project keystore from AURASTREAM_KEYSTORE_BASE64 (alias=androiddebugkey):"
+              keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:" || true
+            else
+              rm -f "$CANDIDATE_KS"
+              echo "ERROR: AURASTREAM_KEYSTORE_BASE64 could not be unlocked with AURASTREAM_KEYSTORE_PASS/AURASTREAM_KEY_ALIAS or default project credentials." >&2
+              exit 1
+            fi
           else
             echo "mode=default" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
             echo "cert_sha256=" >> "$GITHUB_OUTPUT"
-            if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ]; then
-              printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
-              chmod 600 debug.keystore
-            elif [ -f "debug.keystore.base64" ]; then
+            if [ -f "debug.keystore.base64" ]; then
               base64 -d debug.keystore.base64 > debug.keystore
               chmod 600 debug.keystore
             fi
@@ -348,4 +365,4 @@ jobs:
 
       - name: Clean up temporary credentials
         if: always()
-        run: rm -f app/google-services.json debug.keystore "${RUNNER_TEMP}/release.keystore"
+        run: rm -f app/google-services.json debug.keystore "${RUNNER_TEMP}/release.keystore" "${RUNNER_TEMP}/candidate.keystore"
