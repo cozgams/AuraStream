@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,10 +42,6 @@ import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 
-private val EmeraldGreen = Color(0xFF10B981)
-private val AmberCooldown = Color(0xFFF59E0B)
-private val CrimsonRed = Color(0xFFEF4444)
-
 @Composable
 fun AuraFirstLaunchApiKeyDialog(
     uiState: AuraUiState,
@@ -73,9 +70,10 @@ fun AuraFirstLaunchApiKeyDialog(
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 560.dp)
                 .testTag("first_launch_api_key_dialog"),
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(24.dp),
             color = auraColors.surface1,
-            tonalElevation = 10.dp
+            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+            tonalElevation = 8.dp
         ) {
             Column(
                 modifier = Modifier
@@ -91,13 +89,13 @@ fun AuraFirstLaunchApiKeyDialog(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(auraColors.accentSoft),
                             contentAlignment = Alignment.Center
                         ) {
@@ -110,15 +108,15 @@ fun AuraFirstLaunchApiKeyDialog(
                         }
                         Column {
                             Text(
-                                text = "Google AI Studio Key Pool",
+                                text = "AI Voice & API Keys",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = auraColors.textPrimary
                             )
                             Text(
-                                text = "Enable AI English Voice Dubbing & Neural Translation",
+                                text = "Power English voice dubbing & translation",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textSecondary
+                                color = auraColors.textMuted
                             )
                         }
                     }
@@ -137,51 +135,48 @@ fun AuraFirstLaunchApiKeyDialog(
                 }
 
                 AuraGeminiKeyPoolContent(
-                    uiState = uiState,
                     poolState = poolState,
                     viewModel = viewModel,
                     alwaysExpandGuide = true
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (poolState.activeGreenCount > 0) {
-                        Button(
-                            onClick = { viewModel.closeApiKeySetupModal(markDismissed = true) },
-                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("finish_api_key_setup_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CheckCircle,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Continue with ${poolState.activeGreenCount} Active Key(s)",
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = { viewModel.closeApiKeySetupModal(markDismissed = true) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("skip_api_key_setup_button")
-                        ) {
-                            Text(
-                                text = "Skip for Now (Use Built-In Offline Dictionary)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.textSecondary
-                            )
-                        }
+                if (poolState.activeGreenCount > 0) {
+                    Button(
+                        onClick = { viewModel.closeApiKeySetupModal(markDismissed = true) },
+                        colors = ButtonDefaults.buttonColors(containerColor = auraColors.success),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("finish_api_key_setup_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Continue with ${poolState.activeGreenCount} Active Key(s)",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { viewModel.closeApiKeySetupModal(markDismissed = true) },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("skip_api_key_setup_button")
+                    ) {
+                        Text(
+                            text = "Skip for Now",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textSecondary
+                        )
                     }
                 }
             }
@@ -198,22 +193,20 @@ fun AuraGeminiKeyPoolSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 12.dp)
-            .testTag("settings_gemini_key_pool_section"),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .testTag("gemini_key_pool_section"),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         AuraGeminiKeyPoolContent(
-            uiState = uiState,
             poolState = poolState,
             viewModel = viewModel,
-            alwaysExpandGuide = !poolState.hasAnyKey
+            alwaysExpandGuide = false
         )
     }
 }
 
 @Composable
 private fun AuraGeminiKeyPoolContent(
-    uiState: AuraUiState,
     poolState: GeminiKeyPoolState,
     viewModel: AuraViewModel,
     alwaysExpandGuide: Boolean
@@ -221,204 +214,214 @@ private fun AuraGeminiKeyPoolContent(
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
     val isPublicEdition = AuraGeminiKeyManager.isPublicAdsEdition()
+    var keyInput by remember { mutableStateOf("") }
+    var showGuide by remember(alwaysExpandGuide) {
+        mutableStateOf(alwaysExpandGuide)
+    }
 
-    var keyInputText by remember { mutableStateOf("") }
-    var showGuide by remember(alwaysExpandGuide) { mutableStateOf(alwaysExpandGuide) }
-
-    val statusColor = when {
-        poolState.overallStatus == GeminiKeyStatus.ACTIVE_GREEN -> EmeraldGreen
-        poolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> AmberCooldown
-        poolState.overallStatus == GeminiKeyStatus.CHECKING -> auraColors.accent
-        !isPublicEdition && !poolState.hasAnyKey -> EmeraldGreen
-        else -> CrimsonRed
+    val statusColor = when (poolState.overallStatus) {
+        GeminiKeyStatus.ACTIVE_GREEN -> auraColors.success
+        GeminiKeyStatus.COOLDOWN_AMBER -> auraColors.warning
+        GeminiKeyStatus.CHECKING -> auraColors.accent
+        GeminiKeyStatus.UNCHECKED -> auraColors.warning
+        GeminiKeyStatus.INVALID_RED -> if (!isPublicEdition && !poolState.hasAnyKey) auraColors.success else auraColors.danger
     }
 
     val statusTitle = when {
+        poolState.activeGreenCount > 0 ->
+            "${poolState.activeGreenCount} of ${poolState.slots.size} Key(s) Ready"
+        poolState.overallStatus == GeminiKeyStatus.CHECKING ->
+            "Verifying API Keys..."
+        poolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER ->
+            "Rate-Limit Cooldown"
+        poolState.overallStatus == GeminiKeyStatus.UNCHECKED ->
+            "${poolState.slots.size} Key(s) Saved"
         !isPublicEdition && !poolState.hasAnyKey ->
-            "PERSONAL EDITION: FIREBASE AI ACTIVE (OPTIONAL KEY POOL)"
-        else -> poolState.overallHeadline
+            "Built-In Firebase AI Active"
+        poolState.slots.isEmpty() ->
+            "No API Key Added"
+        else ->
+            "Key Verification Required"
     }
 
-    // 1. Live Green / Amber / Red Health Banner
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(statusColor.copy(alpha = 0.12f))
-            .border(1.dp, statusColor.copy(alpha = 0.50f), RoundedCornerShape(14.dp))
-            .padding(12.dp)
-            .testTag("gemini_key_health_banner"),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+    val statusDescription = when {
+        poolState.activeGreenCount > 0 ->
+            "Auto-rotation switches keys automatically if a rate limit occurs."
+        poolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER ->
+            "Keys are cooling down briefly. Add another key for seamless rotation."
+        !isPublicEdition && !poolState.hasAnyKey ->
+            "Personal Edition includes built-in AI. Add optional Google AI Studio keys below for extra throughput."
+        isPublicEdition ->
+            "Add one or more free Google AI Studio keys to unlock AI voice dubbing and translation."
+        else ->
+            "Tap Check All or paste a fresh Google AI Studio API key below."
+    }
+
+    // 1. Refined Status Card
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = statusColor.copy(alpha = if (auraColors.isDark) 0.12f else 0.08f),
+        border = BorderStroke(0.8.dp, statusColor.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(11.dp)
-                        .clip(CircleShape)
-                        .background(statusColor)
-                )
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(statusColor)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = statusTitle,
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = statusColor
+                    color = auraColors.textPrimary
                 )
-            }
-            if (uiState.cloudSynced) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = auraColors.surface2
-                ) {
+                Text(
+                    text = statusDescription,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textSecondary
+                )
+                if (poolState.lastCheckSummary.isNotBlank()) {
                     Text(
-                        text = "CLOUD SYNCED",
-                        fontFamily = JetBrainsMono,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = auraColors.accent,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        text = poolState.lastCheckSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
         }
-        Text(
-            text = if (poolState.hasAnyKey) {
-                "Proxy-style rotation distributes AI translation & English voice dubbing across ${poolState.slots.size} key(s) and auto-switches on rate limits. Synced to your Firebase vault."
-            } else {
-                "Add 1 or multiple free Google AI Studio API keys. Keys rotate automatically to prevent rate limits and sync to your Firebase account so you only add them once."
-            },
-            style = MaterialTheme.typography.bodySmall,
-            fontSize = 11.5.sp,
-            color = auraColors.textSecondary
-        )
-        Text(
-            text = "Models: ${AuraGeminiKeyManager.MODEL_PRIMARY} + ${AuraGeminiKeyManager.MODEL_FAST_LITE} + ${AuraGeminiKeyManager.MODEL_TTS}",
-            fontFamily = JetBrainsMono,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Medium,
-            color = auraColors.textMuted
-        )
     }
 
-    // 2. Step-by-Step Google AI Studio Guide + One-Tap Launcher
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(auraColors.surface2.copy(alpha = 0.65f))
-            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    // 2. Collapsible Setup Guide
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = auraColors.surface2,
+        border = BorderStroke(0.7.dp, auraColors.borderSubtle),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { showGuide = !showGuide },
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable { showGuide = !showGuide }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.HelpOutline,
-                    contentDescription = null,
-                    tint = auraColors.accent,
-                    modifier = Modifier.size(17.dp)
-                )
-                Text(
-                    text = "How to Get Free Google AI Studio API Keys",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = auraColors.textPrimary
-                )
-            }
-            Icon(
-                imageVector = if (showGuide) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                contentDescription = if (showGuide) "Hide guide" else "Show guide",
-                tint = auraColors.textMuted,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-
-        AnimatedVisibility(visible = showGuide) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Step 1: Tap 'Open Google AI Studio' below and sign in with any Google account.\n" +
-                        "Step 2: Tap 'Create API key' and copy the key.\n" +
-                        "Step 3: Paste 1 or multiple keys below (from different Google projects) and tap 'Verify & Add'. AuraStream automatically rotates keys when one hits a rate limit.",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontSize = 11.5.sp,
-                    color = auraColors.textSecondary
-                )
-            }
-        }
-
-        FilledTonalButton(
-            onClick = {
-                runCatching {
-                    val intent = Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse(AuraGeminiKeyManager.GOOGLE_AI_STUDIO_KEY_URL)
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                        contentDescription = null,
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "How to get a free key (30 sec)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary
+                    )
                 }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .testTag("open_google_ai_studio_button")
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Open Google AI Studio (aistudio.google.com/apikey)",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
+                Icon(
+                    imageVector = if (showGuide) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (showGuide) "Hide guide" else "Show guide",
+                    tint = auraColors.textMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = showGuide) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    GuideStepRow(number = "1", text = "Open Google AI Studio and sign in with Google.")
+                    GuideStepRow(number = "2", text = "Tap Create API Key and copy the generated key.")
+                    GuideStepRow(number = "3", text = "Paste it below — add multiple keys for automatic rotation.")
+
+                    Spacer(modifier = Modifier.height(2.dp))
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AuraGeminiKeyManager.GOOGLE_AI_STUDIO_KEY_URL)).apply {
+                                    if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }.onFailure {
+                                viewModel.showToast("Open ${AuraGeminiKeyManager.GOOGLE_AI_STUDIO_KEY_URL}")
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.9.dp, auraColors.accent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("open_ai_studio_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Open Google AI Studio",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.accent
+                        )
+                    }
+                }
+            }
         }
     }
 
-    // 3. Multi-Key Input & Live Verification Controls
+    // 3. Key Entry Input + Actions
     OutlinedTextField(
-        value = keyInputText,
-        onValueChange = { keyInputText = it },
-        label = { Text("Paste 1 or multiple Google AI Studio API keys") },
-        placeholder = { Text("Paste API key(s) here (separate multiple keys with newline or comma)") },
-        minLines = 2,
-        maxLines = 4,
+        value = keyInput,
+        onValueChange = { keyInput = it },
+        label = { Text("Google AI Studio API Key(s)") },
+        placeholder = { Text("Paste one or more keys (comma or new line)") },
+        singleLine = false,
+        maxLines = 3,
+        shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("gemini_key_input_field")
+            .testTag("gemini_key_input")
     )
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         OutlinedButton(
             onClick = {
-                val clip = readClipboardText(context)
-                if (clip.isNotBlank()) {
-                    keyInputText = if (keyInputText.isBlank()) clip else "$keyInputText\n$clip"
-                } else {
+                val clipText = readClipboardText(context)
+                if (clipText.isBlank()) {
                     viewModel.showToast("Clipboard is empty")
+                } else {
+                    keyInput = if (keyInput.isBlank()) clipText else "$keyInput\n$clipText"
                 }
             },
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.85.dp, auraColors.borderSubtle),
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .testTag("paste_gemini_key_button")
@@ -429,18 +432,21 @@ private fun AuraGeminiKeyPoolContent(
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Paste", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Paste", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
         }
 
         Button(
             onClick = {
-                val raw = keyInputText.trim()
-                viewModel.addAndVerifyGeminiKeys(raw)
-                if (AuraGeminiKeyManager.parseBulkKeys(raw).isNotEmpty()) {
-                    keyInputText = ""
+                val toSubmit = keyInput.trim()
+                if (toSubmit.isBlank()) {
+                    viewModel.showToast("Paste a Google AI Studio API key first")
+                } else {
+                    viewModel.addAndVerifyGeminiKeys(toSubmit)
+                    keyInput = ""
                 }
             },
-            enabled = !poolState.isCheckingAll && keyInputText.isNotBlank(),
+            enabled = !poolState.isCheckingAll,
+            shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
             modifier = Modifier
                 .weight(1f)
@@ -449,12 +455,12 @@ private fun AuraGeminiKeyPoolContent(
         ) {
             if (poolState.isCheckingAll) {
                 CircularProgressIndicator(
-                    color = Color.White,
+                    color = auraColors.onAccent,
                     strokeWidth = 2.dp,
                     modifier = Modifier.size(15.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Checking...", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Checking...", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
             } else {
                 Icon(
                     imageVector = Icons.Default.VerifiedUser,
@@ -462,12 +468,12 @@ private fun AuraGeminiKeyPoolContent(
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Verify & Add Key(s)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Verify & Add", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
             }
         }
     }
 
-    // 4. Active Rotation Pool List & Per-Key Health Checker
+    // 4. Saved Key Pool List
     if (poolState.slots.isNotEmpty()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -475,13 +481,12 @@ private fun AuraGeminiKeyPoolContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "KEY ROTATION POOL (${poolState.slots.size}/${AuraGeminiKeyManager.MAX_KEY_POOL_SIZE})",
-                fontFamily = JetBrainsMono,
-                fontSize = 11.sp,
+                text = "Saved Keys (${poolState.slots.size}/${AuraGeminiKeyManager.MAX_KEY_POOL_SIZE})",
+                style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                color = auraColors.textSecondary
+                color = auraColors.textPrimary
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(
                     onClick = { viewModel.verifyAllGeminiKeys() },
                     enabled = !poolState.isCheckingAll,
@@ -495,7 +500,7 @@ private fun AuraGeminiKeyPoolContent(
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Check All", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Check All", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
                 if (poolState.slots.size > 1) {
                     TextButton(
@@ -506,7 +511,7 @@ private fun AuraGeminiKeyPoolContent(
                     ) {
                         Text(
                             text = "Clear All",
-                            fontSize = 11.5.sp,
+                            style = MaterialTheme.typography.labelMedium,
                             color = auraColors.danger
                         )
                     }
@@ -528,6 +533,38 @@ private fun AuraGeminiKeyPoolContent(
 }
 
 @Composable
+private fun GuideStepRow(
+    number: String,
+    text: String
+) {
+    val auraColors = LocalAuraColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(auraColors.accentSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = number,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = auraColors.accent
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = auraColors.textSecondary
+        )
+    }
+}
+
+@Composable
 private fun GeminiKeySlotRow(
     index: Int,
     slot: GeminiKeySlot,
@@ -536,27 +573,27 @@ private fun GeminiKeySlotRow(
 ) {
     val auraColors = LocalAuraColors.current
     val badgeColor = when (slot.status) {
-        GeminiKeyStatus.ACTIVE_GREEN -> EmeraldGreen
-        GeminiKeyStatus.COOLDOWN_AMBER -> AmberCooldown
+        GeminiKeyStatus.ACTIVE_GREEN -> auraColors.success
+        GeminiKeyStatus.COOLDOWN_AMBER -> auraColors.warning
         GeminiKeyStatus.CHECKING -> auraColors.accent
         GeminiKeyStatus.UNCHECKED -> auraColors.textMuted
-        GeminiKeyStatus.INVALID_RED -> CrimsonRed
+        GeminiKeyStatus.INVALID_RED -> auraColors.danger
     }
     val badgeLabel = when (slot.status) {
-        GeminiKeyStatus.ACTIVE_GREEN -> "ACTIVE"
-        GeminiKeyStatus.COOLDOWN_AMBER -> "COOLDOWN"
-        GeminiKeyStatus.CHECKING -> "CHECKING"
-        GeminiKeyStatus.UNCHECKED -> "SAVED"
-        GeminiKeyStatus.INVALID_RED -> "INACTIVE"
+        GeminiKeyStatus.ACTIVE_GREEN -> "Ready"
+        GeminiKeyStatus.COOLDOWN_AMBER -> "Cooldown"
+        GeminiKeyStatus.CHECKING -> "Checking"
+        GeminiKeyStatus.UNCHECKED -> "Saved"
+        GeminiKeyStatus.INVALID_RED -> "Invalid"
     }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(auraColors.surface2)
-            .border(0.75.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .border(0.75.dp, badgeColor.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
             .testTag("gemini_key_slot_$index"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -571,12 +608,12 @@ private fun GeminiKeySlotRow(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(9.dp)
+                        .size(8.dp)
                         .clip(CircleShape)
                         .background(badgeColor)
                 )
                 Text(
-                    text = "#$index • ${slot.maskedKey}",
+                    text = "#$index · ${slot.maskedKey}",
                     fontFamily = JetBrainsMono,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -587,26 +624,26 @@ private fun GeminiKeySlotRow(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Surface(
-                    shape = RoundedCornerShape(5.dp),
-                    color = badgeColor.copy(alpha = 0.16f)
+                    shape = RoundedCornerShape(50),
+                    color = badgeColor.copy(alpha = 0.14f)
                 ) {
                     Text(
                         text = badgeLabel,
-                        fontFamily = JetBrainsMono,
-                        fontSize = 9.5.sp,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = badgeColor,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                     )
                 }
             }
             Text(
-                text = "${slot.statusMessage} • ${slot.requestsServed} reqs served",
+                text = "${slot.statusMessage} · ${slot.requestsServed} reqs",
                 style = MaterialTheme.typography.bodySmall,
                 fontSize = 11.sp,
-                color = auraColors.textSecondary,
+                color = auraColors.textMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

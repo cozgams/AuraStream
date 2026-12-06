@@ -212,6 +212,7 @@ object DubAudioTimelineProcessor {
             )
             if (ok && combinedMp4.length() > 0L) {
                 val extracted = extractChunkedAudioTracksToM4a(combinedMp4, tempDir)
+                    ?: extractChunkedWavViaMediaCodec(combinedMp4, tempDir)
                 if (extracted != null && extracted.chunks.isNotEmpty()) {
                     return extracted.copy(totalDurationMs = maxOf(extracted.totalDurationMs, totalDurationMs))
                 }
@@ -226,6 +227,7 @@ object DubAudioTimelineProcessor {
         }
 
         // MPEG-TS HLS: group segments into ~45s timeline-anchored chunks and demux raw AAC/MP3
+        // with automatic MediaCodec 16kHz WAV fallback for non-ADTS (LATM/AC-3/unusual PMT) streams
         val chunks = mutableListOf<TimelineAudioChunk>()
         val currentGroup = mutableListOf<File>()
         var chunkStartMs = 0L
@@ -246,9 +248,24 @@ object DubAudioTimelineProcessor {
                         durationMs = effectiveDurMs
                     )
                 )
-            } else if (allowRawTsFallback) {
+            } else {
+                // Decode concatenated TS group via MediaCodec to universal 16kHz mono WAV before giving up
                 val concatTs = File(tempDir, "hls_raw_$chunkIdx.ts")
-                if (concatFiles(currentGroup, concatTs, MAX_INLINE_AUDIO_BYTES) && concatTs.length() > 0L) {
+                val hasConcatTs = concatFiles(currentGroup, concatTs, MAX_INLINE_AUDIO_BYTES * 3) && concatTs.length() > 0L
+                val decodedWav = if (hasConcatTs) {
+                    val groupWavDir = File(tempDir, "hls_wav_$chunkIdx").apply { mkdirs() }
+                    extractChunkedWavViaMediaCodec(concatTs, groupWavDir)
+                } else {
+                    null
+                }
+                if (decodedWav != null && decodedWav.chunks.isNotEmpty()) {
+                    for (wavChunk in decodedWav.chunks) {
+                        chunks.add(
+                            wavChunk.copy(startMs = chunkStartMs + wavChunk.startMs)
+                        )
+                    }
+                    runCatching { concatTs.delete() }
+                } else if (allowRawTsFallback && hasConcatTs && concatTs.length() <= MAX_INLINE_AUDIO_BYTES) {
                     chunks.add(
                         TimelineAudioChunk(
                             file = concatTs,
@@ -257,6 +274,8 @@ object DubAudioTimelineProcessor {
                             durationMs = effectiveDurMs
                         )
                     )
+                } else {
+                    runCatching { concatTs.delete() }
                 }
             }
             chunkStartMs += effectiveDurMs
@@ -440,21 +459,124 @@ object DubAudioTimelineProcessor {
                 outputFile.delete()
                 null
             } else {
-                val durMs = if (maxPts90k > minPts90k && minPts90k != Long.MAX_VALUE) {
-                    ((maxPts90k - minPts90k) / 90L).coerceAtLeast(500L)
-                } else {
-                    0L
+                val finalMime = if (audioStreamType == 0x03 || audioStreamType == 0x04) "audio/mp3" else detectedMime
+                if (finalMime == "audio/aac") {
+                    trimLeadingBytesToAdtsSync(outputFile)
                 }
-                DemuxedTsAudio(
-                    mimeType = if (audioStreamType == 0x03 || audioStreamType == 0x04) "audio/mp3" else detectedMime,
-                    bytesWritten = totalWritten,
-                    durationMs = durMs
-                )
+                val finalBytes = outputFile.length()
+                if (finalBytes < 64L) {
+                    outputFile.delete()
+                    null
+                } else {
+                    val durMs = if (maxPts90k > minPts90k && minPts90k != Long.MAX_VALUE) {
+                        ((maxPts90k - minPts90k) / 90L).coerceAtLeast(500L)
+                    } else {
+                        0L
+                    }
+                    DemuxedTsAudio(
+                        mimeType = finalMime,
+                        bytesWritten = finalBytes,
+                        durationMs = durMs
+                    )
+                }
             }
         }.onFailure {
             Log.w(TAG, "MPEG-TS audio demux failed: ${it.message}")
             runCatching { outputFile.delete() }
         }.getOrNull()
+    }
+
+    /**
+     * Aligns a raw ADTS AAC file so byte 0 starts cleanly on an ISO/IEC 13818-7 ADTS sync word
+     * (`0xFFFx`) instead of partial garbage from a mid-frame TS boundary.
+     */
+    internal fun trimLeadingBytesToAdtsSync(aacFile: File) {
+        runCatching {
+            val len = aacFile.length()
+            if (len < 16L || len > MAX_INLINE_AUDIO_BYTES) return
+            val bytes = aacFile.readBytes()
+            if (bytes.size < 16) return
+            // If byte 0 already starts with an ADTS sync word (0xFFFx), do not trim anything
+            if ((bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xF6) == 0xF0) {
+                return
+            }
+            val scanLimit = min(bytes.size - 9, 4096)
+            var syncPos = -1
+            for (i in 1 until scanLimit) {
+                val b0 = bytes[i].toInt() and 0xFF
+                val b1 = bytes[i + 1].toInt() and 0xFF
+                if (b0 == 0xFF && (b1 and 0xF6) == 0xF0) {
+                    val frameLen = (((bytes[i + 3].toInt() and 0x03) shl 11) or
+                        ((bytes[i + 4].toInt() and 0xFF) shl 3) or
+                        ((bytes[i + 5].toInt() and 0xE0) shr 5))
+                    if (frameLen in 7..8192) {
+                        val next = i + frameLen
+                        if (next + 1 < bytes.size &&
+                            (bytes[next].toInt() and 0xFF) == 0xFF &&
+                            (bytes[next + 1].toInt() and 0xF6) == 0xF0
+                        ) {
+                            syncPos = i
+                            break
+                        }
+                    }
+                }
+            }
+            if (syncPos > 0 && bytes.size - syncPos >= 16) {
+                val aligned = bytes.copyOfRange(syncPos, bytes.size)
+                aacFile.writeBytes(aligned)
+            }
+        }
+    }
+
+    /**
+     * Decodes a compressed audio chunk (`.aac`, `.m4a`, `.mp3`, `.mp4`, `.ts`) into a clean
+     * 16kHz mono 16-bit PCM RIFF/WAVE file universally accepted by Gemini REST & Firebase AI models.
+     */
+    internal fun transcodeAudioFileToWav16k(
+        inputFile: File,
+        tempDir: File
+    ): File? {
+        if (!inputFile.exists() || inputFile.length() < 64L) return null
+        val subDir = File(tempDir, "wav_retry_${System.nanoTime()}").apply { mkdirs() }
+        val decoded = extractChunkedWavViaMediaCodec(inputFile, subDir) ?: return null
+        val firstChunk = decoded.chunks.firstOrNull()?.file
+        if (decoded.chunks.size == 1 && firstChunk != null && firstChunk.exists() && firstChunk.length() > 44L) {
+            return firstChunk
+        }
+        // If input exceeded one WAV chunk, merge decoded PCM payloads into one compact 16kHz WAV <= MAX_INLINE_AUDIO_BYTES
+        val mergedPcm = ByteArrayOutputStream()
+        for (c in decoded.chunks) {
+            val raw = runCatching { c.file.readBytes() }.getOrNull() ?: continue
+            if (raw.size > 44) {
+                val avail = raw.size - 44
+                val room = (MAX_INLINE_AUDIO_BYTES.toInt() - 44 - mergedPcm.size()).coerceAtLeast(0)
+                val toCopy = min(avail, room)
+                if (toCopy > 0) mergedPcm.write(raw, 44, toCopy)
+            }
+            runCatching { c.file.delete() }
+        }
+        val pcmBytes = mergedPcm.toByteArray()
+        if (pcmBytes.size < 320) return null
+        val outWav = File(subDir, "merged_16k.wav")
+        val hdr = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        hdr.put("RIFF".toByteArray(Charsets.US_ASCII))
+        hdr.putInt(36 + pcmBytes.size)
+        hdr.put("WAVE".toByteArray(Charsets.US_ASCII))
+        hdr.put("fmt ".toByteArray(Charsets.US_ASCII))
+        hdr.putInt(16)
+        hdr.putShort(1)
+        hdr.putShort(1)
+        hdr.putInt(16_000)
+        hdr.putInt(32_000)
+        hdr.putShort(2)
+        hdr.putShort(16)
+        hdr.put("data".toByteArray(Charsets.US_ASCII))
+        hdr.putInt(pcmBytes.size)
+        FileOutputStream(outWav).use { fos ->
+            fos.write(hdr.array())
+            fos.write(pcmBytes)
+        }
+        return outWav.takeIf { it.exists() && it.length() > 44L }
     }
 
     private fun extractChunkedAudioTracksToM4a(

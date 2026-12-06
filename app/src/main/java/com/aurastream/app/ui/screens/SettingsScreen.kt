@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,7 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
 import com.aurastream.app.data.*
@@ -53,9 +55,11 @@ fun SettingsScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
+    val keyPoolState by AuraGeminiKeyManager.poolState.collectAsStateWithLifecycle()
 
     var showAboutDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showAiKeysDialog by remember { mutableStateOf(false) }
     var openDialogAfterManualCheck by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.appUpdateState.isChecking, uiState.appUpdateState.availableUpdate) {
@@ -69,17 +73,9 @@ fun SettingsScreen(
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var notificationsGranted by remember(context) {
-        mutableStateOf(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
-            }
-        )
+        mutableStateOf(isNotificationsPermissionGranted(context))
     }
+
     LaunchedEffect(context, uiState.offlineEpisodes.size) {
         viewModel.refreshCacheBreakdown(context)
         viewModel.refreshWifiLinkMetrics()
@@ -88,14 +84,7 @@ fun SettingsScreen(
     DisposableEffect(lifecycleOwner, context) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) == PackageManager.PERMISSION_GRANTED
-                } else {
-                    true
-                }
+                notificationsGranted = isNotificationsPermissionGranted(context)
                 viewModel.refreshInstallPermissionState(context)
                 viewModel.refreshCacheBreakdown(context)
                 viewModel.refreshWifiLinkMetrics()
@@ -111,6 +100,36 @@ fun SettingsScreen(
         )
     }
 
+    val isPublicEdition = AuraGeminiKeyManager.isPublicAdsEdition()
+    val aiStatusDotColor = when {
+        keyPoolState.activeGreenCount > 0 -> auraColors.success
+        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> auraColors.success
+        keyPoolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> auraColors.warning
+        keyPoolState.overallStatus == GeminiKeyStatus.CHECKING -> auraColors.accent
+        keyPoolState.hasAnyKey && keyPoolState.overallStatus == GeminiKeyStatus.UNCHECKED -> auraColors.warning
+        else -> auraColors.danger
+    }
+    val aiStatusShortLabel = when {
+        keyPoolState.activeGreenCount > 0 -> "${keyPoolState.activeGreenCount} active"
+        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> "Built-in AI"
+        keyPoolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> "Cooling down"
+        keyPoolState.overallStatus == GeminiKeyStatus.CHECKING -> "Verifying..."
+        keyPoolState.hasAnyKey -> "Needs check"
+        else -> "Add key"
+    }
+    val aiStatusSubtitle = when {
+        keyPoolState.activeGreenCount > 0 -> "Multi-key rotation active (${keyPoolState.slots.size} saved)"
+        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> "Firebase AI active · Optional Studio keys supported"
+        isPublicEdition -> "Add a free Google AI Studio key for AI voice dubbing"
+        else -> "Add a free Google AI Studio key for faster dubbing"
+    }
+
+    val breakdown = uiState.cacheBreakdown
+    val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.coverImageBytes
+    val totalUsedBytes = breakdown.offlineDownloadsBytes + totalTempCacheBytes
+    val updateState = uiState.appUpdateState
+    val availableUpdate = updateState.availableUpdate
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -121,451 +140,39 @@ fun SettingsScreen(
     ) {
         SubScreenTopBar(
             title = "Settings",
-            subtitle = "Appearance, downloads & storage",
+            subtitle = "Customize playback, AI voice & storage",
             onBack = onBack
         )
 
-        HorizontalDivider(color = auraColors.borderSubtle, thickness = 0.6.dp)
+        HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.7f), thickness = 0.6.dp)
 
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 640.dp)
-                .testTag("settings_list"),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
-        ) {
-            // Section 1: Appearance
-            item {
-                SettingsGroupCard(icon = Icons.Default.Palette, header = "APPEARANCE") {
-                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        Text(
-                            text = "Theme",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textPrimary
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(auraColors.surface2)
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            ThemePreference.entries.forEach { pref ->
-                                val selected = uiState.themePreference == pref
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (selected) auraColors.accent else Color.Transparent)
-                                        .clickable { viewModel.setThemePreference(pref) }
-                                        .padding(vertical = 8.dp)
-                                        .testTag("theme_pref_${pref.name.lowercase()}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = pref.label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color.White else auraColors.textSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    GroupDivider()
-
-                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Accent Color",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.textPrimary
-                            )
-                            Text(
-                                text = uiState.accentColor.label,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            AccentColor.entries.forEach { accent ->
-                                val swatchColor = Color(
-                                    if (auraColors.isDark) accent.darkPrimaryHex else accent.lightPrimaryHex
-                                )
-                                val isSelected = uiState.accentColor == accent
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .clickable { viewModel.setAccentColor(accent) }
-                                        .testTag("accent_swatch_${accent.id}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(swatchColor)
-                                            .border(
-                                                width = if (isSelected) 2.5.dp else 1.dp,
-                                                color = if (isSelected) auraColors.textPrimary else auraColors.borderSubtle,
-                                                shape = CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = accent.label,
-                                                tint = Color.White,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Section 2: Playback & Downloads
-            item {
-                SettingsGroupCard(icon = Icons.Default.PlayCircleOutline, header = "PLAYBACK & DOWNLOADS") {
-                    SettingsSwitchRow(
-                        title = "Instant Episode Pre-Buffering",
-                        subtitle = "Pre-buffer opening seconds of the next episode for instant start",
-                        checked = uiState.nextEpisodePreload,
-                        testTag = "settings_prebuffer_switch",
-                        onCheckedChange = { viewModel.setNextEpisodePreload(it) }
-                    )
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "1-Episode Home Mode",
-                        subtitle = "Stop after 1 episode per drama on Home and advance to the next series",
-                        checked = uiState.stopAfterOneEp,
-                        testTag = "settings_stop_one_ep_switch",
-                        onCheckedChange = { viewModel.setStopAfterOneEp(it) }
-                    )
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "Mute on Startup",
-                        subtitle = "Start feed playback muted",
-                        checked = uiState.muteOnStartup,
-                        onCheckedChange = { viewModel.setMuteOnStartup(it) }
-                    )
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "Auto-Download Next Episode",
-                        subtitle = "Save the next episode automatically on Wi-Fi",
-                        checked = uiState.autoDownloadNext,
-                        onCheckedChange = { viewModel.setAutoDownloadNext(it) }
-                    )
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "Wi-Fi Only Downloads",
-                        subtitle = "Pause downloads when mobile data is active",
-                        checked = uiState.wifiOnlyDownload,
-                        onCheckedChange = { viewModel.setWifiOnlyDownload(it) }
-                    )
-                    GroupDivider()
-                    SettingsSwitchRow(
-                        title = "Auto-Dub Downloads to English Voice",
-                        subtitle = "Automatically replace foreign audio with synced multi-voice English dubbing after each download",
-                        checked = uiState.autoDubOfflineVideos,
-                        testTag = "settings_auto_dub_switch",
-                        onCheckedChange = { viewModel.setAutoDubOfflineVideos(it) }
-                    )
-                }
-            }
-
-            // Section 2.2: Google AI Studio API Key Pool & Live Health Checker
-            item {
-                SettingsGroupCard(icon = Icons.Default.Key, header = "GOOGLE AI STUDIO API KEY POOL") {
-                    com.aurastream.app.ui.components.AuraGeminiKeyPoolSection(
-                        uiState = uiState,
-                        viewModel = viewModel
-                    )
-                }
-            }
-
-            // Section 2.5: Network & Wi-Fi Speed (Personal Edition only — hidden from Public Edition)
-            if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
-                item {
-                    val metrics = uiState.wifiMetrics
-                    val activeBaseHost = remember(uiState.baseLineUrl) {
-                        com.aurastream.app.data.AuraSecurityGuard.publicSafeNodeName(uiState.baseLineUrl)
-                    }
-                    val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
-                        uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
-                    }
-                    val linkBadgeText = remember(metrics) {
-                        buildString {
-                            append(metrics.transportLabel)
-                            if (metrics.frequencyLabel.isNotBlank()) {
-                                append(" · ")
-                                append(metrics.frequencyLabel)
-                            }
-                            if (metrics.linkSpeedMbps > 0) {
-                                append(" · ")
-                                append("${metrics.linkSpeedMbps} Mbps link")
-                            } else if (metrics.downstreamCapMbps > 0) {
-                                append(" · ")
-                                append("~${metrics.downstreamCapMbps} Mbps cap")
-                            }
-                        }
-                    }
-                    val signalQualityLabel = remember(metrics) {
-                        when {
-                            !metrics.isConnected -> "Offline"
-                            !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo Pool Active" else "Standard"
-                            metrics.signalBars >= 4 -> "Excellent signal"
-                            metrics.signalBars == 3 -> "Strong signal"
-                            metrics.signalBars == 2 -> "Fair signal"
-                            metrics.signalBars == 1 -> "Weak signal"
-                            else -> "Signal active"
-                        }
-                    }
-                    SettingsGroupCard(icon = Icons.Default.Wifi, header = "NETWORK & WI-FI SPEED") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp)
-                                .testTag("settings_wifi_status_row")
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Live Network Link",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.textPrimary
-                                )
-                                Text(
-                                    text = when {
-                                        metrics.turboLockHeld -> "Low-Latency Active"
-                                        uiState.wifiTurboMode -> "Turbo Ready"
-                                        else -> "Power Saving"
-                                    },
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "$linkBadgeText · $signalQualityLabel",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = auraColors.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = "Saturates available Wi-Fi with HTTP/2 multiplexing, low-latency radio lock, and multi-stream downloads. Router/ISP speed caps remain external.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted
-                            )
-                        }
-                        GroupDivider()
-                        SettingsSwitchRow(
-                            title = "Wi-Fi Max Speed Mode",
-                            subtitle = "Low-latency Wi-Fi lock, shared HTTP/2 pool, 4-part downloads & deeper pre-buffer",
-                            checked = uiState.wifiTurboMode,
-                            testTag = "settings_wifi_turbo_switch",
-                            onCheckedChange = { viewModel.setWifiTurboMode(it) }
-                        )
-                        GroupDivider()
-                        SettingsSwitchRow(
-                            title = "Auto-Select Fastest Mirror",
-                            subtitle = "Automatically fail over to the lowest-latency streaming server",
-                            checked = uiState.autoLine,
-                            testTag = "settings_auto_line_switch",
-                            onCheckedChange = { viewModel.setAutoLine(it) }
-                        )
-                        GroupDivider()
-                        SettingsDisclosureRow(
-                            title = "Switch to Fastest Mirror",
-                            value = when {
-                                uiState.isProbingLines -> "Testing mirrors..."
-                                fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
-                                else -> activeBaseHost
-                            },
-                            testTag = "settings_fastest_mirror_button",
-                            onClick = { viewModel.switchToFastestMirror() }
-                        )
-                    }
-                }
-            }
-
-            // Section 3: Storage & Cache Manager
-            item {
-                val breakdown = uiState.cacheBreakdown
-                val hasMeasuredStorage = breakdown.freeStorageBytes >= 0L
-                val estCapacityEps = remember(breakdown.freeStorageBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
-                    if (breakdown.freeStorageBytes >= 0L) {
-                        AuraRepository.calculateDownloadableEpisodeCount(
-                            freeBytes = breakdown.freeStorageBytes,
-                            quality = uiState.downloadQuality,
-                            existingEpisodes = uiState.offlineEpisodes
-                        )
-                    } else {
-                        null
-                    }
-                }
-                val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.coverImageBytes
-
-                SettingsGroupCard(icon = Icons.Default.Storage, header = "STORAGE & CACHE MANAGER") {
-                    SettingsDisclosureRow(
-                        title = "Download Notifications",
-                        value = if (notificationsGranted) "Allowed" else "Off",
-                        testTag = "settings_notification_perm_button",
-                        onClick = {
-                            val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
-                                if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            val primaryIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                    if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                            } else {
-                                detailsIntent
-                            }
-                            runCatching { context.startActivity(primaryIntent) }
-                                .onFailure { runCatching { context.startActivity(detailsIntent) } }
-                        }
-                    )
-                    GroupDivider()
-                    val capacitySuffix = if (hasMeasuredStorage && estCapacityEps != null) {
-                        "~$estCapacityEps free"
-                    } else {
-                        "Checking..."
-                    }
-                    SettingsDisclosureRow(
-                        title = "Download Folder (Protected)",
-                        value = "${formatBytes(breakdown.offlineDownloadsBytes)} · ${uiState.offlineEpisodes.size} eps · $capacitySuffix",
-                        testTag = "settings_storage_capacity_button",
-                        onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
-                    )
-                    if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
-                        GroupDivider()
-                        CacheBucketRow(
-                            title = "Video Pre-Buffer Cache",
-                            subtitle = "Bounded cap: ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode startup",
-                            sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
-                            actionLabel = "Clear",
-                            testTag = "clear_video_prebuffer_button",
-                            onAction = { viewModel.clearVideoPrebufferCache(context) }
-                        )
-                        GroupDivider()
-                        CacheBucketRow(
-                            title = "Cover Image Cache",
-                            subtitle = "Decrypted drama posters stored for smooth scrolling",
-                            sizeLabel = formatBytes(breakdown.coverImageBytes),
-                            actionLabel = "Clear",
-                            testTag = "clear_cover_cache_button",
-                            onAction = { viewModel.clearCoverImageCache(context) }
-                        )
-                        GroupDivider()
-                        CacheBucketRow(
-                            title = "API Metadata Cache",
-                            subtitle = "Cached feed lists and stream lookup responses",
-                            sizeLabel = "${breakdown.apiCacheEntries} entries",
-                            actionLabel = "Clear",
-                            testTag = "clear_api_cache_button",
-                            onAction = { viewModel.clearApiMetadataCache(context) }
-                        )
-                    }
-                    GroupDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable { viewModel.runRamBoosterAndCachePurge(context) }
-                            .padding(horizontal = 14.dp, vertical = 13.dp)
-                            .testTag("clear_cache_button"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Clear All Temp Cache",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.textPrimary
-                            )
-                            Text(
-                                text = if (totalTempCacheBytes > 0L) {
-                                    "${formatBytes(totalTempCacheBytes)} temporary cache · Offline downloads stay safe"
-                                } else if (uiState.ramCacheFreedMb > 0f) {
-                                    String.format(java.util.Locale.US, "Last cleared %.1f MB · Offline downloads stay safe", uiState.ramCacheFreedMb)
-                                } else {
-                                    "Clears temporary cache · Offline downloads stay safe"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(auraColors.accent)
-                                .padding(horizontal = 14.dp, vertical = 7.dp)
-                        ) {
-                            Text(
-                                text = "Clean All",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Section 4: About & Updates
-            item {
-                val updateState = uiState.appUpdateState
-                val availableUpdate = updateState.availableUpdate
-                val updateValueLabel = when {
-                    updateState.isDownloading -> "Downloading ${updateState.downloadProgressPercent}%"
-                    updateState.isChecking -> "Checking..."
-                    availableUpdate != null && !updateState.downloadedApkPath.isNullOrBlank() -> "v${availableUpdate.versionName} ready"
-                    availableUpdate != null -> "v${availableUpdate.versionName} available"
-                    updateState.isUpToDate -> "Up to date · v${BuildConfig.VERSION_NAME}"
-                    else -> "v${BuildConfig.VERSION_NAME}"
-                }
-                SettingsGroupCard(icon = Icons.Default.Info, header = "ABOUT") {
-                    SettingsDisclosureRow(
-                        title = "App Updates",
-                        value = updateValueLabel,
-                        testTag = "check_updates_button",
-                        onClick = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 640.dp)
+                    .testTag("settings_list"),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 36.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                // Hero Status Overview Card
+                item(key = "settings_hero_card") {
+                    SettingsHeroOverviewCard(
+                        aiStatusLabel = aiStatusShortLabel,
+                        aiDotColor = aiStatusDotColor,
+                        storageLabel = formatBytes(totalUsedBytes),
+                        updateLabel = when {
+                            updateState.isDownloading -> "${updateState.downloadProgressPercent}%"
+                            availableUpdate != null -> "v${availableUpdate.versionName}"
+                            else -> "v${BuildConfig.VERSION_NAME}"
+                        },
+                        hasUpdate = availableUpdate != null,
+                        onOpenAiKeys = { showAiKeysDialog = true },
+                        onOpenDownloads = { viewModel.pushSubScreen(SubScreen.Downloads(0)) },
+                        onCheckUpdates = {
                             if (availableUpdate != null) {
                                 showUpdateDialog = true
                             } else {
@@ -573,459 +180,789 @@ fun SettingsScreen(
                             }
                         }
                     )
-                    GroupDivider()
-                    SettingsDisclosureRow(
-                        title = "Official Download Page",
-                        value = "aurastream-app-store.pages.dev/download/",
-                        testTag = "official_store_button",
-                        onClick = {
-                            if (!com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(context)) {
-                                viewModel.showToast("Could not open browser")
+                }
+
+                // 1. Appearance
+                item(key = "settings_appearance") {
+                    SettingsSectionContainer(
+                        title = "Appearance",
+                        subtitle = "Theme mode and interface accent"
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(auraColors.surface2)
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                ThemePreference.entries.forEach { pref ->
+                                    val selected = uiState.themePreference == pref
+                                    val prefIcon = when (pref) {
+                                        ThemePreference.SYSTEM -> Icons.Default.BrightnessAuto
+                                        ThemePreference.DARK -> Icons.Default.DarkMode
+                                        ThemePreference.LIGHT -> Icons.Default.LightMode
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(11.dp))
+                                            .background(if (selected) auraColors.accent else Color.Transparent)
+                                            .clickable { viewModel.setThemePreference(pref) }
+                                            .padding(horizontal = 6.dp, vertical = 8.dp)
+                                            .testTag("theme_pref_${pref.name.lowercase()}"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = prefIcon,
+                                                contentDescription = null,
+                                                tint = if (selected) auraColors.onAccent else auraColors.textSecondary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Text(
+                                                text = pref.label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (selected) auraColors.onAccent else auraColors.textSecondary,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Accent Color",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = auraColors.accentSoft
+                                ) {
+                                    Text(
+                                        text = uiState.accentColor.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.accent,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AccentColor.entries.forEach { accent ->
+                                    val swatchColor = Color(
+                                        if (auraColors.isDark) accent.darkPrimaryHex else accent.lightPrimaryHex
+                                    )
+                                    val isSelected = uiState.accentColor == accent
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .clickable { viewModel.setAccentColor(accent) }
+                                            .testTag("accent_swatch_${accent.id}"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(if (isSelected) 38.dp else 32.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor)
+                                                .border(
+                                                    width = if (isSelected) 2.5.dp else 1.dp,
+                                                    color = if (isSelected) auraColors.textPrimary else auraColors.borderSubtle,
+                                                    shape = CircleShape
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = accent.label,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                    )
-                    GroupDivider()
-                    SettingsDisclosureRow(
-                        title = "Share AuraStream",
-                        value = "Send official store link",
-                        testTag = "share_app_store_button",
-                        onClick = {
-                            if (!com.aurastream.app.data.AppUpdater.shareOfficialAppStoreLink(context)) {
-                                viewModel.showToast("No share app available")
+                    }
+                }
+
+                // 2. AI Voice & Translation
+                item(key = "settings_ai_voice") {
+                    SettingsSectionContainer(
+                        title = "AI Voice & Translation",
+                        subtitle = "Multi-voice English dubbing and API key rotation"
+                    ) {
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Key,
+                            title = "Google AI Studio Keys",
+                            subtitle = aiStatusSubtitle,
+                            trailingText = aiStatusShortLabel,
+                            trailingColor = aiStatusDotColor,
+                            statusDotColor = aiStatusDotColor,
+                            iconTint = aiStatusDotColor,
+                            testTag = "settings_ai_keys_entry_row",
+                            onClick = { showAiKeysDialog = true }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.RecordVoiceOver,
+                            title = "Auto-Dub Downloads",
+                            subtitle = "Automatically generate synced English voices for saved episodes",
+                            checked = uiState.autoDubOfflineVideos,
+                            testTag = "settings_auto_dub_switch",
+                            onCheckedChange = { viewModel.setAutoDubOfflineVideos(it) }
+                        )
+                    }
+                }
+
+                // 3. Playback & Downloads
+                item(key = "settings_playback") {
+                    SettingsSectionContainer(
+                        title = "Playback & Downloads",
+                        subtitle = "Feed behavior, pre-buffering, and offline rules"
+                    ) {
+                        SettingsToggleRow(
+                            icon = Icons.Default.Bolt,
+                            title = "Instant Pre-Buffering",
+                            subtitle = "Warm up the next episode for zero-wait starts",
+                            checked = uiState.nextEpisodePreload,
+                            testTag = "settings_prebuffer_switch",
+                            onCheckedChange = { viewModel.setNextEpisodePreload(it) }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.SkipNext,
+                            title = "1-Episode Home Mode",
+                            subtitle = "Advance to the next drama after one episode on Home",
+                            checked = uiState.stopAfterOneEp,
+                            testTag = "settings_stop_one_ep_switch",
+                            onCheckedChange = { viewModel.setStopAfterOneEp(it) }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.AutoMirrored.Filled.VolumeOff,
+                            title = "Mute on Startup",
+                            subtitle = "Begin video playback muted when opening the app",
+                            checked = uiState.muteOnStartup,
+                            onCheckedChange = { viewModel.setMuteOnStartup(it) }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.DownloadForOffline,
+                            title = "Auto-Download Next",
+                            subtitle = "Save the upcoming episode automatically on Wi-Fi",
+                            checked = uiState.autoDownloadNext,
+                            onCheckedChange = { viewModel.setAutoDownloadNext(it) }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.Wifi,
+                            title = "Wi-Fi Only Downloads",
+                            subtitle = "Pause offline downloads on mobile data",
+                            checked = uiState.wifiOnlyDownload,
+                            onCheckedChange = { viewModel.setWifiOnlyDownload(it) }
+                        )
+                    }
+                }
+
+                // 4. Network & Speed (Personal Edition only)
+                if (!AuraSecurityGuard.isPublicRestrictedUi) {
+                    item(key = "settings_network") {
+                        val metrics = uiState.wifiMetrics
+                        val activeBaseHost = remember(uiState.baseLineUrl) {
+                            AuraSecurityGuard.publicSafeNodeName(uiState.baseLineUrl)
+                        }
+                        val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
+                            uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
+                        }
+                        val linkSummary = remember(metrics) {
+                            buildString {
+                                append(metrics.transportLabel)
+                                if (metrics.frequencyLabel.isNotBlank()) {
+                                    append(" · ")
+                                    append(metrics.frequencyLabel)
+                                }
+                                if (metrics.linkSpeedMbps > 0) {
+                                    append(" · ${metrics.linkSpeedMbps} Mbps")
+                                } else if (metrics.downstreamCapMbps > 0) {
+                                    append(" · ~${metrics.downstreamCapMbps} Mbps")
+                                }
                             }
                         }
-                    )
-                    GroupDivider()
-                    SettingsDisclosureRow(
-                        title = "About AuraStream",
-                        value = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
-                            "v${BuildConfig.VERSION_NAME}"
+                        val signalLabel = remember(metrics) {
+                            when {
+                                !metrics.isConnected -> "Offline"
+                                !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo active" else "Standard"
+                                metrics.signalBars >= 4 -> "Excellent signal"
+                                metrics.signalBars == 3 -> "Strong signal"
+                                metrics.signalBars == 2 -> "Fair signal"
+                                metrics.signalBars == 1 -> "Weak signal"
+                                else -> "Connected"
+                            }
+                        }
+
+                        SettingsSectionContainer(
+                            title = "Network & Speed",
+                            subtitle = "Streaming route and Wi-Fi acceleration"
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                                    .testTag("settings_wifi_status_row"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SettingsIconBadge(
+                                    icon = Icons.Default.Speed,
+                                    tint = if (metrics.isConnected) auraColors.success else auraColors.textMuted,
+                                    containerColor = if (metrics.isConnected) auraColors.success.copy(alpha = 0.13f) else auraColors.surface2
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = linkSummary,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = auraColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = signalLabel,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textMuted
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accentSoft else auraColors.surface2
+                                ) {
+                                    Text(
+                                        text = when {
+                                            metrics.turboLockHeld -> "Turbo On"
+                                            uiState.wifiTurboMode -> "Ready"
+                                            else -> "Eco"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                            SettingsDivider()
+                            SettingsToggleRow(
+                                icon = Icons.Default.NetworkCheck,
+                                title = "Wi-Fi Max Speed Mode",
+                                subtitle = "Low-latency Wi-Fi lock, HTTP/2 pool, and multi-part downloads",
+                                checked = uiState.wifiTurboMode,
+                                testTag = "settings_wifi_turbo_switch",
+                                onCheckedChange = { viewModel.setWifiTurboMode(it) }
+                            )
+                            SettingsDivider()
+                            SettingsToggleRow(
+                                icon = Icons.Default.AutoMode,
+                                title = "Auto-Select Fastest Mirror",
+                                subtitle = "Switch automatically to the lowest-latency server",
+                                checked = uiState.autoLine,
+                                testTag = "settings_auto_line_switch",
+                                onCheckedChange = { viewModel.setAutoLine(it) }
+                            )
+                            SettingsDivider()
+                            SettingsNavigationRow(
+                                icon = Icons.Default.Dns,
+                                title = "Switch to Fastest Mirror",
+                                subtitle = "Test mirrors and switch now",
+                                trailingText = when {
+                                    uiState.isProbingLines -> "Testing..."
+                                    fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
+                                    else -> activeBaseHost
+                                },
+                                testTag = "settings_fastest_mirror_button",
+                                onClick = { viewModel.switchToFastestMirror() }
+                            )
+                        }
+                    }
+                }
+
+                // 5. Storage & Cache
+                item(key = "settings_storage") {
+                    val hasMeasuredStorage = breakdown.freeStorageBytes >= 0L
+                    val estCapacityEps = remember(breakdown.freeStorageBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
+                        if (breakdown.freeStorageBytes >= 0L) {
+                            AuraRepository.calculateDownloadableEpisodeCount(
+                                freeBytes = breakdown.freeStorageBytes,
+                                quality = uiState.downloadQuality,
+                                existingEpisodes = uiState.offlineEpisodes
+                            )
                         } else {
-                            "v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
-                        },
-                        testTag = "about_app_button",
-                        onClick = { showAboutDialog = true }
+                            null
+                        }
+                    }
+
+                    SettingsSectionContainer(
+                        title = "Storage & Cache",
+                        subtitle = "Offline downloads remain protected when clearing cache"
+                    ) {
+                        SettingsStorageOverviewBar(
+                            downloadsBytes = breakdown.offlineDownloadsBytes,
+                            tempCacheBytes = totalTempCacheBytes,
+                            freeBytes = breakdown.freeStorageBytes,
+                            episodeCount = uiState.offlineEpisodes.size
+                        )
+                        SettingsFullDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Folder,
+                            title = "Saved Downloads",
+                            subtitle = if (hasMeasuredStorage && estCapacityEps != null) {
+                                "Protected · Room for ~$estCapacityEps more eps"
+                            } else {
+                                "Protected offline library"
+                            },
+                            trailingText = formatBytes(breakdown.offlineDownloadsBytes),
+                            testTag = "settings_storage_capacity_button",
+                            onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Notifications,
+                            title = "Download Notifications",
+                            subtitle = "Show progress alerts while saving episodes",
+                            trailingText = if (notificationsGranted) "Allowed" else "Off",
+                            trailingColor = if (notificationsGranted) auraColors.success else auraColors.warning,
+                            statusDotColor = if (notificationsGranted) auraColors.success else auraColors.warning,
+                            testTag = "settings_notification_perm_button",
+                            onClick = { openNotificationSettings(context) }
+                        )
+                        if (!AuraSecurityGuard.isPublicRestrictedUi) {
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.VideoLibrary,
+                                title = "Video Pre-Buffer",
+                                subtitle = "Cap ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode start",
+                                sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
+                                actionLabel = "Clear",
+                                testTag = "clear_video_prebuffer_button",
+                                onAction = { viewModel.clearVideoPrebufferCache(context) }
+                            )
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.Image,
+                                title = "Cover Image Cache",
+                                subtitle = "Cached posters for smooth scrolling",
+                                sizeLabel = formatBytes(breakdown.coverImageBytes),
+                                actionLabel = "Clear",
+                                testTag = "clear_cover_cache_button",
+                                onAction = { viewModel.clearCoverImageCache(context) }
+                            )
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.CloudDone,
+                                title = "API Metadata Cache",
+                                subtitle = "Cached feed lists and stream lookups",
+                                sizeLabel = "${breakdown.apiCacheEntries} items",
+                                actionLabel = "Clear",
+                                testTag = "clear_api_cache_button",
+                                onAction = { viewModel.clearApiMetadataCache(context) }
+                            )
+                        }
+                        SettingsFullDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 60.dp)
+                                .clickable { viewModel.runRamBoosterAndCachePurge(context) }
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("clear_cache_button"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SettingsIconBadge(
+                                icon = Icons.Default.CleaningServices,
+                                tint = auraColors.accent,
+                                containerColor = auraColors.accentSoft
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Clear All Temp Cache",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = if (totalTempCacheBytes > 0L) {
+                                        "${formatBytes(totalTempCacheBytes)} reclaimable · Downloads stay safe"
+                                    } else if (uiState.ramCacheFreedMb > 0f) {
+                                        String.format(java.util.Locale.US, "Cleared %.1f MB · Downloads stay safe", uiState.ramCacheFreedMb)
+                                    } else {
+                                        "Frees temporary cache · Downloads stay safe"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = auraColors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = auraColors.accent
+                            ) {
+                                Text(
+                                    text = "Clean All",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.onAccent,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 6. Updates & About
+                item(key = "settings_about") {
+                    val updateValueLabel = when {
+                        updateState.isDownloading -> "Downloading ${updateState.downloadProgressPercent}%"
+                        updateState.isChecking -> "Checking..."
+                        availableUpdate != null && !updateState.downloadedApkPath.isNullOrBlank() -> "v${availableUpdate.versionName} ready"
+                        availableUpdate != null -> "v${availableUpdate.versionName} available"
+                        updateState.isUpToDate -> "Up to date"
+                        else -> "v${BuildConfig.VERSION_NAME}"
+                    }
+
+                    SettingsSectionContainer(
+                        title = "Updates & About",
+                        subtitle = "App version, official store, and sharing"
+                    ) {
+                        SettingsNavigationRow(
+                            icon = Icons.Default.SystemUpdate,
+                            title = "App Updates",
+                            subtitle = "Current version v${BuildConfig.VERSION_NAME}",
+                            trailingText = updateValueLabel,
+                            trailingColor = if (availableUpdate != null) auraColors.accent else auraColors.textSecondary,
+                            statusDotColor = if (availableUpdate != null) auraColors.accent else null,
+                            testTag = "check_updates_button",
+                            onClick = {
+                                if (availableUpdate != null) {
+                                    showUpdateDialog = true
+                                } else {
+                                    openDialogAfterManualCheck = viewModel.checkForAppUpdate(manual = true)
+                                }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Public,
+                            title = "Official Download Page",
+                            subtitle = "aurastream-app-store.pages.dev/download/",
+                            testTag = "official_store_button",
+                            onClick = {
+                                if (!AppUpdater.openOfficialDownloadPage(context)) {
+                                    viewModel.showToast("Could not open browser")
+                                }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Share,
+                            title = "Share AuraStream",
+                            subtitle = "Send the official store link to friends",
+                            testTag = "share_app_store_button",
+                            onClick = {
+                                if (!AppUpdater.shareOfficialAppStoreLink(context)) {
+                                    viewModel.showToast("No share app available")
+                                }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Info,
+                            title = "About AuraStream",
+                            subtitle = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                                "Version ${BuildConfig.VERSION_NAME}"
+                            } else {
+                                "v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
+                            },
+                            testTag = "about_app_button",
+                            onClick = { showAboutDialog = true }
+                        )
+                    }
+                }
+
+                if (AuraAdsManager.isAdsEnabled) {
+                    item(key = "settings_banner_ad") {
+                        AuraBannerAd(placementKey = "settings")
+                    }
+                }
+
+                item(key = "settings_footer") {
+                    Text(
+                        text = "This App Created by AAA. All rights reserved.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = auraColors.textMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 8.dp)
                     )
                 }
             }
-
-            if (AuraAdsManager.isAdsEnabled) {
-                item(key = "settings_banner_ad") {
-                    AuraBannerAd(placementKey = "settings")
-                }
-            }
-
-            item {
-                Text(
-                    text = "This App Created by AAA. All rights reserved.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = auraColors.textMuted,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp)
-                )
-            }
-        }
         }
     }
 
+    if (showAiKeysDialog) {
+        SettingsAiKeyPoolDialog(
+            uiState = uiState,
+            viewModel = viewModel,
+            onDismiss = { showAiKeysDialog = false }
+        )
+    }
+
     if (showAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAboutDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+        SettingsAboutDialog(
+            context = context,
+            onDismiss = { showAboutDialog = false }
+        )
+    }
+
+    if (showUpdateDialog && availableUpdate != null) {
+        SettingsUpdateDialog(
+            context = context,
+            uiState = uiState,
+            viewModel = viewModel,
+            onDismiss = { showUpdateDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SettingsHeroOverviewCard(
+    aiStatusLabel: String,
+    aiDotColor: Color,
+    storageLabel: String,
+    updateLabel: String,
+    hasUpdate: Boolean,
+    onOpenAiKeys: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onCheckUpdates: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = auraColors.surface1,
+        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
                     Image(
                         painter = painterResource(id = R.drawable.aura_logo),
                         contentDescription = "AuraStream",
                         modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text("AuraStream")
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "AuraStream v${BuildConfig.VERSION_NAME} · Created by AAA",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = auraColors.accent
-                    )
-                    Text(
-                        text = "${AuraAdsManager.editionBadgeLabel()} · ${BuildConfig.APPLICATION_ID}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = auraColors.textSecondary
-                    )
-                    Text(
-                        text = "Official Download: ${com.aurastream.app.data.AppUpdater.OFFICIAL_DOWNLOAD_PAGE_URL}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = auraColors.textMuted
-                    )
-                    if (AuraAdsManager.isAdsEnabled) {
+                    Column {
                         Text(
-                            text = "Ad Status: ${AuraAdsManager.adMobDiagnosticsSummary()}",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "AuraStream",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = auraColors.textPrimary
+                        )
+                        Text(
+                            text = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                                "v${BuildConfig.VERSION_NAME} · Created by AAA"
+                            } else {
+                                "v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
                             color = auraColors.textMuted
                         )
                     }
-                    Text(
-                        text = "This App Created by AAA. All rights reserved.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
                 }
-            },
-            confirmButton = {
-                Button(onClick = { showAboutDialog = false }) { Text("OK") }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showAboutDialog = false
-                        com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(context)
-                    },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("about_visit_store_button")
-                ) {
-                    Text("Visit Store")
-                }
-            }
-        )
-    }
-
-    val dialogUpdate = uiState.appUpdateState.availableUpdate
-    if (showUpdateDialog && dialogUpdate != null) {
-        val updateState = uiState.appUpdateState
-        val isReadyToInstall = !updateState.downloadedApkPath.isNullOrBlank() && !updateState.isDownloading
-        AlertDialog(
-            onDismissRequest = { if (!updateState.isDownloading) showUpdateDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.SystemUpdate,
-                        contentDescription = null,
-                        tint = auraColors.accent,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("AuraStream v${dialogUpdate.versionName}")
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = buildString {
-                            append("Current: v${BuildConfig.VERSION_NAME}")
-                            if (dialogUpdate.sizeBytes > 0L) {
-                                append(" · Size: ${formatBytes(dialogUpdate.sizeBytes)}")
-                            }
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = auraColors.textMuted
-                    )
-                    Text(
-                        text = dialogUpdate.releaseNotes,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = auraColors.textPrimary
-                    )
-                    if (updateState.isDownloading) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            LinearProgressIndicator(
-                                progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(50)),
-                                color = auraColors.accent,
-                                trackColor = auraColors.surface3
-                            )
-                            Text(
-                                text = "Downloading ${updateState.downloadProgressPercent}% (${formatBytes(updateState.downloadedBytes)})",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = auraColors.textMuted
-                            )
-                        }
-                    } else if (updateState.needsInstallPermission) {
+                if (hasUpdate) {
+                    Surface(
+                        onClick = onCheckUpdates,
+                        shape = RoundedCornerShape(50),
+                        color = auraColors.accent
+                    ) {
                         Text(
-                            text = "Enable 'Install unknown apps' for AuraStream, then tap Install Update.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = auraColors.accent
-                        )
-                    } else if (!updateState.errorMessage.isNullOrBlank()) {
-                        Text(
-                            text = updateState.errorMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
+                            text = "Update",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.onAccent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
                 }
-            },
-            confirmButton = {
-                if (updateState.isDownloading) {
-                    OutlinedButton(
-                        onClick = { viewModel.cancelAppUpdateDownload() },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_update_cancel_button")
-                    ) {
-                        Text("Cancel")
-                    }
-                } else {
-                    Button(
-                        onClick = {
-                            if (isReadyToInstall) {
-                                viewModel.retryInstallDownloadedApk(context)
-                            } else {
-                                viewModel.downloadAndInstallAppUpdate(context)
-                            }
-                        },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_update_install_button")
-                    ) {
-                        Text(if (isReadyToInstall) "Install Update" else "Download & Install")
-                    }
-                }
-            },
-            dismissButton = {
-                if (!updateState.isDownloading) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(
-                            onClick = {
-                                com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(context)
-                            },
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_update_store_button")
-                        ) {
-                            Text("Store Page")
-                        }
-                        TextButton(
-                            onClick = { showUpdateDialog = false },
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text("Later")
-                        }
-                    }
-                }
             }
-        )
-    }
-}
 
-@Composable
-private fun SettingsGroupCard(
-    icon: ImageVector,
-    header: String,
-    content: @Composable ColumnScope.() -> Unit
-) {
-    val auraColors = LocalAuraColors.current
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = auraColors.accent,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = header,
-                style = MaterialTheme.typography.labelLarge,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.8.sp,
-                color = auraColors.textMuted
-            )
-        }
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = auraColors.surface1,
-            shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
-            border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                content()
-            }
-        }
-    }
-}
-
-@Composable
-private fun GroupDivider() {
-    val auraColors = LocalAuraColors.current
-    HorizontalDivider(
-        modifier = Modifier.padding(start = 14.dp),
-        color = auraColors.borderSubtle,
-        thickness = 0.6.dp
-    )
-}
-
-@Composable
-private fun SettingsSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    testTag: String? = null,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    val auraColors = LocalAuraColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = auraColors.textPrimary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted
-            )
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = auraColors.accent,
-                checkedBorderColor = auraColors.accent,
-                uncheckedThumbColor = auraColors.textMuted,
-                uncheckedTrackColor = auraColors.surface3,
-                uncheckedBorderColor = auraColors.borderSubtle
-            )
-        )
-    }
-}
-
-@Composable
-private fun CacheBucketRow(
-    title: String,
-    subtitle: String,
-    sizeLabel: String,
-    actionLabel: String,
-    testTag: String,
-    onAction: () -> Unit
-) {
-    val auraColors = LocalAuraColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = auraColors.textPrimary
+                HeroStatTile(
+                    icon = Icons.Default.Key,
+                    label = "AI Voice",
+                    value = aiStatusLabel,
+                    dotColor = aiDotColor,
+                    onClick = onOpenAiKeys,
+                    testTag = "settings_hero_ai_tile",
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    text = sizeLabel,
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = auraColors.accent
+                HeroStatTile(
+                    icon = Icons.Default.Storage,
+                    label = "Storage",
+                    value = storageLabel,
+                    dotColor = auraColors.accent,
+                    onClick = onOpenDownloads,
+                    testTag = "settings_hero_storage_tile",
+                    modifier = Modifier.weight(1f)
+                )
+                HeroStatTile(
+                    icon = Icons.Default.SystemUpdate,
+                    label = "Version",
+                    value = updateLabel,
+                    dotColor = if (hasUpdate) auraColors.accent else auraColors.success,
+                    onClick = onCheckUpdates,
+                    testTag = "settings_hero_update_tile",
+                    modifier = Modifier.weight(1f)
                 )
             }
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted
-            )
-        }
-        Spacer(modifier = Modifier.width(10.dp))
-        Box(
-            modifier = Modifier
-                .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
-                .clip(RoundedCornerShape(50))
-                .background(auraColors.accentSoft)
-                .clickable(onClick = onAction)
-                .padding(horizontal = 14.dp, vertical = 8.dp)
-                .testTag(testTag),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = actionLabel,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = auraColors.accent
-            )
         }
     }
 }
 
 @Composable
-private fun SettingsDisclosureRow(
-    title: String,
+private fun HeroStatTile(
+    icon: ImageVector,
+    label: String,
     value: String,
+    dotColor: Color,
+    onClick: () -> Unit,
     testTag: String,
-    onClick: () -> Unit
+    modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 14.dp)
-            .testTag(testTag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = auraColors.surface2,
+        border = BorderStroke(0.6.dp, auraColors.borderSubtle.copy(alpha = 0.7f)),
+        modifier = modifier
+            .heightIn(min = 66.dp)
+            .testTag(testTag)
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = auraColors.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.widthIn(max = 200.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = auraColors.textMuted,
+                    modifier = Modifier.size(14.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
             Text(
                 text = value,
-                style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = auraColors.textPrimary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
+                overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.width(4.dp))
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = null,
-                tint = auraColors.textMuted,
-                modifier = Modifier.size(18.dp)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = auraColors.textMuted,
+                maxLines = 1
             )
         }
     }
+}
+
+private fun isNotificationsPermissionGranted(context: android.content.Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+}
+
+private fun openNotificationSettings(context: android.content.Context) {
+    val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+        if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val primaryIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    } else {
+        detailsIntent
+    }
+    runCatching { context.startActivity(primaryIntent) }
+        .onFailure { runCatching { context.startActivity(detailsIntent) } }
 }

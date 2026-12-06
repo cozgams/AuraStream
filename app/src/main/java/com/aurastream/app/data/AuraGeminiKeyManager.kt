@@ -163,6 +163,22 @@ object AuraGeminiKeyManager {
     private val BARE_CLASSIC_KEY_REDACT_REGEX = Regex("${KEY_PREFIX_CLASSIC}[0-9A-Za-z_-]{20,}")
     private val BARE_MODERN_KEY_REDACT_REGEX = Regex("${KEY_PREFIX_MODERN_ESCAPED}[0-9A-Za-z_.-]{20,}")
 
+    private const val REST_MODEL_404_TTL_MS = 10 * 60 * 1000L
+    private val unavailableRestModelUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun isRestModelTemporarilyUnavailable(modelName: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val until = unavailableRestModelUntilMs[modelName] ?: return false
+        if (nowMs >= until) {
+            unavailableRestModelUntilMs.remove(modelName)
+            return false
+        }
+        return true
+    }
+
+    private fun markRestModelUnavailable(modelName: String, nowMs: Long = System.currentTimeMillis()) {
+        unavailableRestModelUntilMs[modelName] = nowMs + REST_MODEL_404_TTL_MS
+    }
+
     internal fun thinkingLevelForModel(modelName: String): String? = when (modelName.trim().lowercase(Locale.US)) {
         MODEL_PRIMARY -> "LOW"
         MODEL_FAST_LITE -> "MINIMAL"
@@ -609,15 +625,17 @@ object AuraGeminiKeyManager {
         timeoutSec: Long = 35L,
         preferFastLite: Boolean = false
     ): String = withContext(Dispatchers.IO) {
-        val models = if (preferFastLite) {
+        val baseModels = if (preferFastLite) {
             listOf(MODEL_FAST_LITE, MODEL_PRIMARY, MODEL_FALLBACK_FLASH_LITE, MODEL_FALLBACK_FLASH)
         } else {
             listOf(MODEL_PRIMARY, MODEL_FAST_LITE, MODEL_FALLBACK_FLASH, MODEL_FALLBACK_FLASH_LITE)
         }
+        val filteredModels = baseModels.filterNot { isRestModelTemporarilyUnavailable(it) }
+            .ifEmpty { baseModels }
         executeWithKeyRotation { apiKey ->
             var lastModelError: Exception? = null
-            for ((idx, modelName) in models.withIndex()) {
-                val hasFallbackModel = idx < models.lastIndex
+            for ((idx, modelName) in filteredModels.withIndex()) {
+                val hasFallbackModel = idx < filteredModels.lastIndex
                 try {
                     return@executeWithKeyRotation callGenerateContentRest(
                         apiKey = apiKey,
@@ -632,6 +650,9 @@ object AuraGeminiKeyManager {
                     )
                 } catch (e: GeminiKeyHttpException) {
                     lastModelError = e
+                    if (e.httpCode == 404 && !isApiKeyRejectionError(e.httpCode, e.message)) {
+                        markRestModelUnavailable(modelName)
+                    }
                     // Retry alternate model on the same key unless the key/quota itself failed (429 / key rejection)
                     val isKeyOrQuotaErr = e.httpCode == 429 || isApiKeyRejectionError(e.httpCode, e.message)
                     val retryNextModel = hasFallbackModel && !isKeyOrQuotaErr
@@ -808,7 +829,8 @@ object AuraGeminiKeyManager {
         }
 
         val client = AuraApiClient.buildHttpClient(timeoutSec = 10L)
-        val probeModels = listOf(MODEL_FAST_LITE, MODEL_PRIMARY, MODEL_FALLBACK_FLASH_LITE, MODEL_FALLBACK_FLASH)
+        val rawProbeModels = listOf(MODEL_FAST_LITE, MODEL_PRIMARY, MODEL_FALLBACK_FLASH_LITE, MODEL_FALLBACK_FLASH)
+        val probeModels = rawProbeModels.filterNot { isRestModelTemporarilyUnavailable(it) }.ifEmpty { rawProbeModels }
         val baseUrls = if (rawKey.startsWith(KEY_PREFIX_MODERN)) {
             listOf(GEMINI_API_BASE, VERTEX_EXPRESS_API_BASE)
         } else {
@@ -1094,7 +1116,7 @@ object AuraGeminiKeyManager {
         promptText: String,
         voiceName: String,
         timeoutSec: Long,
-        modelName: String = MODEL_TTS,
+        modelName: String = if (isRestModelTemporarilyUnavailable(MODEL_TTS)) MODEL_FALLBACK_TTS else MODEL_TTS,
         apiBaseUrl: String = GEMINI_API_BASE
     ): Pair<ByteArray, String> {
         val url = "$apiBaseUrl/$modelName:generateContent?key=$apiKey"
@@ -1153,6 +1175,9 @@ object AuraGeminiKeyManager {
         executeCancellableCall(client, request).use { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
+                if (response.code == 404 && !isApiKeyRejectionError(response.code, bodyStr)) {
+                    markRestModelUnavailable(modelName)
+                }
                 if (apiKey.startsWith(KEY_PREFIX_MODERN) &&
                     apiBaseUrl == GEMINI_API_BASE &&
                     (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 404)
@@ -1167,7 +1192,8 @@ object AuraGeminiKeyManager {
                     )
                 }
                 if (modelName == MODEL_TTS &&
-                    (response.code == 404 || (response.code == 400 && !isApiKeyRejectionError(response.code, bodyStr)))
+                    (response.code == 404 || response.code == 500 || response.code == 503 ||
+                        (response.code == 400 && !isApiKeyRejectionError(response.code, bodyStr)))
                 ) {
                     return callTtsGenerateContentRest(
                         apiKey = apiKey,
@@ -1243,6 +1269,7 @@ object AuraGeminiKeyManager {
     internal fun resetForTesting() {
         testKeyVerifierOverride = null
         testAdsEnabledOverride = null
+        unavailableRestModelUntilMs.clear()
         clearFirebaseAppCheckCooldown()
         clearAllKeys()
     }

@@ -1849,16 +1849,16 @@ class AuraViewModel(
                     .distinctBy { it.lowercase() }
                     .take(12)
 
-                _uiState.update {
-                    it.copy(
-                        hotSearches = hot,
-                        topics = topics,
-                        tagGroups = tagGroups,
-                        searchKeywords = keywords,
-                        communityPosts = posts,
+                _uiState.update { state ->
+                    state.copy(
+                        hotSearches = hot.ifEmpty { state.hotSearches },
+                        topics = topics.ifEmpty { state.topics },
+                        tagGroups = tagGroups.ifEmpty { state.tagGroups },
+                        searchKeywords = keywords.ifEmpty { state.searchKeywords },
+                        communityPosts = posts.ifEmpty { state.communityPosts },
                         communityPage = 1,
-                        hasMoreCommunity = posts.size >= 10,
-                        rankingItems = ranks,
+                        hasMoreCommunity = if (posts.isNotEmpty()) posts.size >= 10 else state.hasMoreCommunity,
+                        rankingItems = ranks.ifEmpty { state.rankingItems },
                         baseLineUrl = api.currentBase
                     )
                 }
@@ -4000,6 +4000,19 @@ class AuraViewModel(
                 }
             }
         }
+    }
+
+    fun cancelEpisodeDub(videoId: Int, epNum: Int) {
+        val key = "$videoId:$epNum"
+        dubJobs.remove(key)?.cancel()
+        _uiState.update { st ->
+            st.copy(
+                dubbingKeys = st.dubbingKeys - key,
+                dubbingStatusByKey = st.dubbingStatusByKey - key,
+                dubbingErrorByKey = st.dubbingErrorByKey - key
+            )
+        }
+        showToast("Cancelled English voice dubbing for Episode $epNum")
     }
 
     fun cancelBatchDubbing() {

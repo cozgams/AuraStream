@@ -184,6 +184,8 @@ object OfflineVoiceDubber {
     }
 
     private val ttsModelsByVoice = ConcurrentHashMap<String, GenerativeModel>()
+    private val fallbackTtsModelsByVoice = ConcurrentHashMap<String, GenerativeModel>()
+    private val preferFallbackFirebaseTts = AtomicBoolean(false)
 
     internal fun voiceNameForSpeaker(speaker: String): String = when (speaker.uppercase(Locale.US)) {
         "F1" -> "Kore"
@@ -195,10 +197,12 @@ object OfflineVoiceDubber {
     }
 
     @OptIn(PublicPreviewAPI::class)
-    private fun getOrCreateTtsModel(voiceName: String): GenerativeModel {
-        return ttsModelsByVoice.getOrPut(voiceName) {
+    private fun getOrCreateTtsModel(voiceName: String, useFallbackModel: Boolean = false): GenerativeModel {
+        val map = if (useFallbackModel) fallbackTtsModelsByVoice else ttsModelsByVoice
+        val modelName = if (useFallbackModel) AuraGeminiKeyManager.MODEL_FALLBACK_TTS else AuraGeminiKeyManager.MODEL_TTS
+        return map.getOrPut(voiceName) {
             Firebase.ai.generativeModel(
-                modelName = AuraGeminiKeyManager.MODEL_TTS,
+                modelName = modelName,
                 generationConfig = generationConfig {
                     responseModalities = listOf(ResponseModality.AUDIO)
                     speechConfig = SpeechConfig(voice = Voice(voiceName))
@@ -432,10 +436,13 @@ object OfflineVoiceDubber {
                                     chunkIndex = idx,
                                     totalChunks = totalChunks,
                                     chunkDurationMs = chunk.durationMs,
-                                    previousLine = lastContextLine
+                                    previousLine = lastContextLine,
+                                    episodeTitle = episodeTitle
                                 )
+                                var chunkResult: List<DubLine> = emptyList()
+                                var primaryFailed = false
                                 try {
-                                    transcribeAudioChunkWithPoolOrFirebase(
+                                    chunkResult = transcribeAudioChunkWithPoolOrFirebase(
                                         audioBytes = audioBytes,
                                         mimeType = chunk.mimeType,
                                         promptText = promptText
@@ -443,13 +450,48 @@ object OfflineVoiceDubber {
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (t: Throwable) {
+                                    primaryFailed = true
                                     lastTranscriptionError = t
                                     if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && isAppCheckOrAuthFailure(t)) {
                                         abortOnAppCheck = true
                                     }
-                                    Log.w(TAG, "Chunk $idx audio transcription failed: ${t.message}")
-                                    emptyList()
+                                    Log.w(TAG, "Chunk $idx audio transcription failed (${chunk.mimeType}): ${t.message}")
                                 }
+                                // If compressed audio (raw ADTS AAC / M4A / MP3) was rejected or produced 0 lines,
+                                // transcode locally to universal 16kHz mono RIFF/WAV and retry once.
+                                if (chunkResult.isEmpty() &&
+                                    !abortOnAppCheck &&
+                                    !chunk.mimeType.equals("audio/wav", ignoreCase = true)
+                                ) {
+                                    val wavRetryFile = DubAudioTimelineProcessor.transcodeAudioFileToWav16k(
+                                        inputFile = chunk.file,
+                                        tempDir = tempDir
+                                    )
+                                    val wavBytes = wavRetryFile?.takeIf { it.exists() && it.length() > 44L }
+                                        ?.let { runCatching { it.readBytes() }.getOrNull() }
+                                    if (wavBytes != null && wavBytes.isNotEmpty()) {
+                                        try {
+                                            val retried = transcribeAudioChunkWithPoolOrFirebase(
+                                                audioBytes = wavBytes,
+                                                mimeType = "audio/wav",
+                                                promptText = promptText
+                                            )
+                                            if (retried.isNotEmpty()) {
+                                                chunkResult = retried
+                                                if (primaryFailed) lastTranscriptionError = null
+                                            }
+                                        } catch (ce2: CancellationException) {
+                                            throw ce2
+                                        } catch (t2: Throwable) {
+                                            lastTranscriptionError = t2
+                                            if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && isAppCheckOrAuthFailure(t2)) {
+                                                abortOnAppCheck = true
+                                            }
+                                            Log.w(TAG, "Chunk $idx universal WAV retry failed: ${t2.message}")
+                                        }
+                                    }
+                                }
+                                chunkResult
                             }
                         }
                     }
@@ -893,10 +935,12 @@ object OfflineVoiceDubber {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: GeminiKeyHttpException) {
-                // Short-circuit to fast multi-voice Android TTS when key pool TTS is unsupported/rejected and Firebase AI is unavailable
+                // Short-circuit to fast multi-voice Android TTS only on permanent auth/model-not-found errors,
+                // never on a single line's content-specific HTTP 400.
+                val msgLower = e.message.lowercase(Locale.US)
                 val permanentPoolTtsFailure = e.httpCode == 404 ||
                     AuraGeminiKeyManager.isApiKeyRejectionError(e.httpCode, e.message) ||
-                    e.httpCode == 400
+                    (e.httpCode == 400 && ("modality" in msgLower || "speechconfig" in msgLower || "not supported" in msgLower || "unknown model" in msgLower))
                 if (permanentPoolTtsFailure && !AuraGeminiKeyManager.canCallFirebaseAiNow()) {
                     geminiTtsDisabledForRun.set(true)
                 }
@@ -916,58 +960,66 @@ object OfflineVoiceDubber {
             return null
         }
 
-        // 3. On Personal Edition, use Firebase AI Logic TTS (gemini-3.1-flash-tts-preview)
+        // 3. On Personal Edition, use Firebase AI Logic TTS (gemini-3.1-flash-tts-preview -> gemini-2.5-flash-preview-tts failover)
         ensureAppCheckReadyForAi(forceRefresh = false)
-        val model = getOrCreateTtsModel(voiceName)
-        for (attempt in 0..1) {
-            try {
-                val response = withTimeout(TTS_CALL_TIMEOUT_MS) {
-                    model.generateContent(prompt)
-                }
-                val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
-                val audioPart = parts.filterIsInstance<InlineDataPart>().firstOrNull { part ->
-                    part.inlineData.isNotEmpty() &&
-                        (part.mimeType.startsWith("audio/", ignoreCase = true) || part.mimeType.isBlank())
-                }
-                if (audioPart != null) {
-                    val pcm = DubAudioTimelineProcessor.decodeAudioBytesToPcm24k(
-                        bytes = audioPart.inlineData,
-                        mimeType = audioPart.mimeType.ifBlank { "audio/L16;codec=pcm;rate=24000" },
-                        tempDir = tempDir
-                    )
-                    if (pcm.isNotEmpty()) return pcm
-                }
-                return null
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                Log.w(TAG, "Gemini TTS attempt ${attempt + 1} timed out for voice=$voiceName")
-                if (attempt == 0) delay(900L)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (attempt == 0 && isAppCheckOrAuthFailure(e)) {
-                    Log.w(TAG, "Gemini TTS hit App Check/auth error; refreshing App Check token and retrying once")
-                    ensureAppCheckReadyForAi(forceRefresh = true)
-                } else if (attempt == 0 && isTransientAiFailure(e)) {
-                    Log.w(TAG, "Gemini TTS transient error on voice=$voiceName, retrying: ${e.message}")
-                    delay(1_200L)
-                } else {
-                    if (isAppCheckOrAuthFailure(e)) {
-                        AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+        val modelOrder = if (preferFallbackFirebaseTts.get()) {
+            listOf(true, false)
+        } else {
+            listOf(false, true)
+        }
+        for (useFallbackModel in modelOrder) {
+            val model = getOrCreateTtsModel(voiceName, useFallbackModel = useFallbackModel)
+            for (attempt in 0..1) {
+                try {
+                    val response = withTimeout(TTS_CALL_TIMEOUT_MS) {
+                        model.generateContent(prompt)
                     }
-                    val msgLower = e.message.orEmpty().lowercase(Locale.US)
-                    if ("404" in msgLower ||
-                        "not found" in msgLower ||
-                        "400" in msgLower ||
-                        "401" in msgLower ||
-                        "403" in msgLower ||
-                        "app check" in msgLower ||
-                        "permission" in msgLower
-                    ) {
-                        geminiTtsDisabledForRun.set(true)
+                    val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
+                    val audioPart = parts.filterIsInstance<InlineDataPart>().firstOrNull { part ->
+                        part.inlineData.isNotEmpty() &&
+                            (part.mimeType.startsWith("audio/", ignoreCase = true) || part.mimeType.isBlank())
                     }
-                    Log.w(TAG, "Gemini TTS failed for voice=$voiceName: ${e.message}")
-                    return null
+                    if (audioPart != null) {
+                        val pcm = DubAudioTimelineProcessor.decodeAudioBytesToPcm24k(
+                            bytes = audioPart.inlineData,
+                            mimeType = audioPart.mimeType.ifBlank { "audio/L16;codec=pcm;rate=24000" },
+                            tempDir = tempDir
+                        )
+                        if (pcm.isNotEmpty()) return pcm
+                    }
+                    break
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w(TAG, "Gemini TTS attempt ${attempt + 1} timed out for voice=$voiceName (fallback=$useFallbackModel)")
+                    if (attempt == 0) delay(900L)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (attempt == 0 && isAppCheckOrAuthFailure(e)) {
+                        Log.w(TAG, "Gemini TTS hit App Check/auth error; refreshing App Check token and retrying once")
+                        ensureAppCheckReadyForAi(forceRefresh = true)
+                    } else if (attempt == 0 && isTransientAiFailure(e)) {
+                        Log.w(TAG, "Gemini TTS transient error on voice=$voiceName, retrying: ${e.message}")
+                        delay(1_200L)
+                    } else {
+                        if (isAppCheckOrAuthFailure(e)) {
+                            AuraGeminiKeyManager.markFirebaseAppCheckFailed()
+                            geminiTtsDisabledForRun.set(true)
+                            return null
+                        }
+                        val msgLower = e.message.orEmpty().lowercase(Locale.US)
+                        val isModelNotFound = "404" in msgLower || "not found" in msgLower || "not supported" in msgLower
+                        if (!useFallbackModel && isModelNotFound) {
+                            preferFallbackFirebaseTts.set(true)
+                            Log.w(TAG, "Primary Firebase TTS model unavailable; switching to fallback TTS model")
+                            break
+                        }
+                        if (useFallbackModel && (isModelNotFound || "401" in msgLower || "403" in msgLower || "permission" in msgLower)) {
+                            geminiTtsDisabledForRun.set(true)
+                        }
+                        Log.w(TAG, "Gemini TTS failed for voice=$voiceName (fallback=$useFallbackModel): ${e.message}")
+                        break
+                    }
                 }
             }
         }
@@ -1196,10 +1248,17 @@ object OfflineVoiceDubber {
         chunkIndex: Int,
         totalChunks: Int,
         chunkDurationMs: Long,
-        previousLine: String
+        previousLine: String,
+        episodeTitle: String = ""
     ): String = buildString {
         append("This is audio clip ${chunkIndex + 1} of $totalChunks (duration ~${chunkDurationMs}ms). ")
-        append("Timestamps startMs and endMs MUST be relative to the START of THIS audio clip (0 to $chunkDurationMs). ")
+        if (episodeTitle.isNotBlank()) {
+            val cleanTitle = sanitizeEnglishLine(episodeTitle).take(80)
+            if (cleanTitle.isNotBlank()) {
+                append("Drama context: \"$cleanTitle\". ")
+            }
+        }
+        append("Timestamps startMs and endMs MUST be integer milliseconds relative to the START of THIS audio clip (0 to $chunkDurationMs). ")
         append("Translate all spoken Chinese, Japanese, Korean, or other foreign dialogue into natural, concise spoken English dubbing lines with speaker IDs (F1/F2/M1/M2/M3) and emotion.")
         if (previousLine.isNotBlank()) {
             append(" Previous scene line for story continuity (do not repeat): \"$previousLine\"")
@@ -1213,14 +1272,26 @@ object OfflineVoiceDubber {
     ): List<DubLine> {
         if (rawLines.isEmpty()) return emptyList()
         val safeChunkDurMs = chunkDurationMs.coerceAtLeast(5_000L)
+        // Auto-detect models accidentally returning seconds (e.g., 1..44 instead of 1000..44000)
+        val maxRawEnd = rawLines.maxOf { it.endMs }
+        val avgRawSpan = rawLines.map { (it.endMs - it.startMs).coerceAtLeast(0L) }.average()
+        val looksLikeSecondsScale = safeChunkDurMs >= 10_000L &&
+            rawLines.size >= 2 &&
+            maxRawEnd in 2L..((safeChunkDurMs / 1000L) + 4L) &&
+            avgRawSpan < 25.0
+        val scaledLines = if (looksLikeSecondsScale) {
+            rawLines.map { it.copy(startMs = it.startMs * 1000L, endMs = it.endMs * 1000L) }
+        } else {
+            rawLines
+        }
         // Only treat timestamps as already global when they start near/after chunkStartMs AND extend beyond local clip duration
         val alreadyGlobal = chunkStartMs >= 10_000L &&
-            rawLines.first().startMs >= (chunkStartMs - 2_000L) &&
-            rawLines.maxOf { it.endMs } > maxOf(safeChunkDurMs + 2_500L, chunkStartMs + 1_000L)
+            scaledLines.first().startMs >= (chunkStartMs - 2_000L) &&
+            scaledLines.maxOf { it.endMs } > maxOf(safeChunkDurMs + 2_500L, chunkStartMs + 1_000L)
         val upperBoundMs = chunkStartMs + safeChunkDurMs + 4_000L
-        return rawLines.mapNotNull { line ->
+        return scaledLines.mapNotNull { line ->
             val clean = sanitizeEnglishLine(line.text)
-            if (clean.isBlank()) return@mapNotNull null
+            if (clean.isBlank() || clean.none { it.isLetterOrDigit() }) return@mapNotNull null
             val gStart = if (alreadyGlobal) line.startMs else chunkStartMs + line.startMs.coerceAtLeast(0L)
             val rawEnd = if (alreadyGlobal) line.endMs else chunkStartMs + line.endMs.coerceAtLeast(0L)
             val clampedStart = gStart.coerceIn(chunkStartMs, upperBoundMs)
@@ -1235,6 +1306,45 @@ object OfflineVoiceDubber {
         }
     }
 
+    private fun parseFlexibleTimestampMs(prim: JsonPrimitive?, isExplicitSecondsKey: Boolean = false): Long {
+        if (prim == null) return -1L
+        val raw = prim.content.trim()
+        if (raw.isEmpty()) return -1L
+        // Handle "MM:SS.mmm" or "HH:MM:SS.mmm"
+        if (raw.contains(':')) {
+            val parts = raw.split(':')
+            if (parts.size == 2) {
+                val mins = parts[0].trim().toLongOrNull() ?: return -1L
+                val secs = parts[1].trim().replace(',', '.').toDoubleOrNull() ?: return -1L
+                return ((mins * 60.0 + secs) * 1000.0).toLong()
+            } else if (parts.size == 3) {
+                val hrs = parts[0].trim().toLongOrNull() ?: return -1L
+                val mins = parts[1].trim().toLongOrNull() ?: return -1L
+                val secs = parts[2].trim().replace(',', '.').toDoubleOrNull() ?: return -1L
+                return (((hrs * 3600.0) + (mins * 60.0) + secs) * 1000.0).toLong()
+            }
+        }
+        // Handle "12.5s" or "1500ms"
+        if (raw.endsWith("ms", ignoreCase = true)) {
+            return raw.dropLast(2).trim().toDoubleOrNull()?.toLong() ?: -1L
+        }
+        if (raw.endsWith("s", ignoreCase = true)) {
+            val sec = raw.dropLast(1).trim().toDoubleOrNull() ?: return -1L
+            return (sec * 1000.0).toLong()
+        }
+        val numLong = prim.longOrNull
+        if (numLong != null) {
+            return if (isExplicitSecondsKey && numLong in 0L..600L) numLong * 1000L else numLong
+        }
+        val numDouble = prim.doubleOrNull ?: raw.toDoubleOrNull() ?: return -1L
+        // Fractional double like 1.5 or 12.35 is always seconds
+        return if (isExplicitSecondsKey || (numDouble in 0.0..600.0 && numDouble % 1.0 != 0.0)) {
+            (numDouble * 1000.0).toLong()
+        } else {
+            numDouble.toLong()
+        }
+    }
+
     internal fun parseDubLinesJson(jsonText: String): List<DubLine> {
         val result = mutableListOf<DubLine>()
         runCatching {
@@ -1246,24 +1356,29 @@ object OfflineVoiceDubber {
                 is JsonObject ->
                     (element["lines"] as? JsonArray)
                         ?: (element["cues"] as? JsonArray)
+                        ?: (element["dialogue"] as? JsonArray)
                         ?: return emptyList()
                 else -> return emptyList()
             }
             for (elem in array) {
                 val item = elem as? JsonObject ?: continue
-                val startPrim = (item["startMs"] ?: item["start_ms"]) as? JsonPrimitive
-                val endPrim = (item["endMs"] ?: item["end_ms"]) as? JsonPrimitive
-                val startMs = startPrim?.longOrNull
-                    ?: startPrim?.doubleOrNull?.toLong()
-                    ?: startPrim?.content?.toLongOrNull()
-                    ?: -1L
-                val endMs = endPrim?.longOrNull
-                    ?: endPrim?.doubleOrNull?.toLong()
-                    ?: endPrim?.content?.toLongOrNull()
-                    ?: -1L
-                val rawText = (item["text"] as? JsonPrimitive)?.content.orEmpty()
+                val startPrimMs = (item["startMs"] ?: item["start_ms"]) as? JsonPrimitive
+                val startPrimSec = (item["start"] ?: item["startTime"] ?: item["start_time"]) as? JsonPrimitive
+                val endPrimMs = (item["endMs"] ?: item["end_ms"]) as? JsonPrimitive
+                val endPrimSec = (item["end"] ?: item["endTime"] ?: item["end_time"]) as? JsonPrimitive
+                val startMs = if (startPrimMs != null) {
+                    parseFlexibleTimestampMs(startPrimMs, isExplicitSecondsKey = false)
+                } else {
+                    parseFlexibleTimestampMs(startPrimSec, isExplicitSecondsKey = true)
+                }
+                val endMs = if (endPrimMs != null) {
+                    parseFlexibleTimestampMs(endPrimMs, isExplicitSecondsKey = false)
+                } else {
+                    parseFlexibleTimestampMs(endPrimSec, isExplicitSecondsKey = true)
+                }
+                val rawText = ((item["text"] ?: item["en"] ?: item["line"]) as? JsonPrimitive)?.content.orEmpty()
                 val text = sanitizeEnglishLine(rawText)
-                if (startMs >= 0L && text.isNotBlank()) {
+                if (startMs >= 0L && text.isNotBlank() && text.any { it.isLetterOrDigit() }) {
                     val safeEnd = if (endMs > startMs) endMs else startMs + 1_800L
                     val speaker = (item["speaker"] as? JsonPrimitive)?.content ?: "F1"
                     val emotion = (item["emotion"] as? JsonPrimitive)?.content ?: "neutral"
@@ -1288,7 +1403,7 @@ object OfflineVoiceDubber {
         val sorted = lines
             .mapNotNull { line ->
                 val clean = sanitizeEnglishLine(line.text)
-                if (clean.isBlank()) return@mapNotNull null
+                if (clean.isBlank() || clean.none { it.isLetterOrDigit() }) return@mapNotNull null
                 val start = line.startMs.coerceAtLeast(0L)
                 val end = maxOf(line.endMs, start + 450L)
                 line.copy(startMs = start, endMs = end, text = clean, speaker = normalizeSpeakerId(line.speaker))

@@ -14,9 +14,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -781,6 +783,109 @@ class AuraComposeUiCujTests {
                 savedWav.absolutePath,
                 com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tempDir, 777, 1)
             )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun settingsScreen_redesignedHubOpensAndClosesAiKeyPoolDialog() {
+        val (_, viewModel) = createIsolatedViewModel()
+
+        composeRule.setContent {
+            val uiState by viewModel.uiState.collectAsState()
+            AuraStreamTheme {
+                SettingsScreen(
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    onBack = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("settings_screen_root").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_hero_ai_tile").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("settings_ai_keys_entry_row"))
+        composeRule.onNodeWithTag("settings_ai_keys_entry_row").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("settings_ai_key_pool_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("gemini_key_pool_section").assertIsDisplayed()
+        composeRule.onNodeWithTag("gemini_key_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("close_settings_ai_keys_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("settings_ai_key_pool_dialog").assertCountEquals(0)
+    }
+
+    @Test
+    fun offlineVoiceDubber_parsesFlexibleTimestampsAndRescalesSeconds() {
+        val rawJson = """
+            {
+              "dialogue": [
+                {"start": "00:01.500", "end": "3.2s", "text": "Stay right there!", "speaker": "F1", "emotion": "angry"},
+                {"start_ms": 4000, "end_ms": 5000, "text": "...", "speaker": "M1"},
+                {"startTime": "00:00:06.000", "endTime": "00:00:08.500", "text": "I will explain everything.", "speaker": "M1", "emotion": "calm"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.aurastream.app.data.OfflineVoiceDubber.parseDubLinesJson(rawJson)
+        assertEquals(2, parsed.size)
+        assertEquals(1500L, parsed[0].startMs)
+        assertEquals(3200L, parsed[0].endMs)
+        assertEquals("Stay right there!", parsed[0].text)
+        assertEquals(6000L, parsed[1].startMs)
+        assertEquals(8500L, parsed[1].endMs)
+
+        // Verify seconds-scale outputs (e.g., 1..18 in a 30s chunk) rescale cleanly to milliseconds
+        val secondsScaleLines = listOf(
+            com.aurastream.app.data.DubLine(1L, 4L, "First line", "F1"),
+            com.aurastream.app.data.DubLine(6L, 12L, "Second line", "M1"),
+            com.aurastream.app.data.DubLine(14L, 18L, "Third line", "F1")
+        )
+        val anchored = com.aurastream.app.data.OfflineVoiceDubber.anchorChunkLines(
+            rawLines = secondsScaleLines,
+            chunkStartMs = 30_000L,
+            chunkDurationMs = 30_000L
+        )
+        assertEquals(3, anchored.size)
+        assertEquals(31_000L, anchored[0].startMs)
+        assertEquals(34_000L, anchored[0].endMs)
+        assertEquals(44_000L, anchored[2].startMs)
+        assertEquals(48_000L, anchored[2].endMs)
+    }
+
+    @Test
+    fun dubAudioTimelineProcessor_trimsLeadingGarbageBeforeAdtsSync() {
+        val tempDir = java.nio.file.Files.createTempDirectory("aura_adts_trim_test").toFile()
+        try {
+            val aacFile = java.io.File(tempDir, "sample.aac")
+            // Construct 5 leading garbage bytes + valid 16-byte ADTS frame 1 + ADTS frame 2 sync
+            val payload = ByteArray(28)
+            payload[0] = 0x11
+            payload[1] = 0x22
+            payload[2] = 0x33
+            payload[3] = 0x44
+            payload[4] = 0x55
+            // Frame 1 at offset 5, frameLength = 16 bytes (0x010)
+            payload[5] = 0xFF.toByte()
+            payload[6] = 0xF1.toByte()
+            payload[7] = 0x50.toByte()
+            payload[8] = 0x80.toByte()
+            payload[9] = 0x02.toByte() // bits 10..3 of frameLength=16 -> (16 >> 3) = 2
+            payload[10] = 0x1F.toByte() // bits 2..0 = 0 + buffer fullness
+            payload[11] = 0xFC.toByte()
+            // Frame 2 sync at offset 5 + 16 = 21
+            payload[21] = 0xFF.toByte()
+            payload[22] = 0xF1.toByte()
+            aacFile.writeBytes(payload)
+
+            com.aurastream.app.data.DubAudioTimelineProcessor.trimLeadingBytesToAdtsSync(aacFile)
+            val trimmed = aacFile.readBytes()
+            assertEquals(23, trimmed.size)
+            assertEquals(0xFF.toByte(), trimmed[0])
+            assertEquals(0xF1.toByte(), trimmed[1])
         } finally {
             tempDir.deleteRecursively()
         }

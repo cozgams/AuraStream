@@ -2469,6 +2469,14 @@ private fun DramaPlayerPage(
                     if (dubPlayer.playbackParameters.speed != latestEffectiveSpeed) {
                         dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
                     }
+                    val targetDubVol = if (latestIsMuted || dubPlaybackFailed) 0f else 1f
+                    if (dubPlayer.volume != targetDubVol) {
+                        dubPlayer.volume = targetDubVol
+                    }
+                    val targetVideoVol = if (latestIsMuted || !dubPlaybackFailed) 0f else 1f
+                    if (exoPlayer.volume != targetVideoVol) {
+                        exoPlayer.volume = targetVideoVol
+                    }
                     if (exoPlayer.playbackState == Player.STATE_READY) {
                         val targetDubMs = (playerPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
                         val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
@@ -5782,40 +5790,62 @@ private fun MoreControlsSheet(
                         }
                     }
 
-                    Button(
-                        onClick = {
-                            viewModel.dubOfflineEpisodeToEnglishVoice(
-                                videoId = video.id,
-                                epNum = epNum,
-                                forceRegenerate = hasEnglishDub
-                            )
-                        },
-                        enabled = !isDubbingNow,
-                        colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("more_dub_english_voice_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Button(
+                            onClick = {
+                                viewModel.dubOfflineEpisodeToEnglishVoice(
+                                    videoId = video.id,
+                                    epNum = epNum,
+                                    forceRegenerate = hasEnglishDub
+                                )
+                            },
+                            enabled = !isDubbingNow,
+                            colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("more_dub_english_voice_button")
+                        ) {
+                            if (isDubbingNow) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(dubStatusText ?: "Dubbing English voice...", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.RecordVoiceOver,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (hasEnglishDub) "Re-dub English Voice" else "Dub to English Voice",
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
                         if (isDubbingNow) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(dubStatusText ?: "Dubbing English voice...", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.RecordVoiceOver,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (hasEnglishDub) "Re-dub English Voice" else "Dub to English Voice",
-                                fontSize = 12.sp
-                            )
+                            OutlinedButton(
+                                onClick = { viewModel.cancelEpisodeDub(video.id, epNum) },
+                                border = BorderStroke(1.dp, auraColors.danger.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("more_cancel_dub_button")
+                            ) {
+                                Text(
+                                    text = "Stop",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.danger
+                                )
+                            }
                         }
                     }
 
