@@ -66,6 +66,10 @@ Whenever ANY code, UI, feature, or bug-fix change is completed for the AuraStrea
 - Clean View mode must ONLY hide visual UI clutter — NEVER disable interactive player features or gestures.
 - Keep vertical feed swipe, pull-to-refresh, single-tap play/pause, hold for 2x speed, double-tap +/-10s seek, left/right edge brightness and volume drag gestures, two-finger pinch-to-zoom screen fit, and hairline timeline scrubbing fully working in Clean View mode.
 
-
-
-
+## 9. MANDATORY GitHub Actions Secrets & Permanent Signing Policy
+- Legacy Android signing secrets from the old Antigravity project (`ANDROID_KEY_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are DEPRECATED — NEVER wire or fall back to them in GitHub workflows.
+- Always KEEP and use the active GitHub Actions Secrets:
+  - Signing: `AURASTREAM_KEYSTORE_BASE64`, `AURASTREAM_KEYSTORE_PASS`, `AURASTREAM_KEY_ALIAS`, `AURASTREAM_KEY_PASS`
+  - Firebase: `GOOGLE_SERVICES_JSON_BASE64` (or `GOOGLE_SERVICES_JSON`)
+  - Cloudflare R2 Worker & Public Website Auto-Update: `R2_UPLOAD_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_KEY`, `CLOUDFLARE_EMAIL`
+- Never expect AI Studio GitHub Sync to push `debug.keystore.base64` or `app/google-services.json`; GitHub Actions must inject both from the active secrets above and pass the permanent keystore's SHA-256 via `-PaurastreamReleaseCertSha256`.

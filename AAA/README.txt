@@ -1,25 +1,25 @@
-AuraStream for Android - v0.1.144 Release Bundle (versionCode 244)
+AuraStream for Android - v0.1.145 Release Bundle (versionCode 245)
 ==================================================================
 
 This App Created by AAA. All rights reserved.
 
 Included Release Artifacts (Strictly Two APKs Only)
 ---------------------------------------------------
-1. AuraStream_v0.1.144_personal_release.apk
+1. AuraStream_v0.1.145_personal_release.apk
    - Edition: Personal Edition (100% Ad-Free + Firebase AI Logic + Cloud Sync)
    - Package Name: com.aurastream.app
    - Exact File Size: 9,727,395 bytes
-   - SHA-256: b9f4a98a0c4d10edb6f078efd407a03303ab25615f1d15db35b9f448115243fd
+   - SHA-256: 10d90133973b6233f5865da5907c343da2b9280c5e85f06325e4d82e6395adf0
 
-2. AuraStream_v0.1.144_public_ads_release.apk
+2. AuraStream_v0.1.145_public_ads_release.apk
    - Edition: Public Edition (Adsterra Primary + Backup Smartlink Rotation + User Google AI Studio API Key Pool)
    - Package Name: com.aurastream.publicapp
    - Exact File Size: 9,727,407 bytes
-   - SHA-256: 675522267d36fe36ec5dc0d4719d4cfc9b5d7176aa7d40f6246cc6378178035e
+   - SHA-256: 293e5a24b3dbb5e0a8bde99950f5e52ecf873945eea63ec0f088265d6bf51459
    - Cloudflare R2 Public Mirror: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
-What Is New in v0.1.144
+What Is New in v0.1.145
 -----------------------
-- Fixed Firebase Provisioning, App Check & Google Sign-In: Provisioned Firebase Firestore, Authentication, and Firebase AI Logic with the matching release/debug SHA-1 and SHA-256 certificates, added reCAPTCHA App Check token warm-up failure diagnostics in AppCheckInit, deployed Firestore security rules, serialized Credential Manager auto-sign-in and interactive Google Sign-In via a shared mutex and job join to prevent credential races, and preserved primary Credential Manager error diagnostics with clear Android Passwords & autofill setup guidance.
-- Local-First AI Voice Dubbing & Multi-Voice Offline TTS: Upgraded OfflineVoiceDubber and AuraViewModel to detect and extract local .srt/.vtt sidecar subtitles, local HLS #EXT-X-MEDIA:TYPE=SUBTITLES playlists, and embedded MP4/MKV text tracks before requiring cloud API keys; added local PCM autocorrelation pitch and RMS energy speaker/emotion analysis paired with LocalDialogueTranslator and distinct offline Android TextToSpeech Voices (Device Multi-Voice); and enforced a 10-minute App Check failure cooldown across OfflineVoiceDubber and HybridDramaTranslator to abort failing chunk loops early and fall back cleanly.
-- Bug Fixes & Test Suite Determinism: Fixed a critical Java regex surrogate-range bug in DramaTranslator.stripEmojis that accidentally deleted fullwidth CJK punctuation (U+D83C..U+FFFF), updated LocalDialogueTranslator trailing punctuation handling, replaced unavailable MediaExtractor.sampleDuration with consecutive cue timing inference, isolated DeviceMemoryProfile low-RAM state during HTTP download dispatcher tests, and added regression coverage verified across all 176 unit tests on both Personal and Public editions.
+- Permanent Release Signing Support: Added build-time RELEASE_CERT_SHA256 support in app/build.gradle.kts and AuraSecurityGuard.kt so GitHub Actions releases signed with permanent AURASTREAM_KEYSTORE_* secrets pass runtime certificate verification automatically without modifying debug signing configs.
+- GitHub Actions CI & Release Workflow Upgrades: Updated .github/workflows/release.yml and .github/workflows/ci.yml to inject Firebase configuration from GOOGLE_SERVICES_JSON_BASE64 or GOOGLE_SERVICES_JSON, sign releases strictly with AURASTREAM_KEYSTORE_* secrets (ignoring deprecated legacy Antigravity secrets), verify signed APK fingerprints via apksigner, and clean up temporary credentials on every run.
+- Repository & Documentation Cleanup: Updated README.md to v0.1.145, ignored AI Studio chat screenshot attachments in .gitignore so private screenshots are never synced to public GitHub, and documented permanent GitHub Actions secrets policy in GEMINI.md.

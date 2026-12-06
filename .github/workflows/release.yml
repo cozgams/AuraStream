@@ -127,15 +127,16 @@ jobs:
           set -euo pipefail
           chmod +x ./gradlew
           if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ] && [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ]; then
+            rm -f debug.keystore
             KS_PATH="${RUNNER_TEMP}/release.keystore"
             printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
             chmod 600 "$KS_PATH"
             echo "mode=custom" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
-            echo "Using custom release keystore from GitHub Secrets (alias=${AURASTREAM_KEY_ALIAS}):"
+            echo "Using permanent release keystore from GitHub Secrets (alias=${AURASTREAM_KEY_ALIAS}):"
             KEY_INFO="$(keytool -list -v -keystore "$KS_PATH" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS")"
-            printf '%s\n' "$KEY_INFO" | grep -E "SHA1:|SHA256:" || true
-            CUSTOM_SHA256="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA256:' '/SHA256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
+            printf '%s\n' "$KEY_INFO" | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:" || true
+            CUSTOM_SHA256="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA-?256:' '/SHA-?256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
             echo "cert_sha256=${CUSTOM_SHA256}" >> "$GITHUB_OUTPUT"
           else
             echo "mode=default" >> "$GITHUB_OUTPUT"
@@ -160,7 +161,7 @@ jobs:
                 -dname "CN=AuraStream,O=AAA,C=US"
             fi
             echo "Using project signing keystore:"
-            keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
+            keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:" || true
           fi
 
       - name: Build normal personal release APK
@@ -226,6 +227,12 @@ jobs:
             exit 1
           fi
           cp "$PUB_APK" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
+          if [ -x "$APKSIGNER" ]; then
+            echo "Verifying APK signatures:"
+            "$APKSIGNER" verify --print-certs "artifacts/AuraStream_v${VERSION}_personal_release.apk" | grep -E "SHA-1|SHA-256" || true
+            "$APKSIGNER" verify --print-certs "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | grep -E "SHA-1|SHA-256" || true
+          fi
 
       - name: Verify strictly two APKs, generate SHA256SUMS.txt and release.json
         env:
