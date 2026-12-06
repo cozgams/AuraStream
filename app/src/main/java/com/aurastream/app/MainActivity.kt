@@ -250,7 +250,7 @@ class MainActivity : ComponentActivity() {
     override fun onLowMemory() {
         super.onLowMemory()
         AesImageDecryptor.clearMemoryCache()
-        AuraApiClient.clearApiCache()
+        AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
     }
 }
 
@@ -395,9 +395,12 @@ fun AuraStreamApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    // Ask for POST_NOTIFICATIONS at most once, and ONLY when the user explicitly initiates a download
-    LaunchedEffect(uiState.manualDownloadRequestCount) {
-        if (uiState.manualDownloadRequestCount > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    // Ask for POST_NOTIFICATIONS at most once when the user initiates a download or background AI dubbing
+    val hasBackgroundTaskForNotif = uiState.manualDownloadRequestCount > 0 ||
+        uiState.dubbingKeys.isNotEmpty() ||
+        uiState.isBatchDubbing
+    LaunchedEffect(hasBackgroundTaskForNotif) {
+        if (hasBackgroundTaskForNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val alreadyAsked = permPrefs.getBoolean("asked_post_notifications", false)
             if (!alreadyAsked) {
                 permPrefs.edit().putBoolean("asked_post_notifications", true).apply()
@@ -506,10 +509,11 @@ fun AuraStreamApp(
                     !it.paused &&
                     it.waitingReason == null
             }
+            val hasActiveDubbing = uiState.dubbingKeys.isNotEmpty() || uiState.isBatchDubbing
             val profileBadgeColor: Color? = when {
-                activeDownloads.isEmpty() -> null
-                hasFailedDownloads && !hasRunningDownloads -> auraColors.danger
-                uiState.isDownloadQueuePaused -> auraColors.warning
+                activeDownloads.isEmpty() && !hasActiveDubbing -> null
+                hasFailedDownloads && !hasRunningDownloads && !hasActiveDubbing -> auraColors.danger
+                uiState.isDownloadQueuePaused && !hasActiveDubbing -> auraColors.warning
                 else -> auraColors.accent
             }
 

@@ -47,13 +47,20 @@ fun AuraFirstLaunchApiKeyDialog(
     uiState: AuraUiState,
     viewModel: AuraViewModel
 ) {
+    val context = LocalContext.current
     val poolState by AuraGeminiKeyManager.poolState.collectAsStateWithLifecycle()
+    val offlinePackState by com.aurastream.app.data.OfflineVoicePackManager.state.collectAsStateWithLifecycle()
     val isPublicEdition = AuraGeminiKeyManager.isPublicAdsEdition()
+
+    LaunchedEffect(context) {
+        com.aurastream.app.data.OfflineVoicePackManager.ensureInitialized(context)
+    }
 
     val shouldShowAutoFirstLaunch = isPublicEdition &&
         !uiState.isLoadingFeed &&
         !uiState.apiKeyPromptDismissed &&
-        !poolState.hasAnyKey
+        !poolState.hasAnyKey &&
+        !offlinePackState.isInstalled
 
     val visible = uiState.showApiKeySetupModal || shouldShowAutoFirstLaunch
     if (!visible) return
@@ -132,6 +139,52 @@ fun AuraFirstLaunchApiKeyDialog(
                             tint = auraColors.textSecondary
                         )
                     }
+                }
+
+                // 1-Tap Fast Offline AI option (zero API key required)
+                FilledTonalButton(
+                    onClick = {
+                        if (!offlinePackState.isInstalling) {
+                            if (offlinePackState.isInstalled) {
+                                viewModel.closeApiKeySetupModal(markDismissed = true)
+                                viewModel.showToast("Fast Offline AI Voice & Lip-Sync Pack is ready")
+                            } else {
+                                com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePack(context) { ok ->
+                                    if (ok) {
+                                        viewModel.closeApiKeySetupModal(markDismissed = true)
+                                        viewModel.showToast("Fast Offline AI Voice & Lip-Sync Pack enabled (zero API key needed)")
+                                    } else {
+                                        viewModel.showToast("Could not finish installing Offline AI Pack")
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    enabled = !offlinePackState.isInstalling,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (offlinePackState.isInstalled) auraColors.success.copy(alpha = 0.14f) else auraColors.accentSoft,
+                        contentColor = if (offlinePackState.isInstalled) auraColors.success else auraColors.accent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("enable_fast_offline_ai_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.GraphicEq,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = when {
+                            offlinePackState.isInstalling -> "Enabling Fast Offline AI (${offlinePackState.installProgressPercent}%)..."
+                            offlinePackState.isInstalled -> "Continue with Fast Offline AI (Zero Key)"
+                            else -> "Use Fast Offline AI (No API Key Needed)"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
                 AuraGeminiKeyPoolContent(

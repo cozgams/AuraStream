@@ -272,14 +272,22 @@ jobs:
               > SHA256SUMS.txt
           )
           PUBLIC_SIZE="$(stat -c '%s' "artifacts/AuraStream_v${VERSION}_public_ads_release.apk")"
-          python3 - "$VERSION" "$PUBLIC_SIZE" <<'PY'
+          PUBLIC_SHA256="$(sha256sum "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | awk '{print $1}')"
+          python3 - "$VERSION" "$PUBLIC_SIZE" "$PUBLIC_SHA256" <<'PY'
           import json, sys
-          version, size = sys.argv[1], int(sys.argv[2])
+          version, size, sha256 = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          r2_apk_url = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
           payload = {
               "version": version,
+              "tag_name": f"v{version}",
               "filename": "AuraStream-public.apk",
+              "asset_name": f"AuraStream_v{version}_public_ads_release.apk",
               "size_bytes": size,
+              "size": size,
               "size_label": f"{size / 1048576:.1f} MB",
+              "sha256": sha256,
+              "download_url": r2_apk_url,
+              "apk_url": r2_apk_url,
               "channel": "public",
           }
           with open("artifacts/release.json", "w", encoding="utf-8") as f:

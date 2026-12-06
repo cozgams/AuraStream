@@ -2267,8 +2267,8 @@ class AppUpdaterAndPlaybackTests {
                             val match = Regex("""seg_(\d+)\.ts""").find(path)
                             val idx = match?.groupValues?.get(1)?.toIntOrNull()
                             if (idx != null && idx in 0 until 8) {
-                                if (path.contains("/1733120000/") && idx >= 4) {
-                                    Thread.sleep(60L)
+                                if (path.contains("/1733120000/") && idx >= 1) {
+                                    Thread.sleep(120L)
                                 }
                                 segHits[idx].incrementAndGet()
                                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${validTsSegment.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
@@ -4164,10 +4164,119 @@ class AppUpdaterAndPlaybackTests {
 
         assertTrue(com.aurastream.app.data.AppUpdater.openOfficialDownloadPage(ctx))
         assertTrue(com.aurastream.app.data.AppUpdater.shareOfficialAppStoreLink(ctx))
+
+        // Verify Cloudflare R2 release.json schema (with size_bytes, filename, channel=public, and sha256) parses cleanly
+        val r2ReleaseJson = """
+            {
+              "version": "9.9.11",
+              "filename": "AuraStream-public.apk",
+              "size_bytes": 9773611,
+              "size_label": "9.3 MB",
+              "sha256": "17ba01be7d74215101a0297e623b02c2955e738651e0d444dc796d6aabb9bb9d",
+              "channel": "public"
+            }
+        """.trimIndent()
+        val parsedR2 = com.aurastream.app.data.AppUpdater.parseLatestReleaseJson(r2ReleaseJson, "0.1.149", isPublicEdition = true)
+        assertNotNull("Cloudflare R2 release.json schema must parse into AppUpdateInfo", parsedR2)
+        assertEquals("9.9.11", parsedR2?.versionName)
+        assertEquals(9773611L, parsedR2?.sizeBytes)
+        assertEquals(
+            com.aurastream.app.data.AppUpdater.CLOUDFLARE_R2_FALLBACK_APK_URL,
+            parsedR2?.downloadUrl
+        )
+    }
+
+    @Test
+    fun backgroundServiceEtaSignedUrlExpiryAndOfflineAiFailoverWorkEndToEnd() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. DownloadForegroundService ETA formatter and AI dub status percentage parser
+        assertEquals(
+            "~15s left",
+            com.aurastream.app.data.DownloadForegroundService.formatEtaText(
+                remainingBytes = 15L * 1024L * 1024L,
+                speedBytesPerSec = 1024L * 1024L
+            )
+        )
+        assertEquals(
+            "~2m 5s left",
+            com.aurastream.app.data.DownloadForegroundService.formatEtaText(
+                remainingBytes = 125L * 1024L * 1024L,
+                speedBytesPerSec = 1024L * 1024L
+            )
+        )
+        assertEquals(
+            50,
+            com.aurastream.app.data.DownloadForegroundService.parsePercentFromStatus("Generating English voices (4/8)...")
+        )
+        assertEquals(
+            65,
+            com.aurastream.app.data.DownloadForegroundService.parsePercentFromStatus("Caching live stream audio (65%)...")
+        )
+
+        // 2. DownloadForegroundService stays active for background AI voice dubbing and shuts down cleanly when done
+        com.aurastream.app.data.DownloadForegroundService.sync(
+            context = ctx,
+            activeDownloads = emptyMap(),
+            activeDubbingCount = 2,
+            activeDubbingTitle = "CEO's Secret Bride - EP 1",
+            activeDubbingStatus = "Generating English voices (3/6)..."
+        )
+        assertTrue(
+            "DownloadForegroundService must hold active WakeLock while background AI dubbing is running",
+            com.aurastream.app.data.DownloadForegroundService.hasActiveDownloads()
+        )
+        com.aurastream.app.data.DownloadForegroundService.sync(
+            context = ctx,
+            activeDownloads = emptyMap(),
+            activeDubbingCount = 0
+        )
+        assertFalse(
+            "DownloadForegroundService must release locks when both downloads and AI dubbing finish",
+            com.aurastream.app.data.DownloadForegroundService.hasActiveDownloads()
+        )
+
+        // 3. Proactive signed CDN URL expiration check (decimal epoch seconds and 8-char hex wsTime/txTime)
+        val nowSec = 1_800_000_000L
+        assertTrue(
+            "Expired decimal expires= parameter must be detected",
+            AuraApiClient.isSignedUrlLikelyExpired(
+                rawUrl = "https://cdn.example.com/drama/ep1.mp4?sign=abc&expires=1799999900",
+                nowEpochSec = nowSec
+            )
+        )
+        assertFalse(
+            "Future decimal expires= parameter must not be marked expired",
+            AuraApiClient.isSignedUrlLikelyExpired(
+                rawUrl = "https://cdn.example.com/drama/ep1.mp4?sign=abc&expires=1800003600",
+                nowEpochSec = nowSec
+            )
+        )
+        val expiredHex = (nowSec - 120L).toString(16)
+        assertTrue(
+            "Expired 8-char hex txTime parameter must be detected",
+            AuraApiClient.isSignedUrlLikelyExpired(
+                rawUrl = "https://cdn.example.com/drama/ep1.m3u8?txSecret=deadbeef&txTime=$expiredHex",
+                nowEpochSec = nowSec
+            )
+        )
+
+        // 4. OfflineVoiceDubber network/quota exhaustion detector skips redundant WAV transcode retries
+        assertTrue(
+            com.aurastream.app.data.OfflineVoiceDubber.isNetworkOrQuotaExhaustionError(
+                java.net.UnknownHostException("Unable to resolve host generativelanguage.googleapis.com")
+            )
+        )
+        assertTrue(
+            com.aurastream.app.data.OfflineVoiceDubber.isNetworkOrQuotaExhaustionError(
+                IllegalStateException("HTTP 429 RESOURCE_EXHAUSTED")
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.OfflineVoiceDubber.isNetworkOrQuotaExhaustionError(
+                IllegalStateException("HTTP 400 Unsupported audio codec")
+            )
+        )
     }
 }
-
-
-
-
 

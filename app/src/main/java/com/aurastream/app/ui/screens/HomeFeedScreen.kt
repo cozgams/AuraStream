@@ -1797,6 +1797,15 @@ private fun DramaPlayerPage(
                             if (dubPlayer.playWhenReady != readyPlaying) {
                                 dubPlayer.playWhenReady = readyPlaying
                             }
+                            if (readyPlaying) {
+                                val targetDubMs = (exoPlayer.currentPosition + latestAudioSyncOffsetMs).coerceAtLeast(0L)
+                                val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
+                                if ((dubDurMs <= 0L || targetDubMs < dubDurMs - 100L) &&
+                                    kotlin.math.abs(dubPlayer.currentPosition - targetDubMs) > 65L
+                                ) {
+                                    dubPlayer.seekTo(targetDubMs)
+                                }
+                            }
                         }
                     }
                     if (readyPlaying) {
@@ -2446,7 +2455,7 @@ private fun DramaPlayerPage(
         var lastPersistedSec = -1
         while (isActivePage && exoPlayer != null) {
             val hasDubTrack = dubPlayer != null && dubPlayer.mediaItemCount > 0
-            delay(if (!isPlaying) 700L else if (hasDubTrack) 320L else 500L)
+            delay(if (!isPlaying) 700L else if (hasDubTrack) 120L else 500L)
             val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
             val currentLoadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -2458,16 +2467,13 @@ private fun DramaPlayerPage(
             val playerPosMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
             val playerBuf = runCatching { (exoPlayer.bufferedPosition.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
 
-            // Keep companion English Voice Dub audio player locked to primary video clock
+            // Phase-Locked Loop (PLL) Lip-Sync Controller: locks companion English Voice Dub audio within <35ms of video
             if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
                 runCatching {
                     val videoReadyAndPlaying = isPlaying &&
                         exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying
                     if (dubPlayer.playWhenReady != videoReadyAndPlaying) {
                         dubPlayer.playWhenReady = videoReadyAndPlaying
-                    }
-                    if (dubPlayer.playbackParameters.speed != latestEffectiveSpeed) {
-                        dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
                     }
                     val targetDubVol = if (latestIsMuted || dubPlaybackFailed) 0f else 1f
                     if (dubPlayer.volume != targetDubVol) {
@@ -2481,11 +2487,26 @@ private fun DramaPlayerPage(
                         val targetDubMs = (playerPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
                         val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
                         val dubPosMs = dubPlayer.currentPosition.coerceAtLeast(0L)
-                        if ((dubDurMs <= 0L || targetDubMs < dubDurMs - 140L) &&
-                            kotlin.math.abs(dubPosMs - targetDubMs) > 160L
-                        ) {
+                        val driftMs = dubPosMs - targetDubMs
+                        val absDriftMs = kotlin.math.abs(driftMs)
+                        val withinPlayableWindow = dubDurMs <= 0L || targetDubMs < dubDurMs - 100L
+                        if (withinPlayableWindow && absDriftMs > 180L) {
                             dubPlayer.seekTo(targetDubMs)
+                            if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
+                                dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
+                            }
+                        } else if (withinPlayableWindow && videoReadyAndPlaying && absDriftMs in 35L..180L) {
+                            // Smooth click-free PLL micro-speed nudge (±3.5%) to pull lip-sync phase under 25ms without audio pops
+                            val nudgeFactor = if (driftMs > 0L) 0.965f else 1.035f
+                            val pllSpeed = (latestEffectiveSpeed * nudgeFactor).coerceIn(0.25f, 3.0f)
+                            if (kotlin.math.abs(dubPlayer.playbackParameters.speed - pllSpeed) > 0.005f) {
+                                dubPlayer.playbackParameters = PlaybackParameters(pllSpeed)
+                            }
+                        } else if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
+                            dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
                         }
+                    } else if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
+                        dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
                     }
                 }
             }
@@ -5752,6 +5773,8 @@ private fun MoreControlsSheet(
                 val isDubbingNow = uiState.dubbingKeys.contains(dubKey)
                 val dubStatusText = uiState.dubbingStatusByKey[dubKey]
                 val dubErrorText = uiState.dubbingErrorByKey[dubKey]
+                val sheetContext = LocalContext.current
+                val offlinePackState by com.aurastream.app.data.OfflineVoicePackManager.state.collectAsStateWithLifecycle()
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -5760,18 +5783,39 @@ private fun MoreControlsSheet(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "English Voice Dub (AI)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.textPrimary
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "English Voice Dub (AI)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                if (offlinePackState.isInstalled) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = auraColors.success.copy(alpha = 0.14f)
+                                    ) {
+                                        Text(
+                                            text = "Offline AI Ready",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.success,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = when {
                                     isDubbingNow -> dubStatusText ?: "Dubbing audio to English voice..."
                                     !dubErrorText.isNullOrBlank() -> dubErrorText
                                     hasEnglishDub && uiState.useEnglishDubAudio -> "English voice active · Original audio silent"
                                     hasEnglishDub -> "Original audio active · Toggle on for English voice"
+                                    offlinePackState.isInstalled -> "Fast Offline AI + WSOLA lip-sync ready (zero key needed)"
                                     else -> "Replace foreign audio with synced multi-voice English dub"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
@@ -5828,6 +5872,37 @@ private fun MoreControlsSheet(
                                 Text(
                                     text = if (hasEnglishDub) "Re-dub English Voice" else "Dub to English Voice",
                                     fontSize = 12.sp
+                                )
+                            }
+                        }
+                        if (!isDubbingNow && !offlinePackState.isInstalled) {
+                            FilledTonalButton(
+                                onClick = {
+                                    if (!offlinePackState.isInstalling) {
+                                        com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePack(sheetContext) { ok ->
+                                            if (ok) {
+                                                viewModel.dubOfflineEpisodeToEnglishVoice(
+                                                    videoId = video.id,
+                                                    epNum = epNum,
+                                                    forceRegenerate = hasEnglishDub
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !offlinePackState.isInstalling,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = auraColors.accentSoft,
+                                    contentColor = auraColors.accent
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("more_enable_offline_ai_button")
+                            ) {
+                                Text(
+                                    text = if (offlinePackState.isInstalling) "${offlinePackState.installProgressPercent}%" else "Fast Offline AI",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }

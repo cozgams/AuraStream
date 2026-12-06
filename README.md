@@ -1,4 +1,4 @@
-# AuraStream — v0.1.147
+# AuraStream — v0.1.150
 
 This App Created by AAA. All rights reserved.
 
@@ -7,8 +7,8 @@ AuraStream is a native Android vertical short-drama, AI anime reel, and original
 ## Highlights
 
 - **Minimalist Vertical Cinema Player & Media3 ExoPlayer Engine**: Smooth vertical paging (`For You`, `Originals`, `Trending`), single-tap play/pause, double-tap +/-10s seek, hold for `2.0x` speed boost, edge brightness/volume drag gestures, pinch-to-zoom screen fit, hairline timeline scrubber, Smart Picture-in-Picture (PiP), and Clean View mode with full player gestures preserved.
-- **Upgraded AI Voice Dubbing & Multi-Voice Offline TTS**: Android 11+ `TTS_SERVICE` manifest discovery, MediaCodec 16kHz WAV fallback for compressed HLS chunks, ADTS sync trimming, automatic seconds-to-milliseconds timestamp alignment, Gemini TTS failover (`gemini-3.1-flash-tts-preview` -> `gemini-2.5-flash-preview-tts` -> `Device Multi-Voice`), live dub cancellation, and strict dub/original volume isolation.
-- **Redesigned Material 3 Settings Hub**: Clean overview card with quick AI Voice, Storage, and Version tiles, streamlined Appearance theme/accent controls, dedicated AI Key Pool modal, visual segmented storage breakdown, and uncluttered Playback, Network, and Update controls.
+- **On-Device Offline AI Voice Pack & Sub-Frame PLL Lip-Sync Engine**: 1-tap downloadable 12 MB Offline AI Voice & Lip-Sync Pack in Settings (`Acoustic VAD + F0 Pitch Diarization + WSOLA Prosody`), 10ms acoustic speech onset/offset snapping, bidirectional WSOLA elastic lip-duration matching (`0.78x..1.85x`), and a Phase-Locked Loop (PLL) player sync controller that locks dubbed English voices within `<35ms` of the actor's mouth movement without audio pops.
+- **Redesigned Material 3 Settings Hub**: Clean overview card with quick AI Voice, Storage, and Version tiles, streamlined Appearance theme/accent controls, dedicated AI Key Pool modal, 1-tap Offline AI Voice Pack installer, visual segmented storage breakdown, and uncluttered Playback, Network, and Update controls.
 - **Firebase Cloud Sync & Permanent Release Signing**: Google Sign-In via Jetpack Credential Manager, Firestore cloud sync across devices, App Check protection, and automated GitHub Actions release signing with permanent keystore verification.
 - **AES-128-CBC Cover Decryptor & LRU Memory Cache**: Automatically detects and decrypts AES-128-CBC encrypted cover payloads while passing standard JPEG/PNG/WEBP images straight through.
 - **English Translation Engine**: Automatically translates Chinese drama titles, genre tags, studio names, descriptions, and comments into clean English with strictly zero emojis.

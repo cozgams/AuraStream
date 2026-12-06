@@ -677,10 +677,57 @@ class AuraViewModel(
                         if (_uiState.value.activeDownloads.isNotEmpty()) {
                             cancelAllActiveDownloads()
                         }
+                        if (_uiState.value.isBatchDubbing || _uiState.value.dubbingKeys.isNotEmpty()) {
+                            cancelAllActiveDubbing()
+                        }
                     }
                 }
             }
         }
+    }
+
+    private fun syncBackgroundServiceNotification(state: AuraUiState = _uiState.value) {
+        val activeDubCount = state.dubbingKeys.size.coerceAtLeast(if (state.isBatchDubbing) 1 else 0)
+        val firstDubKey = state.dubbingKeys.firstOrNull()
+        val dubTitle = if (firstDubKey != null) {
+            val parts = firstDubKey.split(":")
+            val vId = parts.getOrNull(0)?.toIntOrNull()
+            val ep = parts.getOrNull(1)?.toIntOrNull()
+            val seriesTitle = (vId?.let { id ->
+                state.knownVideos[id]?.title
+                    ?: state.offlineEpisodes.firstOrNull { it.videoId == id }?.title
+            }).orEmpty().ifBlank { "English AI Voice Dub" }
+            if (ep != null) "$seriesTitle - EP $ep" else seriesTitle
+        } else if (state.isBatchDubbing) {
+            "English AI Voice Dubbing"
+        } else {
+            ""
+        }
+        val dubStatus = state.batchDubProgress?.takeIf { it.isNotBlank() }
+            ?: firstDubKey?.let { state.dubbingStatusByKey[it] }.orEmpty()
+        repository.syncDownloadNotification(
+            activeDownloads = state.activeDownloads,
+            activeDubbingCount = activeDubCount,
+            activeDubbingTitle = dubTitle,
+            activeDubbingStatus = dubStatus
+        )
+    }
+
+    private fun cancelAllActiveDubbing() {
+        batchDubJob?.cancel()
+        batchDubJob = null
+        val runningDubs = dubJobs.values.toList()
+        dubJobs.clear()
+        runningDubs.forEach { it.cancel() }
+        _uiState.update { st ->
+            st.copy(
+                isBatchDubbing = false,
+                batchDubProgress = null,
+                dubbingKeys = emptySet(),
+                dubbingStatusByKey = emptyMap()
+            )
+        }
+        syncBackgroundServiceNotification()
     }
 
     private fun bootstrapUpstreamData() {
@@ -3620,10 +3667,12 @@ class AuraViewModel(
         val hasSavedOrLocalSubtitles = !_uiState.value.playInfoCache[key]?.subtitles.isNullOrEmpty() ||
             OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, videoId, epNum).isNotEmpty() ||
             com.aurastream.app.data.DubAudioTimelineProcessor.hasLocalSubtitleTrackOrSidecar(localSourceFile, epDir)
+        val hasOfflineVoicePack = com.aurastream.app.data.OfflineVoicePackManager.isOfflinePackReady(repository.appContext)
         if (!hasTestOverrides &&
             !AuraGeminiKeyManager.canCallFirebaseAiNow(repository.appContext) &&
             !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
-            !hasSavedOrLocalSubtitles
+            !hasSavedOrLocalSubtitles &&
+            !hasOfflineVoicePack
         ) {
             if (!silent) {
                 _uiState.update { it.copy(showApiKeySetupModal = true) }
@@ -3641,6 +3690,7 @@ class AuraViewModel(
                     dubbingErrorByKey = st.dubbingErrorByKey - key
                 )
             }
+            syncBackgroundServiceNotification()
             if (!silent) {
                 showToast("Dubbing Episode $epNum to English voice...")
             }
@@ -3702,6 +3752,7 @@ class AuraViewModel(
                             _uiState.update { st ->
                                 st.copy(dubbingStatusByKey = st.dubbingStatusByKey + (key to statusText))
                             }
+                            syncBackgroundServiceNotification()
                         }
                     )
                     val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
@@ -3830,6 +3881,7 @@ class AuraViewModel(
                 _uiState.update { st ->
                     if (st.dubbingKeys.contains(key)) st.copy(dubbingKeys = st.dubbingKeys - key) else st
                 }
+                syncBackgroundServiceNotification()
             }
         }
         dubJobs[key] = job
@@ -3861,10 +3913,12 @@ class AuraViewModel(
         }
         val hasTestOverrides = OfflineVoiceDubber.testScriptTranscriberOverride != null ||
             OfflineVoiceDubber.testVoiceSynthesizerOverride != null
+        val hasOfflineVoicePack = com.aurastream.app.data.OfflineVoicePackManager.isOfflinePackReady(repository.appContext)
         if (!hasTestOverrides &&
             !AuraGeminiKeyManager.canCallFirebaseAiNow(repository.appContext) &&
             !AuraGeminiKeyManager.hasActiveOrUsableKey() &&
-            !hasAnyTargetSubtitles
+            !hasAnyTargetSubtitles &&
+            !hasOfflineVoicePack
         ) {
             _uiState.update { it.copy(showApiKeySetupModal = true) }
             showToast("Add your free Google AI Studio API key to dub downloaded episodes")
@@ -3925,6 +3979,7 @@ class AuraViewModel(
                                         dubbingStatusByKey = st.dubbingStatusByKey + (key to step)
                                     )
                                 }
+                                syncBackgroundServiceNotification()
                             }
                         )
                         res.fold(
@@ -3998,6 +4053,7 @@ class AuraViewModel(
                         dubbingKeys = st.dubbingKeys.filter { k -> dubJobs.containsKey(k) }.toSet()
                     )
                 }
+                syncBackgroundServiceNotification()
             }
         }
     }
@@ -4012,6 +4068,7 @@ class AuraViewModel(
                 dubbingErrorByKey = st.dubbingErrorByKey - key
             )
         }
+        syncBackgroundServiceNotification()
         showToast("Cancelled English voice dubbing for Episode $epNum")
     }
 
@@ -4019,6 +4076,7 @@ class AuraViewModel(
         batchDubJob?.cancel()
         batchDubJob = null
         _uiState.update { it.copy(isBatchDubbing = false, batchDubProgress = null) }
+        syncBackgroundServiceNotification()
     }
 
     fun toggleMute() {
@@ -4912,37 +4970,50 @@ class AuraViewModel(
     }
 
     /**
-     * Proactively resolves stream metadata for the next waiting episode in the download queue while
-     * current episodes are transferring, eliminating the inter-episode API gap in background mode.
+     * Proactively resolves stream metadata for up to MAX_PARALLEL_DOWNLOADS (2) next waiting episodes
+     * in the download queue while current episodes are transferring, eliminating the inter-episode API gap.
      */
     private fun prefetchNextQueuedPlayInfo(state: AuraUiState) {
         if (state.isDownloadQueuePaused || !canUseDownloadNetwork()) return
-        val nextItem = synchronized(downloadSchedulerLock) {
-            pickNextRunnableDownloadsLocked(state, maxToPick = 1, nowMs = System.currentTimeMillis()).firstOrNull()
-        } ?: return
-        val nextKey = nextItem.key
-        if (state.playInfoCache.containsKey(nextKey) || !prefetchingPlayInfoKeys.add(nextKey)) return
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                if (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(nextKey) || !canUseDownloadNetwork()) {
-                    return@launch
-                }
-                val fetched = runCatching { api.fetchPlayInfo(nextItem.videoId, nextItem.epNum, forceRefresh = false) }.getOrNull()
-                if (fetched != null) {
-                    _uiState.update { st ->
-                        if (st.playInfoCache.containsKey(nextKey)) st
-                        else st.copy(
-                            playInfoCache = boundedMapPut(
-                                st.playInfoCache,
-                                nextKey,
-                                fetched,
-                                DeviceMemoryProfile.current().maxVideoCacheEntries
-                            )
-                        )
+        val nextItems = synchronized(downloadSchedulerLock) {
+            pickNextRunnableDownloadsLocked(
+                state = state,
+                maxToPick = MAX_PARALLEL_DOWNLOADS,
+                nowMs = System.currentTimeMillis()
+            )
+        }
+        for (nextItem in nextItems) {
+            val nextKey = nextItem.key
+            val existingCached = state.playInfoCache[nextKey]
+            val existingUrl = resolveDownloadStreamUrl(existingCached, pendingQualityByKey[nextKey] ?: state.downloadQuality)
+            if (existingCached != null && existingUrl.isNotBlank() && !api.isSignedUrlLikelyExpired(existingUrl)) {
+                continue
+            }
+            if (!prefetchingPlayInfoKeys.add(nextKey)) continue
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    if (_uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(nextKey) || !canUseDownloadNetwork()) {
+                        return@launch
                     }
+                    val forceRefresh = existingCached != null
+                    val fetched = runCatching {
+                        api.fetchPlayInfo(nextItem.videoId, nextItem.epNum, forceRefresh = forceRefresh)
+                    }.getOrNull()
+                    if (fetched != null) {
+                        _uiState.update { st ->
+                            st.copy(
+                                playInfoCache = boundedMapPut(
+                                    st.playInfoCache,
+                                    nextKey,
+                                    fetched,
+                                    DeviceMemoryProfile.current().maxVideoCacheEntries
+                                )
+                            )
+                        }
+                    }
+                } finally {
+                    prefetchingPlayInfoKeys.remove(nextKey)
                 }
-            } finally {
-                prefetchingPlayInfoKeys.remove(nextKey)
             }
         }
     }
@@ -5038,7 +5109,10 @@ class AuraViewModel(
                     }
                 }
                 var streamUrl = resolveDownloadStreamUrl(playInfo, chosenQuality)
-                if (streamUrl.isBlank() && cachedPlayInfo != null && autoRetryAttempt == 0) {
+                if ((streamUrl.isBlank() || api.isSignedUrlLikelyExpired(streamUrl)) &&
+                    cachedPlayInfo != null &&
+                    autoRetryAttempt == 0
+                ) {
                     playInfo = api.fetchPlayInfo(video.id, epNum, forceRefresh = true)?.also { fetched ->
                         _uiState.update { st ->
                             st.copy(

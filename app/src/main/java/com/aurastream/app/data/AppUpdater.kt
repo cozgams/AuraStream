@@ -86,6 +86,7 @@ object AppUpdater {
     const val OFFICIAL_STORE_VERSION_JSON_URL = "https://aurastream-app-store.pages.dev/version.json"
     const val OFFICIAL_APP_ADS_TXT_URL = "https://aurastream-app-store.pages.dev/app-ads.txt"
     const val CLOUDFLARE_R2_FALLBACK_APK_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
+    const val CLOUDFLARE_R2_RELEASE_JSON_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json"
     const val DEFAULT_MIN_APK_BYTES = 1024L * 1024L // 1 MB minimum sanity threshold for real APKs
 
     private val json = Json {
@@ -269,20 +270,32 @@ object AppUpdater {
         val selected = if (assets != null) {
             selectBestApkAsset(assets, isPublicEdition = isPublicEdition)
         } else {
-            val directUrl = (root["download_url"]?.jsonPrimitive?.contentOrNull
-                ?: root["browser_download_url"]?.jsonPrimitive?.contentOrNull)
+            val rawUrl = (root["download_url"]?.jsonPrimitive?.contentOrNull
+                ?: root["browser_download_url"]?.jsonPrimitive?.contentOrNull
+                ?: root["apk_url"]?.jsonPrimitive?.contentOrNull
+                ?: root["url"]?.jsonPrimitive?.contentOrNull)
                 ?.trim()
                 .orEmpty()
+            val isR2PublicManifest = root["channel"]?.jsonPrimitive?.contentOrNull?.equals("public", ignoreCase = true) == true ||
+                root["filename"]?.jsonPrimitive?.contentOrNull?.endsWith(".apk", ignoreCase = true) == true
+            val directUrl = when {
+                rawUrl.startsWith("https://", ignoreCase = true) -> rawUrl
+                isR2PublicManifest -> CLOUDFLARE_R2_FALLBACK_APK_URL
+                else -> ""
+            }
             if (directUrl.startsWith("https://", ignoreCase = true)) {
                 val defaultAssetName = if (isPublicEdition) {
                     "AuraStream_v${normalizeVersion(tagName)}_public_ads_release.apk"
                 } else {
                     "AuraStream_v${normalizeVersion(tagName)}_personal_release.apk"
                 }
-                val assetName = root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
+                val assetName = (root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?: root["filename"]?.jsonPrimitive?.contentOrNull?.trim())
                     ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
                     ?: defaultAssetName
-                val sizeBytes = root["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                val sizeBytes = root["size"]?.jsonPrimitive?.longOrNull
+                    ?: root["size_bytes"]?.jsonPrimitive?.longOrNull
+                    ?: 0L
                 SelectedApkAsset(name = assetName, downloadUrl = directUrl, sizeBytes = sizeBytes)
             } else {
                 null
@@ -393,21 +406,28 @@ object AppUpdater {
         else -> null
     }
 
-    private fun fetchStoreManifestFallback(currentVersion: String): AppUpdateInfo? = runCatching {
-        val req = Request.Builder()
-            .url(OFFICIAL_STORE_VERSION_JSON_URL)
-            .header("Accept", "application/json")
-            .header("User-Agent", "AuraStream-Android/$currentVersion")
-            .get()
-            .build()
-        client(15L).newCall(req).execute().use { resp ->
-            if (resp.isSuccessful) {
-                parseLatestReleaseJson(resp.body?.string().orEmpty(), currentVersion)
-            } else {
-                null
-            }
+    private fun fetchStoreManifestFallback(currentVersion: String): AppUpdateInfo? {
+        val fallbackUrls = listOf(OFFICIAL_STORE_VERSION_JSON_URL, CLOUDFLARE_R2_RELEASE_JSON_URL)
+        for (manifestUrl in fallbackUrls) {
+            val parsed = runCatching {
+                val req = Request.Builder()
+                    .url(manifestUrl)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "AuraStream-Android/$currentVersion")
+                    .get()
+                    .build()
+                client(15L).newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        parseLatestReleaseJson(resp.body?.string().orEmpty(), currentVersion)
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+            if (parsed != null) return parsed
         }
-    }.getOrNull()
+        return null
+    }
 
     suspend fun checkForUpdate(
         currentVersion: String = BuildConfig.VERSION_NAME

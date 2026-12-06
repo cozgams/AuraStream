@@ -2026,6 +2026,48 @@ object AuraApiClient {
     class DownloadSlotYieldedException : Exception("Download slot yielded while item paused")
 
     /**
+     * Detects whether a signed CDN stream URL contains an explicit expiration timestamp
+     * (decimal or 8-char hex in expires/expire/exp/e/validto/wsTime/txTime) that has already expired
+     * or will expire within [safetyMarginSec], allowing long download queues to refresh PlayInfo
+     * proactively without wasting an HTTP 403 round-trip.
+     */
+    fun isSignedUrlLikelyExpired(
+        rawUrl: String,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        safetyMarginSec: Long = 20L
+    ): Boolean {
+        if (rawUrl.isBlank()) return false
+        return runCatching {
+            val uri = URI(rawUrl.trim())
+            val expiryKeys = setOf("expires", "expire", "exp", "e", "validto", "wstime", "txtime")
+            val queryPairs = uri.rawQuery?.split("&").orEmpty()
+            for (pair in queryPairs) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val key = pair.substring(0, eq).trim().lowercase()
+                if (key !in expiryKeys) continue
+                val rawVal = pair.substring(eq + 1).trim()
+                val parsedSec = when {
+                    rawVal.length in 10..13 && rawVal.all { it.isDigit() } -> {
+                        val v = rawVal.toLongOrNull() ?: continue
+                        if (rawVal.length == 13) v / 1000L else v
+                    }
+                    rawVal.length == 8 && rawVal.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } -> {
+                        rawVal.toLongOrNull(16) ?: continue
+                    }
+                    else -> continue
+                }
+                if (parsedSec in 1_600_000_000L..4_102_444_800L) {
+                    if (parsedSec <= nowEpochSec + safetyMarginSec) {
+                        return@runCatching true
+                    }
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    /**
      * Real offline episode downloader: downloads actual MP4 bytes or full HLS (.m3u8 + AES key + EXT-X-MAP + segments)
      * into targetDir with retry resilience, pause/cancel support, resumable segment cache, atomic playlist writes,
      * and real byte/speed telemetry.

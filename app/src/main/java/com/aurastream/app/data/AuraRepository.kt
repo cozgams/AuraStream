@@ -487,9 +487,20 @@ class AuraRepository internal constructor(
         return merged
     }
 
-    fun syncDownloadNotification(activeDownloads: Map<String, ActiveDownload>) {
+    fun syncDownloadNotification(
+        activeDownloads: Map<String, ActiveDownload>,
+        activeDubbingCount: Int = 0,
+        activeDubbingTitle: String = "",
+        activeDubbingStatus: String = ""
+    ) {
         val ctx = context ?: return
-        DownloadForegroundService.sync(ctx, activeDownloads)
+        DownloadForegroundService.sync(
+            context = ctx,
+            activeDownloads = activeDownloads,
+            activeDubbingCount = activeDubbingCount,
+            activeDubbingTitle = activeDubbingTitle,
+            activeDubbingStatus = activeDubbingStatus
+        )
     }
 
     fun measureDirectoryBytes(dir: File): Long {

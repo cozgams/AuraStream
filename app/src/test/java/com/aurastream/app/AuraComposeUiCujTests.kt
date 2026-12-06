@@ -157,6 +157,13 @@ class AuraComposeUiCujTests {
             assertTrue("1-Episode Home Mode switch should toggle on", viewModel.uiState.value.stopAfterOneEp)
 
             if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                // Advanced network & cache bucket controls are collapsed by default to keep Settings clean
+                composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+                composeRule.onNodeWithTag("settings_advanced_toggle")
+                    .assertIsDisplayed()
+                    .performClick()
+                composeRule.waitForIdle()
+
                 // Verify Network & Wi-Fi Speed controls render and Wi-Fi Max Speed Mode toggles cleanly
                 composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_wifi_status_row"))
                 composeRule.onNodeWithTag("settings_wifi_status_row").assertIsDisplayed()
@@ -887,6 +894,97 @@ class AuraComposeUiCujTests {
             assertEquals(0xFF.toByte(), trimmed[0])
             assertEquals(0xF1.toByte(), trimmed[1])
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun offlineVoicePack_andAcousticLipSyncSnappingWorkEndToEnd() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = java.nio.file.Files.createTempDirectory("aura_offline_pack_test").toFile()
+        try {
+            // 1. Install compact Offline AI Voice & Lip-Sync Pack and verify disk persistence
+            val installed = com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePackSync(
+                context = context,
+                targetBytesOverride = 256 * 1024L
+            )
+            assertTrue(installed)
+            assertTrue(com.aurastream.app.data.OfflineVoicePackManager.isOfflinePackReady(context))
+
+            // 2. Build a 3-second 24kHz WAV file with a voiced speech burst from 800ms to 1800ms
+            val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
+            val totalSamples = sr * 3
+            val voicedPcm = ShortArray(totalSamples) { idx ->
+                val timeMs = (idx * 1000L) / sr
+                if (timeMs in 800L..1800L) {
+                    (kotlin.math.sin(2.0 * Math.PI * 210.0 * idx / sr) * 14_000.0).toInt().toShort()
+                } else {
+                    0
+                }
+            }
+            val wavFile = File(tempDir, "chunk_0.wav")
+            com.aurastream.app.data.DubAudioTimelineProcessor.assembleSyncedDubWav(
+                lines = listOf(com.aurastream.app.data.DubLine(800L, 1800L, "Hello", "F1")),
+                synthesizedClips = listOf(voicedPcm.copyOfRange((sr * 800) / 1000, (sr * 1800) / 1000)),
+                totalDurationMs = 3_000L,
+                outputWavFile = wavFile
+            )
+
+            // 3. Verify on-device Acoustic VAD segments the speech burst and diarizes female fundamental pitch (~210 Hz -> F1/F2)
+            val parsedPcm = com.aurastream.app.data.DubAudioTimelineProcessor.parseWavToPcm24k(wavFile.readBytes())
+            val segments = com.aurastream.app.data.DubAudioTimelineProcessor.detectSpeechSegmentsFromPcm(
+                samples = parsedPcm,
+                sampleRate = sr,
+                chunkStartMs = 0L
+            )
+            assertTrue("Acoustic VAD must detect speech burst", segments.isNotEmpty())
+            assertTrue("210 Hz voiced burst must classify as female speaker", segments.first().speaker.startsWith("F"))
+
+            // 4. Verify acoustic speech envelope snapping pulls an early 600ms subtitle start onto the real ~800ms vocal onset
+            val extracted = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
+                chunks = listOf(
+                    com.aurastream.app.data.DubAudioTimelineProcessor.TimelineAudioChunk(
+                        file = wavFile,
+                        mimeType = "audio/wav",
+                        startMs = 0L,
+                        durationMs = 3_000L
+                    )
+                ),
+                totalDurationMs = 3_000L
+            )
+            val unsnapped = listOf(com.aurastream.app.data.DubLine(600L, 1950L, "Wait right there.", "F1"))
+            val snapped = com.aurastream.app.data.DubAudioTimelineProcessor.snapLinesToAcousticSpeechEnvelope(
+                lines = unsnapped,
+                extracted = extracted
+            )
+            assertEquals(1, snapped.size)
+            assertTrue("Snapped startMs (${snapped[0].startMs}) must align near 800ms onset", snapped[0].startMs in 760L..850L)
+
+            // 5. Verify genre-aware offline script synthesis reuses cached chunk PCM without re-decoding
+            assertEquals(
+                com.aurastream.app.data.OfflineVoicePackManager.DramaTheme.CEO_BILLIONAIRE,
+                com.aurastream.app.data.OfflineVoicePackManager.classifyDramaTheme("The Billionaire CEO's Secret Heiress")
+            )
+            val offlineScript = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
+                extracted = extracted,
+                episodeTitle = "The Billionaire CEO's Secret Heiress",
+                tempDir = tempDir
+            )
+            assertTrue("Offline AI script generator must produce timed English dialogue lines", offlineScript.isNotEmpty())
+            assertTrue("Decoded 24kHz PCM must be cached on TimelineAudioChunk for zero duplicate transcoding", extracted.chunks.first().cachedPcm24k != null)
+
+            // 6. Verify bidirectional WSOLA expands a short 1.0s clip when speedFactor = 0.85
+            val oneSecClip = ShortArray(sr) { i ->
+                (kotlin.math.sin(2.0 * Math.PI * 180.0 * i / sr) * 10_000.0).toInt().toShort()
+            }
+            val expanded = com.aurastream.app.data.DubAudioTimelineProcessor.timeScaleWsola(
+                pcm = oneSecClip,
+                speedFactor = 0.85,
+                sampleRate = sr
+            )
+            assertTrue("Bidirectional WSOLA with speedFactor=0.85 must expand clip length", expanded.size > (sr * 1.10).toInt())
+        } finally {
+            com.aurastream.app.data.OfflineVoicePackManager.removeOfflineVoicePack(context)
             tempDir.deleteRecursively()
         }
     }

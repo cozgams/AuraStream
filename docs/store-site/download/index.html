@@ -5,29 +5,51 @@
 @media(max-width:820px){.ad-zone{width:calc(100% - 32px);margin-bottom:34px;padding:15px 10px 17px}.ad-slot.desktop{display:none}.ad-slot.mobile{display:flex}.smartlink-strip{display:block}.smartlink-strip a{display:inline-block;margin-top:8px}.ad-zone.home-ad{margin-top:0}}
 </style></head><body><header class="header wrap"><a class="brand" href="/"><img src="/assets/aurastream-icon.png" alt="Official AuraStream logo"><span>AuraStream<small>Android viewing app</small></span></a><nav class="nav"><a href="/#features">Features</a><a href="/#about">About</a><a class="btn primary nav-cta" href="/download/">Get the app</a></nav></header><main><section class="download-hero wrap"><div><div class="eyebrow">18+ / Adult drama installer</div><h1>Take your next story <span>with you.</span></h1><p class="lead">Install the current AuraStream preview directly on your Android phone. AuraStream is an adult drama app made for mature viewers.</p><div class="steps"><div class="step"><b>01 · Download</b><p>Save the APK directly from this official page.</p></div><div class="step"><b>02 · Install</b><p>Allow this browser for one installation if Android asks.</p></div><div class="step"><b>03 · Explore</b><p>Open AuraStream and start watching the preview.</p></div></div></div><aside class="download-box"><div class="app-row"><img src="/assets/aurastream-icon.png" alt="AuraStream app icon"><div><h2>AuraStream</h2><p>Adult drama preview release</p></div></div><div class="age-badge">18+ &nbsp;·&nbsp; MATURE DRAMA</div><div class="live"><i></i> Preview channel active</div><a class="btn primary" href="https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk" download="AuraStream-preview.apk" type="application/vnd.android.package-archive">Download APK <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v11M5 10l5 5 5-5"/></svg></a><div class="specs"><div class="spec"><small>Platform</small><b>Android 8.0+</b></div><div class="spec"><small>Package</small><b>APK installer</b></div><div class="spec"><small>Size</small><b>20.7 MB</b></div><div class="spec"><small>Channel</small><b>Preview</b></div></div><p class="note">This is an active preview. The app is being improved regularly as new features are completed.</p></aside></section><section class="ad-zone" aria-label="Advertisement"><span class="ad-zone-label">Advertisement</span><div class="ad-slot rectangle"><script>atOptions = {'key' : '408a29450d11a755b910d9353bfb2126','format' : 'iframe','height' : 250,'width' : 300,'params' : {}};</script><script data-cfasync="false" src="https://bellnewyork.org/22/408a29450d11a755b910d9353bfb2126"></script></div><div class="ad-slot desktop"><script>atOptions = {'key' : '617ae74444c2a1773ce6bd440f4982b0','format' : 'iframe','height' : 90,'width' : 728,'params' : {}};</script><script data-cfasync="false" src="https://bellnewyork.org/22/617ae74444c2a1773ce6bd440f4982b0"></script></div><div class="ad-slot mobile"><script>atOptions = {'key' : '51430fcebec9ffa18f1e4a9a403b0187','format' : 'iframe','height' : 50,'width' : 320,'params' : {}};</script><script data-cfasync="false" src="https://bellnewyork.org/22/51430fcebec9ffa18f1e4a9a403b0187"></script></div><div class="smartlink-strip"><p>Discover more apps and entertainment.</p><a href="https://ardance.org/4/9ae2f795e34bf2bd627e7488c71a77a2" target="_blank" rel="nofollow sponsored noopener">Explore now</a></div></section><section class="gallery"><div class="wrap"><div class="gallery-head"><div><div class="eyebrow">03 / App preview</div><h2>See AuraStream<br>in action.</h2></div><p>Swipe through the current preview experience before you install.</p></div><div class="slider" role="region" aria-label="AuraStream app screenshots"><div class="slides" id="slides"><figure class="slide"><img src="/assets/aurastream-home.jpg" alt="AuraStream home screen" loading="lazy" decoding="async"><figcaption>01 · HOME / DISCOVER</figcaption></figure><figure class="slide"><img src="/assets/aurastream-watch.jpg" alt="AuraStream watch screen" loading="lazy" decoding="async"><figcaption>02 · WATCH / CONTINUE</figcaption></figure><figure class="slide"><img src="/assets/aurastream-discover.jpg" alt="AuraStream discover screen" loading="lazy" decoding="async"><figcaption>03 · EXPLORE / FIND MORE</figcaption></figure></div><div class="slider-buttons"><button type="button" data-dir="-1" aria-label="Previous screenshot"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4M9 5l-5 5 5 5"/></svg></button><button type="button" data-dir="1" aria-label="Next screenshot"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M11 5l5 5-5 5"/></svg></button></div></div></div></section></main><script>document.querySelectorAll('.slider-buttons button').forEach(function(b){b.addEventListener('click',function(){var s=document.getElementById('slides');s.scrollBy({left:b.dataset.dir*(s.clientWidth*.8),behavior:'smooth'});});});</script><div class="mobile-download-bar"><span><b>Get AuraStream</b><small>18+ adult drama app</small></span><a class="btn primary" href="https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk" download="AuraStream-preview.apk" type="application/vnd.android.package-archive">Download APK <svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v11M5 10l5 5 5-5"/></svg></a></div><footer class="footer wrap"><span>© 2026 AuraStream / AAA</span><span>Official Android app channel · <a href="/download/">Download</a></span></footer><script>
 (function(){
-  var ghApi = "https://api.github.com/repos/cozgams/AuraStream/releases/latest";
-  fetch(ghApi, {headers: {"Accept": "application/vnd.github+json"}})
-    .then(function(r){ return r.ok ? r.json() : null; })
-    .then(function(data){
-      if (!data || !Array.isArray(data.assets)) return;
-      var assets = data.assets;
-      var chosen = assets.find(function(a){ return a.name && a.name.toLowerCase().indexOf("public_ads_release.apk") !== -1; })
-        || assets.find(function(a){ return a.name && a.name.toLowerCase().indexOf("release.apk") !== -1; })
-        || assets.find(function(a){ return a.name && a.name.toLowerCase().endsWith(".apk") && a.name.toLowerCase().indexOf("debug") === -1; });
-      if (!chosen || !chosen.browser_download_url) return;
+  function applyReleaseMeta(url, fileName, sizeBytes, tagName){
+    if (url) {
       document.querySelectorAll("a[download]").forEach(function(a){
-        a.href = chosen.browser_download_url;
-        a.setAttribute("download", chosen.name || "AuraStream.apk");
+        a.href = url;
+        a.setAttribute("download", fileName || "AuraStream.apk");
       });
-      if (chosen.size > 0) {
-        var mb = (chosen.size / (1024 * 1024)).toFixed(1) + " MB";
-        document.querySelectorAll(".spec").forEach(function(sp){
-          var sm = sp.querySelector("small");
-          var b = sp.querySelector("b");
-          if (sm && b && sm.textContent.trim().toLowerCase() === "size") b.textContent = mb;
-          if (sm && b && sm.textContent.trim().toLowerCase() === "channel" && data.tag_name) b.textContent = data.tag_name;
-        });
+    }
+    if (sizeBytes > 0 || tagName) {
+      var mb = sizeBytes > 0 ? (sizeBytes / (1024 * 1024)).toFixed(1) + " MB" : null;
+      document.querySelectorAll(".spec").forEach(function(sp){
+        var sm = sp.querySelector("small");
+        var b = sp.querySelector("b");
+        if (sm && b && mb && sm.textContent.trim().toLowerCase() === "size") b.textContent = mb;
+        if (sm && b && tagName && sm.textContent.trim().toLowerCase() === "channel") b.textContent = tagName;
+      });
+    }
+  }
+  var r2Json = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json";
+  var ghApi = "https://api.github.com/repos/cozgams/AuraStream/releases/latest";
+  fetch(r2Json, {cache: "no-store"})
+    .then(function(r){ return r.ok ? r.json() : null; })
+    .then(function(r2){
+      if (r2 && (r2.apk_url || r2.download_url)) {
+        applyReleaseMeta(
+          r2.apk_url || r2.download_url,
+          r2.asset_name || r2.filename || "AuraStream.apk",
+          Number(r2.size_bytes || r2.size || 0),
+          r2.tag_name || (r2.version ? "v" + r2.version : "")
+        );
+        return;
       }
-    }).catch(function(){});
+      throw new Error("fallback_gh");
+    })
+    .catch(function(){
+      fetch(ghApi, {headers: {"Accept": "application/vnd.github+json"}})
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(data){
+          if (!data || !Array.isArray(data.assets)) return;
+          var assets = data.assets;
+          var chosen = assets.find(function(a){ return a.name && a.name.toLowerCase().indexOf("public_ads_release.apk") !== -1; })
+            || assets.find(function(a){ return a.name && a.name.toLowerCase().indexOf("release.apk") !== -1; })
+            || assets.find(function(a){ return a.name && a.name.toLowerCase().endsWith(".apk") && a.name.toLowerCase().indexOf("debug") === -1; });
+          if (!chosen || !chosen.browser_download_url) return;
+          applyReleaseMeta(chosen.browser_download_url, chosen.name || "AuraStream.apk", Number(chosen.size || 0), data.tag_name || "");
+        }).catch(function(){});
+    });
 })();
 </script></body></html>

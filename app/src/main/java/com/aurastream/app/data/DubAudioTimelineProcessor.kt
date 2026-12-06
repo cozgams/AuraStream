@@ -36,7 +36,8 @@ object DubAudioTimelineProcessor {
         val file: File,
         val mimeType: String,
         val startMs: Long,
-        val durationMs: Long
+        val durationMs: Long,
+        var cachedPcm24k: ShortArray? = null
     )
 
     internal data class ExtractedAudioChunks(
@@ -1229,28 +1230,94 @@ object DubAudioTimelineProcessor {
     }
 
     /**
-     * Pitch-preserving WSOLA (Waveform Similarity Overlap-Add) time-compression.
-     * Speeds up slightly long English lines (up to 1.45x) so they fit inside the actor's
-     * scene window cleanly without raising vocal pitch or colliding with the next speaker.
+     * Studio Vocal Presence, Warmth & Soft-Knee Mastering DSP.
+     * - Removes sub-85 Hz DC offset and low rumble (`high-pass @ 85 Hz`).
+     * - Adds warm chest resonance for male speakers (`M1`..`M3`) and silky vocal presence (`2.6 kHz`)
+     *   while gently de-harshing digital TTS sibilance.
+     * - Applies a smooth soft-knee saturation curve above 78% peak so emotional lines never sound harsh.
+     */
+    internal fun enhanceVocalClarityAndWarmth(
+        pcm: ShortArray,
+        speaker: String = "F1",
+        sampleRate: Int = OUTPUT_SAMPLE_RATE
+    ): ShortArray {
+        if (pcm.size < 32) return normalizeSpeechLevel(pcm)
+        val isMale = speaker.uppercase().startsWith("M")
+        val hpAlpha = if (sampleRate >= 20_000) 0.978f else 0.965f
+        val lowPassAlpha = if (isMale) 0.18f else 0.14f
+        val warmthGain = if (isMale) 0.16f else 0.09f
+        val presenceGain = if (isMale) 0.12f else 0.15f
+
+        val filtered = FloatArray(pcm.size)
+        var prevIn = pcm[0].toFloat()
+        var hpState = 0f
+        var lpWarmth = 0f
+        var lpPresence = 0f
+        var maxAbs = 1f
+
+        for (i in pcm.indices) {
+            val x = pcm[i].toFloat()
+            // 1. Sub-85Hz DC & rumble blocker
+            hpState = hpAlpha * (hpState + x - prevIn)
+            prevIn = x
+
+            // 2. Warm chest-body filter (~220Hz low-mid envelope) + vocal presence band (~2.6kHz)
+            lpWarmth += lowPassAlpha * (hpState - lpWarmth)
+            lpPresence += 0.46f * (hpState - lpPresence)
+            val presenceBand = lpPresence - lpWarmth
+            val highTransient = hpState - lpPresence
+
+            // Gently de-harsh upper digital sibilance (0.88x) while boosting warm body + mid presence
+            var shaped = (hpState * 0.92f) +
+                (lpWarmth * warmthGain) +
+                (presenceBand * presenceGain) -
+                (highTransient * 0.08f)
+
+            // 3. Soft-knee studio vocal limiter above 20,000 amplitude
+            val absVal = abs(shaped)
+            if (absVal > 20_000f) {
+                val sign = if (shaped >= 0f) 1f else -1f
+                val excess = (absVal - 20_000f) / 12_767f
+                val compressed = 20_000f + 10_500f * (excess / (1f + excess * 0.85f))
+                shaped = sign * compressed
+            }
+            filtered[i] = shaped
+            val a = abs(shaped)
+            if (a > maxAbs) maxAbs = a
+        }
+
+        if (maxAbs < 200f) return pcm
+        val targetPeak = 22_000f
+        val gain = (targetPeak / maxAbs).coerceIn(0.45f, 3.8f)
+        return ShortArray(pcm.size) { i ->
+            (filtered[i] * gain).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+    }
+
+    /**
+     * Bidirectional pitch-preserving WSOLA (Waveform Similarity Overlap-Add) time-scaling.
+     * Supports both time-compression (`speedFactor > 1.02`, up to `1.85x`) for long English lines
+     * and gentle time-expansion (`speedFactor in 0.78..0.98`) for short English lines so the
+     * synthesized voice aligns cleanly with the actor's mouth-movement duration without pitch shift.
      */
     internal fun timeScaleWsola(
         pcm: ShortArray,
         speedFactor: Double,
         sampleRate: Int = OUTPUT_SAMPLE_RATE
     ): ShortArray {
-        if (pcm.isEmpty() || speedFactor <= 1.03) return pcm
-        val factor = speedFactor.coerceIn(1.0, 1.85)
+        if (pcm.isEmpty() || (speedFactor in 0.98..1.02)) return pcm
+        val factor = speedFactor.coerceIn(0.78, 1.85)
         val frameSize = ((sampleRate * 32) / 1000).coerceAtLeast(256) // 32ms Hann-like window
         val overlap = frameSize / 2
         val synthesisHop = frameSize - overlap
-        val analysisHop = (synthesisHop * factor).roundToInt().coerceAtLeast(synthesisHop + 1)
+        val analysisHop = (synthesisHop * factor).roundToInt().coerceAtLeast(16)
         val searchRadius = ((sampleRate * 6) / 1000).coerceAtLeast(16)
 
         val expectedOutLen = (pcm.size / factor).roundToInt().coerceAtLeast(frameSize)
         if (pcm.size <= frameSize + analysisHop) return pcm
 
-        val out = FloatArray(expectedOutLen + frameSize)
-        val norm = FloatArray(expectedOutLen + frameSize)
+        val out = FloatArray(expectedOutLen + frameSize * 2)
+        val norm = FloatArray(expectedOutLen + frameSize * 2)
 
         // Precompute triangular/Hann-like crossfade weights
         val window = FloatArray(frameSize) { i ->
@@ -1271,7 +1338,6 @@ object DubAudioTimelineProcessor {
         var inNominal = analysisHop
         var outPos = synthesisHop
         while (inNominal + frameSize < pcm.size && outPos + frameSize < out.size) {
-            // Find best correlation offset near inNominal matching the overlap tail already in `out`
             var bestOffset = inNominal
             var bestScore = Long.MIN_VALUE
             val minSearch = (inNominal - searchRadius).coerceAtLeast(0)
@@ -1284,7 +1350,7 @@ object DubAudioTimelineProcessor {
                     val existing = out[outPos + k].toInt()
                     val candidate = pcm[cand + k].toInt()
                     score += existing.toLong() * candidate.toLong()
-                    k += 4 // decimated correlation for fast pure-Kotlin speed
+                    k += 4
                 }
                 if (score > bestScore) {
                     bestScore = score
@@ -1341,7 +1407,7 @@ object DubAudioTimelineProcessor {
             val rawClip = synthesizedClips.getOrNull(idx) ?: return@forEachIndexed
             val trimmed = trimSilence(rawClip, OUTPUT_SAMPLE_RATE)
             if (trimmed.isEmpty()) return@forEachIndexed
-            val normalized = normalizeSpeechLevel(trimmed)
+            val normalized = enhanceVocalClarityAndWarmth(trimmed, line.speaker, OUTPUT_SAMPLE_RATE)
 
             val nextStartMs = lines.getOrNull(idx + 1)?.startMs ?: safeTotalMs
             val lineWindowMs = (line.endMs - line.startMs).coerceAtLeast(450L)
@@ -1351,20 +1417,28 @@ object DubAudioTimelineProcessor {
             } else {
                 Long.MAX_VALUE
             }
-            val naturalGraceMs = maxOf(lineWindowMs + 650L, (lineWindowMs * 1.45).roundToLong())
+            val naturalGraceMs = maxOf(lineWindowMs + 260L, (lineWindowMs * 1.18).roundToLong())
             val maxAllowedMs = if (idx < lines.lastIndex) {
                 minOf(gapBeforeNextMs, naturalGraceMs)
                     .coerceAtLeast(minOf(gapBeforeNextMs, 350L).coerceAtLeast(120L))
             } else {
-                maxOf(naturalGraceMs, lineWindowMs + 900L)
+                maxOf(naturalGraceMs, lineWindowMs + 500L)
             }
 
             val clipDurationMs = (normalized.size * 1000L) / OUTPUT_SAMPLE_RATE
-            val scaled = if (clipDurationMs > maxAllowedMs && maxAllowedMs > 0L) {
-                val speed = (clipDurationMs.toDouble() / maxAllowedMs.toDouble()).coerceIn(1.0, 1.85)
-                timeScaleWsola(normalized, speed, OUTPUT_SAMPLE_RATE)
-            } else {
-                normalized
+            val targetStretchMs = minOf((lineWindowMs * 0.92).roundToLong(), gapBeforeNextMs)
+            val scaled = when {
+                clipDurationMs > maxAllowedMs && maxAllowedMs > 0L -> {
+                    val speed = (clipDurationMs.toDouble() / maxAllowedMs.toDouble()).coerceIn(1.03, 1.85)
+                    timeScaleWsola(normalized, speed, OUTPUT_SAMPLE_RATE)
+                }
+                lineWindowMs in 950L..5_200L &&
+                    clipDurationMs in 350L..((lineWindowMs * 0.78).roundToLong()) &&
+                    targetStretchMs > clipDurationMs + 120L -> {
+                    val expandSpeed = (clipDurationMs.toDouble() / targetStretchMs.toDouble()).coerceIn(0.80, 0.96)
+                    timeScaleWsola(normalized, expandSpeed, OUTPUT_SAMPLE_RATE)
+                }
+                else -> normalized
             }
             val hardMaxSamples = if (idx < lines.lastIndex) {
                 ((gapBeforeNextMs * OUTPUT_SAMPLE_RATE) / 1000L).toInt().coerceAtLeast(1)
@@ -1792,20 +1866,49 @@ object DubAudioTimelineProcessor {
     }
 
     /**
+     * Decodes a timeline audio chunk into 24kHz mono 16-bit PCM once and caches the result on the
+     * chunk so `estimateCueAcoustics`, `synthesizeOfflineTimedScriptFromAudio`, and
+     * `snapLinesToAcousticSpeechEnvelope` never re-transcode or re-parse the same audio chunk.
+     */
+    internal fun getOrDecodeChunkPcm24k(
+        chunk: TimelineAudioChunk,
+        tempDir: File? = null
+    ): ShortArray {
+        val cached = chunk.cachedPcm24k
+        if (cached != null) return cached
+        val decoded = when {
+            chunk.mimeType.equals("audio/wav", ignoreCase = true) && chunk.file.exists() && chunk.file.length() > 44L -> {
+                runCatching { parseWavToPcm24k(chunk.file.readBytes()) }.getOrDefault(ShortArray(0))
+            }
+            tempDir != null && chunk.file.exists() && chunk.file.length() > 44L -> {
+                val wavFile = transcodeAudioFileToWav16k(chunk.file, tempDir)
+                if (wavFile != null && wavFile.exists() && wavFile.length() > 44L) {
+                    runCatching { parseWavToPcm24k(wavFile.readBytes()) }.getOrDefault(ShortArray(0))
+                } else {
+                    ShortArray(0)
+                }
+            }
+            else -> ShortArray(0)
+        }
+        if (decoded.isNotEmpty()) {
+            chunk.cachedPcm24k = decoded
+        }
+        return decoded
+    }
+
+    /**
      * Computes pure-Kotlin acoustic pitch (female vs male fundamental band) and loudness hints
-     * from any available `audio/wav` chunks produced during audio extraction.
+     * from any available audio chunks produced during audio extraction, reusing cached PCM.
      */
     internal fun estimateCueAcoustics(
         extracted: ExtractedAudioChunks?,
-        cues: List<SubtitleCue>
+        cues: List<SubtitleCue>,
+        tempDir: File? = null
     ): Map<Int, CueAcousticHint> {
         if (extracted == null || cues.isEmpty()) return emptyMap()
-        val wavChunks = extracted.chunks.filter { it.mimeType == "audio/wav" && it.file.exists() && it.file.length() > 44L }
-        if (wavChunks.isEmpty()) return emptyMap()
-
-        val pcmByChunk = wavChunks.mapNotNull { chunk ->
-            val samples = runCatching { parseWavToPcm24k(chunk.file.readBytes()) }.getOrNull()
-            if (samples != null && samples.isNotEmpty()) Triple(chunk.startMs, chunk.durationMs, samples) else null
+        val pcmByChunk = extracted.chunks.mapNotNull { chunk ->
+            val samples = getOrDecodeChunkPcm24k(chunk, tempDir)
+            if (samples.isNotEmpty()) Triple(chunk.startMs, chunk.durationMs, samples) else null
         }
         if (pcmByChunk.isEmpty()) return emptyMap()
 
@@ -1858,41 +1961,8 @@ object DubAudioTimelineProcessor {
         val step = (samples.size / 3).coerceAtLeast(winSize)
         var start = 0
         while (start + winSize <= samples.size && f0Estimates.size < 3) {
-            var frameEnergy = 0.0
-            for (i in 0 until winSize) {
-                val s = samples[start + i].toDouble()
-                frameEnergy += s * s
-            }
-            if (frameEnergy > 1e6) {
-                var bestLag = -1
-                var bestCorr = 0.0
-                for (lag in minLag..maxLag) {
-                    var num = 0.0
-                    var denA = 0.0
-                    var denB = 0.0
-                    val limit = winSize - lag
-                    var i = 0
-                    while (i < limit) {
-                        val a = samples[start + i].toDouble()
-                        val b = samples[start + i + lag].toDouble()
-                        num += a * b
-                        denA += a * a
-                        denB += b * b
-                        i += 2
-                    }
-                    val denom = kotlin.math.sqrt(denA * denB)
-                    if (denom > 1.0) {
-                        val normCorr = num / denom
-                        if (normCorr > bestCorr) {
-                            bestCorr = normCorr
-                            bestLag = lag
-                        }
-                    }
-                }
-                if (bestLag > 0 && bestCorr >= 0.42) {
-                    f0Estimates.add(sampleRate.toDouble() / bestLag.toDouble())
-                }
-            }
+            val f0 = estimateFrameF0Hz(samples, start, winSize, minLag, maxLag, sampleRate)
+            if (f0 > 0.0) f0Estimates.add(f0)
             start += step
         }
 
@@ -1909,6 +1979,49 @@ object DubAudioTimelineProcessor {
         return CueAcousticHint(gender, energyRatio)
     }
 
+    private fun estimateFrameF0Hz(
+        samples: ShortArray,
+        start: Int,
+        winSize: Int,
+        minLag: Int,
+        maxLag: Int,
+        sampleRate: Int
+    ): Double {
+        if (start + winSize > samples.size || maxLag <= minLag) return 0.0
+        var frameEnergy = 0.0
+        for (i in 0 until winSize) {
+            val s = samples[start + i].toDouble()
+            frameEnergy += s * s
+        }
+        if (frameEnergy <= 1e6) return 0.0
+        var bestLag = -1
+        var bestCorr = 0.0
+        for (lag in minLag..maxLag) {
+            var num = 0.0
+            var denA = 0.0
+            var denB = 0.0
+            val limit = winSize - lag
+            var i = 0
+            while (i < limit) {
+                val a = samples[start + i].toDouble()
+                val b = samples[start + i + lag].toDouble()
+                num += a * b
+                denA += a * a
+                denB += b * b
+                i += 2
+            }
+            val denom = kotlin.math.sqrt(denA * denB)
+            if (denom > 1.0) {
+                val normCorr = num / denom
+                if (normCorr > bestCorr) {
+                    bestCorr = normCorr
+                    bestLag = lag
+                }
+            }
+        }
+        return if (bestLag > 0 && bestCorr >= 0.42) sampleRate.toDouble() / bestLag.toDouble() else 0.0
+    }
+
     private fun computeRms(samples: ShortArray): Double {
         if (samples.isEmpty()) return 0.0
         var sumSq = 0.0
@@ -1917,5 +2030,278 @@ object DubAudioTimelineProcessor {
             sumSq += d * d
         }
         return kotlin.math.sqrt(sumSq / samples.size.toDouble())
+    }
+
+    internal data class OfflineSpeechSegment(
+        val startMs: Long,
+        val endMs: Long,
+        val speaker: String,
+        val emotion: String,
+        val syllableCount: Int = 5,
+        val pitchContour: String = "statement"
+    )
+
+    /**
+     * Snaps dialogue line `startMs` and `endMs` timestamps to the actor's true acoustic vocal
+     * onset and offset detected in `10ms` energy frames from the original episode audio track.
+     * Reuses cached chunk PCM so zero duplicate transcoding or disk reading occurs.
+     */
+    internal fun snapLinesToAcousticSpeechEnvelope(
+        lines: List<DubLine>,
+        extracted: ExtractedAudioChunks?,
+        tempDir: File? = null
+    ): List<DubLine> {
+        if (lines.isEmpty() || extracted == null) return lines
+
+        // Build 10ms RMS energy envelope per audio chunk (using cached 24kHz PCM)
+        data class ChunkEnvelope(
+            val chunkStartMs: Long,
+            val chunkDurationMs: Long,
+            val frameRms: FloatArray,
+            val voiceThreshold: Float
+        )
+
+        val envelopes = extracted.chunks.mapNotNull { chunk ->
+            val pcm = getOrDecodeChunkPcm24k(chunk, tempDir)
+            if (pcm.size < OUTPUT_SAMPLE_RATE / 5) return@mapNotNull null
+            val frameSamples = (OUTPUT_SAMPLE_RATE * 10) / 1000 // 10ms = 240 samples at 24kHz
+            val numFrames = pcm.size / frameSamples
+            if (numFrames < 10) return@mapNotNull null
+            val rmsArr = FloatArray(numFrames)
+            for (f in 0 until numFrames) {
+                val base = f * frameSamples
+                var sumSq = 0.0
+                for (i in 0 until frameSamples) {
+                    val v = pcm[base + i].toDouble()
+                    sumSq += v * v
+                }
+                rmsArr[f] = kotlin.math.sqrt(sumSq / frameSamples).toFloat()
+            }
+            val sorted = rmsArr.sorted()
+            val noiseFloor = sorted[(sorted.size * 0.25).toInt().coerceIn(0, sorted.lastIndex)]
+            val peakEnergy = sorted[(sorted.size * 0.90).toInt().coerceIn(0, sorted.lastIndex)]
+            if (peakEnergy - noiseFloor < 180f) return@mapNotNull null
+            val threshold = (noiseFloor + (peakEnergy - noiseFloor) * 0.24f).coerceAtLeast(220f)
+            ChunkEnvelope(
+                chunkStartMs = chunk.startMs,
+                chunkDurationMs = (numFrames * 10L),
+                frameRms = rmsArr,
+                voiceThreshold = threshold
+            )
+        }
+        if (envelopes.isEmpty()) return lines
+
+        val snapped = ArrayList<DubLine>(lines.size)
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            val env = envelopes.firstOrNull {
+                line.startMs >= it.chunkStartMs - 200L &&
+                    line.startMs <= it.chunkStartMs + it.chunkDurationMs + 200L
+            }
+            if (env == null) {
+                snapped.add(line)
+                continue
+            }
+
+            val prevEndFloorMs = if (idx > 0) snapped[idx - 1].endMs + 30L else 0L
+            val nextStartCeilMs = if (idx < lines.lastIndex) lines[idx + 1].startMs - 30L else Long.MAX_VALUE
+
+            // Search [-320ms .. +340ms] around line.startMs for the first sustained (20ms) vocal onset
+            val nominalStartFrame = (((line.startMs - env.chunkStartMs) / 10L).toInt()).coerceIn(0, env.frameRms.lastIndex)
+            val minStartFrame = ((nominalStartFrame - 32).coerceAtLeast(0))
+            val maxStartFrame = ((nominalStartFrame + 34).coerceAtMost(env.frameRms.lastIndex - 1))
+            var onsetFrame = nominalStartFrame
+            for (f in minStartFrame..maxStartFrame) {
+                if (env.frameRms[f] >= env.voiceThreshold && env.frameRms[f + 1] >= env.voiceThreshold * 0.85f) {
+                    onsetFrame = f
+                    break
+                }
+            }
+            val candidateStartMs = (env.chunkStartMs + onsetFrame * 10L)
+                .coerceIn(maxOf(0L, prevEndFloorMs), maxOf(prevEndFloorMs, line.endMs - 350L))
+
+            // Search [-300ms .. +380ms] around line.endMs for the last sustained vocal offset
+            val nominalEndFrame = (((line.endMs - env.chunkStartMs) / 10L).toInt()).coerceIn(onsetFrame + 4, env.frameRms.lastIndex)
+            val minEndFrame = (nominalEndFrame - 30).coerceAtLeast(onsetFrame + 4)
+            val maxEndFrame = (nominalEndFrame + 38).coerceAtMost(env.frameRms.lastIndex)
+            var offsetFrame = nominalEndFrame
+            for (f in maxEndFrame downTo minEndFrame) {
+                if (env.frameRms[f] >= env.voiceThreshold * 0.85f) {
+                    offsetFrame = f
+                    break
+                }
+            }
+            val candidateEndMs = (env.chunkStartMs + (offsetFrame + 1) * 10L)
+                .coerceIn(candidateStartMs + 420L, maxOf(candidateStartMs + 420L, nextStartCeilMs))
+
+            snapped.add(
+                line.copy(
+                    startMs = candidateStartMs,
+                    endMs = candidateEndMs
+                )
+            )
+        }
+        return snapped
+    }
+
+    /**
+     * Pure-Kotlin on-device Voice Activity Detection (VAD) + F0 Pitch Speaker Diarization +
+     * Syllable Nuclei Peak Counter + Intonation Contour Classifier.
+     * Segments 24kHz mono PCM audio into natural speech windows (440ms..4,600ms) and classifies
+     * speaker (`F1`, `F2`, `M1`, `M2`), vocal emotion (`angry`, `excited`, `sad`, `whisper`, `calm`, `neutral`),
+     * articulated syllable count, and terminal intonation (`question`, `exclamation`, `confession`, `statement`).
+     */
+    internal fun detectSpeechSegmentsFromPcm(
+        samples: ShortArray,
+        sampleRate: Int = OUTPUT_SAMPLE_RATE,
+        chunkStartMs: Long = 0L
+    ): List<OfflineSpeechSegment> {
+        val frameMs = 20
+        val frameSamples = ((sampleRate * frameMs) / 1000).coerceAtLeast(160)
+        val numFrames = samples.size / frameSamples
+        if (numFrames < 15) return emptyList()
+
+        val frameRms = DoubleArray(numFrames)
+        for (f in 0 until numFrames) {
+            val base = f * frameSamples
+            var sumSq = 0.0
+            for (i in 0 until frameSamples) {
+                val s = samples[base + i].toDouble()
+                sumSq += s * s
+            }
+            frameRms[f] = kotlin.math.sqrt(sumSq / frameSamples)
+        }
+
+        val sortedRms = frameRms.sorted()
+        val noiseFloor = sortedRms[(sortedRms.size * 0.20).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val highEnergy = sortedRms[(sortedRms.size * 0.88).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val medianVoicedRms = sortedRms[(sortedRms.size * 0.60).toInt().coerceIn(0, sortedRms.lastIndex)].coerceAtLeast(250.0)
+        if (highEnergy - noiseFloor < 160.0) return emptyList()
+
+        val activeThreshold = (noiseFloor + (highEnergy - noiseFloor) * 0.25).coerceAtLeast(220.0)
+        val rawWindows = mutableListOf<IntRange>()
+        var inSpeech = false
+        var segStart = 0
+        var silenceCount = 0
+        val hangOverFrames = 11 // 220ms bridge across micro-pauses inside a sentence
+        val maxFramesPerSegment = 215 // ~4.3s max before splitting at lowest breath valley
+
+        for (f in 0 until numFrames) {
+            val voiced = frameRms[f] >= activeThreshold
+            if (voiced) {
+                if (!inSpeech) {
+                    inSpeech = true
+                    segStart = f
+                }
+                silenceCount = 0
+                if (f - segStart >= maxFramesPerSegment) {
+                    // Split long continuous utterances at the lowest energy valley in the last 360ms
+                    var splitFrame = f
+                    var minValleyRms = Double.MAX_VALUE
+                    val searchStart = (f - 18).coerceAtLeast(segStart + 22)
+                    for (cand in searchStart..f) {
+                        if (frameRms[cand] < minValleyRms) {
+                            minValleyRms = frameRms[cand]
+                            splitFrame = cand
+                        }
+                    }
+                    rawWindows.add(segStart..splitFrame)
+                    segStart = (splitFrame + 1).coerceAtMost(f)
+                    inSpeech = segStart < f
+                }
+            } else if (inSpeech) {
+                silenceCount++
+                if (silenceCount >= hangOverFrames) {
+                    val segEnd = (f - silenceCount + 1).coerceAtLeast(segStart)
+                    if (segEnd - segStart >= 22) { // >= 440ms spoken burst
+                        rawWindows.add(segStart..segEnd)
+                    }
+                    inSpeech = false
+                    silenceCount = 0
+                }
+            }
+        }
+        if (inSpeech && (numFrames - 1 - segStart) >= 22) {
+            rawWindows.add(segStart until numFrames)
+        }
+
+        if (rawWindows.isEmpty()) return emptyList()
+
+        val winSize40ms = ((sampleRate * 40) / 1000).coerceAtLeast(160)
+        val minLag = (sampleRate / 310).coerceAtLeast(12)
+        val maxLag = (sampleRate / 80).coerceAtMost(winSize40ms - 1)
+
+        var femaleIdx = 0
+        var maleIdx = 0
+        var lastGender = "F"
+        return rawWindows.map { frameRange ->
+            val startSample = (frameRange.first * frameSamples).coerceIn(0, samples.size - 1)
+            val endSample = ((frameRange.last + 1) * frameSamples).coerceIn(startSample + 1, samples.size)
+            val slice = samples.copyOfRange(startSample, endSample)
+            val hint = estimateGenderAndEnergyFromPcm(slice, sampleRate, medianVoicedRms)
+            val resolvedGender = when (hint.estimatedGender) {
+                "F", "M" -> {
+                    lastGender = hint.estimatedGender
+                    hint.estimatedGender
+                }
+                else -> lastGender
+            }
+            val speakerId = if (resolvedGender == "F") {
+                if (hint.energyRatio > 1.32f || (femaleIdx++ % 3 == 2)) "F2" else "F1"
+            } else {
+                if (hint.energyRatio > 1.32f || (maleIdx++ % 3 == 2)) "M2" else "M1"
+            }
+            val emotion = when {
+                hint.energyRatio >= 1.52f -> "angry"
+                hint.energyRatio >= 1.25f -> "excited"
+                hint.energyRatio <= 0.58f -> "whisper"
+                hint.energyRatio <= 0.78f -> "sad"
+                else -> "neutral"
+            }
+
+            // Count distinct vowel-nucleus syllable peaks (spaced >= 120ms = 6 frames apart)
+            val syllableThreshold = activeThreshold * 1.08
+            var syllablePeaks = 0
+            var lastPeakFrame = -10
+            for (f in (frameRange.first + 1) until frameRange.last) {
+                val prev = frameRms[f - 1]
+                val curr = frameRms[f]
+                val next = frameRms[f + 1]
+                if (curr >= syllableThreshold && curr >= prev && curr >= next && (f - lastPeakFrame) >= 6) {
+                    syllablePeaks++
+                    lastPeakFrame = f
+                }
+            }
+            val durationMs = ((frameRange.last - frameRange.first + 1) * frameMs).toLong().coerceAtLeast(450L)
+            val durationSyllableEstimate = ((durationMs * 4.2) / 1000.0).roundToInt().coerceIn(2, 18)
+            val resolvedSyllables = if (syllablePeaks >= 2) {
+                ((syllablePeaks * 2 + durationSyllableEstimate) / 3).coerceIn(2, 18)
+            } else {
+                durationSyllableEstimate
+            }
+
+            // Compare initial vs terminal F0 pitch to classify interrogative (?) vs imperative (!) vs statement (.)
+            val headF0 = if (slice.size >= winSize40ms * 2) {
+                estimateFrameF0Hz(slice, (slice.size * 0.12).toInt(), winSize40ms, minLag, maxLag, sampleRate)
+            } else 0.0
+            val tailF0 = if (slice.size >= winSize40ms * 2) {
+                estimateFrameF0Hz(slice, (slice.size * 0.68).toInt().coerceAtMost(slice.size - winSize40ms), winSize40ms, minLag, maxLag, sampleRate)
+            } else 0.0
+            val pitchContour = when {
+                headF0 > 0.0 && tailF0 > headF0 * 1.11 -> "question"
+                emotion == "angry" || emotion == "excited" || (headF0 > 0.0 && tailF0 > 0.0 && tailF0 < headF0 * 0.85 && hint.energyRatio > 1.15f) -> "exclamation"
+                emotion == "sad" || emotion == "whisper" -> "confession"
+                else -> "statement"
+            }
+
+            OfflineSpeechSegment(
+                startMs = chunkStartMs + frameRange.first * frameMs.toLong(),
+                endMs = chunkStartMs + (frameRange.last + 1) * frameMs.toLong(),
+                speaker = speakerId,
+                emotion = emotion,
+                syllableCount = resolvedSyllables,
+                pitchContour = pitchContour
+            )
+        }
     }
 }

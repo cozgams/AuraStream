@@ -56,10 +56,12 @@ fun SettingsScreen(
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
     val keyPoolState by AuraGeminiKeyManager.poolState.collectAsStateWithLifecycle()
+    val offlineVoicePackState by OfflineVoicePackManager.state.collectAsStateWithLifecycle()
 
     var showAboutDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showAiKeysDialog by remember { mutableStateOf(false) }
+    var showAdvancedSettings by remember { mutableStateOf(false) }
     var openDialogAfterManualCheck by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.appUpdateState.isChecking, uiState.appUpdateState.availableUpdate) {
@@ -77,6 +79,7 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(context, uiState.offlineEpisodes.size) {
+        OfflineVoicePackManager.ensureInitialized(context)
         viewModel.refreshCacheBreakdown(context)
         viewModel.refreshWifiLinkMetrics()
     }
@@ -104,6 +107,7 @@ fun SettingsScreen(
     val aiStatusDotColor = when {
         keyPoolState.activeGreenCount > 0 -> auraColors.success
         !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> auraColors.success
+        offlineVoicePackState.isInstalled -> auraColors.success
         keyPoolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> auraColors.warning
         keyPoolState.overallStatus == GeminiKeyStatus.CHECKING -> auraColors.accent
         keyPoolState.hasAnyKey && keyPoolState.overallStatus == GeminiKeyStatus.UNCHECKED -> auraColors.warning
@@ -112,6 +116,7 @@ fun SettingsScreen(
     val aiStatusShortLabel = when {
         keyPoolState.activeGreenCount > 0 -> "${keyPoolState.activeGreenCount} active"
         !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> "Built-in AI"
+        offlineVoicePackState.isInstalled -> "Offline AI"
         keyPoolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> "Cooling down"
         keyPoolState.overallStatus == GeminiKeyStatus.CHECKING -> "Verifying..."
         keyPoolState.hasAnyKey -> "Needs check"
@@ -120,7 +125,8 @@ fun SettingsScreen(
     val aiStatusSubtitle = when {
         keyPoolState.activeGreenCount > 0 -> "Multi-key rotation active (${keyPoolState.slots.size} saved)"
         !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> "Firebase AI active · Optional Studio keys supported"
-        isPublicEdition -> "Add a free Google AI Studio key for AI voice dubbing"
+        offlineVoicePackState.isInstalled -> "Offline AI Pack ready · Optional Studio keys supported"
+        isPublicEdition -> "Add a free Google AI Studio key for cloud AI dubbing"
         else -> "Add a free Google AI Studio key for faster dubbing"
     }
 
@@ -331,6 +337,92 @@ fun SettingsScreen(
                             onClick = { showAiKeysDialog = true }
                         )
                         SettingsDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 64.dp)
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .testTag("settings_offline_voice_pack_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SettingsIconBadge(
+                                icon = Icons.Default.GraphicEq,
+                                tint = if (offlineVoicePackState.isInstalled) auraColors.success else auraColors.accent,
+                                containerColor = if (offlineVoicePackState.isInstalled) {
+                                    auraColors.success.copy(alpha = 0.14f)
+                                } else {
+                                    auraColors.accentSoft
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Offline AI Voice & Lip-Sync Pack",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = if (offlineVoicePackState.isInstalled) {
+                                        "Ready offline (${formatBytes(offlineVoicePackState.installedSizeBytes)}) · ${offlineVoicePackState.lipSyncStatusLabel}"
+                                    } else if (offlineVoicePackState.isInstalling) {
+                                        offlineVoicePackState.statusSummary
+                                    } else {
+                                        "12 MB acoustic VAD + WSOLA lip-sync pack for zero-key offline dubbing"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = auraColors.textMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    if (!offlineVoicePackState.isInstalling) {
+                                        if (offlineVoicePackState.isInstalled) {
+                                            viewModel.showToast("Offline AI Voice & Lip-Sync Pack is installed and active")
+                                        } else {
+                                            OfflineVoicePackManager.installOfflineVoicePack(context) { ok ->
+                                                if (ok) {
+                                                    viewModel.showToast("Offline AI Voice & Lip-Sync Pack ready for zero-key dubbing")
+                                                } else {
+                                                    viewModel.showToast("Could not finish installing Offline AI Pack")
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !offlineVoicePackState.isInstalling,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = if (offlineVoicePackState.isInstalled) {
+                                        auraColors.success.copy(alpha = 0.14f)
+                                    } else {
+                                        auraColors.accentSoft
+                                    },
+                                    contentColor = if (offlineVoicePackState.isInstalled) {
+                                        auraColors.success
+                                    } else {
+                                        auraColors.accent
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_offline_voice_pack_button")
+                            ) {
+                                Text(
+                                    text = when {
+                                        offlineVoicePackState.isInstalling -> "${offlineVoicePackState.installProgressPercent}%"
+                                        offlineVoicePackState.isInstalled -> "Ready"
+                                        else -> "Download"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        SettingsDivider()
                         SettingsToggleRow(
                             icon = Icons.Default.RecordVoiceOver,
                             title = "Auto-Dub Downloads",
@@ -342,11 +434,11 @@ fun SettingsScreen(
                     }
                 }
 
-                // 3. Playback & Downloads
+                // 3. Playback
                 item(key = "settings_playback") {
                     SettingsSectionContainer(
-                        title = "Playback & Downloads",
-                        subtitle = "Feed behavior, pre-buffering, and offline rules"
+                        title = "Playback",
+                        subtitle = "Feed behavior and instant start preferences"
                     ) {
                         SettingsToggleRow(
                             icon = Icons.Default.Bolt,
@@ -373,146 +465,10 @@ fun SettingsScreen(
                             checked = uiState.muteOnStartup,
                             onCheckedChange = { viewModel.setMuteOnStartup(it) }
                         )
-                        SettingsDivider()
-                        SettingsToggleRow(
-                            icon = Icons.Default.DownloadForOffline,
-                            title = "Auto-Download Next",
-                            subtitle = "Save the upcoming episode automatically on Wi-Fi",
-                            checked = uiState.autoDownloadNext,
-                            onCheckedChange = { viewModel.setAutoDownloadNext(it) }
-                        )
-                        SettingsDivider()
-                        SettingsToggleRow(
-                            icon = Icons.Default.Wifi,
-                            title = "Wi-Fi Only Downloads",
-                            subtitle = "Pause offline downloads on mobile data",
-                            checked = uiState.wifiOnlyDownload,
-                            onCheckedChange = { viewModel.setWifiOnlyDownload(it) }
-                        )
                     }
                 }
 
-                // 4. Network & Speed (Personal Edition only)
-                if (!AuraSecurityGuard.isPublicRestrictedUi) {
-                    item(key = "settings_network") {
-                        val metrics = uiState.wifiMetrics
-                        val activeBaseHost = remember(uiState.baseLineUrl) {
-                            AuraSecurityGuard.publicSafeNodeName(uiState.baseLineUrl)
-                        }
-                        val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
-                            uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
-                        }
-                        val linkSummary = remember(metrics) {
-                            buildString {
-                                append(metrics.transportLabel)
-                                if (metrics.frequencyLabel.isNotBlank()) {
-                                    append(" · ")
-                                    append(metrics.frequencyLabel)
-                                }
-                                if (metrics.linkSpeedMbps > 0) {
-                                    append(" · ${metrics.linkSpeedMbps} Mbps")
-                                } else if (metrics.downstreamCapMbps > 0) {
-                                    append(" · ~${metrics.downstreamCapMbps} Mbps")
-                                }
-                            }
-                        }
-                        val signalLabel = remember(metrics) {
-                            when {
-                                !metrics.isConnected -> "Offline"
-                                !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo active" else "Standard"
-                                metrics.signalBars >= 4 -> "Excellent signal"
-                                metrics.signalBars == 3 -> "Strong signal"
-                                metrics.signalBars == 2 -> "Fair signal"
-                                metrics.signalBars == 1 -> "Weak signal"
-                                else -> "Connected"
-                            }
-                        }
-
-                        SettingsSectionContainer(
-                            title = "Network & Speed",
-                            subtitle = "Streaming route and Wi-Fi acceleration"
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp)
-                                    .testTag("settings_wifi_status_row"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SettingsIconBadge(
-                                    icon = Icons.Default.Speed,
-                                    tint = if (metrics.isConnected) auraColors.success else auraColors.textMuted,
-                                    containerColor = if (metrics.isConnected) auraColors.success.copy(alpha = 0.13f) else auraColors.surface2
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = linkSummary,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = auraColors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = signalLabel,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = auraColors.textMuted
-                                    )
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accentSoft else auraColors.surface2
-                                ) {
-                                    Text(
-                                        text = when {
-                                            metrics.turboLockHeld -> "Turbo On"
-                                            uiState.wifiTurboMode -> "Ready"
-                                            else -> "Eco"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
-                            }
-                            SettingsDivider()
-                            SettingsToggleRow(
-                                icon = Icons.Default.NetworkCheck,
-                                title = "Wi-Fi Max Speed Mode",
-                                subtitle = "Low-latency Wi-Fi lock, HTTP/2 pool, and multi-part downloads",
-                                checked = uiState.wifiTurboMode,
-                                testTag = "settings_wifi_turbo_switch",
-                                onCheckedChange = { viewModel.setWifiTurboMode(it) }
-                            )
-                            SettingsDivider()
-                            SettingsToggleRow(
-                                icon = Icons.Default.AutoMode,
-                                title = "Auto-Select Fastest Mirror",
-                                subtitle = "Switch automatically to the lowest-latency server",
-                                checked = uiState.autoLine,
-                                testTag = "settings_auto_line_switch",
-                                onCheckedChange = { viewModel.setAutoLine(it) }
-                            )
-                            SettingsDivider()
-                            SettingsNavigationRow(
-                                icon = Icons.Default.Dns,
-                                title = "Switch to Fastest Mirror",
-                                subtitle = "Test mirrors and switch now",
-                                trailingText = when {
-                                    uiState.isProbingLines -> "Testing..."
-                                    fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
-                                    else -> activeBaseHost
-                                },
-                                testTag = "settings_fastest_mirror_button",
-                                onClick = { viewModel.switchToFastestMirror() }
-                            )
-                        }
-                    }
-                }
-
-                // 5. Storage & Cache
+                // 4. Storage & Cache (with collapsed Advanced Network & Cache drawer)
                 item(key = "settings_storage") {
                     val hasMeasuredStorage = breakdown.freeStorageBytes >= 0L
                     val estCapacityEps = remember(breakdown.freeStorageBytes, uiState.downloadQuality, uiState.offlineEpisodes) {
@@ -551,49 +507,6 @@ fun SettingsScreen(
                             onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
                         )
                         SettingsDivider()
-                        SettingsNavigationRow(
-                            icon = Icons.Default.Notifications,
-                            title = "Download Notifications",
-                            subtitle = "Show progress alerts while saving episodes",
-                            trailingText = if (notificationsGranted) "Allowed" else "Off",
-                            trailingColor = if (notificationsGranted) auraColors.success else auraColors.warning,
-                            statusDotColor = if (notificationsGranted) auraColors.success else auraColors.warning,
-                            testTag = "settings_notification_perm_button",
-                            onClick = { openNotificationSettings(context) }
-                        )
-                        if (!AuraSecurityGuard.isPublicRestrictedUi) {
-                            SettingsDivider()
-                            SettingsCacheActionRow(
-                                icon = Icons.Default.VideoLibrary,
-                                title = "Video Pre-Buffer",
-                                subtitle = "Cap ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode start",
-                                sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
-                                actionLabel = "Clear",
-                                testTag = "clear_video_prebuffer_button",
-                                onAction = { viewModel.clearVideoPrebufferCache(context) }
-                            )
-                            SettingsDivider()
-                            SettingsCacheActionRow(
-                                icon = Icons.Default.Image,
-                                title = "Cover Image Cache",
-                                subtitle = "Cached posters for smooth scrolling",
-                                sizeLabel = formatBytes(breakdown.coverImageBytes),
-                                actionLabel = "Clear",
-                                testTag = "clear_cover_cache_button",
-                                onAction = { viewModel.clearCoverImageCache(context) }
-                            )
-                            SettingsDivider()
-                            SettingsCacheActionRow(
-                                icon = Icons.Default.CloudDone,
-                                title = "API Metadata Cache",
-                                subtitle = "Cached feed lists and stream lookups",
-                                sizeLabel = "${breakdown.apiCacheEntries} items",
-                                actionLabel = "Clear",
-                                testTag = "clear_api_cache_button",
-                                onAction = { viewModel.clearApiMetadataCache(context) }
-                            )
-                        }
-                        SettingsFullDivider()
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -641,6 +554,221 @@ fun SettingsScreen(
                                     fontWeight = FontWeight.Bold,
                                     color = auraColors.onAccent,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                        SettingsFullDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .clickable { showAdvancedSettings = !showAdvancedSettings }
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("settings_advanced_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SettingsIconBadge(
+                                icon = Icons.Default.Tune,
+                                tint = auraColors.textSecondary,
+                                containerColor = auraColors.surface2
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Advanced Network & Cache",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = if (showAdvancedSettings) {
+                                        "Tap to hide network routing, download rules & cache buckets"
+                                    } else {
+                                        "Download rules, Wi-Fi routing & granular cache buckets"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = auraColors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showAdvancedSettings) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (showAdvancedSettings) "Hide advanced settings" else "Show advanced settings",
+                                tint = auraColors.textMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        if (showAdvancedSettings) {
+                            SettingsDivider()
+                            SettingsToggleRow(
+                                icon = Icons.Default.DownloadForOffline,
+                                title = "Auto-Download Next",
+                                subtitle = "Save the upcoming episode automatically on Wi-Fi",
+                                checked = uiState.autoDownloadNext,
+                                onCheckedChange = { viewModel.setAutoDownloadNext(it) }
+                            )
+                            SettingsDivider()
+                            SettingsToggleRow(
+                                icon = Icons.Default.Wifi,
+                                title = "Wi-Fi Only Downloads",
+                                subtitle = "Pause offline downloads on mobile data",
+                                checked = uiState.wifiOnlyDownload,
+                                onCheckedChange = { viewModel.setWifiOnlyDownload(it) }
+                            )
+                            SettingsDivider()
+                            SettingsNavigationRow(
+                                icon = Icons.Default.Notifications,
+                                title = "Download Notifications",
+                                subtitle = "Show progress alerts while saving episodes",
+                                trailingText = if (notificationsGranted) "Allowed" else "Off",
+                                trailingColor = if (notificationsGranted) auraColors.success else auraColors.warning,
+                                statusDotColor = if (notificationsGranted) auraColors.success else auraColors.warning,
+                                testTag = "settings_notification_perm_button",
+                                onClick = { openNotificationSettings(context) }
+                            )
+
+                            if (!AuraSecurityGuard.isPublicRestrictedUi) {
+                                val metrics = uiState.wifiMetrics
+                                val activeBaseHost = remember(uiState.baseLineUrl) {
+                                    AuraSecurityGuard.publicSafeNodeName(uiState.baseLineUrl)
+                                }
+                                val fastestProbe = remember(uiState.lineProbes, uiState.baseLineUrl) {
+                                    uiState.lineProbes.firstOrNull { it.ok && it.url == uiState.baseLineUrl }
+                                }
+                                val linkSummary = remember(metrics) {
+                                    buildString {
+                                        append(metrics.transportLabel)
+                                        if (metrics.frequencyLabel.isNotBlank()) {
+                                            append(" · ")
+                                            append(metrics.frequencyLabel)
+                                        }
+                                        if (metrics.linkSpeedMbps > 0) {
+                                            append(" · ${metrics.linkSpeedMbps} Mbps")
+                                        } else if (metrics.downstreamCapMbps > 0) {
+                                            append(" · ~${metrics.downstreamCapMbps} Mbps")
+                                        }
+                                    }
+                                }
+                                val signalLabel = remember(metrics) {
+                                    when {
+                                        !metrics.isConnected -> "Offline"
+                                        !metrics.isWifi -> if (metrics.turboLockHeld) "Turbo active" else "Standard"
+                                        metrics.signalBars >= 4 -> "Excellent signal"
+                                        metrics.signalBars == 3 -> "Strong signal"
+                                        metrics.signalBars == 2 -> "Fair signal"
+                                        metrics.signalBars == 1 -> "Weak signal"
+                                        else -> "Connected"
+                                    }
+                                }
+
+                                SettingsDivider()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                                        .testTag("settings_wifi_status_row"),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SettingsIconBadge(
+                                        icon = Icons.Default.Speed,
+                                        tint = if (metrics.isConnected) auraColors.success else auraColors.textMuted,
+                                        containerColor = if (metrics.isConnected) auraColors.success.copy(alpha = 0.13f) else auraColors.surface2
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = linkSummary,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = auraColors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = signalLabel,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = auraColors.textMuted
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accentSoft else auraColors.surface2
+                                    ) {
+                                        Text(
+                                            text = when {
+                                                metrics.turboLockHeld -> "Turbo On"
+                                                uiState.wifiTurboMode -> "Ready"
+                                                else -> "Eco"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (metrics.turboLockHeld || uiState.wifiTurboMode) auraColors.accent else auraColors.textMuted,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
+                                SettingsDivider()
+                                SettingsToggleRow(
+                                    icon = Icons.Default.NetworkCheck,
+                                    title = "Wi-Fi Max Speed Mode",
+                                    subtitle = "Low-latency Wi-Fi lock, HTTP/2 pool, and multi-part downloads",
+                                    checked = uiState.wifiTurboMode,
+                                    testTag = "settings_wifi_turbo_switch",
+                                    onCheckedChange = { viewModel.setWifiTurboMode(it) }
+                                )
+                                SettingsDivider()
+                                SettingsToggleRow(
+                                    icon = Icons.Default.AutoMode,
+                                    title = "Auto-Select Fastest Mirror",
+                                    subtitle = "Switch automatically to the lowest-latency server",
+                                    checked = uiState.autoLine,
+                                    testTag = "settings_auto_line_switch",
+                                    onCheckedChange = { viewModel.setAutoLine(it) }
+                                )
+                                SettingsDivider()
+                                SettingsNavigationRow(
+                                    icon = Icons.Default.Dns,
+                                    title = "Switch to Fastest Mirror",
+                                    subtitle = "Test mirrors and switch now",
+                                    trailingText = when {
+                                        uiState.isProbingLines -> "Testing..."
+                                        fastestProbe != null -> "${fastestProbe.name} (${fastestProbe.ms} ms)"
+                                        else -> activeBaseHost
+                                    },
+                                    testTag = "settings_fastest_mirror_button",
+                                    onClick = { viewModel.switchToFastestMirror() }
+                                )
+                                SettingsDivider()
+                                SettingsCacheActionRow(
+                                    icon = Icons.Default.VideoLibrary,
+                                    title = "Video Pre-Buffer",
+                                    subtitle = "Cap ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode start",
+                                    sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
+                                    actionLabel = "Clear",
+                                    testTag = "clear_video_prebuffer_button",
+                                    onAction = { viewModel.clearVideoPrebufferCache(context) }
+                                )
+                                SettingsDivider()
+                                SettingsCacheActionRow(
+                                    icon = Icons.Default.Image,
+                                    title = "Cover Image Cache",
+                                    subtitle = "Cached posters for smooth scrolling",
+                                    sizeLabel = formatBytes(breakdown.coverImageBytes),
+                                    actionLabel = "Clear",
+                                    testTag = "clear_cover_cache_button",
+                                    onAction = { viewModel.clearCoverImageCache(context) }
+                                )
+                                SettingsDivider()
+                                SettingsCacheActionRow(
+                                    icon = Icons.Default.CloudDone,
+                                    title = "API Metadata Cache",
+                                    subtitle = "Cached feed lists and stream lookups",
+                                    sizeLabel = "${breakdown.apiCacheEntries} items",
+                                    actionLabel = "Clear",
+                                    testTag = "clear_api_cache_button",
+                                    onAction = { viewModel.clearApiMetadataCache(context) }
                                 )
                             }
                         }
