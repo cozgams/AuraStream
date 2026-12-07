@@ -276,11 +276,26 @@ object AppUpdater {
                 ?: root["url"]?.jsonPrimitive?.contentOrNull)
                 ?.trim()
                 .orEmpty()
-            val isR2PublicManifest = root["channel"]?.jsonPrimitive?.contentOrNull?.equals("public", ignoreCase = true) == true ||
-                root["filename"]?.jsonPrimitive?.contentOrNull?.endsWith(".apk", ignoreCase = true) == true
+            val channel = root["channel"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            val manifestFilename = (root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: root["filename"]?.jsonPrimitive?.contentOrNull?.trim()).orEmpty()
+            val filenameLower = manifestFilename.lowercase()
+            val isR2PublicManifest = channel == "public" ||
+                filenameLower.contains("public") ||
+                (channel.isEmpty() && filenameLower.endsWith(".apk") && !filenameLower.contains("personal") && rawUrl.isBlank())
+            val isPersonalOnlyManifest = channel == "personal" || filenameLower.contains("personal")
+
+            // Never cross-update Personal Edition with a Public Edition APK or vice versa.
+            if (!isPublicEdition && isR2PublicManifest) {
+                return null
+            }
+            if (isPublicEdition && isPersonalOnlyManifest && !isR2PublicManifest) {
+                return null
+            }
+
             val directUrl = when {
                 rawUrl.startsWith("https://", ignoreCase = true) -> rawUrl
-                isR2PublicManifest -> CLOUDFLARE_R2_FALLBACK_APK_URL
+                isR2PublicManifest && isPublicEdition -> CLOUDFLARE_R2_FALLBACK_APK_URL
                 else -> ""
             }
             if (directUrl.startsWith("https://", ignoreCase = true)) {
@@ -289,9 +304,8 @@ object AppUpdater {
                 } else {
                     "AuraStream_v${normalizeVersion(tagName)}_personal_release.apk"
                 }
-                val assetName = (root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
-                    ?: root["filename"]?.jsonPrimitive?.contentOrNull?.trim())
-                    ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
+                val assetName = manifestFilename
+                    .takeIf { it.endsWith(".apk", ignoreCase = true) }
                     ?: defaultAssetName
                 val sizeBytes = root["size"]?.jsonPrimitive?.longOrNull
                     ?: root["size_bytes"]?.jsonPrimitive?.longOrNull
@@ -400,14 +414,42 @@ object AppUpdater {
         }.getOrDefault(false)
     }
 
+    internal fun verifyApkPackageMatches(context: Context, file: File): Boolean {
+        if (!verifyInstallableApkArchive(file)) return false
+        val expectedPkg = context.packageName.trim()
+        if (expectedPkg.isEmpty()) return true
+        val archivePkg = runCatching {
+            @Suppress("DEPRECATION")
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageArchiveInfo(
+                    file.absolutePath,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0L)
+                )
+            } else {
+                context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            }
+            info?.packageName?.trim()
+        }.getOrNull()
+        // If PackageManager returned archive metadata, require exact packageName match so
+        // Personal Edition never installs Public Edition (or vice versa).
+        return archivePkg.isNullOrEmpty() || archivePkg == expectedPkg
+    }
+
     internal tailrec fun findActivity(context: Context?): Activity? = when (context) {
         is Activity -> context
         is ContextWrapper -> findActivity(context.baseContext)
         else -> null
     }
 
-    private fun fetchStoreManifestFallback(currentVersion: String): AppUpdateInfo? {
-        val fallbackUrls = listOf(OFFICIAL_STORE_VERSION_JSON_URL, CLOUDFLARE_R2_RELEASE_JSON_URL)
+    private fun fetchStoreManifestFallback(
+        currentVersion: String,
+        isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
+    ): AppUpdateInfo? {
+        val fallbackUrls = if (isPublicEdition) {
+            listOf(OFFICIAL_STORE_VERSION_JSON_URL, CLOUDFLARE_R2_RELEASE_JSON_URL)
+        } else {
+            listOf(OFFICIAL_STORE_VERSION_JSON_URL)
+        }
         for (manifestUrl in fallbackUrls) {
             val parsed = runCatching {
                 val req = Request.Builder()
@@ -418,7 +460,11 @@ object AppUpdater {
                     .build()
                 client(15L).newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        parseLatestReleaseJson(resp.body?.string().orEmpty(), currentVersion)
+                        parseLatestReleaseJson(
+                            jsonText = resp.body?.string().orEmpty(),
+                            currentVersion = currentVersion,
+                            isPublicEdition = isPublicEdition
+                        )
                     } else {
                         null
                     }
@@ -480,7 +526,7 @@ object AppUpdater {
         val finalFile = targetApkFile(context, update)
 
         val cachedSizeMatches = update.sizeBytes <= 0L || finalFile.length() == update.sizeBytes
-        if (cachedSizeMatches && verifyInstallableApkArchive(finalFile)) {
+        if (cachedSizeMatches && verifyApkPackageMatches(context, finalFile)) {
             val len = finalFile.length()
             onProgress(len, len, 100)
             return@withContext Result.success(finalFile)
@@ -631,10 +677,10 @@ object AppUpdater {
                     if (expectedTotalBytes > 0L && downloaded < expectedTotalBytes) {
                         throw java.io.IOException("Incomplete APK download ($downloaded / $expectedTotalBytes bytes)")
                     }
-                    if (!verifyInstallableApkArchive(tempFile)) {
+                    if (!verifyApkPackageMatches(context, tempFile)) {
                         tempFile.delete()
                         tempMetaFile.delete()
-                        throw IllegalStateException("Downloaded APK failed integrity check")
+                        throw IllegalStateException("Downloaded APK failed integrity or edition check")
                     }
                     if (finalFile.exists()) finalFile.delete()
                     if (!tempFile.renameTo(finalFile)) {
@@ -676,7 +722,7 @@ object AppUpdater {
     }
 
     fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
-        if (!verifyInstallableApkArchive(apkFile)) return InstallLaunchResult.FILE_INVALID
+        if (!verifyApkPackageMatches(context, apkFile)) return InstallLaunchResult.FILE_INVALID
         return runCatching {
             val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
             val launchContext: Context = hostActivity ?: context

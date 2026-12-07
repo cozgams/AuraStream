@@ -111,6 +111,21 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     awaitClose { removeAuthStateListener(listener) }
 }
 
+internal enum class TrimMemoryAction {
+    NONE,
+    GENTLE_TRIM,
+    FULL_CLEAR
+}
+
+@Suppress("DEPRECATION")
+internal fun resolveTrimMemoryAction(level: Int): TrimMemoryAction = when {
+    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> TrimMemoryAction.FULL_CLEAR
+    level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> TrimMemoryAction.GENTLE_TRIM
+    else -> TrimMemoryAction.NONE
+}
+
 class MainActivity : ComponentActivity() {
     companion object {
         const val MEDIA_KEY_PLAY_PAUSE = 1
@@ -167,8 +182,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // Android 12+ (API 31+) enters PiP seamlessly via setAutoEnterEnabled(true) in syncPipParams.
         if (isVideoOrAdEligibleForPip &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
             !isInPictureInPictureMode
         ) {
@@ -236,20 +252,16 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+        when (resolveTrimMemoryAction(level)) {
+            TrimMemoryAction.FULL_CLEAR -> {
                 AesImageDecryptor.clearMemoryCache()
                 AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
-                AesImageDecryptor.clearMemoryCache()
-                AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
-            }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+            TrimMemoryAction.GENTLE_TRIM -> {
                 AesImageDecryptor.trimCache(0.4f)
                 AuraApiClient.trimMemoryCache(12)
             }
+            TrimMemoryAction.NONE -> Unit
         }
     }
 

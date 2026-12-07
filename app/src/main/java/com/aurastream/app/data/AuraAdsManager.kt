@@ -404,7 +404,8 @@ object AuraAdsManager {
     ): Boolean {
         if (provider == AdProvider.NONE) return false
         val failedAt = providerFailureTimestamps[provider] ?: return false
-        if (nowMs - failedAt >= PROVIDER_FAILURE_COOLDOWN_MS) {
+        val elapsed = nowMs - failedAt
+        if (elapsed < 0L || elapsed >= PROVIDER_FAILURE_COOLDOWN_MS) {
             providerFailureTimestamps.remove(provider, failedAt)
             return false
         }
@@ -673,8 +674,10 @@ object AuraAdsManager {
         ) {
             return false
         }
+        var previousClickAtMs = 0L
         val allowedToOpen = synchronized(pacingLock) {
             val prevClick = lastExternalAdClickAtMs
+            previousClickAtMs = prevClick
             if (prevClick > 0L && (nowMs - prevClick) in 0 until SMARTLINK_CLICK_DEBOUNCE_MS) {
                 false
             } else {
@@ -686,11 +689,25 @@ object AuraAdsManager {
             return false
         }
 
-        testExternalBrowserLauncherOverride?.let { launcher ->
-            return launcher(resolved)
+        fun rollbackDebounceIfStillCurrent() {
+            synchronized(pacingLock) {
+                if (lastExternalAdClickAtMs == nowMs) {
+                    lastExternalAdClickAtMs = previousClickAtMs
+                }
+            }
         }
 
-        val launchContext = context ?: appContext ?: return false
+        testExternalBrowserLauncherOverride?.let { launcher ->
+            val ok = launcher(resolved)
+            if (!ok) rollbackDebounceIfStillCurrent()
+            return ok
+        }
+
+        val launchContext = context ?: appContext
+        if (launchContext == null) {
+            rollbackDebounceIfStillCurrent()
+            return false
+        }
         val uri = Uri.parse(resolved)
         val launchedCustomTab = runCatching {
             val darkParams = CustomTabColorSchemeParams.Builder()
@@ -711,7 +728,7 @@ object AuraAdsManager {
         }.getOrDefault(false)
         if (launchedCustomTab) return true
 
-        return runCatching {
+        val launchedFallback = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 if (launchContext !is Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -720,6 +737,10 @@ object AuraAdsManager {
             launchContext.startActivity(intent)
             true
         }.getOrDefault(false)
+        if (!launchedFallback) {
+            rollbackDebounceIfStillCurrent()
+        }
+        return launchedFallback
     }
 
     fun setPipModeState(inPip: Boolean) {
@@ -767,7 +788,7 @@ object AuraAdsManager {
         if (!adsEnabled) return false
         if (isVideoScreen || isCleanViewOrLocked) return false
         if (transitionsSinceLastAd < MIN_TRANSITIONS_BEFORE_INTERSTITIAL) return false
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) return false
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) return false
         return true
     }
 
@@ -786,7 +807,6 @@ object AuraAdsManager {
         }
         val backups = activeSmartlinkUrls().filterNot { it.equals(primaryCandidate, ignoreCase = true) }
         for (backupUrl in backups) {
-            lastExternalAdClickAtMs = 0L
             if (openExternalAdUrl(context = context, rawUrl = backupUrl, nowMs = nowMs)) {
                 return true
             }
@@ -805,10 +825,10 @@ object AuraAdsManager {
         if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
             return@synchronized false
         }
-        if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) < VIDEO_WATCH_AD_COOLDOWN_MS) {
+        if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
             return@synchronized false
         }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < VIDEO_WATCH_AD_COOLDOWN_MS) {
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
             return@synchronized false
         }
         val activeActivity = resolveActiveActivity(context)
@@ -846,7 +866,7 @@ object AuraAdsManager {
 
         if (_isInPipModeFlow.value) return@synchronized false
         if (nextCount < EPISODES_PER_AD_BREAK) return@synchronized false
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) {
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
             return@synchronized false
         }
 
@@ -874,7 +894,7 @@ object AuraAdsManager {
         if (!isAdsEnabled || _isInPipModeFlow.value || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
             return@synchronized false
         }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) < INTERSTITIAL_COOLDOWN_MS) {
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
             return@synchronized false
         }
 

@@ -41,27 +41,29 @@ class LocalAccountStore internal constructor(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     )
 
+    private val accountLock = Any()
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    fun loadActiveSession(): LocalSession? {
-        val raw = prefs.getString(KEY_ACTIVE_SESSION, null) ?: return null
-        return runCatching {
+    fun loadActiveSession(): LocalSession? = synchronized(accountLock) {
+        val raw = prefs.getString(KEY_ACTIVE_SESSION, null) ?: return@synchronized null
+        runCatching {
             json.decodeFromString<LocalSession>(raw)
         }.getOrNull()
     }
 
-    fun saveActiveSession(session: LocalSession) {
+    fun saveActiveSession(session: LocalSession) = synchronized(accountLock) {
         prefs.edit().putString(KEY_ACTIVE_SESSION, json.encodeToString(session)).apply()
     }
 
-    fun clearActiveSession() {
+    fun clearActiveSession() = synchronized(accountLock) {
         prefs.edit().remove(KEY_ACTIVE_SESSION).apply()
     }
 
-    fun startGuestSession(customName: String = "Guest Viewer"): LocalSession {
+    fun startGuestSession(customName: String = "Guest Viewer"): LocalSession = synchronized(accountLock) {
         val existingName = prefs.getString(KEY_GUEST_NAME, null)?.takeIf { it.isNotBlank() }
         val resolvedName = existingName ?: customName.trim().ifBlank { "Guest Viewer" }.take(60)
         val session = LocalSession(
@@ -71,14 +73,14 @@ class LocalAccountStore internal constructor(
             accountKey = GUEST_ACCOUNT_KEY
         )
         saveActiveSession(session)
-        return session
+        session
     }
 
     fun startGoogleFallbackSession(
         email: String,
         displayName: String,
         googleUid: String = ""
-    ): LocalSession {
+    ): LocalSession = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         val cleanName = displayName.trim().take(60).ifBlank {
             normalizedEmail.substringBefore("@").take(40).ifBlank { "Google Account" }
@@ -99,30 +101,30 @@ class LocalAccountStore internal constructor(
             accountKey = computeGoogleAccountKey(uidSeed)
         )
         saveActiveSession(session)
-        return session
+        session
     }
 
     fun registerEmailAccount(
         displayName: String,
         email: String,
         password: String
-    ): Result<LocalSession> {
+    ): Result<LocalSession> = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         if (!isValidEmail(normalizedEmail)) {
-            return Result.failure(IllegalArgumentException("Please enter a valid email address."))
+            return@synchronized Result.failure(IllegalArgumentException("Please enter a valid email address."))
         }
         if (password.length < MIN_PASSWORD_LENGTH) {
-            return Result.failure(
+            return@synchronized Result.failure(
                 IllegalArgumentException("Password must be at least $MIN_PASSWORD_LENGTH characters.")
             )
         }
         if (password.length > MAX_PASSWORD_LENGTH) {
-            return Result.failure(IllegalArgumentException("Password is too long."))
+            return@synchronized Result.failure(IllegalArgumentException("Password is too long."))
         }
 
         val accounts = loadEmailAccounts().toMutableMap()
         if (accounts.containsKey(normalizedEmail)) {
-            return Result.failure(
+            return@synchronized Result.failure(
                 IllegalStateException("An account with this email already exists. Switch to Sign In.")
             )
         }
@@ -148,31 +150,31 @@ class LocalAccountStore internal constructor(
             accountKey = computeEmailAccountKey(normalizedEmail)
         )
         saveActiveSession(session)
-        return Result.success(session)
+        Result.success(session)
     }
 
-    fun signInEmailAccount(email: String, password: String): Result<LocalSession> {
+    fun signInEmailAccount(email: String, password: String): Result<LocalSession> = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         if (!isValidEmail(normalizedEmail)) {
-            return Result.failure(IllegalArgumentException("Please enter a valid email address."))
+            return@synchronized Result.failure(IllegalArgumentException("Please enter a valid email address."))
         }
         if (password.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Please enter your password."))
+            return@synchronized Result.failure(IllegalArgumentException("Please enter your password."))
         }
 
         val account = loadEmailAccounts()[normalizedEmail]
-            ?: return Result.failure(
+            ?: return@synchronized Result.failure(
                 IllegalArgumentException("No local email account found for $normalizedEmail. Create an account first.")
             )
 
         val salt = hexToBytes(account.saltHex)
-            ?: return Result.failure(IllegalStateException("Account credentials could not be verified."))
+            ?: return@synchronized Result.failure(IllegalStateException("Account credentials could not be verified."))
         val expectedHash = hexToBytes(account.passwordHashHex)
-            ?: return Result.failure(IllegalStateException("Account credentials could not be verified."))
+            ?: return@synchronized Result.failure(IllegalStateException("Account credentials could not be verified."))
 
         val actualHash = pbkdf2Hash(password.toCharArray(), salt)
         if (!MessageDigest.isEqual(actualHash, expectedHash)) {
-            return Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
+            return@synchronized Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
         }
 
         val session = LocalSession(
@@ -182,12 +184,12 @@ class LocalAccountStore internal constructor(
             accountKey = computeEmailAccountKey(account.emailNormalized)
         )
         saveActiveSession(session)
-        return Result.success(session)
+        Result.success(session)
     }
 
-    fun updateDisplayName(session: LocalSession, newName: String): LocalSession {
+    fun updateDisplayName(session: LocalSession, newName: String): LocalSession = synchronized(accountLock) {
         val clean = newName.trim().take(60)
-        if (clean.isBlank()) return session
+        if (clean.isBlank()) return@synchronized session
         val updated = session.copy(displayName = clean)
         when (session.mode) {
             AuthMode.GUEST -> {
@@ -195,23 +197,24 @@ class LocalAccountStore internal constructor(
                 saveActiveSession(updated)
             }
             AuthMode.EMAIL -> {
+                val normalizedKey = normalizeEmail(session.email)
                 val accounts = loadEmailAccounts().toMutableMap()
-                val existing = accounts[session.email]
+                val existing = accounts[normalizedKey]
                 if (existing != null) {
-                    accounts[session.email] = existing.copy(displayName = clean)
+                    accounts[normalizedKey] = existing.copy(displayName = clean)
                     persistEmailAccounts(accounts)
                 }
-                saveActiveSession(updated)
+                saveActiveSession(updated.copy(email = normalizedKey.ifBlank { session.email }))
             }
             AuthMode.GOOGLE -> {
                 saveActiveSession(updated)
             }
         }
-        return updated
+        updated
     }
 
-    fun listSavedEmailAccounts(): List<LocalSession> {
-        return loadEmailAccounts()
+    fun listSavedEmailAccounts(): List<LocalSession> = synchronized(accountLock) {
+        loadEmailAccounts()
             .values
             .sortedByDescending { it.createdAtMs }
             .map { acct ->
@@ -228,14 +231,14 @@ class LocalAccountStore internal constructor(
         email: String,
         displayName: String,
         newPassword: String
-    ): Result<LocalSession> {
+    ): Result<LocalSession> = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         if (!isValidEmail(normalizedEmail)) {
-            return Result.failure(IllegalArgumentException("Please enter a valid email address."))
+            return@synchronized Result.failure(IllegalArgumentException("Please enter a valid email address."))
         }
         val accounts = loadEmailAccounts().toMutableMap()
         val existing = accounts[normalizedEmail]
-            ?: return Result.failure(
+            ?: return@synchronized Result.failure(
                 IllegalArgumentException("No local email account found for $normalizedEmail.")
             )
         val cleanInputName = displayName.trim()
@@ -245,17 +248,17 @@ class LocalAccountStore internal constructor(
         val nameMatches = cleanInputName.isNotBlank() &&
             cleanInputName.equals(targetName, ignoreCase = true)
         if (!nameMatches) {
-            return Result.failure(
+            return@synchronized Result.failure(
                 IllegalArgumentException("Display name does not match the registered account name.")
             )
         }
         if (newPassword.length < MIN_PASSWORD_LENGTH) {
-            return Result.failure(
+            return@synchronized Result.failure(
                 IllegalArgumentException("New password must be at least $MIN_PASSWORD_LENGTH characters.")
             )
         }
         if (newPassword.length > MAX_PASSWORD_LENGTH) {
-            return Result.failure(IllegalArgumentException("New password is too long."))
+            return@synchronized Result.failure(IllegalArgumentException("New password is too long."))
         }
 
         val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
@@ -273,21 +276,21 @@ class LocalAccountStore internal constructor(
             accountKey = computeEmailAccountKey(existing.emailNormalized)
         )
         saveActiveSession(session)
-        return Result.success(session)
+        Result.success(session)
     }
 
-    fun removeSavedEmailAccount(email: String): Boolean {
+    fun removeSavedEmailAccount(email: String): Boolean = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         val accounts = loadEmailAccounts().toMutableMap()
         val removed = accounts.remove(normalizedEmail) != null
         if (removed) {
             persistEmailAccounts(accounts)
             val active = loadActiveSession()
-            if (active?.mode == AuthMode.EMAIL && active.email == normalizedEmail) {
+            if (active?.mode == AuthMode.EMAIL && normalizeEmail(active.email) == normalizedEmail) {
                 clearActiveSession()
             }
         }
-        return removed
+        removed
     }
 
     private fun loadEmailAccounts(): Map<String, StoredEmailAccount> {

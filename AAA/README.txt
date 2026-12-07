@@ -1,25 +1,29 @@
-AuraStream for Android - v0.1.153 Release Bundle (versionCode 253)
-==================================================================
-
+AuraStream Android Release Bundle - v0.1.154 (versionCode 254)
 This App Created by AAA. All rights reserved.
 
-Included Release Artifacts (Strictly Two APKs Only)
----------------------------------------------------
-1. AuraStream_v0.1.153_personal_release.apk
-   - Edition: Personal Edition (100% Ad-Free + Firebase AI Logic + Cloud Sync)
-   - Package Name: com.aurastream.app
-   - Exact File Size: 29,807,143 bytes
-   - SHA-256: f93f0ae68c7c1a325ee544a0f5ffdc4ed8d1862f116984c99f5e8c2197045a45
+Included Artifacts (Strictly Two Signed Release APKs):
+1. AuraStream_v0.1.154_personal_release.apk
+   - Edition: Personal Edition (Ad-Free, com.aurastream.app)
+   - Size: 29,804,079 bytes
+   - SHA-256: 023342ba1b186bb098db9a6fa7510e1611dca7ebb9029af14fa7b2b6f28605ed
 
-2. AuraStream_v0.1.153_public_ads_release.apk
-   - Edition: Public Edition (Adsterra Primary + Backup Smartlink Rotation + User Google AI Studio API Key Pool)
-   - Package Name: com.aurastream.publicapp
-   - Exact File Size: 29,807,339 bytes
-   - SHA-256: 3f0f7011373794085041d8436c1ecfed9d1ff0e789c6a7562bf3dcc66f918eae
-   - Cloudflare R2 Public Mirror: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
+2. AuraStream_v0.1.154_public_ads_release.apk
+   - Edition: Public Edition (Adsterra, com.aurastream.publicapp)
+   - Size: 29,804,279 bytes
+   - SHA-256: 54de82284d6794d850d252a9594a76a42fb2c19916d6a2383d80092447de7e14
 
-What Is New in v0.1.153
------------------------
-- APK Size Reduction (72.67 MB to 29.8 MB) & Install Reliability: Enabled compressed native library packaging (useLegacyPackaging) and filtered obsolete 32-bit x86 binaries while retaining arm64-v8a, armeabi-v7a, and x86_64 native support, plus enforced strict apksigner verification in GitHub Actions release builds. Note: if upgrading from an older APK signed with a previous keystore, uninstall the old app once before installing this release.
-- Smarter Offline AI Neural Translation & Dubbing Pipeline: Prioritized English and Chinese ML Kit neural model downloads with generous timeouts, added on-demand ML Kit availability verification inside single-line translation, and inferred Japanese/Korean/Chinese locales automatically for Android 13+ on-device speech recognition.
-- Inherited v0.1.152 Stability Improvements: Permanent GitHub CI Firebase API key and SHA-1 validation, sanitized authentication error messaging, Android TTS failover with 24kHz harmonic formant safety synthesis, and off-main-thread startup/WebView ANR elimination.
+3. SHA256SUMS.txt
+   - Verified SHA-256 checksums for both signed release APKs.
+
+4. README.txt
+   - Release notes and bundle manifest.
+
+What Changed in v0.1.154:
+- Fixed MainActivity.onTrimMemory threshold precedence so switching apps or minimizing (TRIM_MEMORY_UI_HIDDEN) performs a gentle trim instead of wiping the entire image and API cache, and guarded manual PiP entry on Android 12+ so seamless auto-enter is preserved.
+- Fixed AppUpdater fallback manifest parsing and added APK archive package-name verification so Personal Edition never downloads or installs a Public Edition APK (and vice versa).
+- Fixed GeminiKeyPoolState expired cooldown auto-recovery so keys automatically return from Amber cooldown to ready status once their cooldown expires, and short-circuited HTTP 400 invalid-key verification pings instead of retrying all fallback models.
+- Fixed AuraAdsManager external launch debounce rollback on failover errors and protected provider/interstitial cooldowns against backwards system clock jumps.
+- Synchronized LocalAccountStore read-modify-write operations, normalized email keys during display-name updates, added true LRU refresh and immutable key snapshots in EpisodePrebufferManager, and deduplicated migration writes with backup fallback in AuraRepository.
+
+GitHub Release:
+https://github.com/cozgams/AuraStream/releases/tag/v0.1.154

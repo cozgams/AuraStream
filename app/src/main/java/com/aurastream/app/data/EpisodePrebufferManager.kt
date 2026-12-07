@@ -219,10 +219,12 @@ object EpisodePrebufferManager {
                     }
                 }
                 if (warmedKeys.isNotEmpty() || plan.assetUrls.isEmpty()) {
-                    val trackedKeys = if (warmedKeys.isNotEmpty()) {
-                        warmedKeys
-                    } else {
-                        listOfNotNull(variantUrl?.takeIf { it.isNotBlank() }, cleanUrl)
+                    val trackedKeys = synchronized(warmedKeys) {
+                        if (warmedKeys.isNotEmpty()) {
+                            warmedKeys.toList()
+                        } else {
+                            listOfNotNull(variantUrl?.takeIf { it.isNotBlank() }, cleanUrl)
+                        }
                     }
                     rememberPrebufferedUrl(cleanUrl, trackedKeys)
                     return@withContext true
@@ -323,8 +325,11 @@ object EpisodePrebufferManager {
     }
 
     private fun rememberPrebufferedUrl(url: String, cacheKeys: List<String> = listOf(url)) {
+        val snapshotKeys = cacheKeys.toList()
         synchronized(prebufferedUrls) {
-            if (prebufferedUrls.size >= MAX_TRACKED_URLS && !prebufferedUrls.contains(url)) {
+            if (prebufferedUrls.contains(url)) {
+                prebufferedUrls.remove(url)
+            } else if (prebufferedUrls.size >= MAX_TRACKED_URLS) {
                 val iter = prebufferedUrls.iterator()
                 if (iter.hasNext()) {
                     val evicted = iter.next()
@@ -333,7 +338,7 @@ object EpisodePrebufferManager {
                 }
             }
             prebufferedUrls.add(url)
-            prebufferedCacheKeys[url] = cacheKeys
+            prebufferedCacheKeys[url] = snapshotKeys
         }
     }
 

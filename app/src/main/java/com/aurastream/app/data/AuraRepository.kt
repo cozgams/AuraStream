@@ -378,7 +378,7 @@ class AuraRepository internal constructor(
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
                     .distinct()
-                    .take(20)
+                    .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
                 val resolvedPrimaryKey = decodedKeyPool.firstOrNull().orEmpty()
                 val cleaned = parsed.copy(
                     offlineEpisodes = validOffline,
@@ -390,12 +390,15 @@ class AuraRepository internal constructor(
                 val offlinePruned = validOffline.size != parsed.offlineEpisodes.size
                 if (shouldMigrateLight) {
                     prefs.edit().putBoolean(lightMigratedKey, true).apply()
-                    saveVaultState(cleaned)
-                } else if (recoveredFromBackup || (offlinePruned && !migratingLegacy)) {
+                }
+                val needsPersist = shouldMigrateLight ||
+                    recoveredFromBackup ||
+                    migratingLegacy ||
+                    offlinePruned
+                if (needsPersist) {
                     saveVaultState(cleaned)
                 }
                 if (migratingLegacy) {
-                    saveVaultState(cleaned)
                     prefs.edit().remove("vault_json_v3").apply()
                 }
                 return cleaned
@@ -416,7 +419,7 @@ class AuraRepository internal constructor(
                 .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
                 .filter { it.isNotBlank() }
                 .distinct()
-                .take(20)
+                .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
             val encodedPool = cleanPool.map { AuraSecurityGuard.encodeSecretTokenForStorage(it) }
             val encodedPrimary = encodedPool.firstOrNull().orEmpty()
             val storageSafeState = state.copy(
@@ -442,8 +445,14 @@ class AuraRepository internal constructor(
     @Synchronized
     fun mergeFromAccount(sourceAccountKey: String): PersistedVaultState? {
         if (sourceAccountKey.isBlank() || sourceAccountKey == accountKey) return null
-        val sourceRaw = prefs.getString("vault_json_v3_$sourceAccountKey", null) ?: return null
-        val source = runCatching { json.decodeFromString<PersistedVaultState>(sourceRaw) }.getOrNull() ?: return null
+        val sourcePrimaryKeyName = "vault_json_v3_$sourceAccountKey"
+        val sourceBackupKeyName = "${sourcePrimaryKeyName}_backup"
+        val source = listOfNotNull(
+            prefs.getString(sourcePrimaryKeyName, null),
+            prefs.getString(sourceBackupKeyName, null)
+        ).firstNotNullOfOrNull { raw ->
+            runCatching { json.decodeFromString<PersistedVaultState>(raw) }.getOrNull()
+        } ?: return null
         val target = loadVaultState()
         val mergedHistory = (target.history + source.history)
             .sortedByDescending { it.at }

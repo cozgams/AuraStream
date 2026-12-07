@@ -54,6 +54,18 @@ data class GeminiKeySlot(
     fun isCurrentlyCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean =
         cooldownUntilMs > nowMs
 
+    fun effectiveStatus(nowMs: Long = System.currentTimeMillis()): GeminiKeyStatus {
+        return when {
+            status == GeminiKeyStatus.CHECKING -> GeminiKeyStatus.CHECKING
+            status == GeminiKeyStatus.INVALID_RED -> GeminiKeyStatus.INVALID_RED
+            isCurrentlyCoolingDown(nowMs) -> GeminiKeyStatus.COOLDOWN_AMBER
+            status == GeminiKeyStatus.COOLDOWN_AMBER -> {
+                if (lastVerifiedAtMs > 0L) GeminiKeyStatus.ACTIVE_GREEN else GeminiKeyStatus.UNCHECKED
+            }
+            else -> status
+        }
+    }
+
     fun isUsableForRotation(nowMs: Long = System.currentTimeMillis()): Boolean =
         status != GeminiKeyStatus.INVALID_RED && !isCurrentlyCoolingDown(nowMs)
 }
@@ -66,13 +78,11 @@ data class GeminiKeyPoolState(
     val hasAnyKey: Boolean
         get() = slots.isNotEmpty()
 
+    fun activeGreenCountAt(nowMs: Long = System.currentTimeMillis()): Int =
+        slots.count { it.effectiveStatus(nowMs) == GeminiKeyStatus.ACTIVE_GREEN }
+
     val activeGreenCount: Int
-        get() {
-            val now = System.currentTimeMillis()
-            return slots.count {
-                it.status == GeminiKeyStatus.ACTIVE_GREEN && !it.isCurrentlyCoolingDown(now)
-            }
-        }
+        get() = activeGreenCountAt()
 
     val usableKeyCount: Int
         get() {
@@ -80,21 +90,22 @@ data class GeminiKeyPoolState(
             return slots.count { it.isUsableForRotation(now) }
         }
 
-    val overallStatus: GeminiKeyStatus
-        get() {
-            val now = System.currentTimeMillis()
-            return when {
-                slots.isEmpty() -> GeminiKeyStatus.INVALID_RED
-                slots.any { it.status == GeminiKeyStatus.CHECKING } -> GeminiKeyStatus.CHECKING
-                slots.any { it.status == GeminiKeyStatus.ACTIVE_GREEN && !it.isCurrentlyCoolingDown(now) } ->
-                    GeminiKeyStatus.ACTIVE_GREEN
-                slots.any { it.isCurrentlyCoolingDown(now) || it.status == GeminiKeyStatus.COOLDOWN_AMBER } ->
-                    GeminiKeyStatus.COOLDOWN_AMBER
-                slots.any { it.status == GeminiKeyStatus.UNCHECKED } ->
-                    GeminiKeyStatus.UNCHECKED
-                else -> GeminiKeyStatus.INVALID_RED
-            }
+    fun overallStatusAt(nowMs: Long = System.currentTimeMillis()): GeminiKeyStatus {
+        return when {
+            slots.isEmpty() -> GeminiKeyStatus.INVALID_RED
+            slots.any { it.effectiveStatus(nowMs) == GeminiKeyStatus.CHECKING } -> GeminiKeyStatus.CHECKING
+            slots.any { it.effectiveStatus(nowMs) == GeminiKeyStatus.ACTIVE_GREEN } ->
+                GeminiKeyStatus.ACTIVE_GREEN
+            slots.any { it.effectiveStatus(nowMs) == GeminiKeyStatus.COOLDOWN_AMBER } ->
+                GeminiKeyStatus.COOLDOWN_AMBER
+            slots.any { it.effectiveStatus(nowMs) == GeminiKeyStatus.UNCHECKED } ->
+                GeminiKeyStatus.UNCHECKED
+            else -> GeminiKeyStatus.INVALID_RED
         }
+    }
+
+    val overallStatus: GeminiKeyStatus
+        get() = overallStatusAt()
 
     val overallHeadline: String
         get() = when (overallStatus) {
@@ -864,8 +875,11 @@ object AuraGeminiKeyManager {
                             val retryBody = retryResp.body?.string().orEmpty()
                             lastResult = retryResp.code to retryBody
                             if (retryResp.code in 200..299 || retryResp.code == 429) return lastResult
-                            if (hasNextBase && (retryResp.code == 401 || retryResp.code == 403 || isApiKeyRejectionError(retryResp.code, retryBody))) {
-                                break
+                            val keyRejected = retryResp.code == 401 ||
+                                retryResp.code == 403 ||
+                                isApiKeyRejectionError(retryResp.code, retryBody)
+                            if (keyRejected) {
+                                if (hasNextBase) break else return lastResult
                             }
                             val shouldTryNextModel = index < probeModels.lastIndex &&
                                 (retryResp.code == 404 || retryResp.code == 503 || retryResp.code == 400)
@@ -875,8 +889,11 @@ object AuraGeminiKeyManager {
                     } else {
                         lastResult = response.code to bodyStr
                         if (response.code in 200..299 || response.code == 429) return lastResult
-                        if (hasNextBase && (response.code == 401 || response.code == 403 || isApiKeyRejectionError(response.code, bodyStr))) {
-                            break
+                        val keyRejected = response.code == 401 ||
+                            response.code == 403 ||
+                            isApiKeyRejectionError(response.code, bodyStr)
+                        if (keyRejected) {
+                            if (hasNextBase) break else return lastResult
                         }
                         val shouldTryNextModel = index < probeModels.lastIndex &&
                             (response.code == 404 || response.code == 503 || response.code == 400)
