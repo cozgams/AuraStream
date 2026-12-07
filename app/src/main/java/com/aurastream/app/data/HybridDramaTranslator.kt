@@ -504,10 +504,10 @@ object HybridDramaTranslator {
         val downloaded = linkedSetOf<String>()
         val conditions = DownloadConditions.Builder().build()
         val steps = listOf(
-            TranslateLanguage.CHINESE to 90_000L,
-            TranslateLanguage.ENGLISH to 45_000L,
-            TranslateLanguage.JAPANESE to 25_000L,
-            TranslateLanguage.KOREAN to 25_000L
+            TranslateLanguage.ENGLISH to 90_000L,
+            TranslateLanguage.CHINESE to 120_000L,
+            TranslateLanguage.JAPANESE to 45_000L,
+            TranslateLanguage.KOREAN to 45_000L
         )
         for ((index, spec) in steps.withIndex()) {
             val (lang, timeoutMs) = spec
@@ -534,11 +534,15 @@ object HybridDramaTranslator {
                 downloaded.add(lang)
             }
         }
-        if (TranslateLanguage.CHINESE in downloaded && TranslateLanguage.ENGLISH in downloaded) {
-            runCatching {
-                val client = getOrCreateMlKitTranslator(TranslateLanguage.CHINESE)
-                withTimeoutOrNull(12_000L) {
-                    client.downloadModelIfNeeded(conditions).await()
+        if (TranslateLanguage.ENGLISH in downloaded) {
+            for (srcLang in listOf(TranslateLanguage.CHINESE, TranslateLanguage.JAPANESE, TranslateLanguage.KOREAN)) {
+                if (srcLang in downloaded) {
+                    runCatching {
+                        val client = getOrCreateMlKitTranslator(srcLang)
+                        withTimeoutOrNull(10_000L) {
+                            client.downloadModelIfNeeded(conditions).await()
+                        }
+                    }
                 }
             }
         }
@@ -783,8 +787,16 @@ object HybridDramaTranslator {
         testMlKitTranslatorOverride?.let { override ->
             return runCatching { override(rawText) }.getOrNull()
         }
-        if (appContext == null || !mlKitModelReady) return null
+        if (appContext == null) return null
+        if (!mlKitModelReady) {
+            refreshMlKitAvailability()
+        }
+        if (!mlKitModelReady) return null
         val srcLang = detectCjkSourceLanguage(rawText)
+        if (srcLang !in downloadedMlKitLanguages) {
+            refreshMlKitAvailability()
+            if (srcLang !in downloadedMlKitLanguages) return null
+        }
         return withTimeoutOrNull(4_500L) {
             runCatching {
                 val client = getOrCreateMlKitTranslator(srcLang)

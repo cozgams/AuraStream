@@ -360,6 +360,23 @@ object OfflineVoicePackManager {
         }
     }
 
+    private fun inferAsrLocaleTag(episodeTitle: String): String {
+        val t = episodeTitle.trim()
+        if (t.isNotEmpty()) {
+            if (t.any { it in '\uAC00'..'\uD7AF' || it in '\u1100'..'\u11FF' } ||
+                listOf("kdrama", "k-drama", "korean", "seoul").any { t.contains(it, ignoreCase = true) }
+            ) {
+                return "ko-KR"
+            }
+            if (t.any { it in '\u3040'..'\u30FF' } ||
+                listOf("jdrama", "j-drama", "anime", "japanese", "tokyo", "dongman").any { t.contains(it, ignoreCase = true) }
+            ) {
+                return "ja-JP"
+            }
+        }
+        return "zh-CN"
+    }
+
     /**
      * Async smart offline script synthesizer combining:
      * 1. Acoustic VAD + F0 pitch diarization
@@ -382,12 +399,10 @@ object OfflineVoicePackManager {
             return baseLines
         }
 
-        val asrEnabledForRun = true
-        if (!asrEnabledForRun) return baseLines
-
         val upgradedLines = baseLines.toMutableList()
         var permanentAsrUnavailable = false
         val maxSegmentsToTranscribe = minOf(baseLines.size, 12)
+        val asrLanguageTag = inferAsrLocaleTag(episodeTitle)
 
         for (idx in 0 until maxSegmentsToTranscribe) {
             if (permanentAsrUnavailable) break
@@ -408,7 +423,7 @@ object OfflineVoicePackManager {
                 minOf(relEndSample, relStartSample + DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE * 7)
             )
             val pcm16k = downsample24kTo16k(slice24k)
-            val (recognizedText, fatalError) = recognizePcm16kOnDevice(context, pcm16k, languageTag = "zh-CN")
+            val (recognizedText, fatalError) = recognizePcm16kOnDevice(context, pcm16k, languageTag = asrLanguageTag)
             if (fatalError) {
                 permanentAsrUnavailable = true
                 break

@@ -294,8 +294,8 @@ jobs:
           APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
           if [ -x "$APKSIGNER" ]; then
             echo "Verifying APK signatures:"
-            "$APKSIGNER" verify --print-certs "artifacts/AuraStream_v${VERSION}_personal_release.apk" | grep -E "SHA-1|SHA-256" || true
-            "$APKSIGNER" verify --print-certs "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | grep -E "SHA-1|SHA-256" || true
+            "$APKSIGNER" verify --print-certs "artifacts/AuraStream_v${VERSION}_personal_release.apk" | grep -E "SHA-1|SHA-256"
+            "$APKSIGNER" verify --print-certs "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | grep -E "SHA-1|SHA-256"
           fi
 
       - name: Verify strictly two APKs, generate SHA256SUMS.txt and release.json
