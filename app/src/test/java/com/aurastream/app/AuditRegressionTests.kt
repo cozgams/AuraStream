@@ -170,4 +170,65 @@ class AuditRegressionTests {
         assertEquals("viewer@example.com", LocalAccountStore.normalizeEmail("  Viewer@Example.COM "))
         assertTrue(LocalAccountStore.isValidEmail("Viewer@Example.COM"))
     }
+
+    @Test
+    fun hybridDramaTranslator_stripsHangulAndKanaAndAppliesSmartTitleCase() {
+        val cleanedTitle = com.aurastream.app.data.HybridDramaTranslator.sanitizeOutput(
+            com.aurastream.app.data.TranslationFieldKind.TITLE,
+            "secret marriage with the CEO总裁 사랑 ドラマ"
+        )
+        assertEquals("Secret Marriage with the CEO", cleanedTitle)
+
+        val cleanedTag = com.aurastream.app.data.HybridDramaTranslator.sanitizeOutput(
+            com.aurastream.app.data.TranslationFieldKind.TAG,
+            "revenge and romance 复仇"
+        )
+        assertEquals("Revenge and Romance", cleanedTag)
+    }
+
+    @Test
+    fun hybridDramaTranslator_expandsEnglishSearchToChineseKeywordsOffline() {
+        val keywords = com.aurastream.app.data.HybridDramaTranslator.expandEnglishSearchLocally(
+            "flash marriage billionaire",
+            limit = 3
+        )
+        assertTrue("Expected offline Chinese keywords for flash marriage billionaire", keywords.isNotEmpty())
+        assertTrue(keywords.any { it in setOf("总裁", "霸总", "首富", "闪婚", "先婚后爱") })
+    }
+
+    @Test
+    fun offlineVoiceDubber_condensesVerboseEnglishLineToFitActorLipWindow() {
+        val verbose = "I am going to tell you that you cannot do not hide what is happening at this very moment!"
+        val condensed = com.aurastream.app.data.OfflineVoiceDubber.condenseEnglishLineForDubWindow(
+            text = verbose,
+            windowMs = 1_500L
+        )
+        assertTrue("Condensed dub line should be shorter than verbose original", condensed.length < verbose.length)
+        assertTrue(condensed.contains("I'll") && condensed.contains("can't") && condensed.contains("right now"))
+    }
+
+    @Test
+    fun localTasteRanker_appliesCreatorAffinityAndDiversifiesConsecutiveGenreStreaks() {
+        val cards = listOf(
+            com.aurastream.app.data.VideoCard(id = 1, title = "CEO 1", cover = "", author = com.aurastream.app.data.Author(1, "StudioA"), tags = listOf("CEO")),
+            com.aurastream.app.data.VideoCard(id = 2, title = "CEO 2", cover = "", author = com.aurastream.app.data.Author(1, "StudioA"), tags = listOf("CEO")),
+            com.aurastream.app.data.VideoCard(id = 3, title = "CEO 3", cover = "", author = com.aurastream.app.data.Author(2, "StudioB"), tags = listOf("CEO")),
+            com.aurastream.app.data.VideoCard(id = 4, title = "Revenge 1", cover = "", author = com.aurastream.app.data.Author(1, "StudioA"), tags = listOf("Revenge"))
+        )
+        val known = cards.associateBy { it.id }
+        val ranked = com.aurastream.app.data.LocalTasteRanker.rankForYou(
+            catalog = cards,
+            favIds = setOf(1),
+            likeIds = emptySet(),
+            history = emptyList(),
+            knownVideos = known,
+            watchLaterIds = setOf(4)
+        )
+        assertEquals(4, ranked.size)
+        val firstThreePrimaryTags = ranked.take(3).mapNotNull { it.tags.firstOrNull() }
+        assertTrue(
+            "Top 3 recommendations should include genre diversity when available",
+            firstThreePrimaryTags.distinct().size >= 2
+        )
+    }
 }

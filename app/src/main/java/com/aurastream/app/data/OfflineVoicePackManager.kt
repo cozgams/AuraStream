@@ -401,7 +401,7 @@ object OfflineVoicePackManager {
 
         val upgradedLines = baseLines.toMutableList()
         var permanentAsrUnavailable = false
-        val maxSegmentsToTranscribe = minOf(baseLines.size, 12)
+        val maxSegmentsToTranscribe = minOf(baseLines.size, 24)
         val asrLanguageTag = inferAsrLocaleTag(episodeTitle)
 
         for (idx in 0 until maxSegmentsToTranscribe) {

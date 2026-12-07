@@ -1,29 +1,30 @@
-AuraStream Android Release Bundle - v0.1.154 (versionCode 254)
+AuraStream v0.1.155 (Build 255) — Official Release Bundle
 This App Created by AAA. All rights reserved.
 
-Included Artifacts (Strictly Two Signed Release APKs):
-1. AuraStream_v0.1.154_personal_release.apk
-   - Edition: Personal Edition (Ad-Free, com.aurastream.app)
-   - Size: 29,804,079 bytes
-   - SHA-256: 023342ba1b186bb098db9a6fa7510e1611dca7ebb9029af14fa7b2b6f28605ed
+Included Release Artifacts:
+1. AuraStream_v0.1.155_personal_release.apk
+   - Package ID: com.aurastream.app
+   - Edition: Personal Ad-Free Edition
+   - Size: 29,806,859 bytes
+   - SHA-256: 8ac009dc8ef22a50fbeb466e94bd297c29933a392d091b59724ad7907d55e539
 
-2. AuraStream_v0.1.154_public_ads_release.apk
-   - Edition: Public Edition (Adsterra, com.aurastream.publicapp)
-   - Size: 29,804,279 bytes
-   - SHA-256: 54de82284d6794d850d252a9594a76a42fb2c19916d6a2383d80092447de7e14
+2. AuraStream_v0.1.155_public_ads_release.apk
+   - Package ID: com.aurastream.publicapp
+   - Edition: Public Ads Edition (Adsterra + Monetag)
+   - Size: 29,807,027 bytes
+   - SHA-256: 50506a93f7590d3897dc5ef6c13fa128127ae8bf90afdc7a4076982cae4b4478
 
 3. SHA256SUMS.txt
-   - Verified SHA-256 checksums for both signed release APKs.
+   - Standard SHA-256 checksum manifest for both release APKs.
 
-4. README.txt
-   - Release notes and bundle manifest.
+What's New in v0.1.155 (Build 255):
+- Hybrid Neural Translation Engine: Upgraded CJK output sanitization to strip Korean Hangul, Japanese Kana, CJK Extension A, and Thai scripts alongside Hanzi, and added smart English Title Case formatting for drama titles and tags while preserving acronyms (CEO, VIP, DNA, AI, TV, MD).
+- On-Device Bilingual Search Expansion: Added instant local short-drama trope and reverse-cache expansion (CEO, billionaire, flash marriage, contract marriage, revenge, reborn, time travel, miracle doctor, twin babies, hidden identity) so English search queries match native Chinese catalogs even offline or during cloud cooldown.
+- AI Voice Dubbing Lip-Sync Condensation: Added automatic English spoken-phrase contraction for dense translated lines (>18.5 chars/sec) so dubbed audio fits actors' natural mouth timing without excessive WSOLA speed-up.
+- 5-Speaker F0 Pitch Diarization & Extended ASR: Refined acoustic pitch diarization to separate 5 vocal roles (F1, F2, M1, M2, M3) with median F0 tracking and doubled on-device Android 13+ SpeechRecognizer transcription coverage from 12 to 24 segments per episode.
+- On-Device AI Recommendation Ranker: Enhanced the For You feed ranker with creator/studio affinity scoring, saved Watch Later boosting, multi-episode rewatch signal weighting, and a top-of-feed genre diversity pass.
 
-What Changed in v0.1.154:
-- Fixed MainActivity.onTrimMemory threshold precedence so switching apps or minimizing (TRIM_MEMORY_UI_HIDDEN) performs a gentle trim instead of wiping the entire image and API cache, and guarded manual PiP entry on Android 12+ so seamless auto-enter is preserved.
-- Fixed AppUpdater fallback manifest parsing and added APK archive package-name verification so Personal Edition never downloads or installs a Public Edition APK (and vice versa).
-- Fixed GeminiKeyPoolState expired cooldown auto-recovery so keys automatically return from Amber cooldown to ready status once their cooldown expires, and short-circuited HTTP 400 invalid-key verification pings instead of retrying all fallback models.
-- Fixed AuraAdsManager external launch debounce rollback on failover errors and protected provider/interstitial cooldowns against backwards system clock jumps.
-- Synchronized LocalAccountStore read-modify-write operations, normalized email keys during display-name updates, added true LRU refresh and immutable key snapshots in EpisodePrebufferManager, and deduplicated migration writes with backup fallback in AuraRepository.
-
-GitHub Release:
-https://github.com/cozgams/AuraStream/releases/tag/v0.1.154
+Public Distribution Endpoints:
+- Direct APK Download: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
+- Release Metadata JSON: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json
+- GitHub Release: https://github.com/cozgams/AuraStream/releases/tag/v0.1.155

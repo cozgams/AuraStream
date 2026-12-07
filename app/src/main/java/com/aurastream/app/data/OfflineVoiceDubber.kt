@@ -1705,7 +1705,8 @@ object OfflineVoiceDubber {
                 if (clean.isBlank() || clean.none { it.isLetterOrDigit() }) return@mapNotNull null
                 val start = line.startMs.coerceAtLeast(0L)
                 val end = maxOf(line.endMs, start + 450L)
-                line.copy(startMs = start, endMs = end, text = clean, speaker = normalizeSpeakerId(line.speaker))
+                val fitted = condenseEnglishLineForDubWindow(clean, end - start)
+                line.copy(startMs = start, endMs = end, text = fitted, speaker = normalizeSpeakerId(line.speaker))
             }
             .sortedBy { it.startMs }
 
@@ -1723,6 +1724,45 @@ object OfflineVoiceDubber {
             }
         }
         return out
+    }
+
+    private val FILLER_DUB_REPLACEMENTS: List<Pair<Regex, String>> = listOf(
+        Regex("\\bi am going to\\b", RegexOption.IGNORE_CASE) to "I'll",
+        Regex("\\byou are going to\\b", RegexOption.IGNORE_CASE) to "you'll",
+        Regex("\\bdo not\\b", RegexOption.IGNORE_CASE) to "don't",
+        Regex("\\bcannot\\b", RegexOption.IGNORE_CASE) to "can't",
+        Regex("\\bwill not\\b", RegexOption.IGNORE_CASE) to "won't",
+        Regex("\\bi have\\b", RegexOption.IGNORE_CASE) to "I've",
+        Regex("\\byou have\\b", RegexOption.IGNORE_CASE) to "you've",
+        Regex("\\bit is\\b", RegexOption.IGNORE_CASE) to "it's",
+        Regex("\\bthat is\\b", RegexOption.IGNORE_CASE) to "that's",
+        Regex("\\bthere is\\b", RegexOption.IGNORE_CASE) to "there's",
+        Regex("\\bwhat is\\b", RegexOption.IGNORE_CASE) to "what's",
+        Regex("\\bwho is\\b", RegexOption.IGNORE_CASE) to "who's",
+        Regex("\\blet us\\b", RegexOption.IGNORE_CASE) to "let's",
+        Regex("\\bin order to\\b", RegexOption.IGNORE_CASE) to "to",
+        Regex("\\bat this very moment\\b", RegexOption.IGNORE_CASE) to "right now",
+        Regex("\\bfrom this moment on\\b", RegexOption.IGNORE_CASE) to "from now on"
+    )
+
+    /**
+     * Condenses overly verbose translated English dub lines using natural spoken contractions
+     * when the character-per-second density exceeds comfortable lip-sync pacing (~18.5 chars/sec),
+     * preventing unnatural chipmunk speedups during WSOLA alignment.
+     */
+    internal fun condenseEnglishLineForDubWindow(text: String, windowMs: Long): String {
+        val clean = text.trim()
+        if (clean.isEmpty()) return clean
+        val safeSec = (windowMs.coerceAtLeast(500L) / 1000.0)
+        val maxComfortableChars = (safeSec * 18.5).toInt().coerceAtLeast(18)
+        if (clean.length <= maxComfortableChars) return clean
+
+        var condensed = clean
+        for ((pattern, replacement) in FILLER_DUB_REPLACEMENTS) {
+            condensed = condensed.replace(pattern, replacement)
+        }
+        condensed = condensed.replace(Regex("\\s+"), " ").trim()
+        return condensed.ifBlank { clean }
     }
 
     private fun normalizeSpeakerId(raw: String): String = when (raw.trim().uppercase(Locale.US)) {

@@ -53,7 +53,8 @@ object DubAudioTimelineProcessor {
 
     internal data class CueAcousticHint(
         val estimatedGender: String, // "F", "M", or "U"
-        val energyRatio: Float       // Relative RMS loudness vs episode baseline (~1.0f = normal)
+        val energyRatio: Float,      // Relative RMS loudness vs episode baseline (~1.0f = normal)
+        val medianF0Hz: Double = 0.0 // Fundamental vocal pitch in Hz when voiced
     )
 
     private data class HlsSegmentEntry(
@@ -1966,17 +1967,17 @@ object DubAudioTimelineProcessor {
             start += step
         }
 
-        val gender = if (f0Estimates.isEmpty()) {
-            "U"
+        val medianF0 = if (f0Estimates.isEmpty()) {
+            0.0
         } else {
-            val medianF0 = f0Estimates.sorted()[f0Estimates.size / 2]
-            when {
-                medianF0 >= 170.0 -> "F"
-                medianF0 <= 155.0 -> "M"
-                else -> "U"
-            }
+            f0Estimates.sorted()[f0Estimates.size / 2]
         }
-        return CueAcousticHint(gender, energyRatio)
+        val gender = when {
+            medianF0 >= 168.0 -> "F"
+            medianF0 in 75.0..158.0 -> "M"
+            else -> "U"
+        }
+        return CueAcousticHint(gender, energyRatio, medianF0)
     }
 
     private fun estimateFrameF0Hz(
@@ -2247,9 +2248,16 @@ object DubAudioTimelineProcessor {
                 else -> lastGender
             }
             val speakerId = if (resolvedGender == "F") {
-                if (hint.energyRatio > 1.32f || (femaleIdx++ % 3 == 2)) "F2" else "F1"
+                when {
+                    hint.medianF0Hz >= 224.0 || hint.energyRatio > 1.32f || (femaleIdx++ % 3 == 2) -> "F2"
+                    else -> "F1"
+                }
             } else {
-                if (hint.energyRatio > 1.32f || (maleIdx++ % 3 == 2)) "M2" else "M1"
+                when {
+                    hint.medianF0Hz in 75.0..112.0 -> "M3"
+                    hint.medianF0Hz >= 136.0 || hint.energyRatio > 1.32f || (maleIdx++ % 3 == 2) -> "M2"
+                    else -> "M1"
+                }
             }
             val emotion = when {
                 hint.energyRatio >= 1.52f -> "angry"

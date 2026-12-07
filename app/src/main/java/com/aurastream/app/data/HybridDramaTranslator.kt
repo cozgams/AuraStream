@@ -354,6 +354,8 @@ object HybridDramaTranslator {
         val normKey = cleaned.lowercase()
         searchExpansionCache[normKey]?.let { return it.take(limit) }
 
+        val localKeywords = expandEnglishSearchLocally(normKey, limit)
+
         testSearchExpanderOverride?.let { override ->
             return try {
                 val res = override(cleaned).filter { it.isNotBlank() }.distinct().take(limit)
@@ -369,7 +371,10 @@ object HybridDramaTranslator {
         val now = System.currentTimeMillis()
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
         val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now)
-        if (!hasUserKeyPool && (!canUseFirebaseAi || now < geminiCooldownUntilMs)) return emptyList()
+        if (!hasUserKeyPool && (!canUseFirebaseAi || now < geminiCooldownUntilMs)) {
+            if (localKeywords.isNotEmpty()) searchExpansionCache[normKey] = localKeywords
+            return localKeywords
+        }
 
         val prompt = buildString {
             appendLine("Convert this English short-drama search query into 1 to 3 concise Simplified Chinese short-drama keywords used in Chinese vertical drama catalogs (e.g., 总裁, 闪婚, 复仇, 重生, 穿越, 萌宝, 战神, 豪门, 神医).")
@@ -396,7 +401,7 @@ object HybridDramaTranslator {
             } else {
                 runFirebaseSearchExpansion(prompt)
             }
-            val parsed = parseSearchExpansionJson(jsonText).take(limit)
+            val parsed = (parseSearchExpansionJson(jsonText) + localKeywords).distinct().take(limit)
             if (parsed.isNotEmpty()) {
                 searchExpansionCache[normKey] = parsed
             }
@@ -408,8 +413,39 @@ object HybridDramaTranslator {
                 AuraGeminiKeyManager.markFirebaseAppCheckFailed()
             }
             Log.w(TAG, "AI search query expansion skipped: ${e.message}")
-            emptyList()
+            if (localKeywords.isNotEmpty()) searchExpansionCache[normKey] = localKeywords
+            localKeywords
         }
+    }
+
+    private val LOCAL_DRAMA_SEARCH_TROPE_MAP: List<Pair<List<String>, List<String>>> = listOf(
+        listOf("ceo", "billionaire", "tycoon", "president", "boss", "chairman") to listOf("总裁", "霸总", "首富"),
+        listOf("flash marriage", "contract marriage", "married", "wedding", "bride", "wife", "husband") to listOf("闪婚", "先婚后爱", "新娘"),
+        listOf("divorce", "ex-wife", "ex-husband", "regret") to listOf("离婚", "追妻", "前妻"),
+        listOf("revenge", "payback", "betray", "betrayal", "slap") to listOf("复仇", "打脸", "逆袭"),
+        listOf("reborn", "rebirth", "second chance", "time travel", "transmigration") to listOf("重生", "穿越", "穿书"),
+        listOf("heiress", "daughter", "rich family", "wealthy", "secret identity", "hidden") to listOf("千金", "豪门", "马甲"),
+        listOf("baby", "twins", "triplets", "kids", "child", "mommy", "daddy") to listOf("萌宝", "带球跑", "天才宝宝"),
+        listOf("doctor", "miracle doctor", "healer", "medical", "hospital") to listOf("神医", "医圣", "毒医"),
+        listOf("war god", "general", "commander", "dragon king", "martial", "cultivation") to listOf("战神", "龙王", "修仙"),
+        listOf("emperor", "princess", "prince", "palace", "royal", "ancient", "historical") to listOf("古装", "王爷", "皇上"),
+        listOf("love", "romance", "crush", "sweet", "spoiled") to listOf("甜宠", "虐恋", "暗恋")
+    )
+
+    internal fun expandEnglishSearchLocally(normalizedQuery: String, limit: Int = 3): List<String> {
+        val q = normalizedQuery.trim().lowercase()
+        if (q.length < 2) return emptyList()
+        val matched = linkedSetOf<String>()
+        matched.addAll(reverseLookupChineseTerms(q, limit))
+        for ((englishTriggers, chineseKeywords) in LOCAL_DRAMA_SEARCH_TROPE_MAP) {
+            if (englishTriggers.any { trigger -> q.contains(trigger) || trigger.contains(q) && q.length >= 4 }) {
+                for (kw in chineseKeywords) {
+                    matched.add(kw)
+                    if (matched.size >= limit) return matched.take(limit)
+                }
+            }
+        }
+        return matched.take(limit)
     }
 
     private suspend fun runFirebaseSearchExpansion(prompt: String): String {
@@ -991,18 +1027,40 @@ object HybridDramaTranslator {
         return if (end > start) text.substring(start, end + 1).trim() else text
     }
 
+    private val TITLE_LOWERCASE_STOPWORDS = setOf(
+        "a", "an", "the", "and", "but", "or", "nor", "for", "of", "in", "on", "to", "at", "by", "with", "from"
+    )
+
+    private fun toDramaTitleCase(input: String): String {
+        val words = input.split(' ').filter { it.isNotBlank() }
+        if (words.isEmpty()) return ""
+        return words.mapIndexed { idx, word ->
+            val lower = word.lowercase()
+            if (word.length >= 2 && word.all { it.isUpperCase() } && word in setOf("CEO", "VIP", "DNA", "AI", "TV", "MD")) {
+                word
+            } else if (idx > 0 && idx < words.lastIndex && lower in TITLE_LOWERCASE_STOPWORDS) {
+                lower
+            } else {
+                lower.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+            }
+        }.joinToString(" ")
+    }
+
     internal fun sanitizeOutput(kind: TranslationFieldKind, rawOutput: String): String {
         var cleaned = DramaTranslator.stripEmojis(rawOutput)
-            .replace(Regex("[\\u4E00-\\u9FFF]+"), " ")
+            .replace(
+                Regex("[\\u0E00-\\u0E7F\\u1100-\\u11FF\\u3000-\\u30FF\\u3130-\\u318F\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFF00-\\uFFEF]+"),
+                " "
+            )
             .replace(Regex("[《》【】\\[\\]]"), "")
             .replace(Regex("\\s+"), " ")
             .trim(' ', '"', '\'', ':', '.', ',', ';', '-', '#', '(', ')')
         if (cleaned.isEmpty()) return ""
         return when (kind) {
             TranslationFieldKind.AUTHOR -> cleaned.replace(Regex("[^A-Za-z0-9._-]"), "").take(28)
-            TranslationFieldKind.TAG -> cleaned.take(36)
-            TranslationFieldKind.TITLE -> cleaned.take(120)
-            TranslationFieldKind.DESC -> cleaned.take(400)
+            TranslationFieldKind.TAG -> toDramaTitleCase(cleaned).take(36)
+            TranslationFieldKind.TITLE -> toDramaTitleCase(cleaned).take(120)
+            TranslationFieldKind.DESC -> cleaned.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }.take(400)
             TranslationFieldKind.COMMENT -> cleaned.take(300)
         }
     }

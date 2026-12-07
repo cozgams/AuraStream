@@ -11,7 +11,8 @@ object LocalTasteRanker {
         favIds: Set<Int>,
         likeIds: Set<Int>,
         history: List<WatchProgress>,
-        knownVideos: Map<Int, VideoCard>
+        knownVideos: Map<Int, VideoCard>,
+        watchLaterIds: Set<Int> = emptySet()
     ): Map<String, Double> {
         val weights = mutableMapOf<String, Double>()
 
@@ -22,21 +23,47 @@ object LocalTasteRanker {
         }
 
         favIds.forEach { id ->
-            knownVideos[id]?.tags?.forEach { addTagWeight(it, 3.0) }
+            knownVideos[id]?.tags?.forEach { addTagWeight(it, 3.2) }
         }
         likeIds.forEach { id ->
-            knownVideos[id]?.tags?.forEach { addTagWeight(it, 2.0) }
+            knownVideos[id]?.tags?.forEach { addTagWeight(it, 2.2) }
         }
-        history.take(30).forEachIndexed { idx, progress ->
-            val recencyDecay = (1.0 - (idx * 0.025)).coerceAtLeast(0.25)
+        watchLaterIds.forEach { id ->
+            knownVideos[id]?.tags?.forEach { addTagWeight(it, 2.5) }
+        }
+        history.take(35).forEachIndexed { idx, progress ->
+            val recencyDecay = (1.0 - (idx * 0.022)).coerceAtLeast(0.25)
             val completionRatio = if (progress.dur > 0) {
                 (progress.t.toDouble() / progress.dur.toDouble()).coerceIn(0.15, 1.0)
-            } else 0.4
-            val signal = 2.2 * recencyDecay * completionRatio
+            } else 0.45
+            val rewatchBonus = if (progress.ep > 1) 1.25 else 1.0
+            val signal = 2.2 * recencyDecay * completionRatio * rewatchBonus
             val tags = progress.tags.ifEmpty { knownVideos[progress.id]?.tags.orEmpty() }
             tags.forEach { addTagWeight(it, signal) }
         }
 
+        return weights
+    }
+
+    internal fun computeAuthorAffinities(
+        favIds: Set<Int>,
+        likeIds: Set<Int>,
+        history: List<WatchProgress>,
+        knownVideos: Map<Int, VideoCard>
+    ): Map<String, Double> {
+        val weights = mutableMapOf<String, Double>()
+        fun addAuthor(author: Author?, delta: Double) {
+            val norm = author?.name?.trim()?.lowercase().orEmpty()
+            if (norm.isNotEmpty()) {
+                weights[norm] = (weights[norm] ?: 0.0) + delta
+            }
+        }
+        favIds.forEach { id -> addAuthor(knownVideos[id]?.author, 2.0) }
+        likeIds.forEach { id -> addAuthor(knownVideos[id]?.author, 1.4) }
+        history.take(25).forEachIndexed { idx, progress ->
+            val decay = (1.0 - idx * 0.03).coerceAtLeast(0.3)
+            addAuthor(knownVideos[progress.id]?.author, 1.2 * decay)
+        }
         return weights
     }
 
@@ -45,28 +72,58 @@ object LocalTasteRanker {
         favIds: Set<Int>,
         likeIds: Set<Int>,
         history: List<WatchProgress>,
-        knownVideos: Map<Int, VideoCard>
+        knownVideos: Map<Int, VideoCard>,
+        watchLaterIds: Set<Int> = emptySet()
     ): List<VideoCard> {
         val deduped = catalog.distinctBy { it.id }
         if (deduped.size <= 2) return deduped
 
-        val affinities = computeTagAffinities(favIds, likeIds, history, knownVideos)
+        val affinities = computeTagAffinities(favIds, likeIds, history, knownVideos, watchLaterIds)
         if (affinities.isEmpty()) return deduped
 
+        val authorAffinities = computeAuthorAffinities(favIds, likeIds, history, knownVideos)
+        val maxAuthorAffinity = authorAffinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
         val recentlyWatchedIds = history.take(12).map { it.id }.toSet()
         val maxAffinity = affinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
 
-        return deduped.mapIndexed { index, card ->
+        val scored = deduped.mapIndexed { index, card ->
             val tagScore = card.tags.sumOf { tag ->
                 (affinities[tag.trim().lowercase()] ?: 0.0) / maxAffinity
             }
+            val authorKey = card.author?.name?.trim()?.lowercase().orEmpty()
+            val authorScore = if (authorKey.isNotEmpty()) (authorAffinities[authorKey] ?: 0.0) / maxAuthorAffinity else 0.0
+            val savedUnwatchedBonus = if (card.id in watchLaterIds && card.id !in recentlyWatchedIds) 0.45 else 0.0
             val freshnessBonus = if (card.id !in recentlyWatchedIds) 0.55 else -0.35
             val originalOrderWeight = (deduped.size - index).toDouble() / deduped.size.toDouble() * 0.65
             val qualityBonus = if (card.score > 0.0) (card.score / 10.0) * 0.35 else 0.0
-            val totalScore = tagScore * 1.45 + freshnessBonus + originalOrderWeight + qualityBonus
+            val totalScore = tagScore * 1.45 + authorScore * 0.40 + savedUnwatchedBonus + freshnessBonus + originalOrderWeight + qualityBonus
             card to totalScore
+        }.sortedByDescending { it.second }
+
+        // Diversity pass: prevent 3+ consecutive items with the exact same primary tag at the top of For You
+        val remaining = scored.toMutableList()
+        val diversified = ArrayList<VideoCard>(scored.size)
+        var lastPrimaryTag = ""
+        var sameTagStreak = 0
+        while (remaining.isNotEmpty()) {
+            val pickIdx = if (sameTagStreak >= 2 && lastPrimaryTag.isNotEmpty()) {
+                val altIdx = remaining.indexOfFirst { (card, _) ->
+                    card.tags.firstOrNull()?.trim()?.lowercase().orEmpty() != lastPrimaryTag
+                }
+                if (altIdx in 0..4) altIdx else 0
+            } else {
+                0
+            }
+            val chosen = remaining.removeAt(pickIdx).first
+            val primaryTag = chosen.tags.firstOrNull()?.trim()?.lowercase().orEmpty()
+            if (primaryTag.isNotEmpty() && primaryTag == lastPrimaryTag) {
+                sameTagStreak++
+            } else {
+                lastPrimaryTag = primaryTag
+                sameTagStreak = 1
+            }
+            diversified.add(chosen)
         }
-            .sortedByDescending { it.second }
-            .map { it.first }
+        return diversified
     }
 }
