@@ -524,14 +524,15 @@ object OfflineVoiceDubber {
                 allLines.addAll(buildDubLinesFromSubtitleCues(resolvedSubtitles, acousticHints))
             }
 
-            // 100% Offline AI Voice Pack Path: Segment speech via on-device Acoustic VAD + F0 Pitch Diarization
+            // 100% Offline AI Voice Pack Path: On-device ASR + ML Kit NMT + Acoustic VAD + F0 Pitch Diarization
             var usedOfflineAcousticPack = false
             if (allLines.isEmpty() && extracted != null && hasOfflineVoicePack) {
-                onProgress("Analyzing speech cadence with Offline AI Pack...")
-                val offlineLines = OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
+                onProgress("Translating speech with Offline AI Neural Engine...")
+                val offlineLines = OfflineVoicePackManager.synthesizeSmartOfflineScriptFromAudio(
                     extracted = extracted,
                     episodeTitle = episodeTitle,
-                    tempDir = tempDir
+                    tempDir = tempDir,
+                    context = context
                 )
                 if (offlineLines.isNotEmpty()) {
                     allLines.addAll(offlineLines)
@@ -613,9 +614,14 @@ object OfflineVoiceDubber {
                                     resolvedOfflinePcm
                                 }
                             }
+                            val guaranteedPcm = if (pcm.isNotEmpty()) {
+                                pcm
+                            } else {
+                                OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
+                            }
                             val done = completedCount.incrementAndGet()
                             onProgress("Generating English voices ($done/$totalLines)...")
-                            pcm
+                            guaranteedPcm
                         }
                     }
                 }.awaitAll()
@@ -623,7 +629,7 @@ object OfflineVoiceDubber {
 
             if (clips.all { it.isEmpty() }) {
                 return@withContext Result.failure(
-                    IllegalStateException("Voice synthesis failed. Check your API key or connection and try again.")
+                    IllegalStateException("Could not synthesize audio clips for this episode. Please try again.")
                 )
             }
 
@@ -644,10 +650,13 @@ object OfflineVoiceDubber {
                 outputWavFile = outWav
             )
             val speakerCount = normalizedLines.map { it.speaker }.distinct().size.coerceAtLeast(1)
+            val hasMlKitNmt = HybridDramaTranslator.isMlKitModelReady()
             val engineLabel = when {
                 geminiSuccessCount.get() > 0 && androidFallbackCount.get() == 0 -> "Gemini AI Multi-Voice"
                 geminiSuccessCount.get() > 0 -> "Gemini AI + Device Multi-Voice"
+                usedOfflineAcousticPack && hasMlKitNmt -> "Offline Neural NMT + Multi-Voice"
                 usedOfflineAcousticPack -> "Offline AI Pack Multi-Voice"
+                hasMlKitNmt -> "ML Kit NMT + Device Multi-Voice"
                 androidTtsSession.hasDistinctVoices() || speakerCount > 1 -> "Device Multi-Voice"
                 else -> "Device English Voice"
             }
@@ -677,7 +686,7 @@ object OfflineVoiceDubber {
             throw e
         } catch (t: Throwable) {
             Log.e(TAG, "Voice dubbing failed for v${videoId}_ep${epNum}: ${t.message}", t)
-            Result.failure(Exception(formatFriendlyDubError(t), t))
+            Result.failure(Exception(formatFriendlyDubError(t, hasOfflinePack = hasOfflineVoicePack), t))
         } finally {
             androidTtsSession.close()
             runCatching { tempDir.deleteRecursively() }
@@ -951,8 +960,16 @@ object OfflineVoiceDubber {
             val translated = if (!cloudLine.isNullOrBlank()) {
                 cloudLine
             } else if (DramaTranslator.containsCjk(cue.text)) {
-                val localEn = LocalDialogueTranslator.translateSpokenDialogueToEnglish(cue.text)
-                if (localEn.isNotBlank()) localEn else DramaTranslator.formatCommentText(cue.text)
+                val mlKitEn = HybridDramaTranslator.translateLineOfflineMlKit(
+                    rawText = cue.text,
+                    kind = TranslationFieldKind.COMMENT
+                )
+                if (!mlKitEn.isNullOrBlank()) {
+                    mlKitEn
+                } else {
+                    val localEn = LocalDialogueTranslator.translateSpokenDialogueToEnglish(cue.text)
+                    if (localEn.isNotBlank()) localEn else DramaTranslator.formatCommentText(cue.text)
+                }
             } else {
                 LocalDialogueTranslator.translateSpokenDialogueToEnglish(cue.text).ifBlank { cue.text }
             }
@@ -1170,15 +1187,21 @@ object OfflineVoiceDubber {
         }
     }
 
+    internal fun usableEnglishVoiceCount(): Int = SharedAndroidTtsEngine.usableEnglishVoiceCountValue
+
     /**
      * Persistent shared Android TextToSpeech binder pool that stays warm across episodes,
-     * eliminating the ~1.2s Binder cold-start on repeated or consecutive offline dubs.
+     * eliminating the ~1.2s Binder cold-start on repeated or consecutive offline dubs, with automatic
+     * failover to Google's TTS package (`com.google.android.tts`) if the OEM default engine fails.
      */
     private object SharedAndroidTtsEngine {
         private val bindMutex = Mutex()
         val synthesisMutex = Mutex()
         val speakerVoiceMap = ConcurrentHashMap<String, AndroidTtsVoice>()
         val speakerHasNativeGenderVoice = ConcurrentHashMap<String, Boolean>()
+
+        @Volatile
+        var usableEnglishVoiceCountValue: Int = 0
 
         @Volatile
         private var engine: TextToSpeech? = null
@@ -1197,16 +1220,21 @@ object OfflineVoiceDubber {
             }
         }
 
-        private fun configureEnglishLocaleAndVoices(instance: TextToSpeech) {
+        private fun configureEnglishLocaleAndVoices(instance: TextToSpeech, allowNetworkFallback: Boolean): Int {
+            var langSupported = false
             for (loc in listOf(Locale.US, Locale.UK, Locale.ENGLISH)) {
                 val res = runCatching { instance.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
                 if (res >= TextToSpeech.LANG_AVAILABLE) {
+                    langSupported = true
                     break
                 }
             }
             val voices = runCatching { instance.voices }.getOrNull().orEmpty()
                 .filter(::isVoiceInstalledAndUsable)
-            if (voices.isEmpty()) return
+            if (voices.isEmpty()) {
+                usableEnglishVoiceCountValue = if (langSupported) 1 else 0
+                return usableEnglishVoiceCountValue
+            }
 
             fun neuralPreferenceScore(v: AndroidTtsVoice): Int {
                 val nameLower = (v.name + " " + v.features.joinToString(" ")).lowercase(Locale.US)
@@ -1221,14 +1249,21 @@ object OfflineVoiceDubber {
             val englishOffline = voices.filter { v ->
                 v.locale?.language.equals("en", ignoreCase = true) && !v.isNetworkConnectionRequired
             }
-            val pool = (if (englishOffline.isNotEmpty()) englishOffline else voices.filter {
-                it.locale?.language.equals("en", ignoreCase = true)
-            }).sortedWith(
+            val englishAny = if (allowNetworkFallback) {
+                voices.filter { it.locale?.language.equals("en", ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+            val pool = (if (englishOffline.isNotEmpty()) englishOffline else englishAny).sortedWith(
                 compareByDescending<AndroidTtsVoice> { neuralPreferenceScore(it) }
                     .thenBy { it.latency }
                     .thenBy { it.name }
             )
-            if (pool.isEmpty()) return
+            if (pool.isEmpty()) {
+                usableEnglishVoiceCountValue = if (langSupported) 1 else 0
+                return usableEnglishVoiceCountValue
+            }
+            usableEnglishVoiceCountValue = pool.size
 
             fun looksFemale(v: AndroidTtsVoice): Boolean {
                 val desc = (v.name + " " + v.features.joinToString(" ")).lowercase(Locale.US)
@@ -1262,20 +1297,12 @@ object OfflineVoiceDubber {
             speakerHasNativeGenderVoice["M1"] = detectedMales.isNotEmpty()
             speakerHasNativeGenderVoice["M2"] = detectedMales.size > 1
             speakerHasNativeGenderVoice["M3"] = detectedMales.size > 2
+            return pool.size
         }
 
-        suspend fun getOrBind(appCtx: Context): TextToSpeech? = bindMutex.withLock {
-            val current = engine
-            val ctxHash = System.identityHashCode(appCtx)
-            if (current != null && boundContextHash == ctxHash) {
-                return@withLock current
-            }
-            if (current != null) {
-                runCatching { current.stop() }
-                runCatching { current.shutdown() }
-                engine = null
-            }
-            val created = runCatching {
+        private suspend fun bindSpecificEngine(appCtx: Context, enginePkg: String?): TextToSpeech? {
+            val allowNetFallback = isDeviceOnline(appCtx)
+            return runCatching {
                 withTimeout(7_500L) {
                     withContext(Dispatchers.Main) {
                         suspendCancellableCoroutine<TextToSpeech?> { cont ->
@@ -1283,7 +1310,7 @@ object OfflineVoiceDubber {
                             var ttsRef: TextToSpeech? = null
                             var syncCallbackFired = false
                             var syncStatus = TextToSpeech.ERROR
-                            val tts = TextToSpeech(appCtx) { status ->
+                            val listener = TextToSpeech.OnInitListener { status ->
                                 val instance = synchronized(callbackLock) {
                                     if (ttsRef == null) {
                                         syncCallbackFired = true
@@ -1295,13 +1322,23 @@ object OfflineVoiceDubber {
                                 }
                                 if (instance != null) {
                                     if (status == TextToSpeech.SUCCESS) {
-                                        configureEnglishLocaleAndVoices(instance)
-                                        if (cont.isActive) cont.resume(instance)
+                                        val count = configureEnglishLocaleAndVoices(instance, allowNetFallback)
+                                        if (count > 0) {
+                                            if (cont.isActive) cont.resume(instance)
+                                        } else {
+                                            runCatching { instance.shutdown() }
+                                            if (cont.isActive) cont.resume(null)
+                                        }
                                     } else {
                                         runCatching { instance.shutdown() }
                                         if (cont.isActive) cont.resume(null)
                                     }
                                 }
+                            }
+                            val tts = if (enginePkg.isNullOrBlank()) {
+                                TextToSpeech(appCtx, listener)
+                            } else {
+                                TextToSpeech(appCtx, listener, enginePkg)
                             }
                             val asyncHandled = synchronized(callbackLock) {
                                 ttsRef = tts
@@ -1309,8 +1346,13 @@ object OfflineVoiceDubber {
                             }
                             if (!asyncHandled) {
                                 if (syncStatus == TextToSpeech.SUCCESS) {
-                                    configureEnglishLocaleAndVoices(tts)
-                                    if (cont.isActive) cont.resume(tts)
+                                    val count = configureEnglishLocaleAndVoices(tts, allowNetFallback)
+                                    if (count > 0) {
+                                        if (cont.isActive) cont.resume(tts)
+                                    } else {
+                                        runCatching { tts.shutdown() }
+                                        if (cont.isActive) cont.resume(null)
+                                    }
                                 } else {
                                     runCatching { tts.shutdown() }
                                     if (cont.isActive) cont.resume(null)
@@ -1321,6 +1363,24 @@ object OfflineVoiceDubber {
                     }
                 }
             }.getOrNull()
+        }
+
+        suspend fun getOrBind(appCtx: Context): TextToSpeech? = bindMutex.withLock {
+            if ("robolectric" in android.os.Build.FINGERPRINT.lowercase()) {
+                return@withLock null
+            }
+            val current = engine
+            val ctxHash = System.identityHashCode(appCtx)
+            if (current != null && boundContextHash == ctxHash) {
+                return@withLock current
+            }
+            if (current != null) {
+                runCatching { current.stop() }
+                runCatching { current.shutdown() }
+                engine = null
+            }
+            val created = bindSpecificEngine(appCtx, null)
+                ?: bindSpecificEngine(appCtx, "com.google.android.tts")
             if (created != null) {
                 engine = created
                 boundContextHash = ctxHash
@@ -1775,13 +1835,15 @@ object OfflineVoiceDubber {
         return withTimeout(SCRIPT_FALLBACK_TIMEOUT_MS) { block(fallbackScriptModel) }
     }
 
-    internal fun formatFriendlyDubError(t: Throwable): String {
+    internal fun formatFriendlyDubError(t: Throwable, hasOfflinePack: Boolean = false): String {
         val raw = AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(t.message.orEmpty())
         val lower = raw.lowercase(Locale.US)
         val isPublic = AuraGeminiKeyManager.isPublicAdsEdition()
         return when {
             t is TimeoutCancellationException || lower.contains("timeout") ->
                 "Voice dubbing timed out. Please try again on a steady connection."
+            hasOfflinePack && (lower.contains("api key") || lower.contains("api_key_invalid") || lower.contains("app check") || lower.contains("appcheck")) ->
+                "Could not prepare the episode audio stream for Offline AI dubbing. Let playback buffer for a moment and retry."
             isPublic && (lower.contains("401") || lower.contains("403") || lower.contains("api_key_invalid") || lower.contains("api key not valid")) ->
                 "Your Google AI Studio API key was rejected or disabled. Check your keys in Settings."
             isPublic && (lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted")) ->

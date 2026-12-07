@@ -527,11 +527,11 @@ private fun FeaturedHeroCarousel(
     ) {
         HorizontalPager(
             state = pagerState,
-            key = { idx -> items[idx].id },
+            key = { idx -> items.getOrNull(idx)?.id ?: "hero_$idx" },
             pageSpacing = 12.dp,
             modifier = Modifier.fillMaxWidth()
         ) { idx ->
-            val card = items[idx]
+            val card = items.getOrNull(idx) ?: return@HorizontalPager
             val isSaved = favIds.contains(card.id)
             val heroBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.14f) else auraColors.borderSubtle
             val pillBg = if (auraColors.isDark) Color(0xA6090C12) else Color(0xF5FFFFFF)

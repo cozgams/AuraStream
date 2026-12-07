@@ -454,9 +454,19 @@ private fun AdsterraWebBannerCard(
         val fp = android.os.Build.FINGERPRINT.lowercase()
         val hw = android.os.Build.HARDWARE.lowercase()
         val prod = android.os.Build.PRODUCT.lowercase()
-        val isEmulatorEnv = "generic" in fp || "emulator" in fp || "ranchu" in hw || "goldfish" in hw || "sdk_gphone" in prod
+        val model = android.os.Build.MODEL.lowercase()
+        val board = android.os.Build.BOARD.lowercase()
+        val device = android.os.Build.DEVICE.lowercase()
+        val abis = android.os.Build.SUPPORTED_ABIS.map { it.lowercase() }
+        val emuSignals = listOf(
+            "generic", "emulator", "ranchu", "goldfish", "sdk_gphone",
+            "cutf", "cuttlefish", "vsoc", "vbox", "andy", "aosp_cf"
+        )
+        val combinedDeviceInfo = "$fp $hw $prod $model $board $device"
+        val isEmulatorEnv = emuSignals.any { it in combinedDeviceInfo } ||
+            abis.any { it == "x86" || it == "x86_64" }
         if (isEmulatorEnv) {
-            // Avoid heavy Chromium renderer cold-start ANR on emulators; fail over immediately to native card.
+            // Avoid heavy Chromium renderer cold-start ANR on emulators/Cuttlefish; fail over immediately to native card.
             if (!adFailed) {
                 adFailed = true
                 onAdFailed()
@@ -464,14 +474,12 @@ private fun AdsterraWebBannerCard(
             return@LaunchedEffect
         }
         // Let initial LazyColumn composition and layout settle cleanly before initializing WebView.
-        delay(250L)
+        delay(650L)
         val warmOk = kotlinx.coroutines.withTimeoutOrNull(1_600L) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 runCatching {
                     val pkg = android.webkit.WebView.getCurrentWebViewPackage()
-                    if (pkg == null) return@runCatching false
-                    CookieManager.getInstance()
-                    true
+                    pkg != null
                 }.getOrDefault(false)
             }
         } ?: false

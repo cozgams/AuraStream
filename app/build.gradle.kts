@@ -17,7 +17,8 @@ val hasMatchingGoogleServices = googleServicesFile.isFile && runCatching {
     val raw = googleServicesFile.readText()
     raw.contains("\"package_name\"") &&
         raw.contains("\"$targetApplicationId\"") &&
-        raw.contains("\"project_id\"")
+        raw.contains("\"project_id\"") &&
+        raw.contains("\"current_key\"")
 }.getOrDefault(false)
 
 if (hasMatchingGoogleServices) {
@@ -83,8 +84,8 @@ android {
         applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 251
-        versionName = "0.1.151"
+        versionCode = 252
+        versionName = "0.1.152"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -205,8 +206,8 @@ dependencies {
     implementation(libs.firebase.ai)
     implementation(libs.firebase.appcheck.recaptcha)
     implementation(libs.firebase.appcheck.debug)
-    // Removed 62.6 MB ML Kit native binaries; HybridDramaTranslator uses Firebase AI Gemini + built-in dictionary
-    // implementation(libs.mlkit.translate)
+    // On-device Neural Machine Translation (Zh / Ja / Ko -> En) for smart offline subtitle & speech dubbing
+    implementation(libs.mlkit.translate)
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)

@@ -357,18 +357,19 @@ fun SettingsScreen(
                             )
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "Offline AI Voice & Lip-Sync Pack",
+                                    text = "Offline AI Neural NMT & Voice Pack",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = auraColors.textPrimary
                                 )
                                 Text(
-                                    text = if (offlineVoicePackState.isInstalled) {
-                                        "Ready offline (${formatBytes(offlineVoicePackState.installedSizeBytes)}) · ${offlineVoicePackState.lipSyncStatusLabel}"
-                                    } else if (offlineVoicePackState.isInstalling) {
-                                        offlineVoicePackState.statusSummary
-                                    } else {
-                                        "12 MB acoustic VAD + WSOLA lip-sync pack for zero-key offline dubbing"
+                                    text = when {
+                                        offlineVoicePackState.isInstalling -> offlineVoicePackState.statusSummary
+                                        offlineVoicePackState.isInstalled && offlineVoicePackState.mlKitNmtReady ->
+                                            "${offlineVoicePackState.nmtLanguagesLabel} · ${offlineVoicePackState.lipSyncStatusLabel}"
+                                        offlineVoicePackState.isInstalled ->
+                                            "Ready offline (${formatBytes(offlineVoicePackState.installedSizeBytes)}) · ${offlineVoicePackState.lipSyncStatusLabel}"
+                                        else -> "ML Kit Neural NMT (Zh/Ja/Ko -> En) + WSOLA lip-sync for zero-key dubbing"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = auraColors.textMuted,
@@ -380,11 +381,17 @@ fun SettingsScreen(
                                 onClick = {
                                     if (!offlineVoicePackState.isInstalling) {
                                         if (offlineVoicePackState.isInstalled) {
-                                            viewModel.showToast("Offline AI Voice & Lip-Sync Pack is installed and active")
+                                            viewModel.showToast(
+                                                if (offlineVoicePackState.mlKitNmtReady) {
+                                                    "Offline Neural NMT (${offlineVoicePackState.nmtLanguagesLabel}) & Voice Pack active"
+                                                } else {
+                                                    "Offline AI Voice & Lip-Sync Pack is installed and active"
+                                                }
+                                            )
                                         } else {
                                             OfflineVoicePackManager.installOfflineVoicePack(context) { ok ->
                                                 if (ok) {
-                                                    viewModel.showToast("Offline AI Voice & Lip-Sync Pack ready for zero-key dubbing")
+                                                    viewModel.showToast("Offline AI Neural NMT & Voice Pack ready for zero-key dubbing")
                                                 } else {
                                                     viewModel.showToast("Could not finish installing Offline AI Pack")
                                                 }

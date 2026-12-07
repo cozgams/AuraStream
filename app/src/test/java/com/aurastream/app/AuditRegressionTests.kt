@@ -1473,4 +1473,91 @@ class AuditRegressionTests {
             mediaRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun authScreen_sanitizesInternalAndInvalidFirebaseApiKeyErrorsCleanly() {
+        val rawErr = IllegalStateException(
+            "An internal error has occurred. [ API key not valid. Please pass a valid API key. ]"
+        )
+        val friendly = com.aurastream.app.ui.screens.formatFirebaseOrGoogleSignInError(rawErr)
+        assertFalse("Must never leak raw API key bracketed error", friendly.contains("API key not valid", ignoreCase = true))
+        assertFalse("Must never leak raw internal error brackets", friendly.contains("["))
+        assertTrue("Friendly message should guide Email or Guest fallback", friendly.contains("Email", ignoreCase = true))
+    }
+
+    @Test
+    fun offlineNeuralTranslation_detectsLanguagesTranslatesCuesAndDubsWithoutApiKeyErrors() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mediaRoot = Files.createTempDirectory("aura_offline_nmt_dub").toFile()
+        val prevOverride = AuraGeminiKeyManager.testAdsEnabledOverride
+        HybridDramaTranslator.resetForTesting()
+        try {
+            assertEquals(
+                com.google.mlkit.nl.translate.TranslateLanguage.KOREAN,
+                HybridDramaTranslator.detectCjkSourceLanguage("괜찮아요, 제가 처리할게요")
+            )
+            assertEquals(
+                com.google.mlkit.nl.translate.TranslateLanguage.JAPANESE,
+                HybridDramaTranslator.detectCjkSourceLanguage("大丈夫、私がやります")
+            )
+            assertEquals(
+                com.google.mlkit.nl.translate.TranslateLanguage.CHINESE,
+                HybridDramaTranslator.detectCjkSourceLanguage("别动，我有话对你说")
+            )
+
+            // Install Offline AI Pack cleanly
+            val packReady = com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePackSync(
+                context = context,
+                targetBytesOverride = 256 * 1024L
+            )
+            assertTrue("Offline AI pack must install", packReady)
+
+            // Enable ML Kit translation override to simulate downloaded neural NMT model with zero cloud API keys
+            AuraGeminiKeyManager.testAdsEnabledOverride = true
+            AuraGeminiKeyManager.clearAllKeys()
+            HybridDramaTranslator.testMlKitTranslatorOverride = { src ->
+                when {
+                    src.contains("合同") -> "Sign this contract right now"
+                    else -> "Wait, explain everything to me"
+                }
+            }
+
+            val cues = listOf(
+                com.aurastream.app.data.SubtitleCue(200L, 1_900L, "现在签这份合同！"),
+                com.aurastream.app.data.SubtitleCue(2_200L, 3_800L, "你为什么骗我？")
+            )
+            val lines = OfflineVoiceDubber.buildDubLinesFromSubtitleCues(cues)
+            assertEquals(2, lines.size)
+            assertTrue(lines[0].text.contains("contract", ignoreCase = true))
+            assertTrue(lines[0].text.endsWith("!"))
+            assertTrue(lines[1].text.endsWith("?"))
+
+            val epDir = File(mediaRoot, "9902_ep1").apply { mkdirs() }
+            val wavSrc = File(epDir, "episode.mp4").apply { writeBytes(ByteArray(1024) { 0x11 }) }
+            val dubRes = OfflineVoiceDubber.dubDownloadedEpisode(
+                context = context,
+                mediaDir = mediaRoot,
+                videoId = 9902,
+                epNum = 1,
+                localPath = wavSrc.absolutePath,
+                subtitleCues = cues,
+                forceRegenerate = true
+            )
+            assertTrue("Offline NMT dubbing must succeed even without Android TTS or cloud API key: ${dubRes.exceptionOrNull()}", dubRes.isSuccess)
+            val dub = dubRes.getOrThrow()
+            assertTrue(dub.wavFile.exists() && dub.wavFile.length() > 44L)
+            assertEquals(2, dub.lineCount)
+
+            val friendlyErr = OfflineVoiceDubber.formatFriendlyDubError(
+                IllegalStateException("API key not valid"),
+                hasOfflinePack = true
+            )
+            assertFalse("Offline Pack error helper must never ask user to check API key", friendlyErr.contains("API key", ignoreCase = true))
+        } finally {
+            HybridDramaTranslator.resetForTesting()
+            com.aurastream.app.data.OfflineVoicePackManager.removeOfflineVoicePack(context)
+            AuraGeminiKeyManager.testAdsEnabledOverride = prevOverride
+            mediaRoot.deleteRecursively()
+        }
+    }
 }

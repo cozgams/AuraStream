@@ -95,10 +95,13 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 
 private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
@@ -124,18 +127,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // STEP 1: Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase call
         configureAppCheck(this, intent)
-        runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(applicationContext) }
-        runCatching { DramaTranslator.init(applicationContext) }
+        val appCtx = applicationContext
         runCatching {
             AuraAdsManager.attachActivity(this)
-            AuraAdsManager.initialize(applicationContext)
+            AuraAdsManager.initialize(appCtx)
         }
         runCatching {
-            val budget = DeviceMemoryProfile.detect(applicationContext)
-            AesImageDecryptor.configureForMemory(budget, cacheRootDir = applicationContext.cacheDir)
-            com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(applicationContext)
+            val budget = DeviceMemoryProfile.detect(appCtx)
+            AesImageDecryptor.configureForMemory(budget, cacheRootDir = appCtx.cacheDir)
         }
         enableEdgeToEdge()
+        lifecycleScope.launch(Dispatchers.Default) {
+            runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
+            runCatching { DramaTranslator.init(appCtx) }
+            runCatching { com.aurastream.app.data.OfflineVoicePackManager.ensureInitialized(appCtx) }
+            runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
+        }
         setContent {
             AuraStreamRoot()
         }

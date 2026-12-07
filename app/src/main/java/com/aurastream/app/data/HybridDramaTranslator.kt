@@ -14,6 +14,13 @@ import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -118,6 +126,11 @@ object HybridDramaTranslator {
 
     @Volatile
     private var mlKitModelReady: Boolean = false
+
+    @Volatile
+    private var downloadedMlKitLanguages: Set<String> = emptySet()
+
+    private val mlKitTranslators = ConcurrentHashMap<String, Translator>()
 
     @Volatile
     private var geminiCooldownUntilMs: Long = 0L
@@ -239,7 +252,10 @@ object HybridDramaTranslator {
         prefs = runCatching {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull()
-        loadCacheFromDisk()
+        scope.launch {
+            loadCacheFromDisk()
+            refreshMlKitAvailability()
+        }
     }
 
     fun getCached(kind: TranslationFieldKind, rawText: String): String? {
@@ -250,6 +266,7 @@ object HybridDramaTranslator {
     private fun canRunTranslationPipeline(): Boolean {
         val now = System.currentTimeMillis()
         if (testBatchTranslatorOverride != null || testMlKitTranslatorOverride != null) return true
+        if (mlKitModelReady) return true
         if (AuraGeminiKeyManager.hasActiveOrUsableKey()) return true
         return AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now) &&
             now >= geminiCooldownUntilMs
@@ -449,6 +466,164 @@ object HybridDramaTranslator {
 
     fun isMlKitModelReady(): Boolean = mlKitModelReady
 
+    fun getDownloadedMlKitLanguages(): Set<String> = downloadedMlKitLanguages
+
+    suspend fun refreshMlKitAvailability(): Boolean {
+        val downloaded = withTimeoutOrNull(4_000L) {
+            runCatching {
+                RemoteModelManager.getInstance()
+                    .getDownloadedModels(TranslateRemoteModel::class.java)
+                    .await()
+                    .map { it.language }
+                    .toSet()
+            }.getOrNull()
+        }.orEmpty()
+        if (downloaded.isNotEmpty()) {
+            downloadedMlKitLanguages = downloaded
+            mlKitModelReady = TranslateLanguage.CHINESE in downloaded ||
+                TranslateLanguage.JAPANESE in downloaded ||
+                TranslateLanguage.KOREAN in downloaded
+        }
+        return mlKitModelReady
+    }
+
+    data class OfflineNmtDownloadSummary(
+        val success: Boolean,
+        val downloadedLanguages: Set<String>,
+        val summaryLabel: String
+    )
+
+    /**
+     * Downloads genuine on-device Neural Machine Translation (ML Kit NMT) weights for
+     * Chinese, Japanese, Korean -> English so subtitle and speech-dubbed lines translate
+     * completely offline without any API key.
+     */
+    suspend fun downloadOfflineTranslationModels(
+        onProgress: (Int, String) -> Unit = { _, _ -> }
+    ): OfflineNmtDownloadSummary {
+        val downloaded = linkedSetOf<String>()
+        val conditions = DownloadConditions.Builder().build()
+        val steps = listOf(
+            TranslateLanguage.CHINESE to 90_000L,
+            TranslateLanguage.ENGLISH to 45_000L,
+            TranslateLanguage.JAPANESE to 25_000L,
+            TranslateLanguage.KOREAN to 25_000L
+        )
+        for ((index, spec) in steps.withIndex()) {
+            val (lang, timeoutMs) = spec
+            val langLabel = when (lang) {
+                TranslateLanguage.CHINESE -> "Chinese"
+                TranslateLanguage.JAPANESE -> "Japanese"
+                TranslateLanguage.KOREAN -> "Korean"
+                else -> "English"
+            }
+            val pct = 20 + index * 18
+            onProgress(pct, "Downloading offline $langLabel neural translation model...")
+            val ok = withTimeoutOrNull(timeoutMs) {
+                runCatching {
+                    val model = TranslateRemoteModel.Builder(lang).build()
+                    val manager = RemoteModelManager.getInstance()
+                    val already = manager.isModelDownloaded(model).await()
+                    if (!already) {
+                        manager.download(model, conditions).await()
+                    }
+                    true
+                }.getOrDefault(false)
+            } ?: false
+            if (ok) {
+                downloaded.add(lang)
+            }
+        }
+        if (TranslateLanguage.CHINESE in downloaded && TranslateLanguage.ENGLISH in downloaded) {
+            runCatching {
+                val client = getOrCreateMlKitTranslator(TranslateLanguage.CHINESE)
+                withTimeoutOrNull(12_000L) {
+                    client.downloadModelIfNeeded(conditions).await()
+                }
+            }
+        }
+        refreshMlKitAvailability()
+        val combined = (downloadedMlKitLanguages + downloaded).filter { it.isNotBlank() }.toSet()
+        downloadedMlKitLanguages = combined
+        val nmtReady = TranslateLanguage.CHINESE in combined ||
+            TranslateLanguage.JAPANESE in combined ||
+            TranslateLanguage.KOREAN in combined
+        if (nmtReady) {
+            mlKitModelReady = true
+        }
+        val activeNames = buildList {
+            if (TranslateLanguage.CHINESE in combined) add("Zh")
+            if (TranslateLanguage.JAPANESE in combined) add("Ja")
+            if (TranslateLanguage.KOREAN in combined) add("Ko")
+        }
+        val label = if (activeNames.isNotEmpty()) {
+            "Neural NMT (${activeNames.joinToString("/")} -> En)"
+        } else {
+            "On-Device Lexicon + Acoustic VAD"
+        }
+        return OfflineNmtDownloadSummary(
+            success = nmtReady,
+            downloadedLanguages = combined,
+            summaryLabel = label
+        )
+    }
+
+    internal fun detectCjkSourceLanguage(text: String): String {
+        for (ch in text) {
+            if (ch in '\uAC00'..'\uD7AF' || ch in '\u1100'..'\u11FF') {
+                return TranslateLanguage.KOREAN
+            }
+            if (ch in '\u3040'..'\u30FF') {
+                return TranslateLanguage.JAPANESE
+            }
+        }
+        return TranslateLanguage.CHINESE
+    }
+
+    private fun getOrCreateMlKitTranslator(sourceLang: String): Translator {
+        return mlKitTranslators.getOrPut(sourceLang) {
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(sourceLang)
+                .setTargetLanguage(TranslateLanguage.ENGLISH)
+                .build()
+            Translation.getClient(options)
+        }
+    }
+
+    /**
+     * Translates a single CJK line via the on-device ML Kit Neural Translation model when downloaded
+     * (or test override in unit tests), preserving terminal punctuation cleanly and caching at ML Kit tier.
+     */
+    suspend fun translateLineOfflineMlKit(
+        rawText: String,
+        kind: TranslationFieldKind = TranslationFieldKind.COMMENT
+    ): String? {
+        val cleanRaw = rawText.trim()
+        if (cleanRaw.isEmpty()) return null
+        if (!DramaTranslator.containsCjk(cleanRaw)) return cleanRaw
+        getCached(kind, cleanRaw)?.let { cached ->
+            if (!DramaTranslator.containsCjk(cached)) return cached
+        }
+        val mlOut = translateSingleWithMlKit(cleanRaw) ?: return null
+        val polished = polishMlKitPunctuation(cleanRaw, sanitizeOutput(kind, mlOut))
+        if (polished.isBlank() || DramaTranslator.containsCjk(polished)) return null
+        putCached(kind = kind, rawText = cleanRaw, translated = polished, tier = TIER_MLKIT)
+        return polished
+    }
+
+    private fun polishMlKitPunctuation(rawSource: String, translated: String): String {
+        if (translated.isBlank()) return ""
+        val trimmed = translated.trim()
+        if (trimmed.endsWith("?") || trimmed.endsWith("!") || trimmed.endsWith(".")) {
+            return trimmed
+        }
+        return when {
+            rawSource.endsWith("？") || rawSource.endsWith("?") -> "$trimmed?"
+            rawSource.endsWith("！") || rawSource.endsWith("!") -> "$trimmed!"
+            else -> trimmed
+        }
+    }
+
     fun clearCooldown() {
         geminiCooldownUntilMs = 0L
         _lastAiError.value = null
@@ -468,6 +643,7 @@ object HybridDramaTranslator {
         inFlightFallbacks.clear()
         geminiCooldownUntilMs = 0L
         mlKitModelReady = false
+        downloadedMlKitLanguages = emptySet()
         _lastAiError.value = null
         testBatchTranslatorOverride = null
         testMlKitTranslatorOverride = null
@@ -580,9 +756,9 @@ object HybridDramaTranslator {
             }
         }
 
-        // Step C: If Gemini failed or was skipped/offline, run local override if present
+        // Step C: If Gemini failed or was skipped/offline, fill missing items via on-device ML Kit NMT if available
         val stillMissing = batch.filter { !cache.containsKey(it.cacheKey) }
-        if (stillMissing.isNotEmpty() && testMlKitTranslatorOverride != null) {
+        if (stillMissing.isNotEmpty() && (mlKitModelReady || testMlKitTranslatorOverride != null)) {
             for (entry in stillMissing) {
                 val mlResult = translateSingleWithMlKit(entry.rawText)
                 val clean = if (!mlResult.isNullOrBlank()) sanitizeOutput(entry.kind, mlResult) else ""
@@ -607,7 +783,14 @@ object HybridDramaTranslator {
         testMlKitTranslatorOverride?.let { override ->
             return runCatching { override(rawText) }.getOrNull()
         }
-        return null
+        if (appContext == null || !mlKitModelReady) return null
+        val srcLang = detectCjkSourceLanguage(rawText)
+        return withTimeoutOrNull(4_500L) {
+            runCatching {
+                val client = getOrCreateMlKitTranslator(srcLang)
+                client.translate(rawText).await()
+            }.getOrNull()
+        }
     }
 
     private suspend fun translateBatchWithGemini(entries: List<PendingEntry>): Map<String, String> {

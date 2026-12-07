@@ -5815,7 +5815,10 @@ private fun MoreControlsSheet(
                                     !dubErrorText.isNullOrBlank() -> dubErrorText
                                     hasEnglishDub && uiState.useEnglishDubAudio -> "English voice active · Original audio silent"
                                     hasEnglishDub -> "Original audio active · Toggle on for English voice"
-                                    offlinePackState.isInstalled -> "Fast Offline AI + WSOLA lip-sync ready (zero key needed)"
+                                    offlinePackState.isInstalled && offlinePackState.mlKitNmtReady ->
+                                        "${offlinePackState.nmtLanguagesLabel} + WSOLA lip-sync ready (zero key needed)"
+                                    offlinePackState.isInstalled ->
+                                        "On-device Acoustic VAD + WSOLA lip-sync ready (zero key needed)"
                                     else -> "Replace foreign audio with synced multi-voice English dub"
                                 },
                                 style = MaterialTheme.typography.bodySmall,

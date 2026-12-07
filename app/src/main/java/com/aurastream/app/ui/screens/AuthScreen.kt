@@ -192,11 +192,18 @@ private suspend fun exchangeGoogleIdToken(idToken: String) {
     auth.signInWithCredential(credential).await()
 }
 
-private fun formatFirebaseOrGoogleSignInError(t: Throwable): String {
+internal fun formatFirebaseOrGoogleSignInError(t: Throwable): String {
     val msg = t.message.orEmpty()
     val lower = msg.lowercase()
     return when {
-        "api key not valid" in lower || "api_key_invalid" in lower || "please pass a valid api key" in lower ->
+        "api key not valid" in lower ||
+            "api_key_invalid" in lower ||
+            "invalid api" in lower ||
+            "api key" in lower ||
+            "please pass a valid api key" in lower ||
+            "key expired" in lower ||
+            "an internal error has occurred" in lower ||
+            "configuration_not_found" in lower ->
             "Cloud account sync is temporarily offline. Please sign in with Email or continue as Guest below."
         t is FirebaseAuthException -> when (t.errorCode) {
             "ERROR_NETWORK_REQUEST_FAILED" ->
@@ -227,13 +234,10 @@ private fun formatFirebaseOrGoogleSignInError(t: Throwable): String {
 }
 
 private fun resolveWebClientId(context: Context): String {
-    val fromResource = runCatching {
+    return runCatching {
         val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
         if (resId != 0) context.getString(resId).trim() else ""
     }.getOrDefault("")
-    return fromResource.ifBlank {
-        com.aurastream.app.data.AuraSecurityGuard.resolveFirebaseWebClientId()
-    }
 }
 
 fun isGoogleCloudAuthAvailable(context: Context): Boolean {

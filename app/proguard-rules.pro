@@ -85,5 +85,11 @@
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
 
+# ML Kit On-Device Neural Translation
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+-keep class com.google.android.gms.tflite.** { *; }
+-dontwarn com.google.android.gms.tflite.**
+
 # org.json
 -dontwarn org.json.**
