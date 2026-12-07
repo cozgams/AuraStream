@@ -231,4 +231,150 @@ class AuditRegressionTests {
             firstThreePrimaryTags.distinct().size >= 2
         )
     }
+
+    @Test
+    fun dubAudioTimelineProcessor_seriesVoiceProfileMaintainsConsistentCharacterRolesAcrossEpisodes() {
+        com.aurastream.app.data.DubAudioTimelineProcessor.clearSeriesVoiceProfilesForTesting()
+        val tempDir = kotlin.io.path.createTempDirectory("aura_voice_profile_test").toFile()
+        try {
+            val videoId = 777
+            // Episode 1 learns that F1 is around 192 Hz, F2 is around 242 Hz, M1 is around 118 Hz, M3 is around 94 Hz
+            val saved = com.aurastream.app.data.DubAudioTimelineProcessor.updateSeriesVoiceProfile(
+                videoId = videoId,
+                rolePitchSamplesHz = mapOf(
+                    "F1" to listOf(190.0, 192.0, 194.0),
+                    "F2" to listOf(240.0, 242.0, 245.0),
+                    "M1" to listOf(116.0, 118.0, 120.0),
+                    "M3" to listOf(92.0, 94.0, 96.0)
+                ),
+                mediaDir = tempDir
+            )
+            assertNotNull(saved)
+
+            // Episode 2 female lead speaking at 196 Hz must snap to F1 even if heuristic fallback suggested F2
+            val resolvedFemaleLead = com.aurastream.app.data.DubAudioTimelineProcessor.resolveCharacterConsistentSpeaker(
+                videoId = videoId,
+                gender = "F",
+                medianF0Hz = 196.0,
+                energyRatio = 1.35f,
+                fallbackSpeaker = "F2"
+            )
+            assertEquals("F1", resolvedFemaleLead)
+
+            // Episode 2 deep-voiced male character at 96 Hz must snap to M3 even if fallback suggested M1
+            val resolvedMaleElder = com.aurastream.app.data.DubAudioTimelineProcessor.resolveCharacterConsistentSpeaker(
+                videoId = videoId,
+                gender = "M",
+                medianF0Hz = 96.0,
+                energyRatio = 1.0f,
+                fallbackSpeaker = "M1"
+            )
+            assertEquals("M3", resolvedMaleElder)
+
+            // Verify disk persistence & reload across sessions
+            com.aurastream.app.data.DubAudioTimelineProcessor.clearSeriesVoiceProfilesForTesting()
+            assertNull(com.aurastream.app.data.DubAudioTimelineProcessor.getSeriesVoiceProfile(videoId))
+            val reloaded = com.aurastream.app.data.DubAudioTimelineProcessor.loadSeriesVoiceProfileFromDisk(tempDir, videoId)
+            assertNotNull(reloaded)
+            assertEquals(192.0, reloaded!!.roleCentroidsHz["F1"] ?: 0.0, 1.0)
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+            com.aurastream.app.data.DubAudioTimelineProcessor.clearSeriesVoiceProfilesForTesting()
+        }
+    }
+
+    @Test
+    fun hybridDramaTranslator_generatesStorySoFarRecapWithAiHookAndDeterministicOfflineFallback() = kotlinx.coroutines.runBlocking {
+        com.aurastream.app.data.HybridDramaTranslator.clearStoryRecapCacheForTesting()
+        try {
+            // 1. Offline deterministic recap when no cloud hook is active
+            com.aurastream.app.data.HybridDramaTranslator.testStoryRecapOverride = null
+            val offlineRecap = com.aurastream.app.data.HybridDramaTranslator.generateStorySoFarRecap(
+                videoId = 501,
+                title = "Secret Billionaire Bride",
+                description = "A hidden heiress conceal her identity after a contract marriage.",
+                tags = listOf("Romance", "CEO"),
+                currentEp = 8,
+                totalEpisodes = 24,
+                watchedEpisodes = listOf(1, 2, 3, 4, 5, 6, 7),
+                dialogueSample = "You never knew who signed that contract."
+            )
+            assertTrue("Offline recap should mention Episode 8", offlineRecap.contains("Episode 8"))
+            assertFalse("Offline recap must contain zero CJK characters", com.aurastream.app.data.DramaTranslator.containsCjk(offlineRecap))
+
+            // 2. Cloud/AI override hook with automatic CJK & emoji sanitization
+            com.aurastream.app.data.HybridDramaTranslator.clearStoryRecapCacheForTesting()
+            com.aurastream.app.data.HybridDramaTranslator.testStoryRecapOverride = { _, title, ep ->
+                "Entering Episode $ep of $title, the hidden contract is finally exposed 霸总."
+            }
+            val aiRecap = com.aurastream.app.data.HybridDramaTranslator.generateStorySoFarRecap(
+                videoId = 502,
+                title = "Flash Marriage CEO",
+                description = "",
+                tags = listOf("CEO"),
+                currentEp = 5,
+                totalEpisodes = 20,
+                watchedEpisodes = listOf(1, 2, 3, 4)
+            )
+            assertTrue(aiRecap.contains("Entering Episode 5 of Flash Marriage CEO"))
+            assertFalse(com.aurastream.app.data.DramaTranslator.containsCjk(aiRecap))
+        } finally {
+            com.aurastream.app.data.HybridDramaTranslator.testStoryRecapOverride = null
+            com.aurastream.app.data.HybridDramaTranslator.clearStoryRecapCacheForTesting()
+        }
+    }
+
+    @Test
+    fun episodePrebufferManager_scalesTtsConcurrencyAndBackgroundDubForBatteryAndNetwork() {
+        val prevTurbo = com.aurastream.app.data.AuraApiClient.wifiTurboMode
+        try {
+            com.aurastream.app.data.AuraApiClient.wifiTurboMode = true
+            // Battery saver active -> concurrency scales down to 1 and background next-EP dub is paused
+            assertEquals(
+                1,
+                com.aurastream.app.data.EpisodePrebufferManager.recommendedTtsConcurrency(
+                    context = null,
+                    isLowRam = false,
+                    batterySaverOverride = true,
+                    meteredCellularOverride = false
+                )
+            )
+            assertFalse(
+                com.aurastream.app.data.EpisodePrebufferManager.allowBackgroundNextEpDub(
+                    context = null,
+                    batterySaverOverride = true
+                )
+            )
+
+            // Unmetered Wi-Fi + Wi-Fi Turbo + normal RAM + Battery Saver off -> concurrency scales up to 3
+            assertEquals(
+                3,
+                com.aurastream.app.data.EpisodePrebufferManager.recommendedTtsConcurrency(
+                    context = null,
+                    isLowRam = false,
+                    batterySaverOverride = false,
+                    meteredCellularOverride = false
+                )
+            )
+            assertTrue(
+                com.aurastream.app.data.EpisodePrebufferManager.allowBackgroundNextEpDub(
+                    context = null,
+                    batterySaverOverride = false
+                )
+            )
+
+            // Metered cellular -> concurrency stays at balanced 2
+            assertEquals(
+                2,
+                com.aurastream.app.data.EpisodePrebufferManager.recommendedTtsConcurrency(
+                    context = null,
+                    isLowRam = false,
+                    batterySaverOverride = false,
+                    meteredCellularOverride = true
+                )
+            )
+        } finally {
+            com.aurastream.app.data.AuraApiClient.wifiTurboMode = prevTurbo
+        }
+    }
 }

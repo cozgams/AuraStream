@@ -90,6 +90,65 @@ object EpisodePrebufferManager {
         return if (budget.isLowRamDevice) LOW_RAM_CACHE_BYTES else STANDARD_CACHE_BYTES
     }
 
+    /**
+     * Adaptive battery & network checks so background pre-buffering and background AI dub synthesis
+     * automatically conserve battery and cellular data when Android Battery Saver or metered cellular is active.
+     */
+    fun isBatterySaverActive(context: Context?): Boolean {
+        if (context == null) return false
+        return runCatching {
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            pm?.isPowerSaveMode == true
+        }.getOrDefault(false)
+    }
+
+    fun isMeteredCellular(context: Context?): Boolean {
+        if (context == null) return false
+        return runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return@runCatching false
+            val net = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(net) ?: return@runCatching false
+            val onCellular = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+            onCellular || (cm.isActiveNetworkMetered && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))
+        }.getOrDefault(false)
+    }
+
+    fun shouldConserveResources(
+        context: Context?,
+        isLowRam: Boolean = context?.let { DeviceMemoryProfile.detect(it.applicationContext).isLowRamDevice } ?: false
+    ): Boolean {
+        if (isLowRam) return true
+        if (isBatterySaverActive(context)) return true
+        if (isMeteredCellular(context) && !AuraApiClient.wifiTurboMode) return true
+        return false
+    }
+
+    fun recommendedTtsConcurrency(
+        context: Context?,
+        isLowRam: Boolean = context?.let { DeviceMemoryProfile.detect(it.applicationContext).isLowRamDevice } ?: false,
+        batterySaverOverride: Boolean? = null,
+        meteredCellularOverride: Boolean? = null
+    ): Int {
+        val batterySaver = batterySaverOverride ?: isBatterySaverActive(context)
+        val metered = meteredCellularOverride ?: isMeteredCellular(context)
+        return when {
+            isLowRam || batterySaver -> 1
+            AuraApiClient.wifiTurboMode && !metered -> 3
+            else -> 2
+        }
+    }
+
+    fun allowBackgroundNextEpDub(
+        context: Context?,
+        batterySaverOverride: Boolean? = null
+    ): Boolean {
+        val batterySaver = batterySaverOverride ?: isBatterySaverActive(context)
+        return !batterySaver
+    }
+
     fun getOrCreateCache(context: Context): SimpleCache? {
         val appCtx = context.applicationContext
         val dir = cacheDir(appCtx)
@@ -169,26 +228,27 @@ object EpisodePrebufferManager {
         }
         val cacheDataSource = buildPrebufferCacheDataSource(cache, headers)
 
-        val turboActive = AuraApiClient.wifiTurboMode && !isLowRam
+        val conserve = shouldConserveResources(context, isLowRam)
+        val turboActive = AuraApiClient.wifiTurboMode && !conserve
         try {
             if (isHlsUrl(cleanUrl)) {
                 val primaryPlaylistText = fetchAndCachePlaylist(cacheDataSource, cleanUrl)
                     ?: return@withContext false
                 val maxSegments = when {
-                    isLowRam -> 1
+                    conserve -> 1
                     turboActive -> 3
                     else -> 2
                 }
-                var plan = parseHlsPrebufferPlan(cleanUrl, primaryPlaylistText, maxSegments = maxSegments, preferLowerBandwidth = isLowRam)
+                var plan = parseHlsPrebufferPlan(cleanUrl, primaryPlaylistText, maxSegments = maxSegments, preferLowerBandwidth = conserve)
                 val variantUrl = plan.variantPlaylistUrl
                 if (!variantUrl.isNullOrBlank()) {
                     if (!currentCoroutineContext().isActive) return@withContext false
                     val variantText = fetchAndCachePlaylist(cacheDataSource, variantUrl)
                         ?: return@withContext false
-                    plan = parseHlsPrebufferPlan(variantUrl, variantText, maxSegments = maxSegments, preferLowerBandwidth = isLowRam)
+                    plan = parseHlsPrebufferPlan(variantUrl, variantText, maxSegments = maxSegments, preferLowerBandwidth = conserve)
                 }
                 val warmedKeys = Collections.synchronizedList(mutableListOf<String>())
-                if (plan.assetUrls.size <= 1 || isLowRam) {
+                if (plan.assetUrls.size <= 1 || conserve) {
                     for (assetUrl in plan.assetUrls) {
                         if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
                         val cached = cacheWholeAssetWithCap(
@@ -232,7 +292,7 @@ object EpisodePrebufferManager {
                 false
             } else {
                 val targetBytes = when {
-                    isLowRam -> LOW_RAM_MP4_PREBUFFER_BYTES
+                    conserve -> LOW_RAM_MP4_PREBUFFER_BYTES
                     turboActive -> TURBO_MP4_PREBUFFER_BYTES
                     else -> STANDARD_MP4_PREBUFFER_BYTES
                 }

@@ -180,6 +180,8 @@ data class AuraUiState(
     val dubbingErrorByKey: Map<String, String> = emptyMap(),
     val isBatchDubbing: Boolean = false,
     val batchDubProgress: String? = null,
+    val storyRecapByVideo: Map<Int, String> = emptyMap(),
+    val isGeneratingRecapByVideo: Set<Int> = emptySet(),
     val userProfile: UserProfile? = null,
     val authMode: AuthMode = AuthMode.GOOGLE,
     val accountEmail: String? = null,
@@ -2763,6 +2765,16 @@ class AuraViewModel(
             preloadEpisodeStream(video, nextEp)
         }
 
+        // Pre-buffer next episode's English AI dub track in the background once current episode reaches >=58%
+        if (state.nextEpisodePreload &&
+            state.useEnglishDubAudio &&
+            state.autoDubOfflineVideos &&
+            nextEp <= maxEp &&
+            (remainingSec <= 24 || ratio >= 0.58f)
+        ) {
+            prebufferNextEpisodeDubIfEligible(video.id, nextEp)
+        }
+
         // Smart Wi-Fi Auto-Download queue for upcoming episodes (check eligibility before querying connectivity)
         if (state.autoDownloadNext && ratio >= 0.45f && nextEp <= maxEp) {
             fun needsAutoQueue(targetEp: Int): Boolean {
@@ -2784,6 +2796,124 @@ class AuraViewModel(
                 }
             }
         }
+    }
+
+    internal fun prebufferNextEpisodeDubIfEligible(videoId: Int, nextEp: Int): Boolean {
+        if (videoId <= 0 || nextEp <= 0) return false
+        val state = _uiState.value
+        if (!state.nextEpisodePreload || !state.useEnglishDubAudio) return false
+        if (!EpisodePrebufferManager.allowBackgroundNextEpDub(repository.appContext)) return false
+        val nextKey = "$videoId:$nextEp"
+        if (state.dubbingKeys.isNotEmpty() || state.dubbedAudioPathsByKey.containsKey(nextKey)) return false
+        val mediaRoot = repository.offlineMediaDir()
+        if (OfflineVoiceDubber.findSavedDubPath(mediaRoot, videoId, nextEp) != null) return false
+        dubOfflineEpisodeToEnglishVoice(
+            videoId = videoId,
+            epNum = nextEp,
+            forceRegenerate = false,
+            silent = true
+        )
+        return true
+    }
+
+    fun requestStorySoFarRecap(video: VideoCard, currentEp: Int, forceRefresh: Boolean = false) {
+        val vId = video.id
+        if (vId <= 0) return
+        val currentState = _uiState.value
+        if (currentState.isGeneratingRecapByVideo.contains(vId)) return
+        if (!forceRefresh && !currentState.storyRecapByVideo[vId].isNullOrBlank()) return
+
+        _uiState.update { st ->
+            st.copy(isGeneratingRecapByVideo = st.isGeneratingRecapByVideo + vId)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val stateSnap = _uiState.value
+                val detail = stateSnap.detailCache[vId]
+                val totalEps = maxOf(
+                    detail?.episodeCount ?: 0,
+                    detail?.totalEpisodes ?: 0,
+                    video.episodeCount,
+                    video.totalEpisodes,
+                    currentEp,
+                    1
+                )
+                val watchedEps = stateSnap.history
+                    .filter { it.id == vId && it.t > 0 }
+                    .map { it.ep }
+                    .distinct()
+                    .sorted()
+                val mediaRoot = repository.offlineMediaDir()
+                val priorEp = (currentEp - 1).coerceAtLeast(1)
+                val savedCues = OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, vId, priorEp)
+                    .ifEmpty { OfflineVoiceDubber.loadSavedSubtitleCues(mediaRoot, vId, currentEp) }
+                val dialogueSample = savedCues
+                    .take(6)
+                    .joinToString(" ") { it.text }
+                    .take(240)
+                val recap = HybridDramaTranslator.generateStorySoFarRecap(
+                    videoId = vId,
+                    title = detail?.title?.takeIf { it.isNotBlank() } ?: video.title,
+                    description = detail?.description?.takeIf { it.isNotBlank() } ?: video.description,
+                    tags = (detail?.tags.orEmpty() + video.tags).distinct(),
+                    currentEp = currentEp,
+                    totalEpisodes = totalEps,
+                    watchedEpisodes = watchedEps,
+                    dialogueSample = dialogueSample
+                )
+                _uiState.update { st ->
+                    st.copy(
+                        storyRecapByVideo = st.storyRecapByVideo + (vId to recap),
+                        isGeneratingRecapByVideo = st.isGeneratingRecapByVideo - vId
+                    )
+                }
+            } catch (_: Throwable) {
+                _uiState.update { st ->
+                    st.copy(isGeneratingRecapByVideo = st.isGeneratingRecapByVideo - vId)
+                }
+            }
+        }
+    }
+
+    fun cacheNextEpisodesOfflineWithDub(video: VideoCard, fromEp: Int, count: Int = 3) {
+        val state = _uiState.value
+        val detail = state.detailCache[video.id]
+        val total = maxOf(
+            detail?.episodeCount ?: 0,
+            detail?.totalEpisodes ?: 0,
+            video.episodeCount,
+            video.totalEpisodes,
+            fromEp,
+            1
+        )
+        val candidates = (fromEp..total)
+            .filter { ep ->
+                val existing = state.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == ep }
+                val alreadyPlayable = existing != null &&
+                    (state.verifiedOfflineKeys.contains(video.id to ep) ||
+                        AuraRepository.isOfflineMediaPlayable(existing.videoUrl))
+                !alreadyPlayable
+            }
+            .take(count.coerceIn(1, 10))
+        if (!state.autoDubOfflineVideos) {
+            _uiState.update { it.copy(autoDubOfflineVideos = true) }
+            saveLocalOnly()
+        }
+        if (candidates.isEmpty()) {
+            // If episodes are already downloaded, make sure their English AI dubs are generated
+            val missingDubEps = (fromEp..minOf(total, fromEp + count - 1)).filter { ep ->
+                val key = "${video.id}:$ep"
+                !state.dubbedAudioPathsByKey.containsKey(key) && !state.dubbingKeys.contains(key)
+            }
+            if (missingDubEps.isNotEmpty()) {
+                val firstEp = missingDubEps.first()
+                dubOfflineEpisodeToEnglishVoice(video.id, firstEp, forceRegenerate = false, silent = false)
+            } else {
+                showToast("Upcoming episodes and English AI dubs are already cached offline")
+            }
+            return
+        }
+        batchDownloadEpisodes(video = video, episodes = candidates)
     }
 
     fun onOfflineEpisodeCompletedAndAdvanced(videoId: Int, completedEpNum: Int) {

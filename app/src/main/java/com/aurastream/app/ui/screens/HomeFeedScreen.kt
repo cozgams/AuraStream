@@ -1387,6 +1387,18 @@ fun HomeFeedScreen(
                     history = uiState.history,
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
+                    storyRecap = uiState.storyRecapByVideo[currentVideo.id],
+                    isGeneratingRecap = uiState.isGeneratingRecapByVideo.contains(currentVideo.id),
+                    onRequestStoryRecap = { force ->
+                        viewModel.requestStorySoFarRecap(currentVideo, currentEp, forceRefresh = force)
+                    },
+                    onCacheNextEpisodesWithDub = {
+                        viewModel.cacheNextEpisodesOfflineWithDub(
+                            video = currentVideo,
+                            fromEp = currentEp,
+                            count = 3
+                        )
+                    },
                     onSelectEpisode = { ep ->
                         val offlineIdx = contextEpisodeNumbers?.indexOf(ep) ?: -1
                         if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
@@ -4385,6 +4397,10 @@ private fun EpisodesBottomSheet(
     history: List<WatchProgress> = emptyList(),
     relatedVideos: List<VideoCard> = emptyList(),
     isLoadingRelated: Boolean = false,
+    storyRecap: String? = null,
+    isGeneratingRecap: Boolean = false,
+    onRequestStoryRecap: (Boolean) -> Unit = {},
+    onCacheNextEpisodesWithDub: () -> Unit = {},
     onSelectEpisode: (Int) -> Unit,
     onOpenRelatedVideo: (VideoCard, List<VideoCard>) -> Unit = { _, _ -> },
     onRetryRelated: () -> Unit = {},
@@ -4394,6 +4410,7 @@ private fun EpisodesBottomSheet(
 ) {
     val auraColors = LocalAuraColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showStoryRecapCard by remember(video.id) { mutableStateOf(!storyRecap.isNullOrBlank()) }
     val total = maxOf(
         detail?.episodeCount ?: 0,
         detail?.totalEpisodes ?: 0,
@@ -4724,6 +4741,134 @@ private fun EpisodesBottomSheet(
                         epGridState.scrollToItem((idx - 5).coerceAtLeast(0))
                     } else {
                         epGridState.scrollToItem(0)
+                    }
+                }
+
+                // Clean Story So Far (AI Recap) & One-Tap Next-3 Offline + AI Dub Bar inside Episodes Sheet
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (showStoryRecapCard) auraColors.accentSoft else auraColors.surface2)
+                            .border(
+                                0.75.dp,
+                                if (showStoryRecapCard) auraColors.accent.copy(alpha = 0.65f) else auraColors.borderSubtle,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                val nextShow = !showStoryRecapCard
+                                showStoryRecapCard = nextShow
+                                if (nextShow && storyRecap.isNullOrBlank() && !isGeneratingRecap) {
+                                    onRequestStoryRecap(false)
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("episodes_sheet_story_recap_toggle")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = "Story So Far AI Recap",
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isGeneratingRecap) "Generating Recap..." else "Story So Far (AI Recap)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(auraColors.surface2)
+                            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
+                            .clickable { onCacheNextEpisodesWithDub() }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("episodes_sheet_cache_next_dub_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.OfflinePin,
+                            contentDescription = "Cache next episodes with English AI dub",
+                            tint = auraColors.success,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Cache Next 3 + Dub",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = showStoryRecapCard) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(auraColors.surface2)
+                            .border(0.75.dp, auraColors.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                            .testTag("episodes_sheet_story_recap_card")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Story So Far · Entering EP $currentEp",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent
+                            )
+                            if (!isGeneratingRecap) {
+                                Text(
+                                    text = "Refresh",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { onRequestStoryRecap(true) }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .testTag("episodes_sheet_story_recap_refresh")
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        if (isGeneratingRecap && storyRecap.isNullOrBlank()) {
+                            Text(
+                                text = "Summarizing plot arc and character motives up to Episode $currentEp...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textMuted
+                            )
+                        } else {
+                            Text(
+                                text = storyRecap?.takeIf { it.isNotBlank() }
+                                    ?: "Tap Refresh to summarize the story arc up to Episode $currentEp.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textPrimary
+                            )
+                        }
                     }
                 }
 

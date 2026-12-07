@@ -57,6 +57,135 @@ object DubAudioTimelineProcessor {
         val medianF0Hz: Double = 0.0 // Fundamental vocal pitch in Hz when voiced
     )
 
+    internal data class SeriesVoiceProfile(
+        val videoId: Int,
+        val roleCentroidsHz: Map<String, Double>,
+        val updatedAtMs: Long = System.currentTimeMillis()
+    )
+
+    private val seriesVoiceProfiles = java.util.concurrent.ConcurrentHashMap<Int, SeriesVoiceProfile>()
+
+    internal fun getSeriesVoiceProfile(videoId: Int): SeriesVoiceProfile? {
+        if (videoId <= 0) return null
+        return seriesVoiceProfiles[videoId]
+    }
+
+    internal fun clearSeriesVoiceProfilesForTesting() {
+        seriesVoiceProfiles.clear()
+    }
+
+    /**
+     * Resolves a character-consistent speaker ID (`F1`, `F2`, `M1`, `M2`, `M3`) across episodes
+     * of the same drama series (`videoId`) by snapping voiced fundamental pitch (`medianF0Hz`)
+     * to the series' learned character pitch centroids when within 28 Hz.
+     */
+    internal fun resolveCharacterConsistentSpeaker(
+        videoId: Int,
+        gender: String,
+        medianF0Hz: Double,
+        energyRatio: Float,
+        fallbackSpeaker: String
+    ): String {
+        val profile = if (videoId > 0) seriesVoiceProfiles[videoId] else null
+        if (profile != null && medianF0Hz in 72.0..320.0) {
+            val candidateRoles = if (gender == "F") {
+                listOf("F1", "F2")
+            } else {
+                listOf("M1", "M2", "M3")
+            }
+            var bestRole: String? = null
+            var bestDist = Double.MAX_VALUE
+            for (role in candidateRoles) {
+                val centroid = profile.roleCentroidsHz[role] ?: continue
+                val dist = abs(medianF0Hz - centroid)
+                if (dist < bestDist) {
+                    bestDist = dist
+                    bestRole = role
+                }
+            }
+            if (bestRole != null && bestDist <= 28.0) {
+                return bestRole
+            }
+        }
+        return fallbackSpeaker
+    }
+
+    /**
+     * Updates the learned fundamental pitch centroids (`F1`, `F2`, `M1`, `M2`, `M3`) for a drama
+     * series (`videoId`) using an exponential moving average (70% existing series memory + 30%
+     * new episode median) and optionally persists `series_voice_profile_<videoId>.json` in `mediaDir`.
+     */
+    internal fun updateSeriesVoiceProfile(
+        videoId: Int,
+        rolePitchSamplesHz: Map<String, List<Double>>,
+        mediaDir: File? = null
+    ): SeriesVoiceProfile? {
+        if (videoId <= 0 || rolePitchSamplesHz.isEmpty()) return seriesVoiceProfiles[videoId]
+        val existing = seriesVoiceProfiles[videoId]?.roleCentroidsHz.orEmpty()
+        val merged = LinkedHashMap<String, Double>()
+        for ((role, oldHz) in existing) {
+            if (oldHz in 72.0..320.0) merged[role] = oldHz
+        }
+        for ((role, samples) in rolePitchSamplesHz) {
+            val valid = samples.filter { it in 72.0..320.0 }.sorted()
+            if (valid.isEmpty()) continue
+            val episodeMedian = valid[valid.size / 2]
+            val prev = merged[role]
+            merged[role] = if (prev != null) {
+                (prev * 0.70) + (episodeMedian * 0.30)
+            } else {
+                episodeMedian
+            }
+        }
+        if (merged.isEmpty()) return null
+        val updated = SeriesVoiceProfile(
+            videoId = videoId,
+            roleCentroidsHz = merged,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        seriesVoiceProfiles[videoId] = updated
+        if (mediaDir != null) {
+            saveSeriesVoiceProfileToDisk(mediaDir, updated)
+        }
+        return updated
+    }
+
+    internal fun loadSeriesVoiceProfileFromDisk(mediaDir: File?, videoId: Int): SeriesVoiceProfile? {
+        if (videoId <= 0) return null
+        seriesVoiceProfiles[videoId]?.let { return it }
+        if (mediaDir == null || !mediaDir.exists()) return null
+        val file = File(mediaDir, "series_voice_profile_$videoId.json")
+        if (!file.exists() || file.length() <= 4L) return null
+        return runCatching {
+            val raw = file.readText()
+            val map = LinkedHashMap<String, Double>()
+            val roleRegex = Regex(""""(F1|F2|M1|M2|M3)"\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
+            for (m in roleRegex.findAll(raw)) {
+                val role = m.groupValues[1]
+                val hz = m.groupValues[2].toDoubleOrNull() ?: continue
+                if (hz in 72.0..320.0) {
+                    map[role] = hz
+                }
+            }
+            if (map.isNotEmpty()) {
+                SeriesVoiceProfile(videoId = videoId, roleCentroidsHz = map).also {
+                    seriesVoiceProfiles[videoId] = it
+                }
+            } else null
+        }.getOrNull()
+    }
+
+    private fun saveSeriesVoiceProfileToDisk(mediaDir: File, profile: SeriesVoiceProfile) {
+        runCatching {
+            if (!mediaDir.exists()) mediaDir.mkdirs()
+            val file = File(mediaDir, "series_voice_profile_${profile.videoId}.json")
+            val entries = profile.roleCentroidsHz.entries.joinToString(",") { (k, v) ->
+                "\"$k\":${((v * 100.0).roundToInt() / 100.0)}"
+            }
+            file.writeText("""{"videoId":${profile.videoId},"updatedAtMs":${profile.updatedAtMs},"roles":{$entries}}""")
+        }
+    }
+
     private data class HlsSegmentEntry(
         val file: File,
         val durationMs: Long,
@@ -2155,7 +2284,8 @@ object DubAudioTimelineProcessor {
     internal fun detectSpeechSegmentsFromPcm(
         samples: ShortArray,
         sampleRate: Int = OUTPUT_SAMPLE_RATE,
-        chunkStartMs: Long = 0L
+        chunkStartMs: Long = 0L,
+        videoId: Int = 0
     ): List<OfflineSpeechSegment> {
         val frameMs = 20
         val frameSamples = ((sampleRate * frameMs) / 1000).coerceAtLeast(160)
@@ -2235,7 +2365,8 @@ object DubAudioTimelineProcessor {
         var femaleIdx = 0
         var maleIdx = 0
         var lastGender = "F"
-        return rawWindows.map { frameRange ->
+        val rolePitchSamples = LinkedHashMap<String, MutableList<Double>>()
+        val segments = rawWindows.map { frameRange ->
             val startSample = (frameRange.first * frameSamples).coerceIn(0, samples.size - 1)
             val endSample = ((frameRange.last + 1) * frameSamples).coerceIn(startSample + 1, samples.size)
             val slice = samples.copyOfRange(startSample, endSample)
@@ -2247,7 +2378,7 @@ object DubAudioTimelineProcessor {
                 }
                 else -> lastGender
             }
-            val speakerId = if (resolvedGender == "F") {
+            val heuristicSpeaker = if (resolvedGender == "F") {
                 when {
                     hint.medianF0Hz >= 224.0 || hint.energyRatio > 1.32f || (femaleIdx++ % 3 == 2) -> "F2"
                     else -> "F1"
@@ -2258,6 +2389,16 @@ object DubAudioTimelineProcessor {
                     hint.medianF0Hz >= 136.0 || hint.energyRatio > 1.32f || (maleIdx++ % 3 == 2) -> "M2"
                     else -> "M1"
                 }
+            }
+            val speakerId = resolveCharacterConsistentSpeaker(
+                videoId = videoId,
+                gender = resolvedGender,
+                medianF0Hz = hint.medianF0Hz,
+                energyRatio = hint.energyRatio,
+                fallbackSpeaker = heuristicSpeaker
+            )
+            if (hint.medianF0Hz in 72.0..320.0) {
+                rolePitchSamples.getOrPut(speakerId) { mutableListOf() }.add(hint.medianF0Hz)
             }
             val emotion = when {
                 hint.energyRatio >= 1.52f -> "angry"
@@ -2311,5 +2452,9 @@ object DubAudioTimelineProcessor {
                 pitchContour = pitchContour
             )
         }
+        if (videoId > 0 && rolePitchSamples.isNotEmpty()) {
+            updateSeriesVoiceProfile(videoId = videoId, rolePitchSamplesHz = rolePitchSamples)
+        }
+        return segments
     }
 }

@@ -518,10 +518,18 @@ object OfflineVoiceDubber {
             }
 
             // Fallback / Local-First Path: Build timed, acoustically differentiated English lines from subtitle cues
+            DubAudioTimelineProcessor.loadSeriesVoiceProfileFromDisk(mediaDir, videoId)
             if (allLines.isEmpty() && resolvedSubtitles.isNotEmpty()) {
                 onProgress("Building English voice script from subtitles...")
                 val acousticHints = DubAudioTimelineProcessor.estimateCueAcoustics(extracted, resolvedSubtitles, tempDir)
-                allLines.addAll(buildDubLinesFromSubtitleCues(resolvedSubtitles, acousticHints))
+                allLines.addAll(
+                    buildDubLinesFromSubtitleCues(
+                        cues = resolvedSubtitles,
+                        acousticHints = acousticHints,
+                        videoId = videoId,
+                        mediaDir = mediaDir
+                    )
+                )
             }
 
             // 100% Offline AI Voice Pack Path: On-device ASR + ML Kit NMT + Acoustic VAD + F0 Pitch Diarization
@@ -579,7 +587,8 @@ object OfflineVoiceDubber {
             val geminiSuccessCount = AtomicInteger(0)
             val androidFallbackCount = AtomicInteger(0)
             val geminiTtsDisabledForRun = AtomicBoolean(!isOnline || (!hasUserKeyPool && !canUseFirebaseAi))
-            val semaphore = Semaphore(MAX_TTS_CONCURRENCY)
+            val dynamicConcurrency = EpisodePrebufferManager.recommendedTtsConcurrency(context).coerceIn(1, 3)
+            val semaphore = Semaphore(dynamicConcurrency)
 
             onProgress("Generating English voices (0/$totalLines)...")
             val clips: List<ShortArray> = coroutineScope {
@@ -856,7 +865,9 @@ object OfflineVoiceDubber {
 
     internal suspend fun buildDubLinesFromSubtitleCues(
         cues: List<SubtitleCue>,
-        acousticHints: Map<Int, DubAudioTimelineProcessor.CueAcousticHint> = emptyMap()
+        acousticHints: Map<Int, DubAudioTimelineProcessor.CueAcousticHint> = emptyMap(),
+        videoId: Int = 0,
+        mediaDir: File? = null
     ): List<DubLine> {
         if (cues.isEmpty()) return emptyList()
         val rawCues = cues.take(120)
@@ -954,8 +965,9 @@ object OfflineVoiceDubber {
         var maleIdx = 0
         var lastGender = ""
         var lastEndMs = 0L
+        val rolePitchSamples = LinkedHashMap<String, MutableList<Double>>()
 
-        return rawCues.mapIndexedNotNull { idx, cue ->
+        val builtLines = rawCues.mapIndexedNotNull { idx, cue ->
             val cloudLine = translatedByIndex[idx]
             val translated = if (!cloudLine.isNullOrBlank()) {
                 cloudLine
@@ -986,7 +998,7 @@ object OfflineVoiceDubber {
                     else -> lastGender
                 }
             }
-            val speaker = if (gender == "M") {
+            val fallbackSpeaker = if (gender == "M") {
                 if (lastGender == "M" && gapMs > 1_400L) {
                     maleIdx = (maleIdx + 1) % maleSpeakers.size
                 }
@@ -996,6 +1008,16 @@ object OfflineVoiceDubber {
                     femaleIdx = (femaleIdx + 1) % femaleSpeakers.size
                 }
                 femaleSpeakers[femaleIdx]
+            }
+            val speaker = DubAudioTimelineProcessor.resolveCharacterConsistentSpeaker(
+                videoId = videoId,
+                gender = gender,
+                medianF0Hz = hint?.medianF0Hz ?: 0.0,
+                energyRatio = hint?.energyRatio ?: 1.0f,
+                fallbackSpeaker = fallbackSpeaker
+            )
+            if (hint != null && hint.medianF0Hz in 72.0..320.0) {
+                rolePitchSamples.getOrPut(speaker) { mutableListOf() }.add(hint.medianF0Hz)
             }
             lastGender = gender
             lastEndMs = maxOf(cue.endMs, cue.startMs + 1_200L)
@@ -1013,6 +1035,14 @@ object OfflineVoiceDubber {
                 emotion = emotion
             )
         }
+        if (videoId > 0 && rolePitchSamples.isNotEmpty()) {
+            DubAudioTimelineProcessor.updateSeriesVoiceProfile(
+                videoId = videoId,
+                rolePitchSamplesHz = rolePitchSamples,
+                mediaDir = mediaDir
+            )
+        }
+        return builtLines
     }
 
     private suspend fun synthesizeLineWithGeminiTts(

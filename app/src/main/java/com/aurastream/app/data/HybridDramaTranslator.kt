@@ -1140,4 +1140,161 @@ object HybridDramaTranslator {
             .replace("\r", " ")
             .replace("\n", " ")
     }
+
+    @Volatile
+    internal var testStoryRecapOverride: (suspend (Int, String, Int) -> String)? = null
+
+    private val storyRecapCache = ConcurrentHashMap<String, String>()
+
+    internal fun clearStoryRecapCacheForTesting() {
+        storyRecapCache.clear()
+    }
+
+    /**
+     * Generates a concise, spoiler-safe "Story So Far" AI plot recap for a drama series up to
+     * [currentEp], combining series synopsis, genre tags, watched episode milestones, and local
+     * dialogue cues, with an automatic deterministic on-device summary fallback when offline.
+     */
+    suspend fun generateStorySoFarRecap(
+        videoId: Int,
+        title: String,
+        description: String,
+        tags: List<String>,
+        currentEp: Int,
+        totalEpisodes: Int,
+        watchedEpisodes: List<Int>,
+        dialogueSample: String = ""
+    ): String {
+        val safeEp = currentEp.coerceAtLeast(1)
+        val safeTotal = maxOf(totalEpisodes, safeEp, 1)
+        val cacheKey = "$videoId:$safeEp:${watchedEpisodes.sorted().takeLast(6).joinToString(",")}"
+        storyRecapCache[cacheKey]?.takeIf { it.isNotBlank() }?.let { return it }
+
+        testStoryRecapOverride?.let { hook ->
+            val custom = sanitizeOutput(TranslationFieldKind.DESC, hook(videoId, title, safeEp))
+            if (custom.isNotBlank()) {
+                storyRecapCache[cacheKey] = custom
+                return custom
+            }
+        }
+
+        val cleanTitle = DramaTranslator.translateTitle(title).ifBlank { "This Drama Series" }
+        val cleanDesc = DramaTranslator.formatDramaDesc(description)
+        val cleanTags = tags
+            .map { DramaTranslator.translateTag(it).trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(4)
+        val cleanSample = sanitizeOutput(TranslationFieldKind.DESC, dialogueSample).take(260)
+
+        val now = System.currentTimeMillis()
+        val canTryCloud = AuraGeminiKeyManager.hasActiveOrUsableKey() ||
+            (AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now) && now >= geminiCooldownUntilMs)
+
+        if (canTryCloud) {
+            val prompt = buildString {
+                append("Write a concise, engaging 2-sentence 'Story So Far' recap in natural English for the short drama \"$cleanTitle\" ")
+                append("as the viewer enters Episode $safeEp of $safeTotal. ")
+                if (cleanTags.isNotEmpty()) {
+                    append("Genres: ${cleanTags.joinToString(", ")}. ")
+                }
+                if (cleanDesc.isNotBlank()) {
+                    append("Series premise: $cleanDesc. ")
+                }
+                if (watchedEpisodes.isNotEmpty()) {
+                    append("Viewer has watched ${watchedEpisodes.size} episode(s) up to Episode ${watchedEpisodes.maxOrNull() ?: safeEp}. ")
+                }
+                if (cleanSample.isNotBlank()) {
+                    append("Recent dialogue context: \"$cleanSample\". ")
+                }
+                append("Return ONLY JSON matching {\"items\":[{\"id\":\"recap\",\"en\":\"<2 sentences, max 280 chars, zero emojis, zero Chinese characters>\"}]}.")
+            }
+
+            val aiRecap = runCatching {
+                val jsonText = if (AuraGeminiKeyManager.hasActiveOrUsableKey()) {
+                    AuraGeminiKeyManager.generateTextOrJsonWithPool(
+                        prompt = prompt,
+                        responseMimeType = "application/json",
+                        maxOutputTokens = 512,
+                        timeoutSec = 14L,
+                        preferFastLite = true
+                    )
+                } else if (AuraGeminiKeyManager.canCallFirebaseAiNow(appContext)) {
+                    runTranslationWithFallback { model ->
+                        val buffer = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            chunk.text?.let { delta -> buffer.append(delta) }
+                        }
+                        buffer.toString()
+                    }
+                } else {
+                    ""
+                }
+                parseGeminiBatchJson(jsonText)["recap"]
+                    ?.let { sanitizeOutput(TranslationFieldKind.DESC, it) }
+                    .orEmpty()
+            }.getOrDefault("")
+
+            if (aiRecap.length >= 24) {
+                storyRecapCache[cacheKey] = aiRecap
+                return aiRecap
+            }
+        }
+
+        val offlineFallback = buildDeterministicOfflineRecap(
+            cleanTitle = cleanTitle,
+            cleanDesc = cleanDesc,
+            cleanTags = cleanTags,
+            currentEp = safeEp,
+            totalEpisodes = safeTotal,
+            watchedEpisodes = watchedEpisodes,
+            cleanSample = cleanSample
+        )
+        storyRecapCache[cacheKey] = offlineFallback
+        return offlineFallback
+    }
+
+    private fun buildDeterministicOfflineRecap(
+        cleanTitle: String,
+        cleanDesc: String,
+        cleanTags: List<String>,
+        currentEp: Int,
+        totalEpisodes: Int,
+        watchedEpisodes: List<Int>,
+        cleanSample: String
+    ): String {
+        val arcStage = when {
+            currentEp <= 2 -> "the opening chapters establish the central conflict and character motives"
+            currentEp * 4 <= totalEpisodes -> "early alliances and hidden tensions are escalating rapidly"
+            currentEp * 4 <= totalEpisodes * 3 -> "secrets from the earlier episodes are colliding at a pivotal turning point"
+            currentEp < totalEpisodes -> "the confrontation reaches its high-stakes climax heading toward the finale"
+            else -> "every storyline converges in the final resolution of the series"
+        }
+        val genreLead = if (cleanTags.isNotEmpty()) {
+            "In this ${cleanTags.take(2).joinToString(" & ").lowercase()} drama, "
+        } else {
+            "In $cleanTitle, "
+        }
+        val premiseSentence = if (cleanDesc.isNotBlank() && !cleanDesc.equals(cleanTitle, ignoreCase = true)) {
+            cleanDesc.trimEnd('.', '!', '?') + "."
+        } else {
+            "${genreLead}high-stakes secrets test every loyalty."
+        }
+        val progressClause = if (watchedEpisodes.size > 1) {
+            "Entering Episode $currentEp of $totalEpisodes (${watchedEpisodes.size} episodes watched), $arcStage"
+        } else {
+            "At Episode $currentEp of $totalEpisodes, $arcStage"
+        }
+        val sampleSuffix = if (cleanSample.length >= 16) {
+            " as recent dialogue highlights: \"${cleanSample.take(90).trimEnd('.', ',')}\"."
+        } else {
+            "."
+        }
+        return sanitizeOutput(
+            TranslationFieldKind.DESC,
+            "$premiseSentence $progressClause$sampleSuffix"
+        ).ifBlank {
+            "Entering Episode $currentEp of $totalEpisodes in $cleanTitle, $arcStage."
+        }
+    }
 }
