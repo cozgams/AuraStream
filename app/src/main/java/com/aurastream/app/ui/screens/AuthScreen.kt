@@ -240,12 +240,7 @@ private fun resolveWebClientId(context: Context): String {
     }.getOrDefault("")
 }
 
-fun isGoogleCloudAuthAvailable(context: Context): Boolean {
-    return runCatching {
-        com.google.firebase.FirebaseApp.getApps(context).isNotEmpty() &&
-            resolveWebClientId(context).isNotBlank()
-    }.getOrDefault(false)
-}
+fun isGoogleCloudAuthAvailable(context: Context): Boolean = false
 
 private val googleCredentialMutex = Mutex()
 
@@ -495,7 +490,6 @@ fun AuthScreen(
     val focusManager = LocalFocusManager.current
     val accountStore = remember(context) { LocalAccountStore(context) }
 
-    var isGoogleLoading by remember { mutableStateOf(false) }
     var isEmailLoading by remember { mutableStateOf(false) }
     var emailTab by remember { mutableStateOf(EmailAuthTab.SIGN_IN) }
     var displayName by remember { mutableStateOf("") }
@@ -505,20 +499,9 @@ fun AuthScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var savedAccounts by remember { mutableStateOf(accountStore.listSavedEmailAccounts()) }
-    val googleAuthAvailable = remember(context) { isGoogleCloudAuthAvailable(context) }
-    var autoSignInJob by remember { mutableStateOf<Job?>(null) }
-
-    LaunchedEffect(googleAuthAvailable) {
-        if (googleAuthAvailable) {
-            autoSignInJob?.cancel()
-            autoSignInJob = launch {
-                attemptAutoSignIn(context, onLocalSessionStarted)
-            }
-        }
-    }
 
     fun submitEmailAuth() {
-        if (isEmailLoading || isGoogleLoading) return
+        if (isEmailLoading) return
         focusManager.clearFocus()
         errorMessage = null
         infoMessage = null
@@ -582,12 +565,12 @@ fun AuthScreen(
         if (auraColors.isDark) {
             listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
         } else {
-            listOf(Color(0xFFF0F5FF), Color(0xFFF8FAFC), Color(0xFFFFFFFF))
+            listOf(Color(0xFFEAF2FF), Color(0xFFF4F8FF), Color(0xFFFFFFFF))
         }
     )
     val cardBg = if (auraColors.isDark) auraColors.surface1 else Color.White
-    val cardBorder = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFDCE3EE)
-    val fieldBorderUnfocused = if (auraColors.isDark) Color(0xFF334155) else Color(0xFFCBD5E1)
+    val cardBorder = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFCBD5E1)
+    val fieldBorderUnfocused = if (auraColors.isDark) Color(0xFF475569) else Color(0xFF94A3B8)
     val textFieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = auraColors.accent,
         unfocusedBorderColor = fieldBorderUnfocused,
@@ -632,19 +615,20 @@ fun AuthScreen(
                     .widthIn(max = 420.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Clean Official Brand Header
+                // Official Brand Header with Cinema Badge
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = Color(0xFF000931),
-                    shadowElevation = if (auraColors.isDark) 4.dp else 10.dp,
-                    modifier = Modifier.size(64.dp)
+                    shadowElevation = if (auraColors.isDark) 6.dp else 12.dp,
+                    border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.35f)),
+                    modifier = Modifier.size(68.dp)
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.aura_logo),
                         contentDescription = "AuraStream Official Logo",
                         modifier = Modifier
                             .fillMaxSize()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(20.dp))
                     )
                 }
 
@@ -659,7 +643,7 @@ fun AuthScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Stream short dramas and keep your watchlist synced.",
+                    text = "Stream short dramas anywhere.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = auraColors.textSecondary,
                     textAlign = TextAlign.Center
@@ -671,7 +655,7 @@ fun AuthScreen(
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = cardBg,
-                    shadowElevation = if (auraColors.isDark) 0.dp else 6.dp,
+                    shadowElevation = if (auraColors.isDark) 0.dp else 8.dp,
                     border = BorderStroke(1.dp, cardBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -681,86 +665,6 @@ fun AuthScreen(
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        if (googleAuthAvailable) {
-                            // Official-style Google Sign-In Button
-                            OutlinedButton(
-                                onClick = {
-                                    if (!isGoogleLoading && !isEmailLoading) {
-                                        val prevAutoJob = autoSignInJob
-                                        autoSignInJob = null
-                                        isGoogleLoading = true
-                                        errorMessage = null
-                                        infoMessage = null
-                                        scope.launch {
-                                            prevAutoJob?.cancelAndJoin()
-                                            val err = performInteractiveGoogleSignIn(context, onLocalSessionStarted)
-                                            errorMessage = err
-                                            isGoogleLoading = false
-                                        }
-                                    }
-                                },
-                                enabled = !isGoogleLoading && !isEmailLoading,
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(
-                                    1.1.dp,
-                                    if (auraColors.isDark) Color.White.copy(alpha = 0.22f) else Color(0xFFCBD5E1)
-                                ),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (auraColors.isDark) Color.White else Color(0xFFFFFFFF),
-                                    contentColor = Color(0xFF0F172A)
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(50.dp)
-                                    .testTag("google_sign_in_button")
-                            ) {
-                                if (isGoogleLoading) {
-                                    CircularProgressIndicator(
-                                        color = auraColors.accent,
-                                        strokeWidth = 2.4.dp,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = "Signing in...",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF0F172A)
-                                    )
-                                } else {
-                                    GoogleGMark(modifier = Modifier.size(20.dp))
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = "Continue with Google",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF0F172A)
-                                    )
-                                }
-                            }
-
-                            // Clean Divider
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                HorizontalDivider(
-                                    modifier = Modifier.weight(1f),
-                                    color = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
-                                )
-                                Text(
-                                    text = "or with email",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = auraColors.textMuted,
-                                    modifier = Modifier.padding(horizontal = 12.dp)
-                                )
-                                HorizontalDivider(
-                                    modifier = Modifier.weight(1f),
-                                    color = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
-                                )
-                            }
-                        }
-
                         // Saved Accounts Quick-Switch Strip (shown only when saved accounts exist)
                         if (savedAccounts.isNotEmpty()) {
                             Column(
@@ -1122,7 +1026,7 @@ fun AuthScreen(
                         // Primary Email Submit CTA
                         Button(
                             onClick = { submitEmailAuth() },
-                            enabled = !isGoogleLoading && !isEmailLoading,
+                            enabled = !isEmailLoading,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = auraColors.accent,
@@ -1203,19 +1107,19 @@ fun AuthScreen(
                         // Quiet Guest Mode Entry
                         OutlinedButton(
                             onClick = {
-                                if (!isGoogleLoading && !isEmailLoading) {
+                                if (!isEmailLoading) {
                                     errorMessage = null
                                     infoMessage = null
                                     val guestSession = accountStore.startGuestSession()
                                     onLocalSessionStarted(guestSession)
                                 }
                             },
-                            enabled = !isGoogleLoading && !isEmailLoading,
+                            enabled = !isEmailLoading,
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.dp, cardBorder),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.4f) else Color(0xFFF8FAFC),
-                                contentColor = auraColors.textSecondary
+                                contentColor = auraColors.textPrimary
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1225,6 +1129,7 @@ fun AuthScreen(
                             Icon(
                                 imageVector = Icons.Default.PersonOutline,
                                 contentDescription = null,
+                                tint = auraColors.accent,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))

@@ -253,8 +253,8 @@ fun AuraStreamTheme(
                 surfaceContainer = extended.surface1,
                 surfaceContainerHigh = extended.surface2,
                 surfaceContainerHighest = extended.surface3,
-                outline = extended.borderSubtle,
-                outlineVariant = extended.borderSubtle,
+                outline = Color(0xFF475569),
+                outlineVariant = Color(0xFF334155),
                 error = extended.danger,
                 onError = Color.White
             )
@@ -280,8 +280,8 @@ fun AuraStreamTheme(
                 surfaceContainer = extended.surface1,
                 surfaceContainerHigh = extended.surface2,
                 surfaceContainerHighest = extended.surface3,
-                outline = extended.borderSubtle,
-                outlineVariant = extended.borderSubtle,
+                outline = Color(0xFF94A3B8),
+                outlineVariant = Color(0xFFCBD5E1),
                 error = extended.danger,
                 onError = Color.White
             )

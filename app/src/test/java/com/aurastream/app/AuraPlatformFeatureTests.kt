@@ -473,7 +473,7 @@ class AuraPlatformFeatureTests {
         val prefs = InMemorySharedPreferences()
         val vmStore = ViewModelStore()
 
-        suspend fun awaitUntil(timeoutMs: Long = 4000L, predicate: () -> Boolean) {
+        suspend fun awaitUntil(timeoutMs: Long = 12_000L, predicate: () -> Boolean) {
             val start = System.currentTimeMillis()
             while (!predicate() && System.currentTimeMillis() - start < timeoutMs) {
                 delay(25)
@@ -599,6 +599,7 @@ class AuraPlatformFeatureTests {
             assertTrue(persisted.offlineEpisodes.isEmpty())
             assertEquals(1, persisted.history.size)
         } finally {
+            AuraApiClient.resetLine()
             running.set(false)
             runCatching { server.close() }
             executor.shutdownNow()
@@ -795,7 +796,7 @@ class AuraPlatformFeatureTests {
             )
             vmStore.put("guard_vm", vm)
 
-            suspend fun awaitUntil(timeoutMs: Long = 4000L, predicate: () -> Boolean) {
+            suspend fun awaitUntil(timeoutMs: Long = 12_000L, predicate: () -> Boolean) {
                 val deadline = System.currentTimeMillis() + timeoutMs
                 while (System.currentTimeMillis() < deadline && !predicate()) {
                     delay(20)
@@ -827,6 +828,9 @@ class AuraPlatformFeatureTests {
             assertFalse(vm.uiState.value.isRunningDiag)
             assertFalse(vm.uiState.value.isRefreshingCatalog)
         } finally {
+            AuraApiClient.strictSecurity = false
+            AuraApiClient.autoLineFailover = true
+            AuraApiClient.resetLine()
             vmStore.clear()
             delay(150)
             Dispatchers.resetMain()

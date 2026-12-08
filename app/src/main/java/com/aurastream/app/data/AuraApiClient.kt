@@ -429,7 +429,11 @@ object AuraApiClient {
         currentBase = DEFAULT_BASE
         isCustomLine = false
         memoryCache.clear()
+        dxSessions.clear()
         hostCooldownUntilMs.clear()
+        discoveredLines = emptyList()
+        lastMirrorDiscoveryMs = 0L
+        lastNetworkError = null
         cancelAndClearInFlightRequests()
     }
 

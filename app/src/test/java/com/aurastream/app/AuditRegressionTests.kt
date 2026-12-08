@@ -442,17 +442,6 @@ class AuditRegressionTests {
             )
             assertEquals("F1", aligned.first().speaker)
 
-            // OfflineVoicePackManager must also honor and persist SeriesVoiceProfile when videoId + mediaDir are provided
-            val offlineLines = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
-                extracted = extracted,
-                episodeTitle = "Secret Heir",
-                tempDir = tempDir,
-                videoId = videoId,
-                mediaDir = tempDir
-            )
-            assertTrue(offlineLines.isNotEmpty())
-            assertEquals("F1", offlineLines.first().speaker)
-
             // Deleting the series must remove both in-memory entry and disk JSON file
             com.aurastream.app.data.DubAudioTimelineProcessor.removeSeriesVoiceProfile(videoId, tempDir)
             assertNull(com.aurastream.app.data.DubAudioTimelineProcessor.getSeriesVoiceProfile(videoId))
@@ -542,24 +531,15 @@ class AuditRegressionTests {
     }
 
     @Test
-    fun offlineVoicePack_classifiesAnimeFantasyThemeAndThrottlesDownloadWorkersDuringLivePlayback() {
+    fun dramaTranslator_resolvesRedoOfHealerCleanlyAndThrottlesDownloadWorkersDuringLivePlayback() {
         assertEquals(
-            com.aurastream.app.data.OfflineVoicePackManager.DramaTheme.ANIME_FANTASY,
-            com.aurastream.app.data.OfflineVoicePackManager.classifyDramaTheme("Redo of Healer - EP 1")
+            "Redo of Healer",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("回复术士的重启人生")
         )
         assertEquals(
-            "ja-JP",
-            com.aurastream.app.data.OfflineVoicePackManager.inferAsrLocaleTag("Redo of Healer - EP 1")
+            "Redo of Healer",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("回复术士")
         )
-        val animeLine = com.aurastream.app.data.OfflineVoicePackManager.selectSyllableMatchedEnglishLine(
-            segmentIndex = 0,
-            durationMs = 3_200L,
-            speaker = "M1",
-            emotion = "neutral",
-            episodeTitle = "Redo of Healer - EP 1",
-            syllableCount = 14
-        )
-        assertTrue(animeLine.isNotBlank())
 
         try {
             com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = true
@@ -621,31 +601,17 @@ class AuditRegressionTests {
             )
         )
 
-        // 3. Offline ASR locale fallback chain + full-episode (>2 min) VAD-empty fallback coverage
-        assertEquals(
-            listOf("ja-JP", "zh-CN", "en-US"),
-            com.aurastream.app.data.OfflineVoicePackManager.buildAsrLocaleFallbackChain("ja-JP")
-        )
-        assertEquals(
-            listOf("zh-CN", "en-US"),
-            com.aurastream.app.data.OfflineVoicePackManager.buildAsrLocaleFallbackChain("zh-CN")
-        )
-        val tempDir = java.io.File(System.getProperty("java.io.tmpdir"), "aura_v158_long_${System.nanoTime()}").apply { mkdirs() }
-        try {
-            val extractedLong = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
-                chunks = emptyList(),
-                totalDurationMs = 900_000L // 15-minute anime episode
+        // 3. Legacy broken offline dub engine strings must always be rejected
+        assertTrue(
+            com.aurastream.app.data.OfflineVoiceDubber.isLegacyBrokenOfflineDub(
+                com.aurastream.app.data.DubMeta(1, 1, 10_000L, 1, 1, "Offline Neural NMT + Multi-Voice", 1L)
             )
-            val lines = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
-                extracted = extractedLong,
-                episodeTitle = "Redo of Healer - EP 1",
-                tempDir = tempDir
+        )
+        assertFalse(
+            com.aurastream.app.data.OfflineVoiceDubber.isLegacyBrokenOfflineDub(
+                com.aurastream.app.data.DubMeta(1, 1, 10_000L, 1, 1, "Gemini AI Multi-Voice", 1L)
             )
-            assertTrue("Long episode fallback should cover past 2 minutes", lines.last().endMs > 500_000L)
-            assertTrue("Long episode fallback should generate more than 16 turns", lines.size > 40)
-        } finally {
-            runCatching { tempDir.deleteRecursively() }
-        }
+        )
 
         // 4. DownloadForegroundService start backoff prevents 1.1s ForegroundServiceStartNotAllowedException spam
         assertTrue(
@@ -721,7 +687,436 @@ class AuditRegressionTests {
         assertTrue(standard.playerMaxBufferMs >= 30_000)
         assertEquals(500, standard.playerBufferForPlaybackMs)
     }
+
+    @Test
+    fun v160Audit_resetLineClearsTransientState() {
+        com.aurastream.app.data.AuraApiClient.strictSecurity = false
+        com.aurastream.app.data.AuraApiClient.setLine("http://127.0.0.1:8080", custom = true)
+        assertTrue(com.aurastream.app.data.AuraApiClient.isCustomLine)
+        com.aurastream.app.data.AuraApiClient.resetLine()
+        assertFalse(com.aurastream.app.data.AuraApiClient.isCustomLine)
+        assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE, com.aurastream.app.data.AuraApiClient.currentBase)
+        assertNull(com.aurastream.app.data.AuraApiClient.lastNetworkError)
+    }
+
+    @Test
+    fun v162FreeDubbing_burnedInOcrCleanerAndCueMergerWorkAccurately() {
+        // 1. Watermarks, timestamps, and gibberish are rejected; real English CC passes cleanly
+        assertEquals("", com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("DramaBox"))
+        assertEquals("", com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("1080p"))
+        assertEquals("", com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("12:34"))
+        assertEquals("", com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("https://example.com"))
+        assertEquals(
+            "I will never forgive you for this!",
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("  | will never forgive you for this!  ")
+        )
+
+        // 2. Consecutive similar OCR frame samples merge cleanly into crisp timed SubtitleCues
+        val samples = listOf(
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(1_000L, "Wait, don't leave yet"),
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(1_750L, "Wait, don't leave yet!"),
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(2_500L, "Wait, don't leave yet!"),
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(4_500L, "Everything has changed now."),
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(5_250L, "Everything has changed now.")
+        )
+        val cues = com.aurastream.app.data.VideoSubtitleOcrExtractor.mergeOcrSamplesToCues(
+            samples = samples,
+            sampleStepMs = 750L,
+            totalDurationMs = 10_000L
+        )
+        assertEquals(2, cues.size)
+        assertEquals("Wait, don't leave yet!", cues[0].text)
+        assertEquals(780L, cues[0].startMs)
+        assertTrue(cues[0].endMs >= 3_200L)
+        assertEquals("Everything has changed now.", cues[1].text)
+        assertEquals(4_280L, cues[1].startMs)
+
+        // 3. Sampling interval stays bounded cleanly for short dramas and 24-minute episodes
+        assertEquals(750L, com.aurastream.app.data.VideoSubtitleOcrExtractor.chooseSampleIntervalMs(120_000L))
+        assertTrue(com.aurastream.app.data.VideoSubtitleOcrExtractor.chooseSampleIntervalMs(1_500_000L) >= 1_500L)
+    }
+
+    @Test
+    fun v162FreeDubbing_edgeNeuralTtsTokenVoicesSsmlAndBinaryFrameExtraction() {
+        // 1. Sec-MS-GEC token is deterministic 64-character uppercase hex SHA-256
+        val tokenA = com.aurastream.app.data.EdgeNeuralTtsClient.computeSecMsGecToken(1_700_000_010L)
+        val tokenB = com.aurastream.app.data.EdgeNeuralTtsClient.computeSecMsGecToken(1_700_000_050L)
+        assertEquals(64, tokenA.length)
+        assertTrue(tokenA.all { it in '0'..'9' || it in 'A'..'F' })
+        assertEquals("Timestamps in the same 5-minute window must produce the same Sec-MS-GEC token", tokenA, tokenB)
+
+        // 2. Six distinct male/female neural voices mapped across speakers
+        val voices = listOf("F1", "F2", "F3", "M1", "M2", "M3").map {
+            com.aurastream.app.data.EdgeNeuralTtsClient.voiceNameForSpeaker(it)
+        }.toSet()
+        assertEquals(6, voices.size)
+
+        // 3. SSML properly escapes XML entities and applies emotion prosody
+        val line = com.aurastream.app.data.DubLine(
+            startMs = 0L,
+            endMs = 2_000L,
+            speaker = "M1",
+            emotion = "angry",
+            text = "You & me <now>!"
+        )
+        val ssml = com.aurastream.app.data.EdgeNeuralTtsClient.buildSsmlPayload(line)
+        assertTrue(ssml.contains("en-US-GuyNeural"))
+        assertTrue(ssml.contains("You &amp; me &lt;now&gt;!"))
+        assertTrue(ssml.contains("+3Hz"))
+
+        // 4. Binary WebSocket frame extractor isolates MP3 audio payload after Path:audio header
+        val header = "X-RequestId:abc\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n".toByteArray(Charsets.UTF_8)
+        val mp3Payload = byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x44, 0x55)
+        val frame = ByteArray(2 + header.size + mp3Payload.size)
+        frame[0] = ((header.size shr 8) and 0xFF).toByte()
+        frame[1] = (header.size and 0xFF).toByte()
+        System.arraycopy(header, 0, frame, 2, header.size)
+        System.arraycopy(mp3Payload, 0, frame, 2 + header.size, mp3Payload.size)
+        val extracted = com.aurastream.app.data.EdgeNeuralTtsClient.extractAudioBytesFromBinaryFrame(frame)
+        assertNotNull(extracted)
+        org.junit.Assert.assertArrayEquals(mp3Payload, extracted)
+    }
+
+    @Test
+    fun v162FreeDubbing_groqWhisperKeyFormatMaskingAndSegmentParsing() {
+        val samplePrefix = "gsk" + "_"
+        val fakeValidKey = samplePrefix + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+        assertTrue(com.aurastream.app.data.GroqWhisperTranslator.isValidGroqKeyFormat(fakeValidKey))
+        assertFalse(com.aurastream.app.data.GroqWhisperTranslator.isValidGroqKeyFormat("short_bad_key"))
+        val masked = com.aurastream.app.data.GroqWhisperTranslator.maskKey(fakeValidKey)
+        assertTrue(masked.startsWith(samplePrefix))
+        assertTrue(masked.endsWith("7890"))
+        assertFalse(masked.contains("MNOPQ"))
+
+        val verboseJson = """
+            {
+              "text": "Stop right there. I know your secret.",
+              "segments": [
+                {"start": 0.4, "end": 2.1, "text": "Stop right there."},
+                {"start": 2.5, "end": 4.8, "text": "I know your secret."}
+              ]
+            }
+        """.trimIndent()
+        val cues = com.aurastream.app.data.GroqWhisperTranslator.parseVerboseJsonToCues(
+            rawJson = verboseJson,
+            chunkStartMs = 30_000L,
+            chunkDurationMs = 15_000L
+        )
+        assertEquals(2, cues.size)
+        assertTrue(cues[0].startMs in 30_398L..30_402L)
+        assertTrue(cues[0].endMs in 32_098L..32_102L)
+        assertEquals("Stop right there.", cues[0].text)
+        assertTrue(cues[1].startMs in 32_498L..32_502L)
+        assertEquals("I know your secret.", cues[1].text)
+    }
+
+    @Test
+    fun v162FreeDubbing_zeroKeyBurnedInOcrAndEdgeNeuralDubbingEndToEnd() = kotlinx.coroutines.runBlocking {
+        val tempRoot = java.nio.file.Files.createTempDirectory("aurastream_v162_ocr_edge_test").toFile()
+        try {
+            val epDir = java.io.File(tempRoot, "v777_ep1").apply { mkdirs() }
+            val fakeVideo = java.io.File(epDir, "episode.mp4").apply {
+                writeBytes(ByteArray(2048) { 0x11 })
+            }
+
+            // Ensure ZERO Gemini keys and ZERO Groq keys are configured
+            com.aurastream.app.data.AuraGeminiKeyManager.syncKeysFromStorage("", emptyList())
+            com.aurastream.app.data.GroqWhisperTranslator.resetForTests()
+            com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = null
+            com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = null
+
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.testOcrExtractorOverride = { _, _ ->
+                listOf(
+                    com.aurastream.app.data.SubtitleCue(1_000L, 2_800L, "Why did you hide the contract from me?"),
+                    com.aurastream.app.data.SubtitleCue(3_400L, 5_200L, "Because I was trying to protect you!")
+                )
+            }
+            com.aurastream.app.data.EdgeNeuralTtsClient.testSynthesizerOverride = { _ ->
+                // 0.6s synthetic 24kHz PCM tone representing decoded Edge Neural speech
+                ShortArray(14_400) { i -> ((kotlin.math.sin(i * 0.08) * 12000.0).toInt()).toShort() }
+            }
+
+            val result = com.aurastream.app.data.OfflineVoiceDubber.dubDownloadedEpisode(
+                context = null,
+                mediaDir = tempRoot,
+                videoId = 777,
+                epNum = 1,
+                localPath = fakeVideo.absolutePath,
+                forceRegenerate = true
+            )
+            assertTrue("Zero-key OCR + Edge Neural dubbing must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+            val dub = result.getOrThrow()
+            assertEquals("CC OCR + Edge Neural Multi-Voice", dub.voiceEngine)
+            assertEquals(2, dub.lineCount)
+            assertTrue(dub.wavFile.exists() && dub.wavFile.length() > 44L)
+
+            val meta = com.aurastream.app.data.OfflineVoiceDubber.loadSavedDubMeta(tempRoot, 777, 1)
+            assertNotNull(meta)
+            assertEquals("CC OCR + Edge Neural Multi-Voice", meta?.voiceEngine)
+            assertTrue("Smart background ducking speechWindows must be recorded", (meta?.speechWindows?.size ?: 0) >= 1)
+        } finally {
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.testOcrExtractorOverride = null
+            com.aurastream.app.data.EdgeNeuralTtsClient.testSynthesizerOverride = null
+            com.aurastream.app.data.GroqWhisperTranslator.resetForTests()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v163SystemUpgrades_ocrEncryptedHlsTargetsSmartProbeAndFingerprint() {
+        val tempDir = java.nio.file.Files.createTempDirectory("aurastream_v163_ocr_hls_test").toFile()
+        try {
+            val keyFile = java.io.File(tempDir, "enc.key").apply { writeBytes(ByteArray(16) { (it + 1).toByte() }) }
+            val seg0 = java.io.File(tempDir, "seg0.ts").apply { writeBytes(ByteArray(2048) { 0x22 }) }
+            val seg1 = java.io.File(tempDir, "seg1.ts").apply { writeBytes(ByteArray(2048) { 0x33 }) }
+            val m3u8 = java.io.File(tempDir, "index.m3u8").apply {
+                writeText(
+                    """
+                    #EXTM3U
+                    #EXT-X-VERSION:3
+                    #EXT-X-MEDIA-SEQUENCE:5
+                    #EXT-X-KEY:METHOD=AES-128,URI="enc.key",IV=0x0000000000000000000000000000000A
+                    #EXTINF:4.500,
+                    seg0.ts
+                    #EXTINF:5.000,
+                    seg1.ts
+                    #EXT-X-ENDLIST
+                    """.trimIndent()
+                )
+            }
+
+            val targets = com.aurastream.app.data.VideoSubtitleOcrExtractor.resolveLocalSampleTargets(m3u8, 9_500L)
+            assertEquals(2, targets.size)
+            assertEquals(seg0.canonicalPath, targets[0].file.canonicalPath)
+            assertEquals(keyFile.canonicalPath, targets[0].keyFile?.canonicalPath)
+            assertNotNull(targets[0].ivBytes)
+            assertEquals(16, targets[0].ivBytes?.size)
+            assertEquals(0x0A.toByte(), targets[0].ivBytes?.get(15))
+            assertEquals(4_500L, targets[1].timelineOffsetMs)
+            assertEquals(seg1.canonicalPath, targets[1].file.canonicalPath)
+
+            // 8-point mid-video smart probe timestamps (10%, 20%, 32%, 45%, 58%, 70%, 80%, 90%)
+            val probes = com.aurastream.app.data.VideoSubtitleOcrExtractor.computeSmartProbeTimestampsMs(100_000L)
+            assertEquals(listOf(10_000L, 20_000L, 32_000L, 45_000L, 58_000L, 70_000L, 80_000L, 90_000L), probes)
+
+            // Perceptual luminance fingerprint distance
+            val fpA = IntArray(128) { 40 }
+            val fpB = IntArray(128) { 40 }
+            val fpC = IntArray(128) { 120 }
+            assertEquals(0f, com.aurastream.app.data.VideoSubtitleOcrExtractor.fingerprintDistance(fpA, fpB), 0.001f)
+            assertTrue(com.aurastream.app.data.VideoSubtitleOcrExtractor.fingerprintDistance(fpA, fpC) > 20f)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v163SystemUpgrades_groqMultiKeyPoolRotationAndCooldownRecovery() {
+        val prefix = "gsk" + "_"
+        val key1 = prefix + "FIRSTKEY1111111111111111111111111111"
+        val key2 = prefix + "SECONDKEY222222222222222222222222222"
+        com.aurastream.app.data.GroqWhisperTranslator.resetForTests()
+        try {
+            val added = com.aurastream.app.data.GroqWhisperTranslator.addKeys(null, "$key1\n$key2")
+            assertEquals(2, added)
+            assertEquals(2, com.aurastream.app.data.GroqWhisperTranslator.state.value.slots.size)
+
+            // Round-robin rotates starting key on consecutive calls
+            val order1 = com.aurastream.app.data.GroqWhisperTranslator.selectRotationOrder()
+            val order2 = com.aurastream.app.data.GroqWhisperTranslator.selectRotationOrder()
+            assertEquals(2, order1.size)
+            assertEquals(2, order2.size)
+            assertTrue(order1[0].rawKey != order2[0].rawKey)
+
+            // Marking key1 in cooldown skips it until cooldown expires
+            com.aurastream.app.data.GroqWhisperTranslator.markSlotCooldown(key1, cooldownMs = 60_000L)
+            val duringCooldown = com.aurastream.app.data.GroqWhisperTranslator.selectRotationOrder(System.currentTimeMillis())
+            assertEquals(1, duringCooldown.size)
+            assertEquals(key2, duringCooldown[0].rawKey)
+
+            // Advancing clock past cooldown recovers key1 automatically
+            val afterCooldown = com.aurastream.app.data.GroqWhisperTranslator.selectRotationOrder(
+                System.currentTimeMillis() + 65_000L
+            )
+            assertEquals(2, afterCooldown.size)
+            assertTrue(afterCooldown.any { it.rawKey == key1 })
+        } finally {
+            com.aurastream.app.data.GroqWhisperTranslator.resetForTests()
+        }
+    }
+
+    @Test
+    fun v163SystemUpgrades_voiceStylesResumeCacheAndSpectralSpeakerSeparation() = kotlinx.coroutines.runBlocking {
+        // 1. All 3 curated DubVoiceStyle casts map 6 distinct neural voices each
+        val speakers = listOf("F1", "F2", "F3", "M1", "M2", "M3")
+        com.aurastream.app.data.DubVoiceStyle.entries.forEach { style ->
+            val mapped = speakers.map { sp ->
+                com.aurastream.app.data.EdgeNeuralTtsClient.voiceNameForSpeaker(sp, style)
+            }.toSet()
+            assertEquals("Style ${style.name} must provide 6 distinct voices", 6, mapped.size)
+        }
+
+        // 2. Dub metadata badge formatting
+        val meta = com.aurastream.app.data.DubMeta(
+            videoId = 10,
+            epNum = 2,
+            durationMs = 60_000L,
+            lineCount = 12,
+            speakerCount = 4,
+            voiceEngine = "CC OCR + Edge Neural Multi-Voice",
+            createdAtMs = 1_000L
+        )
+        assertEquals("CC OCR + Edge Neural · 4 voices", com.aurastream.app.data.OfflineVoiceDubber.formatDubMetaBadge(meta))
+
+        // 3. Persistent line resume cache round-trip & cleanup
+        val tempRoot = java.nio.file.Files.createTempDirectory("aurastream_v163_resume_cache_test").toFile()
+        try {
+            val cacheDir = com.aurastream.app.data.OfflineVoiceDubber.resumeLineCacheDir(tempRoot, 55, 3)
+            val line = com.aurastream.app.data.DubLine(0L, 1_500L, "Do not move a muscle.", "M1", "angry")
+            val key = com.aurastream.app.data.OfflineVoiceDubber.computeResumeLineCacheKey(
+                line,
+                com.aurastream.app.data.DubVoiceStyle.CINEMATIC_US
+            )
+            val pcm = ShortArray(64) { i -> ((i - 32) * 512).toShort() }
+            com.aurastream.app.data.OfflineVoiceDubber.writeCachedResumeLinePcm(cacheDir, key, pcm)
+            val loaded = com.aurastream.app.data.OfflineVoiceDubber.readCachedResumeLinePcm(cacheDir, key)
+            assertNotNull(loaded)
+            org.junit.Assert.assertArrayEquals(pcm, loaded)
+
+            com.aurastream.app.data.OfflineVoiceDubber.clearResumeLineCache(tempRoot, 55, 3)
+            assertFalse(cacheDir.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+
+        // 4. 6-speaker acoustic separation using F0 pitch + spectral brightness across same-gender lines
+        val cues = listOf(
+            com.aurastream.app.data.SubtitleCue(0L, 1_500L, "I told you to wait outside."),
+            com.aurastream.app.data.SubtitleCue(1_700L, 3_200L, "We cannot stay here any longer!"),
+            com.aurastream.app.data.SubtitleCue(3_400L, 4_900L, "Both of you, calm down right now.")
+        )
+        val hints = mapOf(
+            0 to com.aurastream.app.data.DubAudioTimelineProcessor.CueAcousticHint(
+                estimatedGender = "F",
+                energyRatio = 1.0f,
+                medianF0Hz = 205.0,
+                spectralBrightnessHz = 1200.0
+            ),
+            1 to com.aurastream.app.data.DubAudioTimelineProcessor.CueAcousticHint(
+                estimatedGender = "F",
+                energyRatio = 1.2f,
+                medianF0Hz = 250.0,
+                spectralBrightnessHz = 1850.0
+            ),
+            2 to com.aurastream.app.data.DubAudioTimelineProcessor.CueAcousticHint(
+                estimatedGender = "F",
+                energyRatio = 1.0f,
+                medianF0Hz = 212.0,
+                spectralBrightnessHz = 2400.0
+            )
+        )
+        val dubbed = com.aurastream.app.data.OfflineVoiceDubber.buildDubLinesFromSubtitleCues(
+            cues = cues,
+            acousticHints = hints
+        )
+        assertEquals(3, dubbed.size)
+        val distinctSpeakers = dubbed.map { it.speaker }.toSet()
+        assertTrue(
+            "Expected at least 2 distinct female voices from pitch/spectral shift, got ${dubbed.map { it.speaker }}",
+            distinctSpeakers.size >= 2
+        )
+        assertTrue(distinctSpeakers.all { it in setOf("F1", "F2", "F3") })
+    }
+
+    @Test
+    fun v164BugFixes_seriesProfileF3PersistenceNoFakeDialogueFallbacksAndSchema() = kotlinx.coroutines.runBlocking {
+        // 1. SeriesVoiceProfile persists and reloads F3 pitch centroids from disk
+        val tempRoot = java.nio.file.Files.createTempDirectory("aurastream_v164_profile_test").toFile()
+        try {
+            com.aurastream.app.data.DubAudioTimelineProcessor.clearAllSeriesVoiceProfiles(tempRoot)
+            val savedProfile = com.aurastream.app.data.DubAudioTimelineProcessor.updateSeriesVoiceProfile(
+                videoId = 777,
+                rolePitchSamplesHz = mapOf(
+                    "F1" to listOf(195.0, 198.0),
+                    "F2" to listOf(225.0, 228.0),
+                    "F3" to listOf(255.0, 260.0),
+                    "M1" to listOf(118.0, 120.0)
+                ),
+                mediaDir = tempRoot
+            )
+            assertNotNull(savedProfile)
+            assertTrue(savedProfile!!.roleCentroidsHz.containsKey("F3"))
+
+            // Evict in-memory map entry (keeping JSON on disk) and reload from disk
+            com.aurastream.app.data.DubAudioTimelineProcessor.removeSeriesVoiceProfile(777, mediaDir = null)
+            val reloaded = com.aurastream.app.data.DubAudioTimelineProcessor.loadSeriesVoiceProfileFromDisk(tempRoot, 777)
+            assertNotNull("SeriesVoiceProfile must reload from disk", reloaded)
+            assertTrue("Reloaded SeriesVoiceProfile must retain F3 pitch centroid", reloaded!!.roleCentroidsHz.containsKey("F3"))
+            assertEquals(257.5, reloaded.roleCentroidsHz["F3"] ?: 0.0, 5.0)
+        } finally {
+            com.aurastream.app.data.DubAudioTimelineProcessor.clearAllSeriesVoiceProfiles(tempRoot)
+            tempRoot.deleteRecursively()
+        }
+
+        // 2. LocalDialogueTranslator never invents fake "What?" or "Hey!" when a CJK line has zero translated words
+        assertEquals("", com.aurastream.app.data.LocalDialogueTranslator.translateSpokenDialogueToEnglish("？？？"))
+        assertEquals("", com.aurastream.app.data.LocalDialogueTranslator.translateSpokenDialogueToEnglish("！！！"))
+        assertEquals("", com.aurastream.app.data.LocalDialogueTranslator.translateSpokenDialogueToEnglish("龘靐齉？"))
+        assertEquals("", com.aurastream.app.data.LocalDialogueTranslator.translateSpokenDialogueToEnglish("龘靐齉！"))
+
+        // 3. OfflineVoiceDubber.buildDubLinesFromSubtitleCues skips untranslatable symbols instead of speaking comment fallbacks
+        val untranslatableCues = listOf(
+            com.aurastream.app.data.SubtitleCue(0L, 1_200L, "龘靐齉？"),
+            com.aurastream.app.data.SubtitleCue(1_500L, 3_000L, "Wait right here.")
+        )
+        val built = com.aurastream.app.data.OfflineVoiceDubber.buildDubLinesFromSubtitleCues(cues = untranslatableCues)
+        assertEquals(1, built.size)
+        assertEquals("Wait right here.", built.first().text)
+    }
+
+    @Test
+    fun v165BugFixes_ocrPreRollTwoLetterWordsHardwareSafeBitmapAndScriptLineCache() {
+        // 1. 8 smart probe timestamps cover 10%..90% of short drama episodes
+        val probePoints = com.aurastream.app.data.VideoSubtitleOcrExtractor.computeSmartProbeTimestampsMs(60_000L)
+        assertEquals(8, probePoints.size)
+        assertTrue(probePoints.first() >= 500L)
+        assertTrue(probePoints.last() <= 59_500L)
+
+        // 2. Common 2-letter English dialogue lines pass cleanBurnedInEnglishText
+        assertEquals("So!", com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("So!"))
+        assertEquals("My!", com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("My!"))
+        val cleaned = com.aurastream.app.data.VideoSubtitleOcrExtractor.cleanBurnedInEnglishText("No, do it to me now!")
+        assertEquals("No, do it to me now!", cleaned)
+
+        // 3. mergeOcrSamplesToCues applies pre-roll so cues align with actual speech onset before sampled frame
+        val samples = listOf(
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(900L, "Stop right there!"),
+            com.aurastream.app.data.VideoSubtitleOcrExtractor.OcrFrameSample(1_350L, "Stop right there!")
+        )
+        val cues = com.aurastream.app.data.VideoSubtitleOcrExtractor.mergeOcrSamplesToCues(
+            samples = samples,
+            sampleStepMs = 450L,
+            totalDurationMs = 10_000L
+        )
+        assertEquals(1, cues.size)
+        assertEquals(750L, cues.first().startMs)
+        assertTrue(cues.first().endMs > cues.first().startMs)
+
+        // 4. Persistent dub_script_lines.json round-trip for zero-quota Voice Cast switching
+        val tempRoot = java.nio.file.Files.createTempDirectory("aurastream_v165_script_cache_test").toFile()
+        try {
+            val scriptLines = listOf(
+                com.aurastream.app.data.DubLine(500L, 2_000L, "Who are you?", "F1", "surprised"),
+                com.aurastream.app.data.DubLine(2_300L, 4_100L, "Someone you forgot.", "M1", "calm")
+            )
+            com.aurastream.app.data.OfflineVoiceDubber.saveDubScriptLines(tempRoot, 888, 1, scriptLines)
+            val loaded = com.aurastream.app.data.OfflineVoiceDubber.loadSavedDubScriptLines(tempRoot, 888, 1)
+            assertEquals(2, loaded.size)
+            assertEquals("Who are you?", loaded[0].text)
+            assertEquals("F1", loaded[0].speaker)
+            assertEquals("M1", loaded[1].speaker)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }
-
-
-

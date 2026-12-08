@@ -624,7 +624,8 @@ object LocalDialogueTranslator {
             .trim()
         if (stripped.isEmpty()) return ""
         if (!CJK_ANY_REGEX.containsMatchIn(stripped)) {
-            return normalizeEnglishSentence(stripped)
+            val norm = normalizeEnglishSentence(stripped)
+            return if (norm.any { it.isLetterOrDigit() }) norm else ""
         }
 
         // 1. Exact dialogue line lookup (trim trailing punctuation for canonical matching, preserve ending mark)
@@ -670,17 +671,10 @@ object LocalDialogueTranslator {
             .replace(Regex("\\bwho\\s+is\\s+you\\b", RegexOption.IGNORE_CASE), "who are you")
 
         val englishBody = normalizeEnglishSentence(working + trailingPunct)
-        if (englishBody.any { it.isLetterOrDigit() }) {
-            return englishBody
-        }
-
-        // Last resort when a line consists purely of unrecognized proper noun/onomatopoeia
-        val wasQuestion = stripped.endsWith("?") || stripped.contains("吗") || stripped.contains("呢")
-        val wasExclaim = stripped.endsWith("!")
-        return when {
-            wasQuestion -> "What?"
-            wasExclaim -> "Hey!"
-            else -> ""
+        return if (englishBody.any { it.isLetterOrDigit() }) {
+            englishBody
+        } else {
+            ""
         }
     }
 

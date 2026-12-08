@@ -1,24 +1,21 @@
-AuraStream v0.1.159 (versionCode 259)
+AuraStream v0.1.167 (versionCode 267) Release Package
 This App Created by AAA. All rights reserved.
 
-Included Signed Release APKs (Strictly Two Editions):
-1. AuraStream_v0.1.159_personal_release.apk
+Included Release APKs:
+1. AuraStream_v0.1.167_personal_release.apk
+   - Edition: Personal Edition (100% Ad-Free)
    - Package ID: com.aurastream.app
-   - Edition: Personal Edition (Ad-Free)
-   - Size: 29,838,539 bytes
+   - Size: 43,749,548 bytes
+   - SHA-256: dd9f3222f383b867e9951f9785a508a21001dc4b9a164721ae48e7e74f6ed6f1
 
-2. AuraStream_v0.1.159_public_ads_release.apk
+2. AuraStream_v0.1.167_public_ads_release.apk
+   - Edition: Public Ads Edition (Adsterra SmartLink & Banner Pacing)
    - Package ID: com.aurastream.publicapp
-   - Edition: Public Edition (Adsterra Ads)
-   - Size: 29,838,587 bytes
+   - Size: 43,749,500 bytes
+   - SHA-256: d7164d09ce820bd0b28053fc4c636ee9edaafe8047525816694fb5e44c1884db
 
-Release Highlights (v0.1.159):
-- Re-provisioned Firebase Google Sign-In, Firestore Cloud Sync, and Firebase AI Logic across both Personal (com.aurastream.app) and Public (com.aurastream.publicapp) editions.
-- Fixed Firestore saveUserVault PERMISSION_DENIED failures when local pending writes had an unresolved createdAt server timestamp, and added automatic NOT_FOUND recovery to saveUserVault, upsertWatchHistory, and syncWatchHistoryBatch.
-- Fixed AuraOkHttpDataSource HTTP/2 stream and socket leaks during fast vertical feed swipes by closing canceled responses immediately on race with close().
-- Raised OfflineVoiceDubber subtitle dubbing cue capacity from 120 to 450 cues so full 24-minute anime and drama episodes dub completely, broadened CJK subtitle translation prompts, and made TTS model map caching atomic via computeIfAbsent.
-- Hardened HomeFeedScreen dub-track playback sync so original video audio is immediately restored if a dub track hits STATE_ENDED without a known duration, and reliably restarts dubbing after seeking back into the dubbed window.
-- Increased steady-state ExoPlayer buffer headroom on standard and low-RAM devices while preserving 500ms fast startup and low-RAM OOM caps.
-
-Verification:
-- Verify APK checksums against SHA256SUMS.txt before installation.
+What Is New in v0.1.167:
+- Simplified the Welcome Sign-In screen by removing cluttered feature pills and technical vault descriptions.
+- Streamlined the Profile Identity card and Account bottom sheet by removing redundant status strips and technical labels.
+- Updated startup guidance tips and settings diagnostics for a clean, distraction-free experience.
+- Complete removal of AI, API key prompts, voice dubbing, and Firebase/Google Sign-In surfaces, with faster Adsterra SmartLink and interstitial pacing on Public Edition.

@@ -140,8 +140,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // STEP 1: Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase call
-        configureAppCheck(this, intent)
         val appCtx = applicationContext
         runCatching {
             AuraAdsManager.attachActivity(this)
@@ -155,7 +153,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.Default) {
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
             runCatching { DramaTranslator.init(appCtx) }
-            runCatching { com.aurastream.app.data.OfflineVoicePackManager.ensureInitialized(appCtx) }
+            runCatching { java.io.File(appCtx.filesDir, "offline_ai_voice_pack").deleteRecursively() }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
         }
         setContent {
@@ -274,76 +272,13 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun AuraStreamRoot(auth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()) {
+fun AuraStreamRoot() {
     val context = LocalContext.current
     val accountStore = remember(context) { LocalAccountStore(context) }
-    val authFlow = remember(auth) { auth?.authStateFlow() ?: flowOf(null) }
-    val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = auth?.currentUser)
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
-    var pendingMergeSourceKey by remember { mutableStateOf<String?>(null) }
-
-    val user = currentUser
     val currentLocal = localSession
-    LaunchedEffect(user?.uid) {
-        if (user != null) {
-            val previousLocal = localSession
-            if (previousLocal != null) {
-                pendingMergeSourceKey = previousLocal.accountKey
-                accountStore.clearActiveSession()
-                localSession = null
-            }
-        }
-    }
 
     when {
-        user != null -> {
-            val googleAccountKey = LocalAccountStore.computeGoogleAccountKey(user.uid)
-            val mergeKey = pendingMergeSourceKey ?: currentLocal?.accountKey
-            key(googleAccountKey) {
-                val vm: AuraViewModel = viewModel(
-                    key = googleAccountKey,
-                    factory = viewModelFactory {
-                        initializer {
-                            val app = checkNotNull(this[APPLICATION_KEY]) {
-                                "APPLICATION_KEY missing from CreationExtras"
-                            }
-                            val repo = AuraRepository(app.applicationContext, accountKey = googleAccountKey)
-                            val databaseId = app.getString(R.string.firestore_database_id)
-                            val db = runCatching {
-                                AuraCloudSyncRepository.configureBoundedCache(
-                                    FirebaseFirestore.getInstance(databaseId)
-                                )
-                            }.getOrNull()
-                            AuraViewModel(
-                                repository = repo,
-                                cloudRepository = if (db != null && auth != null) {
-                                    AuraCloudSyncRepository(db = db, auth = auth)
-                                } else {
-                                    null
-                                },
-                                currentUserId = user.uid,
-                                authMode = AuthMode.GOOGLE,
-                                accountDisplayName = user.displayName.orEmpty(),
-                                accountEmail = user.email,
-                                pendingMergeAccountKey = mergeKey
-                            )
-                        }
-                    }
-                )
-                LaunchedEffect(mergeKey) {
-                    if (!mergeKey.isNullOrBlank()) {
-                        pendingMergeSourceKey = null
-                    }
-                }
-                AuraStreamApp(
-                    viewModel = vm,
-                    onSignOutSession = {
-                        accountStore.clearActiveSession()
-                        localSession = null
-                    }
-                )
-            }
-        }
         currentLocal != null -> {
             key(currentLocal.accountKey) {
                 val latestLocal by rememberUpdatedState(currentLocal)
@@ -414,10 +349,8 @@ fun AuraStreamApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    // Ask for POST_NOTIFICATIONS at most once when the user initiates a download or background AI dubbing
-    val hasBackgroundTaskForNotif = uiState.manualDownloadRequestCount > 0 ||
-        uiState.dubbingKeys.isNotEmpty() ||
-        uiState.isBatchDubbing
+    // Ask for POST_NOTIFICATIONS at most once when the user initiates a download
+    val hasBackgroundTaskForNotif = uiState.manualDownloadRequestCount > 0
     LaunchedEffect(hasBackgroundTaskForNotif) {
         if (hasBackgroundTaskForNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val alreadyAsked = permPrefs.getBoolean("asked_post_notifications", false)
@@ -528,11 +461,10 @@ fun AuraStreamApp(
                     !it.paused &&
                     it.waitingReason == null
             }
-            val hasActiveDubbing = uiState.dubbingKeys.isNotEmpty() || uiState.isBatchDubbing
             val profileBadgeColor: Color? = when {
-                activeDownloads.isEmpty() && !hasActiveDubbing -> null
-                hasFailedDownloads && !hasRunningDownloads && !hasActiveDubbing -> auraColors.danger
-                uiState.isDownloadQueuePaused && !hasActiveDubbing -> auraColors.warning
+                activeDownloads.isEmpty() -> null
+                hasFailedDownloads && !hasRunningDownloads -> auraColors.danger
+                uiState.isDownloadQueuePaused -> auraColors.warning
                 else -> auraColors.accent
             }
 
@@ -800,13 +732,6 @@ fun AuraStreamApp(
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
                                 .padding(bottom = if (showMobileBottomBar) (if (isOverVideo) 72.dp else 88.dp) else 18.dp)
-                        )
-                    }
-
-                    if (!isInPipMode) {
-                        com.aurastream.app.ui.components.AuraFirstLaunchApiKeyDialog(
-                            uiState = uiState,
-                            viewModel = viewModel
                         )
                     }
                 }

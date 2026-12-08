@@ -55,12 +55,9 @@ fun SettingsScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
-    val keyPoolState by AuraGeminiKeyManager.poolState.collectAsStateWithLifecycle()
-    val offlineVoicePackState by OfflineVoicePackManager.state.collectAsStateWithLifecycle()
-
     var showAboutDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
-    var showAiKeysDialog by remember { mutableStateOf(false) }
+    var showHealthDialog by remember { mutableStateOf(false) }
     var showAdvancedSettings by remember { mutableStateOf(false) }
     var openDialogAfterManualCheck by remember { mutableStateOf(false) }
 
@@ -79,7 +76,6 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(context, uiState.offlineEpisodes.size) {
-        OfflineVoicePackManager.ensureInitialized(context)
         viewModel.refreshCacheBreakdown(context)
         viewModel.refreshWifiLinkMetrics()
     }
@@ -103,32 +99,12 @@ fun SettingsScreen(
         )
     }
 
-    val isPublicEdition = AuraGeminiKeyManager.isPublicAdsEdition()
-    val aiStatusDotColor = when {
-        keyPoolState.activeGreenCount > 0 -> auraColors.success
-        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> auraColors.success
-        offlineVoicePackState.isInstalled -> auraColors.success
-        keyPoolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> auraColors.warning
-        keyPoolState.overallStatus == GeminiKeyStatus.CHECKING -> auraColors.accent
-        keyPoolState.hasAnyKey && keyPoolState.overallStatus == GeminiKeyStatus.UNCHECKED -> auraColors.warning
-        else -> auraColors.danger
+    val networkHeroLabel = when {
+        uiState.isRunningSystemHealthCheck -> "Testing..."
+        uiState.wifiTurboMode -> "Turbo CDN"
+        else -> "Auto CDN"
     }
-    val aiStatusShortLabel = when {
-        keyPoolState.activeGreenCount > 0 -> "${keyPoolState.activeGreenCount} active"
-        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> "Built-in AI"
-        offlineVoicePackState.isInstalled -> "Offline AI"
-        keyPoolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER -> "Cooling down"
-        keyPoolState.overallStatus == GeminiKeyStatus.CHECKING -> "Verifying..."
-        keyPoolState.hasAnyKey -> "Needs check"
-        else -> "Add key"
-    }
-    val aiStatusSubtitle = when {
-        keyPoolState.activeGreenCount > 0 -> "Multi-key rotation active (${keyPoolState.slots.size} saved)"
-        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) -> "Firebase AI active · Optional Studio keys supported"
-        offlineVoicePackState.isInstalled -> "Offline AI Pack ready · Optional Studio keys supported"
-        isPublicEdition -> "Add a free Google AI Studio key for cloud AI dubbing"
-        else -> "Add a free Google AI Studio key for faster dubbing"
-    }
+    val networkDotColor = if (uiState.isRunningSystemHealthCheck) auraColors.accent else auraColors.success
 
     val breakdown = uiState.cacheBreakdown
     val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.coverImageBytes
@@ -146,7 +122,7 @@ fun SettingsScreen(
     ) {
         SubScreenTopBar(
             title = "Settings",
-            subtitle = "Customize playback, AI voice & storage",
+            subtitle = "Customize appearance, playback & storage",
             onBack = onBack
         )
 
@@ -167,8 +143,8 @@ fun SettingsScreen(
                 // Hero Status Overview Card
                 item(key = "settings_hero_card") {
                     SettingsHeroOverviewCard(
-                        aiStatusLabel = aiStatusShortLabel,
-                        aiDotColor = aiStatusDotColor,
+                        networkLabel = networkHeroLabel,
+                        networkDotColor = networkDotColor,
                         storageLabel = formatBytes(totalUsedBytes),
                         updateLabel = when {
                             updateState.isDownloading -> "${updateState.downloadProgressPercent}%"
@@ -176,7 +152,10 @@ fun SettingsScreen(
                             else -> "v${BuildConfig.VERSION_NAME}"
                         },
                         hasUpdate = availableUpdate != null,
-                        onOpenAiKeys = { showAiKeysDialog = true },
+                        onOpenNetworkCheck = {
+                            showHealthDialog = true
+                            viewModel.runSystemHealthDiagnostics()
+                        },
                         onOpenDownloads = { viewModel.pushSubScreen(SubScreen.Downloads(0)) },
                         onCheckUpdates = {
                             if (availableUpdate != null) {
@@ -319,133 +298,11 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2. AI Voice & Translation
-                item(key = "settings_ai_voice") {
-                    SettingsSectionContainer(
-                        title = "AI Voice & Translation",
-                        subtitle = "Multi-voice English dubbing and API key rotation"
-                    ) {
-                        SettingsNavigationRow(
-                            icon = Icons.Default.Key,
-                            title = "Google AI Studio Keys",
-                            subtitle = aiStatusSubtitle,
-                            trailingText = aiStatusShortLabel,
-                            trailingColor = aiStatusDotColor,
-                            statusDotColor = aiStatusDotColor,
-                            iconTint = aiStatusDotColor,
-                            testTag = "settings_ai_keys_entry_row",
-                            onClick = { showAiKeysDialog = true }
-                        )
-                        SettingsDivider()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 64.dp)
-                                .padding(horizontal = 16.dp, vertical = 10.dp)
-                                .testTag("settings_offline_voice_pack_row"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            SettingsIconBadge(
-                                icon = Icons.Default.GraphicEq,
-                                tint = if (offlineVoicePackState.isInstalled) auraColors.success else auraColors.accent,
-                                containerColor = if (offlineVoicePackState.isInstalled) {
-                                    auraColors.success.copy(alpha = 0.14f)
-                                } else {
-                                    auraColors.accentSoft
-                                }
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Offline AI Neural NMT & Voice Pack",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.textPrimary
-                                )
-                                Text(
-                                    text = when {
-                                        offlineVoicePackState.isInstalling -> offlineVoicePackState.statusSummary
-                                        offlineVoicePackState.isInstalled && offlineVoicePackState.mlKitNmtReady ->
-                                            "${offlineVoicePackState.nmtLanguagesLabel} · ${offlineVoicePackState.lipSyncStatusLabel}"
-                                        offlineVoicePackState.isInstalled ->
-                                            "Ready offline (${formatBytes(offlineVoicePackState.installedSizeBytes)}) · ${offlineVoicePackState.lipSyncStatusLabel}"
-                                        else -> "ML Kit Neural NMT (Zh/Ja/Ko -> En) + WSOLA lip-sync for zero-key dubbing"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = auraColors.textMuted,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    if (!offlineVoicePackState.isInstalling) {
-                                        if (offlineVoicePackState.isInstalled) {
-                                            viewModel.showToast(
-                                                if (offlineVoicePackState.mlKitNmtReady) {
-                                                    "Offline Neural NMT (${offlineVoicePackState.nmtLanguagesLabel}) & Voice Pack active"
-                                                } else {
-                                                    "Offline AI Voice & Lip-Sync Pack is installed and active"
-                                                }
-                                            )
-                                        } else {
-                                            OfflineVoicePackManager.installOfflineVoicePack(context) { ok ->
-                                                if (ok) {
-                                                    viewModel.showToast("Offline AI Neural NMT & Voice Pack ready for zero-key dubbing")
-                                                } else {
-                                                    viewModel.showToast("Could not finish installing Offline AI Pack")
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                                enabled = !offlineVoicePackState.isInstalling,
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = if (offlineVoicePackState.isInstalled) {
-                                        auraColors.success.copy(alpha = 0.14f)
-                                    } else {
-                                        auraColors.accentSoft
-                                    },
-                                    contentColor = if (offlineVoicePackState.isInstalled) {
-                                        auraColors.success
-                                    } else {
-                                        auraColors.accent
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_offline_voice_pack_button")
-                            ) {
-                                Text(
-                                    text = when {
-                                        offlineVoicePackState.isInstalling -> "${offlineVoicePackState.installProgressPercent}%"
-                                        offlineVoicePackState.isInstalled -> "Ready"
-                                        else -> "Download"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                        SettingsDivider()
-                        SettingsToggleRow(
-                            icon = Icons.Default.RecordVoiceOver,
-                            title = "Auto-Dub Downloads",
-                            subtitle = "Automatically generate synced English voices for saved episodes",
-                            checked = uiState.autoDubOfflineVideos,
-                            testTag = "settings_auto_dub_switch",
-                            onCheckedChange = { viewModel.setAutoDubOfflineVideos(it) }
-                        )
-                    }
-                }
-
-                // 3. Playback
+                // 2. Playback & Diagnostics
                 item(key = "settings_playback") {
                     SettingsSectionContainer(
-                        title = "Playback",
-                        subtitle = "Feed behavior and instant start preferences"
+                        title = "Playback & Diagnostics",
+                        subtitle = "Feed behavior, instant start preferences & health check"
                     ) {
                         SettingsToggleRow(
                             icon = Icons.Default.Bolt,
@@ -471,6 +328,24 @@ fun SettingsScreen(
                             subtitle = "Begin video playback muted when opening the app",
                             checked = uiState.muteOnStartup,
                             onCheckedChange = { viewModel.setMuteOnStartup(it) }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.HealthAndSafety,
+                            title = "System Health Check",
+                            subtitle = "Test CDN mirror speed, failover nodes & local storage",
+                            trailingText = when {
+                                uiState.isRunningSystemHealthCheck -> "Testing..."
+                                uiState.systemHealthReport?.allHealthy == true -> "All Good"
+                                uiState.systemHealthReport != null -> "View"
+                                else -> "Run"
+                            },
+                            trailingColor = if (uiState.systemHealthReport?.allHealthy == true) auraColors.success else auraColors.accent,
+                            testTag = "settings_system_health_button",
+                            onClick = {
+                                showHealthDialog = true
+                                viewModel.runSystemHealthDiagnostics()
+                            }
                         )
                     }
                 }
@@ -505,7 +380,7 @@ fun SettingsScreen(
                             icon = Icons.Default.Folder,
                             title = "Saved Downloads",
                             subtitle = if (hasMeasuredStorage && estCapacityEps != null) {
-                                "Protected · Room for ~$estCapacityEps more eps"
+                                "Protected · Room for approx. $estCapacityEps more eps"
                             } else {
                                 "Protected offline library"
                             },
@@ -852,6 +727,8 @@ fun SettingsScreen(
                     }
                 }
 
+
+
                 if (AuraAdsManager.isAdsEnabled) {
                     item(key = "settings_banner_ad") {
                         AuraBannerAd(placementKey = "settings")
@@ -873,14 +750,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showAiKeysDialog) {
-        SettingsAiKeyPoolDialog(
-            uiState = uiState,
-            viewModel = viewModel,
-            onDismiss = { showAiKeysDialog = false }
-        )
-    }
-
     if (showAboutDialog) {
         SettingsAboutDialog(
             context = context,
@@ -896,16 +765,113 @@ fun SettingsScreen(
             onDismiss = { showUpdateDialog = false }
         )
     }
+
+    if (showHealthDialog) {
+        AlertDialog(
+            onDismissRequest = { showHealthDialog = false },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
+            title = {
+                Text(
+                    text = "System Health Check",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("system_health_dialog"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (uiState.isRunningSystemHealthCheck) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = auraColors.accent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Running live CDN speed, mirror & local storage probes...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary
+                            )
+                        }
+                    } else {
+                        val items = uiState.systemHealthReport?.items.orEmpty()
+                        items.forEach { item ->
+                            val dotColor = when (item.status) {
+                                HealthCheckStatus.PASS -> auraColors.success
+                                HealthCheckStatus.WARN -> auraColors.warning
+                                HealthCheckStatus.FAIL -> auraColors.danger
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(auraColors.surface2)
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                    Text(
+                                        text = item.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.runSystemHealthDiagnostics() },
+                    enabled = !uiState.isRunningSystemHealthCheck,
+                    modifier = Modifier.testTag("rerun_system_health_button")
+                ) {
+                    Text("Re-test", color = auraColors.accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showHealthDialog = false },
+                    modifier = Modifier.testTag("close_system_health_button")
+                ) {
+                    Text("Close", color = auraColors.textSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun SettingsHeroOverviewCard(
-    aiStatusLabel: String,
-    aiDotColor: Color,
+    networkLabel: String,
+    networkDotColor: Color,
     storageLabel: String,
     updateLabel: String,
     hasUpdate: Boolean,
-    onOpenAiKeys: () -> Unit,
+    onOpenNetworkCheck: () -> Unit,
     onOpenDownloads: () -> Unit,
     onCheckUpdates: () -> Unit
 ) {
@@ -980,12 +946,12 @@ private fun SettingsHeroOverviewCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 HeroStatTile(
-                    icon = Icons.Default.Key,
-                    label = "AI Voice",
-                    value = aiStatusLabel,
-                    dotColor = aiDotColor,
-                    onClick = onOpenAiKeys,
-                    testTag = "settings_hero_ai_tile",
+                    icon = Icons.Default.Speed,
+                    label = "Network",
+                    value = networkLabel,
+                    dotColor = networkDotColor,
+                    onClick = onOpenNetworkCheck,
+                    testTag = "settings_hero_network_tile",
                     modifier = Modifier.weight(1f)
                 )
                 HeroStatTile(

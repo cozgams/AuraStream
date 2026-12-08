@@ -4,9 +4,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import com.aurastream.app.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,10 +51,10 @@ object AuraAdsManager {
         "https://auctionr.org/4/a31294850c38d8989496b84e96560174"
     const val DEFAULT_ADSTERRA_BACKUP_SMARTLINK_URL: String =
         "https://ardance.org/4/9ae2f795e34bf2bd627e7488c71a77a2"
-    const val EPISODES_PER_AD_BREAK: Int = 3
-    const val INTERSTITIAL_COOLDOWN_MS: Long = 90_000L
-    const val VIDEO_WATCH_AD_COOLDOWN_MS: Long = 60_000L
-    const val MIN_TRANSITIONS_BEFORE_INTERSTITIAL: Int = 3
+    const val EPISODES_PER_AD_BREAK: Int = 2
+    const val INTERSTITIAL_COOLDOWN_MS: Long = 35_000L
+    const val VIDEO_WATCH_AD_COOLDOWN_MS: Long = 25_000L
+    const val MIN_TRANSITIONS_BEFORE_INTERSTITIAL: Int = 2
     const val PROVIDER_FAILURE_COOLDOWN_MS: Long = 120_000L
     const val SMARTLINK_CLICK_DEBOUNCE_MS: Long = 1_200L
 
@@ -709,6 +711,12 @@ object AuraAdsManager {
             return false
         }
         val uri = Uri.parse(resolved)
+        val browserPackage = resolveExternalBrowserPackage(launchContext, uri)
+        if (browserPackage.isNullOrBlank()) {
+            // Never launch an unresolved VIEW intent that pops up an empty Android "Open with" chooser
+            rollbackDebounceIfStillCurrent()
+            return false
+        }
         val launchedCustomTab = runCatching {
             val darkParams = CustomTabColorSchemeParams.Builder()
                 .setToolbarColor(Color.parseColor("#0B0F17"))
@@ -720,6 +728,7 @@ object AuraAdsManager {
                 .setUrlBarHidingEnabled(true)
                 .setShareState(CustomTabsIntent.SHARE_STATE_ON)
                 .build()
+            customTabsIntent.intent.setPackage(browserPackage)
             if (launchContext !is Activity) {
                 customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -730,6 +739,7 @@ object AuraAdsManager {
 
         val launchedFallback = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(browserPackage)
                 if (launchContext !is Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -741,6 +751,41 @@ object AuraAdsManager {
             rollbackDebounceIfStillCurrent()
         }
         return launchedFallback
+    }
+
+    internal fun resolveExternalBrowserPackage(context: Context, uri: Uri): String? {
+        val ownPkg = context.packageName
+        val pm = context.packageManager
+        val customTabsPkg = runCatching {
+            CustomTabsClient.getPackageName(context, emptyList())
+        }.getOrNull()?.takeIf { it.isNotBlank() && it != ownPkg && it != "android" }
+        if (customTabsPkg != null) return customTabsPkg
+
+        val probeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        val defaultResolved = runCatching {
+            pm.resolveActivity(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        }.getOrNull()?.activityInfo?.packageName
+        if (!defaultResolved.isNullOrBlank() && defaultResolved != ownPkg && defaultResolved != "android") {
+            return defaultResolved
+        }
+
+        val candidates = runCatching {
+            pm.queryIntentActivities(probeIntent, PackageManager.MATCH_ALL)
+        }.getOrDefault(emptyList())
+            .mapNotNull { it.activityInfo?.packageName }
+            .filter { it.isNotBlank() && it != ownPkg && it != "android" }
+            .distinct()
+        val preferredOrder = listOf(
+            "com.android.chrome",
+            "com.sec.android.app.sbrowser",
+            "org.mozilla.firefox",
+            "com.microsoft.emmx",
+            "com.brave.browser",
+            "com.opera.browser"
+        )
+        return preferredOrder.firstOrNull { it in candidates } ?: candidates.firstOrNull()
     }
 
     fun setPipModeState(inPip: Boolean) {

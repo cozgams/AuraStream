@@ -586,135 +586,6 @@ fun ProfileScreen(
                                     )
                                 }
                             }
-
-                            HorizontalDivider(
-                                color = auraColors.borderSubtle,
-                                thickness = 0.7.dp,
-                                modifier = Modifier.padding(horizontal = 16.dp)
-                            )
-
-                            // Integrated Cloud Sync Footer Strip
-                            if (uiState.authMode == AuthMode.GOOGLE) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CloudDone,
-                                        contentDescription = null,
-                                        tint = if (uiState.cloudSyncError != null) auraColors.warning else auraColors.success,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = when {
-                                            uiState.isSyncingCloud -> "Syncing library to cloud..."
-                                            uiState.cloudSyncError != null -> uiState.cloudSyncError
-                                            syncRecency.isNotBlank() -> "Cloud synced · $syncRecency"
-                                            uiState.cloudSynced -> "Google Cloud sync active"
-                                            else -> "Connecting cloud sync..."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (uiState.cloudSyncError != null) auraColors.warning else auraColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .clip(RoundedCornerShape(50))
-                                            .background(auraColors.accentSoft)
-                                            .clickable(enabled = !uiState.isSyncingCloud) {
-                                                viewModel.forceCloudSyncNow()
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                                            .testTag("profile_sync_now_button"),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            if (uiState.isSyncingCloud) {
-                                                CircularProgressIndicator(
-                                                    color = auraColors.accent,
-                                                    strokeWidth = 2.dp,
-                                                    modifier = Modifier.size(12.dp)
-                                                )
-                                            } else {
-                                                Icon(
-                                                    imageVector = Icons.Default.Sync,
-                                                    contentDescription = "Sync now",
-                                                    tint = auraColors.accent,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                            }
-                                            Text(
-                                                text = if (uiState.isSyncingCloud) "Syncing" else "Sync",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                color = auraColors.accent
-                                            )
-                                        }
-                                    }
-                                }
-                            } else if (isGoogleCloudAuthAvailable(context)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .clickable {
-                                            if (!isLinkingGoogle) {
-                                                isLinkingGoogle = true
-                                                scope.launch {
-                                                    val err = performInteractiveGoogleSignIn(context)
-                                                    isLinkingGoogle = false
-                                                    if (!err.isNullOrBlank()) {
-                                                        viewModel.showToast(err)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 16.dp, vertical = 11.dp)
-                                        .testTag("upgrade_google_sync_banner"),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (isLinkingGoogle) {
-                                        CircularProgressIndicator(
-                                            color = auraColors.accent,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Default.CloudUpload,
-                                            contentDescription = null,
-                                            tint = auraColors.accent,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Back up favorites & history with Google",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = auraColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (isLinkingGoogle) "Linking..." else "Connect",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = auraColors.accent
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -1419,7 +1290,7 @@ fun ProfileScreen(
                                                 modifier = Modifier.size(15.dp)
                                             )
                                             Text(
-                                                text = "Batch & single-episode vault",
+                                                text = "Batch & single-episode downloads",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = auraColors.textMuted,
                                                 maxLines = 1,
@@ -1442,8 +1313,7 @@ fun ProfileScreen(
                                             text = when {
                                                 hasOnlyFailed -> "Review Failed"
                                                 activeList.isNotEmpty() && downloadsCount == 0 -> "View Queue"
-                                                downloadsCount > 0 -> "Open Folder"
-                                                else -> "Open Vault"
+                                                else -> "Open Folder"
                                             },
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = FontWeight.Bold,
@@ -1701,9 +1571,9 @@ fun ProfileScreen(
                         )
                         Text(
                             text = when (uiState.authMode) {
-                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google"
-                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local Email Account"
-                                AuthMode.GUEST -> "Local Device Vault"
+                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in"
+                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email Account"
+                                AuthMode.GUEST -> "Guest Mode"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = auraColors.accent,
@@ -1733,12 +1603,6 @@ fun ProfileScreen(
                     )
                 }
 
-                Text(
-                    text = syncSummaryText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = auraColors.textSecondary
-                )
-
                 OutlinedTextField(
                     value = nickname,
                     onValueChange = { nickname = it.take(60) },
@@ -1762,72 +1626,15 @@ fun ProfileScreen(
                         .testTag("login_bio_input")
                 )
 
-                if (uiState.authMode == AuthMode.GOOGLE) {
-                    OutlinedButton(
-                        enabled = !isSigningOut && !uiState.isSyncingCloud,
-                        onClick = { viewModel.forceCloudSyncNow() },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("dialog_sync_now_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Sync,
-                            contentDescription = null,
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (uiState.isSyncingCloud) "Syncing Library..." else "Sync Library Now")
-                    }
-                } else if (googleAuthAvailable) {
-                    OutlinedButton(
-                        enabled = !isSigningOut && !isLinkingGoogle,
-                        onClick = {
-                            isLinkingGoogle = true
-                            scope.launch {
-                                val err = performInteractiveGoogleSignIn(context)
-                                isLinkingGoogle = false
-                                val hasCurrentUser = runCatching {
-                                    com.google.firebase.auth.FirebaseAuth.getInstance().currentUser != null
-                                }.getOrDefault(false)
-                                if (!err.isNullOrBlank()) {
-                                    viewModel.showToast(err)
-                                } else if (hasCurrentUser) {
-                                    showAccountSheet = false
-                                }
-                            }
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("dialog_connect_google_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CloudDone,
-                            contentDescription = null,
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (isLinkingGoogle) "Connecting Google..." else "Connect Google Cloud Sync")
-                    }
-                }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
-                        enabled = !isSigningOut && !isLinkingGoogle,
+                        enabled = !isSigningOut,
                         onClick = {
                             isSigningOut = true
                             scope.launch {
-                                if (uiState.authMode == AuthMode.GOOGLE) {
-                                    signOutFromFirebase(context) {
-                                        viewModel.stopCloudSync()
-                                    }
-                                }
                                 onSignOutSession()
                                 isSigningOut = false
                                 showAccountSheet = false

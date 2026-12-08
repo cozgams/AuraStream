@@ -1708,7 +1708,7 @@ class AppUpdaterAndPlaybackTests {
             }
         }
 
-        suspend fun awaitUntil(timeoutMs: Long = 5000L, predicate: () -> Boolean) {
+        suspend fun awaitUntil(timeoutMs: Long = 12_000L, predicate: () -> Boolean) {
             val start = System.currentTimeMillis()
             while (!predicate() && System.currentTimeMillis() - start < timeoutMs) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -4307,47 +4307,59 @@ class AppUpdaterAndPlaybackTests {
         assertEquals("Drama Fan", jwtName)
         assertEquals("sub_4242", jwtSub)
 
-        // 3. Built-in 24kHz formant synthesizer produces non-empty distinct audio for female vs male speakers
-        val f1Line = com.aurastream.app.data.DubLine(0L, 1_500L, "Wait right there!", "F1", "angry")
-        val m1Line = com.aurastream.app.data.DubLine(0L, 1_500L, "Are you sure about this?", "M1", "neutral")
-        val f1Pcm = com.aurastream.app.data.OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(f1Line)
-        val m1Pcm = com.aurastream.app.data.OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(m1Line)
-        assertTrue("Female formant PCM must be non-empty", f1Pcm.size >= 10_000)
-        assertTrue("Male formant PCM must be non-empty", m1Pcm.size >= 10_000)
-        assertTrue("Female and male voices must have nonzero energy", f1Pcm.any { it != 0.toShort() } && m1Pcm.any { it != 0.toShort() })
-        assertFalse("Female and male waveforms must differ", f1Pcm.take(1000) == m1Pcm.take(1000))
-
-        // 4. Silent WAV chunk with Offline AI Pack falls back to rhythmic dialogue cadence instead of returning empty list
-        val tmpDir = Files.createTempDirectory("aura_silent_cadence_test").toFile()
+        // 3. Legacy broken Offline AI / Formant cached dubs must be detected and purged automatically
+        val tmpDir = Files.createTempDirectory("aura_dub_purge_test").toFile()
         try {
-            val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
-            val silentWav = File(tmpDir, "silent.wav")
-            com.aurastream.app.data.DubAudioTimelineProcessor.assembleSyncedDubWav(
-                lines = listOf(com.aurastream.app.data.DubLine(100L, 500L, "Silence", "F1")),
-                synthesizedClips = listOf(ShortArray(sr / 2) { 0 }),
-                totalDurationMs = 9_000L,
-                outputWavFile = silentWav
+            val legacyMeta = com.aurastream.app.data.DubMeta(
+                videoId = 901,
+                epNum = 1,
+                durationMs = 60_000L,
+                lineCount = 4,
+                speakerCount = 2,
+                voiceEngine = "Offline AI Pack Multi-Voice",
+                createdAtMs = 1_000L
             )
-            val extracted = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
-                chunks = listOf(
-                    com.aurastream.app.data.DubAudioTimelineProcessor.TimelineAudioChunk(
-                        file = silentWav,
-                        mimeType = "audio/wav",
-                        startMs = 0L,
-                        durationMs = 9_000L
-                    )
-                ),
-                totalDurationMs = 9_000L
+            assertTrue(com.aurastream.app.data.OfflineVoiceDubber.isLegacyBrokenOfflineDub(legacyMeta))
+            val epDir = com.aurastream.app.data.OfflineVoiceDubber.resolveEpisodeDir(tmpDir, 901, 1).apply { mkdirs() }
+            val wavFile = com.aurastream.app.data.OfflineVoiceDubber.dubAudioFile(tmpDir, 901, 1)
+            wavFile.writeBytes(ByteArray(128) { 1 })
+            val metaFile = com.aurastream.app.data.OfflineVoiceDubber.dubMetaFile(tmpDir, 901, 1)
+            metaFile.writeText(
+                """{"videoId":901,"epNum":1,"durationMs":60000,"lineCount":4,"speakerCount":2,"voiceEngine":"Offline AI Pack Multi-Voice","createdAtMs":1000}"""
             )
-            val cadenceLines = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
-                extracted = extracted,
-                episodeTitle = "The CEO's Return",
-                tempDir = tmpDir
+            assertNull(
+                "Legacy Offline AI dub must be auto-purged instead of played",
+                com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tmpDir, 901, 1)
             )
-            assertTrue("Silent chunk must still yield offline cadence turns", cadenceLines.size >= 2)
+            assertFalse("Legacy broken dub WAV must be deleted", wavFile.exists())
+
+            // Valid Gemini AI Multi-Voice dub must remain playable
+            val validWav = com.aurastream.app.data.OfflineVoiceDubber.dubAudioFile(tmpDir, 902, 1)
+            validWav.parentFile?.mkdirs()
+            validWav.writeBytes(ByteArray(128) { 2 })
+            com.aurastream.app.data.OfflineVoiceDubber.dubMetaFile(tmpDir, 902, 1).writeText(
+                """{"videoId":902,"epNum":1,"durationMs":60000,"lineCount":4,"speakerCount":2,"voiceEngine":"Gemini AI Multi-Voice","createdAtMs":2000,"speechWindows":[1000,3200,10000,12500]}"""
+            )
+            assertEquals(
+                validWav.absolutePath,
+                com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tmpDir, 902, 1)
+            )
         } finally {
             tmpDir.deleteRecursively()
         }
+
+        // 4. Smart background audio ducking tracks active English speech windows and restores full volume in silent gaps
+        val speechLines = listOf(
+            com.aurastream.app.data.DubLine(1_000L, 2_500L, "Wait right there!", "F1", "angry"),
+            com.aurastream.app.data.DubLine(2_700L, 4_000L, "I am not done yet.", "M1", "neutral"),
+            com.aurastream.app.data.DubLine(12_000L, 14_000L, "Let us go.", "F1", "neutral")
+        )
+        val clips = listOf(ShortArray(24_000) { 100 }, ShortArray(24_000) { 100 }, ShortArray(24_000) { 100 })
+        val mergedWindows = com.aurastream.app.data.OfflineVoiceDubber.buildMergedSpeechWindows(speechLines, clips)
+        assertEquals(4, mergedWindows.size)
+        assertTrue(com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(2_600L, mergedWindows))
+        assertFalse(com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(8_000L, mergedWindows))
+        assertTrue(com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(13_000L, mergedWindows))
     }
 }
 

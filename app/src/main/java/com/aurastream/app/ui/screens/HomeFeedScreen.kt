@@ -176,7 +176,8 @@ private data class DramaPlayerPageState(
     val isProbingLines: Boolean,
     val audioSyncOffsetMs: Int,
     val activeDubAudioPath: String?,
-    val activeDubVersion: Long
+    val activeDubVersion: Long,
+    val dubBackgroundMixLevel: DubBackgroundMixLevel
 )
 
 @Stable
@@ -909,16 +910,8 @@ fun HomeFeedScreen(
             val commentsCount = uiState.commentsByVideo[video.id]?.size ?: 0
             val activeEpisodeDownload = uiState.activeDownloads[playKey]
             val playError = uiState.playErrorByKey[playKey]
-            val activeDubAudioPath = if (uiState.useEnglishDubAudio) {
-                uiState.dubbedAudioPathsByKey[playKey]
-            } else {
-                null
-            }
-            val activeDubVersion = if (activeDubAudioPath != null) {
-                uiState.dubVersionByKey[playKey] ?: 0L
-            } else {
-                0L
-            }
+            val activeDubAudioPath: String? = null
+            val activeDubVersion = 0L
             val pageState = remember(
                 pageDetail,
                 isFav,
@@ -943,7 +936,8 @@ fun HomeFeedScreen(
                 uiState.isProbingLines,
                 uiState.audioSyncOffsetMs,
                 activeDubAudioPath,
-                activeDubVersion
+                activeDubVersion,
+                uiState.dubBackgroundMixLevel
             ) {
                 DramaPlayerPageState(
                     detail = pageDetail,
@@ -969,7 +963,8 @@ fun HomeFeedScreen(
                     isProbingLines = uiState.isProbingLines,
                     audioSyncOffsetMs = uiState.audioSyncOffsetMs,
                     activeDubAudioPath = activeDubAudioPath,
-                    activeDubVersion = activeDubVersion
+                    activeDubVersion = activeDubVersion,
+                    dubBackgroundMixLevel = uiState.dubBackgroundMixLevel
                 )
             }
             val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size
@@ -1156,11 +1151,15 @@ fun HomeFeedScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                         }
                         val resolvedTopTitle = sequenceOf(
-                            currentDetail?.title,
                             uiState.knownVideos[currentVideo.id]?.title,
                             currentVideo.title,
+                            currentDetail?.title,
                             contextTitle
-                        ).firstOrNull { !it.isNullOrBlank() && !it.equals("Short Drama", ignoreCase = true) && !it.equals("Drama", ignoreCase = true) }
+                        ).firstOrNull {
+                            !it.isNullOrBlank() &&
+                                !it.equals("Short Drama", ignoreCase = true) &&
+                                !it.equals("Drama", ignoreCase = true)
+                        }
                             ?: contextTitle
                             ?: currentVideo.title
                         Text(
@@ -2447,13 +2446,46 @@ private fun DramaPlayerPage(
         }
     }
 
-    LaunchedEffect(pageState.isMuted, pageState.activeDubAudioPath, dubPlaybackFailed, isActivePage, exoPlayer, dubPlayer) {
+    var dubSpeechWindows by remember(pageState.activeDubAudioPath, pageState.activeDubVersion) {
+        mutableStateOf<List<Long>>(emptyList())
+    }
+    LaunchedEffect(pageState.activeDubAudioPath, pageState.activeDubVersion, video.id, epNum) {
+        val path = pageState.activeDubAudioPath
+        dubSpeechWindows = if (!path.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                val mediaDir = File(path).parentFile?.parentFile
+                if (mediaDir != null) {
+                    com.aurastream.app.data.OfflineVoiceDubber
+                        .loadSavedDubMeta(mediaDir, video.id, epNum)
+                        ?.speechWindows
+                        .orEmpty()
+                } else {
+                    emptyList()
+                }
+            }
+        } else {
+            emptyList()
+        }
+    }
+    val latestDubSpeechWindows by rememberUpdatedState(dubSpeechWindows)
+    val latestDubBackgroundMixLevel by rememberUpdatedState(pageState.dubBackgroundMixLevel)
+
+    LaunchedEffect(pageState.isMuted, pageState.activeDubAudioPath, pageState.dubBackgroundMixLevel, dubPlaybackFailed, dubSpeechWindows, isActivePage, exoPlayer, dubPlayer) {
         if (exoPlayer != null && isActivePage) {
             val hasActiveDub = !dubPlaybackFailed &&
                 !pageState.activeDubAudioPath.isNullOrBlank() &&
                 File(pageState.activeDubAudioPath).let { it.exists() && it.length() > 44L }
             runCatching {
-                exoPlayer.volume = if (pageState.isMuted || hasActiveDub) 0f else 1f
+                val posMs = (exoPlayer.currentPosition.coerceAtLeast(0L) + pageState.audioSyncOffsetMs).coerceAtLeast(0L)
+                val inSpeechNow = hasActiveDub && (
+                    dubSpeechWindows.size < 2 ||
+                        com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(posMs, dubSpeechWindows)
+                    )
+                exoPlayer.volume = when {
+                    pageState.isMuted -> 0f
+                    inSpeechNow -> pageState.dubBackgroundMixLevel.duckedVolume
+                    else -> 1f
+                }
                 dubPlayer?.volume = if (pageState.isMuted || !hasActiveDub) 0f else 1f
             }
         }
@@ -2501,7 +2533,7 @@ private fun DramaPlayerPage(
         var lastPersistedSec = -1
         while (isActivePage && exoPlayer != null) {
             val hasDubTrack = dubPlayer != null && dubPlayer.mediaItemCount > 0
-            delay(if (!isPlaying) 700L else if (hasDubTrack) 120L else 500L)
+            delay(if (!isPlaying) 700L else if (hasDubTrack) 60L else 500L)
             val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
             val currentLoadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -2533,9 +2565,31 @@ private fun DramaPlayerPage(
                     if (dubPlayer.volume != targetDubVol) {
                         dubPlayer.volume = targetDubVol
                     }
-                    val targetVideoVol = if (latestIsMuted || (!dubPlaybackFailed && withinPlayableWindow)) 0f else 1f
-                    if (exoPlayer.volume != targetVideoVol) {
-                        exoPlayer.volume = targetVideoVol
+                    val activeSpeechNow = if (latestDubSpeechWindows.size >= 2) {
+                        com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(
+                            positionMs = targetDubMs,
+                            speechWindows = latestDubSpeechWindows,
+                            padMs = 220L
+                        )
+                    } else {
+                        withinPlayableWindow
+                    }
+                    val targetVideoVol = when {
+                        latestIsMuted -> 0f
+                        dubPlaybackFailed || !withinPlayableWindow -> 1f
+                        activeSpeechNow -> latestDubBackgroundMixLevel.duckedVolume
+                        else -> 1f
+                    }
+                    // Smooth ~180ms crossfade ramp (max 0.28 delta per 60ms tick) for studio-grade ducking transitions
+                    val currentVol = exoPlayer.volume
+                    val volDiff = targetVideoVol - currentVol
+                    if (kotlin.math.abs(volDiff) > 0.01f) {
+                        val rampedVol = if (latestIsMuted) {
+                            0f
+                        } else {
+                            (currentVol + volDiff.coerceIn(-0.28f, 0.28f)).coerceIn(0f, 1f)
+                        }
+                        exoPlayer.volume = rampedVol
                     }
                     if (exoPlayer.playbackState == Player.STATE_READY) {
                         val dubPosMs = dubPlayer.currentPosition.coerceAtLeast(0L)
@@ -4545,9 +4599,6 @@ private fun EpisodesBottomSheet(
                             if (downloadedEpSet.isNotEmpty()) {
                                 append(" · ${downloadedEpSet.size} offline")
                             }
-                            if (dubbedEpisodeSet.isNotEmpty()) {
-                                append(" · ${dubbedEpisodeSet.size} AI dub")
-                            }
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = auraColors.textMuted
@@ -4792,169 +4843,6 @@ private fun EpisodesBottomSheet(
                         epGridState.scrollToItem((idx - 5).coerceAtLeast(0))
                     } else {
                         epGridState.scrollToItem(0)
-                    }
-                }
-
-                // Clean Story So Far (AI Recap) & One-Tap Next-3 Offline + AI Dub Bar inside Episodes Sheet
-                val nextThreeWindow = remember(currentEp, total) {
-                    (currentEp..minOf(total, currentEp + 2)).toList()
-                }
-                val isNextThreeActivelyCachingOrDubbing = remember(
-                    nextThreeWindow,
-                    activeDownloadEpisodeSet,
-                    dubbingEpisodeSet
-                ) {
-                    nextThreeWindow.any { activeDownloadEpisodeSet.contains(it) || dubbingEpisodeSet.contains(it) }
-                }
-                val isNextThreeFullyCachedAndDubbed = remember(
-                    nextThreeWindow,
-                    downloadedEpSet,
-                    dubbedEpisodeSet
-                ) {
-                    nextThreeWindow.isNotEmpty() && nextThreeWindow.all {
-                        downloadedEpSet.contains(it) && dubbedEpisodeSet.contains(it)
-                    }
-                }
-                val cachePillLabel = when {
-                    isNextThreeActivelyCachingOrDubbing -> "Caching Next 3..."
-                    isNextThreeFullyCachedAndDubbed -> "Next 3 Ready + Dub"
-                    else -> "Cache Next 3 + Dub"
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (showStoryRecapCard) auraColors.accentSoft else auraColors.surface2)
-                            .border(
-                                0.75.dp,
-                                if (showStoryRecapCard) auraColors.accent.copy(alpha = 0.65f) else auraColors.borderSubtle,
-                                RoundedCornerShape(10.dp)
-                            )
-                            .clickable {
-                                val nextShow = !showStoryRecapCard
-                                showStoryRecapCard = nextShow
-                                if (nextShow && (storyRecap.isNullOrBlank() || storyRecapEpisode != currentEp) && !isGeneratingRecap) {
-                                    onRequestStoryRecap(false)
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .testTag("episodes_sheet_story_recap_toggle")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = "Story So Far AI Recap",
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = if (isGeneratingRecap) "Generating Recap..." else "Story So Far (AI Recap)",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (isNextThreeFullyCachedAndDubbed) auraColors.accentSoft else auraColors.surface2
-                            )
-                            .border(
-                                0.75.dp,
-                                when {
-                                    isNextThreeFullyCachedAndDubbed -> auraColors.accent.copy(alpha = 0.65f)
-                                    isNextThreeActivelyCachingOrDubbing -> auraColors.success.copy(alpha = 0.65f)
-                                    else -> auraColors.borderSubtle
-                                },
-                                RoundedCornerShape(10.dp)
-                            )
-                            .clickable { onCacheNextEpisodesWithDub() }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .testTag("episodes_sheet_cache_next_dub_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.OfflinePin,
-                            contentDescription = "Cache next episodes with English AI dub",
-                            tint = if (isNextThreeFullyCachedAndDubbed) auraColors.accent else auraColors.success,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = cachePillLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textPrimary,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = showStoryRecapCard) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 10.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(auraColors.surface2)
-                            .border(0.75.dp, auraColors.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                            .padding(12.dp)
-                            .testTag("episodes_sheet_story_recap_card")
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Story So Far · Entering EP $currentEp",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = auraColors.accent
-                            )
-                            if (!isGeneratingRecap) {
-                                Text(
-                                    text = "Refresh",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.textSecondary,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable { onRequestStoryRecap(true) }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                        .testTag("episodes_sheet_story_recap_refresh")
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        if (isGeneratingRecap && (storyRecap.isNullOrBlank() || storyRecapEpisode != currentEp)) {
-                            Text(
-                                text = "Summarizing plot arc and character motives up to Episode $currentEp...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted
-                            )
-                        } else {
-                            Text(
-                                text = storyRecap?.takeIf { it.isNotBlank() }
-                                    ?: "Tap Refresh to summarize the story arc up to Episode $currentEp.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textPrimary
-                            )
-                        }
                     }
                 }
 
@@ -5911,22 +5799,30 @@ private fun MoreControlsSheet(
                             color = auraColors.accent
                         )
                     }
-                    FlowRow(
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { speed ->
                             val selected = uiState.playbackSpeed == speed
+                            val labelText = if (speed == 0.75f || speed == 1.25f) {
+                                "${speed}x"
+                            } else {
+                                "${speed}x"
+                            }
                             FilterChip(
                                 selected = selected,
                                 onClick = { viewModel.setPlaybackSpeed(speed) },
+                                modifier = Modifier.weight(1f),
                                 label = {
                                     Text(
-                                        text = "${speed}x",
+                                        text = labelText,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        textAlign = TextAlign.Center,
                                         fontFamily = JetBrainsMono,
-                                        fontSize = 11.sp,
-                                        maxLines = 1
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 },
                                 colors = sheetChipColors,
@@ -6017,197 +5913,6 @@ private fun MoreControlsSheet(
                                     selectedBorderColor = auraColors.accent
                                 ),
                                 modifier = Modifier.testTag(tag)
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
-
-                // Offline AI English Voice Dubbing (silences original foreign voice completely)
-                val dubKey = "${video.id}:$epNum"
-                val hasEnglishDub = !uiState.dubbedAudioPathsByKey[dubKey].isNullOrBlank()
-                val isDubbingNow = uiState.dubbingKeys.contains(dubKey)
-                val dubStatusText = uiState.dubbingStatusByKey[dubKey]
-                val dubErrorText = uiState.dubbingErrorByKey[dubKey]
-                val sheetContext = LocalContext.current
-                val offlinePackState by com.aurastream.app.data.OfflineVoicePackManager.state.collectAsStateWithLifecycle()
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "English Voice Dub (AI)",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.textPrimary
-                                )
-                                if (offlinePackState.isInstalled) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = auraColors.success.copy(alpha = 0.14f)
-                                    ) {
-                                        Text(
-                                            text = "Offline AI Ready",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = auraColors.success,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            Text(
-                                text = when {
-                                    isDubbingNow -> dubStatusText ?: "Dubbing audio to English voice..."
-                                    !dubErrorText.isNullOrBlank() -> dubErrorText
-                                    hasEnglishDub && uiState.useEnglishDubAudio -> "English voice active · Original audio silent"
-                                    hasEnglishDub -> "Original audio active · Toggle on for English voice"
-                                    offlinePackState.isInstalled && offlinePackState.mlKitNmtReady ->
-                                        "${offlinePackState.nmtLanguagesLabel} + WSOLA lip-sync ready (zero key needed)"
-                                    offlinePackState.isInstalled ->
-                                        "On-device Acoustic VAD + WSOLA lip-sync ready (zero key needed)"
-                                    else -> "Replace foreign audio with synced multi-voice English dub"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 11.sp,
-                                color = if (!dubErrorText.isNullOrBlank()) auraColors.danger else auraColors.textMuted
-                            )
-                        }
-                        if (hasEnglishDub) {
-                            Switch(
-                                checked = uiState.useEnglishDubAudio,
-                                onCheckedChange = { enabled ->
-                                    viewModel.setUseEnglishDubAudio(enabled)
-                                },
-                                modifier = Modifier.testTag("more_english_dub_toggle")
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Button(
-                            onClick = {
-                                viewModel.dubOfflineEpisodeToEnglishVoice(
-                                    videoId = video.id,
-                                    epNum = epNum,
-                                    forceRegenerate = hasEnglishDub
-                                )
-                            },
-                            enabled = !isDubbingNow,
-                            colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("more_dub_english_voice_button")
-                        ) {
-                            if (isDubbingNow) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(dubStatusText ?: "Dubbing English voice...", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.RecordVoiceOver,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (hasEnglishDub) "Re-dub English Voice" else "Dub to English Voice",
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-                        if (!isDubbingNow && !offlinePackState.isInstalled) {
-                            FilledTonalButton(
-                                onClick = {
-                                    if (!offlinePackState.isInstalling) {
-                                        com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePack(sheetContext) { ok ->
-                                            if (ok) {
-                                                viewModel.dubOfflineEpisodeToEnglishVoice(
-                                                    videoId = video.id,
-                                                    epNum = epNum,
-                                                    forceRegenerate = hasEnglishDub
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                enabled = !offlinePackState.isInstalling,
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = auraColors.accentSoft,
-                                    contentColor = auraColors.accent
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("more_enable_offline_ai_button")
-                            ) {
-                                Text(
-                                    text = if (offlinePackState.isInstalling) "${offlinePackState.installProgressPercent}%" else "Fast Offline AI",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                        if (isDubbingNow) {
-                            OutlinedButton(
-                                onClick = { viewModel.cancelEpisodeDub(video.id, epNum) },
-                                border = BorderStroke(1.dp, auraColors.danger.copy(alpha = 0.55f)),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("more_cancel_dub_button")
-                            ) {
-                                Text(
-                                    text = "Stop",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.danger
-                                )
-                            }
-                        }
-                    }
-
-                    val errLower = dubErrorText.orEmpty().lowercase()
-                    if (!offlinePackState.isInstalled &&
-                        !dubErrorText.isNullOrBlank() &&
-                        ("app check" in errLower || "api key" in errLower || "studio key" in errLower || "settings" in errLower)
-                    ) {
-                        OutlinedButton(
-                            onClick = { viewModel.openApiKeySetupModal() },
-                            border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.55f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("more_setup_api_key_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = null,
-                                tint = auraColors.accent,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Setup Google AI Studio Key",
-                                fontSize = 12.sp,
-                                color = auraColors.accent
                             )
                         }
                     }

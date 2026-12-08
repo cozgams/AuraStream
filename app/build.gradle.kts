@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -13,12 +15,89 @@ val isPublicAdsEdition = editionProp == "public"
 val targetApplicationId = if (isPublicAdsEdition) "com.aurastream.publicapp" else "com.aurastream.app"
 
 val googleServicesFile = file("google-services.json")
-val hasMatchingGoogleServices = googleServicesFile.isFile && runCatching {
-    val raw = googleServicesFile.readText()
-    raw.contains("\"package_name\"") &&
-        raw.contains("\"$targetApplicationId\"") &&
+
+fun readRootDotEnvValue(key: String): String {
+    val envFile = rootProject.file(".env")
+    if (!envFile.isFile) return ""
+    return runCatching {
+        envFile.readLines()
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") && it.contains("=") }
+            .firstOrNull { it.substringBefore("=").trim() == key }
+            ?.substringAfter("=")
+            ?.trim()
+            ?.removeSurrounding("\"")
+            ?.removeSurrounding("'")
+            .orEmpty()
+    }.getOrDefault("")
+}
+
+fun isValidGoogleServicesJson(raw: String): Boolean {
+    return raw.contains("\"package_name\"") &&
         raw.contains("\"project_id\"") &&
         raw.contains("\"current_key\"")
+}
+
+val persistentGoogleServicesBackups = listOfNotNull(
+    System.getProperty("user.home")?.takeIf { it.isNotBlank() }?.let { File(it, ".aurastream/google-services.json") },
+    File("/data/home/Project/A/.signing/google-services.json"),
+    File("/tmp/.aurastream/google-services.json")
+)
+
+if (!googleServicesFile.isFile || !runCatching { isValidGoogleServicesJson(googleServicesFile.readText()) }.getOrDefault(false)) {
+    val b64Secret = ((project.findProperty("GOOGLE_SERVICES_JSON_BASE64") as? String)
+        ?: System.getenv("GOOGLE_SERVICES_JSON_BASE64")
+        ?: readRootDotEnvValue("GOOGLE_SERVICES_JSON_BASE64"))
+        .trim()
+    val rawSecret = ((project.findProperty("GOOGLE_SERVICES_JSON") as? String)
+        ?: System.getenv("GOOGLE_SERVICES_JSON")
+        ?: readRootDotEnvValue("GOOGLE_SERVICES_JSON"))
+        .trim()
+    val decodedFromSecret = runCatching {
+        when {
+            b64Secret.isNotEmpty() -> String(
+                Base64.getDecoder().decode(b64Secret.replace("\\s+".toRegex(), "")),
+                Charsets.UTF_8
+            )
+            rawSecret.startsWith("{") -> rawSecret
+            else -> ""
+        }
+    }.getOrDefault("")
+
+    if (isValidGoogleServicesJson(decodedFromSecret)) {
+        runCatching {
+            googleServicesFile.writeText(decodedFromSecret, Charsets.UTF_8)
+            logger.lifecycle("AuraStream: Restored app/google-services.json from GOOGLE_SERVICES_JSON secret.")
+        }
+    } else {
+        val backupSource = persistentGoogleServicesBackups.firstOrNull { candidate ->
+            candidate.isFile && runCatching { isValidGoogleServicesJson(candidate.readText()) }.getOrDefault(false)
+        }
+        if (backupSource != null) {
+            runCatching {
+                backupSource.copyTo(googleServicesFile, overwrite = true)
+                logger.lifecycle("AuraStream: Restored app/google-services.json from persistent local cache.")
+            }
+        }
+    }
+}
+
+if (googleServicesFile.isFile && runCatching { isValidGoogleServicesJson(googleServicesFile.readText()) }.getOrDefault(false)) {
+    val activeJson = runCatching { googleServicesFile.readText() }.getOrDefault("")
+    for (backupTarget in persistentGoogleServicesBackups) {
+        runCatching {
+            backupTarget.parentFile?.mkdirs()
+            if (!backupTarget.isFile || backupTarget.readText() != activeJson) {
+                backupTarget.writeText(activeJson, Charsets.UTF_8)
+            }
+        }
+    }
+}
+
+val hasMatchingGoogleServices = googleServicesFile.isFile && runCatching {
+    val raw = googleServicesFile.readText()
+    isValidGoogleServicesJson(raw) && raw.contains("\"$targetApplicationId\"")
 }.getOrDefault(false)
 
 if (hasMatchingGoogleServices) {
@@ -84,8 +163,8 @@ android {
         applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 259
-        versionName = "0.1.159"
+        versionCode = 267
+        versionName = "0.1.167"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -175,6 +254,7 @@ android {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
             all {
+                it.maxHeapSize = "1536m"
                 it.systemProperty(
                     "robolectric.dependency.repo.url",
                     "https://maven-central.storage-download.googleapis.com/maven2"
@@ -222,8 +302,9 @@ dependencies {
     implementation(libs.firebase.ai)
     implementation(libs.firebase.appcheck.recaptcha)
     implementation(libs.firebase.appcheck.debug)
-    // On-device Neural Machine Translation (Zh / Ja / Ko -> En) for smart offline subtitle & speech dubbing
+    // On-device Neural Machine Translation (Zh / Ja / Ko -> En) and Latin OCR for free burned-in English CC reading
     implementation(libs.mlkit.translate)
+    implementation(libs.mlkit.text.recognition)
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)

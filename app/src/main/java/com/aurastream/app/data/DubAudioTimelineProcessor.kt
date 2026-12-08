@@ -52,9 +52,10 @@ object DubAudioTimelineProcessor {
     )
 
     internal data class CueAcousticHint(
-        val estimatedGender: String, // "F", "M", or "U"
-        val energyRatio: Float,      // Relative RMS loudness vs episode baseline (~1.0f = normal)
-        val medianF0Hz: Double = 0.0 // Fundamental vocal pitch in Hz when voiced
+        val estimatedGender: String,      // "F", "M", or "U"
+        val energyRatio: Float,           // Relative RMS loudness vs episode baseline (~1.0f = normal)
+        val medianF0Hz: Double = 0.0,     // Fundamental vocal pitch in Hz when voiced
+        val spectralBrightnessHz: Double = 0.0 // Zero-crossing vocal brightness estimate for same-gender separation
     )
 
     internal data class SeriesVoiceProfile(
@@ -109,7 +110,7 @@ object DubAudioTimelineProcessor {
         val profile = if (videoId > 0) seriesVoiceProfiles[videoId] else null
         if (profile != null && medianF0Hz in 72.0..320.0) {
             val candidateRoles = if (gender == "F") {
-                listOf("F1", "F2")
+                listOf("F1", "F2", "F3")
             } else {
                 listOf("M1", "M2", "M3")
             }
@@ -179,7 +180,7 @@ object DubAudioTimelineProcessor {
         return runCatching {
             val raw = file.readText()
             val map = LinkedHashMap<String, Double>()
-            val roleRegex = Regex(""""(F1|F2|M1|M2|M3)"\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
+            val roleRegex = Regex(""""(F1|F2|F3|M1|M2|M3)"\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
             for (m in roleRegex.findAll(raw)) {
                 val role = m.groupValues[1]
                 val hz = m.groupValues[2].toDoubleOrNull() ?: continue
@@ -2126,7 +2127,23 @@ object DubAudioTimelineProcessor {
             medianF0 in 75.0..158.0 -> "M"
             else -> "U"
         }
-        return CueAcousticHint(gender, energyRatio, medianF0)
+        val spectralBrightnessHz = computeZeroCrossingHz(samples, sampleRate)
+        return CueAcousticHint(gender, energyRatio, medianF0, spectralBrightnessHz)
+    }
+
+    private fun computeZeroCrossingHz(samples: ShortArray, sampleRate: Int): Double {
+        if (samples.size < 64) return 0.0
+        var crossings = 0
+        var prevPositive = samples[0] >= 0
+        for (i in 1 until samples.size) {
+            val curPositive = samples[i] >= 0
+            if (curPositive != prevPositive) {
+                crossings++
+                prevPositive = curPositive
+            }
+        }
+        val durationSec = samples.size.toDouble() / sampleRate.toDouble()
+        return if (durationSec > 0.0) (crossings / 2.0) / durationSec else 0.0
     }
 
     private fun estimateFrameF0Hz(
@@ -2341,9 +2358,13 @@ object DubAudioTimelineProcessor {
                 else -> "F"
             }
             val fallbackSpeaker = when {
-                inferredGender == "F" && normalizedSpeaker in setOf("F1", "F2") -> normalizedSpeaker
+                inferredGender == "F" && normalizedSpeaker in setOf("F1", "F2", "F3") -> normalizedSpeaker
                 inferredGender == "M" && normalizedSpeaker in setOf("M1", "M2", "M3") -> normalizedSpeaker
-                inferredGender == "F" -> if (hint.medianF0Hz >= 224.0 || hint.energyRatio > 1.32f) "F2" else "F1"
+                inferredGender == "F" -> when {
+                    hint.medianF0Hz >= 245.0 || hint.spectralBrightnessHz >= 2150.0 -> "F3"
+                    hint.medianF0Hz >= 220.0 || hint.energyRatio > 1.32f -> "F2"
+                    else -> "F1"
+                }
                 else -> when {
                     hint.medianF0Hz in 75.0..112.0 -> "M3"
                     hint.medianF0Hz >= 136.0 || hint.energyRatio > 1.32f -> "M2"

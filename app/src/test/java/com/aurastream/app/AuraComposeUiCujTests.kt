@@ -796,7 +796,7 @@ class AuraComposeUiCujTests {
     }
 
     @Test
-    fun settingsScreen_redesignedHubOpensAndClosesAiKeyPoolDialog() {
+    fun settingsScreen_redesignedHubOpensAndClosesSystemHealthDialog() {
         val (_, viewModel) = createIsolatedViewModel()
 
         composeRule.setContent {
@@ -812,18 +812,18 @@ class AuraComposeUiCujTests {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("settings_screen_root").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_hero_ai_tile").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_hero_network_tile").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_hero_storage_tile").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_hero_update_tile").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_list")
-            .performScrollToNode(hasTestTag("settings_ai_keys_entry_row"))
-        composeRule.onNodeWithTag("settings_ai_keys_entry_row").assertIsDisplayed().performClick()
+            .performScrollToNode(hasTestTag("settings_system_health_button"))
+        composeRule.onNodeWithTag("settings_system_health_button").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("settings_ai_key_pool_dialog").assertIsDisplayed()
-        composeRule.onNodeWithTag("gemini_key_pool_section").assertIsDisplayed()
-        composeRule.onNodeWithTag("gemini_key_input").assertIsDisplayed()
-        composeRule.onNodeWithTag("close_settings_ai_keys_button").performClick()
+        composeRule.onNodeWithTag("system_health_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("close_system_health_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithTag("settings_ai_key_pool_dialog").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("system_health_dialog").assertCountEquals(0)
     }
 
     @Test
@@ -899,19 +899,10 @@ class AuraComposeUiCujTests {
     }
 
     @Test
-    fun offlineVoicePack_andAcousticLipSyncSnappingWorkEndToEnd() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val tempDir = java.nio.file.Files.createTempDirectory("aura_offline_pack_test").toFile()
+    fun acousticLipSyncSnappingAndWsolaWorkEndToEnd() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("aura_lipsync_test").toFile()
         try {
-            // 1. Install compact Offline AI Voice & Lip-Sync Pack and verify disk persistence
-            val installed = com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePackSync(
-                context = context,
-                targetBytesOverride = 256 * 1024L
-            )
-            assertTrue(installed)
-            assertTrue(com.aurastream.app.data.OfflineVoicePackManager.isOfflinePackReady(context))
-
-            // 2. Build a 3-second 24kHz WAV file with a voiced speech burst from 800ms to 1800ms
+            // 1. Build a 3-second 24kHz WAV file with a voiced speech burst from 800ms to 1800ms
             val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
             val totalSamples = sr * 3
             val voicedPcm = ShortArray(totalSamples) { idx ->
@@ -930,7 +921,7 @@ class AuraComposeUiCujTests {
                 outputWavFile = wavFile
             )
 
-            // 3. Verify on-device Acoustic VAD segments the speech burst and diarizes female fundamental pitch (~210 Hz -> F1/F2)
+            // 2. Verify on-device Acoustic VAD segments the speech burst and diarizes female fundamental pitch (~210 Hz -> F1/F2)
             val parsedPcm = com.aurastream.app.data.DubAudioTimelineProcessor.parseWavToPcm24k(wavFile.readBytes())
             val segments = com.aurastream.app.data.DubAudioTimelineProcessor.detectSpeechSegmentsFromPcm(
                 samples = parsedPcm,
@@ -940,7 +931,7 @@ class AuraComposeUiCujTests {
             assertTrue("Acoustic VAD must detect speech burst", segments.isNotEmpty())
             assertTrue("210 Hz voiced burst must classify as female speaker", segments.first().speaker.startsWith("F"))
 
-            // 4. Verify acoustic speech envelope snapping pulls an early 600ms subtitle start onto the real ~800ms vocal onset
+            // 3. Verify acoustic speech envelope snapping pulls an early 600ms subtitle start onto the real ~800ms vocal onset
             val extracted = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
                 chunks = listOf(
                     com.aurastream.app.data.DubAudioTimelineProcessor.TimelineAudioChunk(
@@ -960,20 +951,7 @@ class AuraComposeUiCujTests {
             assertEquals(1, snapped.size)
             assertTrue("Snapped startMs (${snapped[0].startMs}) must align near 800ms onset", snapped[0].startMs in 760L..850L)
 
-            // 5. Verify genre-aware offline script synthesis reuses cached chunk PCM without re-decoding
-            assertEquals(
-                com.aurastream.app.data.OfflineVoicePackManager.DramaTheme.CEO_BILLIONAIRE,
-                com.aurastream.app.data.OfflineVoicePackManager.classifyDramaTheme("The Billionaire CEO's Secret Heiress")
-            )
-            val offlineScript = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
-                extracted = extracted,
-                episodeTitle = "The Billionaire CEO's Secret Heiress",
-                tempDir = tempDir
-            )
-            assertTrue("Offline AI script generator must produce timed English dialogue lines", offlineScript.isNotEmpty())
-            assertTrue("Decoded 24kHz PCM must be cached on TimelineAudioChunk for zero duplicate transcoding", extracted.chunks.first().cachedPcm24k != null)
-
-            // 6. Verify bidirectional WSOLA expands a short 1.0s clip when speedFactor = 0.85
+            // 4. Verify bidirectional WSOLA expands a short 1.0s clip when speedFactor = 0.85
             val oneSecClip = ShortArray(sr) { i ->
                 (kotlin.math.sin(2.0 * Math.PI * 180.0 * i / sr) * 10_000.0).toInt().toShort()
             }
@@ -984,7 +962,6 @@ class AuraComposeUiCujTests {
             )
             assertTrue("Bidirectional WSOLA with speedFactor=0.85 must expand clip length", expanded.size > (sr * 1.10).toInt())
         } finally {
-            com.aurastream.app.data.OfflineVoicePackManager.removeOfflineVoicePack(context)
             tempDir.deleteRecursively()
         }
     }

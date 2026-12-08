@@ -189,33 +189,31 @@ class AuraAdsManagerTest {
         val copy = AuraAdsManager.directLinkBannerCopy("categories")
         assertEquals("SPONSORED • ADSTERRA", copy.badge)
 
-        // Every 3 episodes opens Adsterra Smartlink normally in external browser (rotating primary + backup)
+        // Every 2 episodes opens Adsterra Smartlink normally in external browser (rotating primary + backup)
         val t0 = 500_000L
         assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = t0))
-        assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 1_000L))
-        assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 2_000L))
+        assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 1_000L))
         assertEquals(listOf(AuraAdsManager.adsterraSmartlinkUrl), launchedUrls)
 
-        // Download trigger respects 90s cooldown, then rotates to backup Smartlink after cooldown elapses
+        // Download trigger respects cooldown, then rotates to backup Smartlink after cooldown elapses
         assertFalse(AuraAdsManager.onDownloadTriggered(nowMs = t0 + 5_000L))
-        val tAfterCooldown = t0 + 2_000L + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
+        val tAfterCooldown = t0 + 1_000L + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
         assertTrue(AuraAdsManager.onDownloadTriggered(nowMs = tAfterCooldown))
         assertEquals(
             listOf(AuraAdsManager.adsterraSmartlinkUrl, AuraAdsManager.adsterraBackupSmartlinkUrl),
             launchedUrls
         )
 
-        // Video watch trigger respects 60s cooldown, then rotates back to primary Smartlink
+        // Video watch trigger respects cooldown, then rotates back to primary Smartlink
         assertFalse(AuraAdsManager.onVideoWatchRequested(nowMs = tAfterCooldown + 10_000L))
         val tWatch = tAfterCooldown + AuraAdsManager.VIDEO_WATCH_AD_COOLDOWN_MS
         assertTrue(AuraAdsManager.onVideoWatchRequested(nowMs = tWatch))
         assertEquals(3, launchedUrls.size)
 
-        // Meaningful non-video navigation triggers on 3rd transition after cooldown
+        // Meaningful non-video navigation triggers on 2nd transition after cooldown
         val tNav = tWatch + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
         assertFalse(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav))
-        assertFalse(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 1_000L))
-        assertTrue(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 2_000L))
+        assertTrue(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 1_000L))
         assertEquals(4, launchedUrls.size)
 
         // Rapid double-tap on sponsored banner is debounced (1200ms)

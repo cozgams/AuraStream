@@ -117,9 +117,9 @@ private val STARTUP_GUIDANCE_TIPS = listOf(
         detail = "Tap Save on any drama to queue episodes in the background and watch offline even without internet."
     ),
     StartupGuidanceTip(
-        badge = "SYNCED ENGLISH VOICE DUB",
-        title = "Listen in Multi-Voice English Audio",
-        detail = "Open the episode menu on any series to enable real-time synced English Voice Dubbing."
+        badge = "CLEAN VIEW & SCREEN LOCK",
+        title = "Distraction-Free Fullscreen Drama Mode",
+        detail = "Tap the Clean View icon at the top-right of the player to hide overlays while keeping all playback gestures active."
     )
 )
 

@@ -113,6 +113,9 @@ object DramaTranslator {
         "植物娘" to "Botanical Girl",
         "无奸道" to "Path of Deception",
         "潘金莲" to "Golden Lotus Chronicles",
+        "回复术士的重启人生" to "Redo of Healer",
+        "回复术士的重启人生无删减" to "Redo of Healer",
+        "回复术士" to "Redo of Healer",
         "黄瓜短剧" to "Emerald Short Drama",
         "冬情" to "Winter Passion",
         "妈妈陪儿高考" to "Mom Accompanies Son to College Exam",
@@ -674,7 +677,7 @@ object DramaTranslator {
             }
         }
         val pinyin = transliterateHanToLatin(text)
-        return if (pinyin.isNotBlank()) pinyin else "Great episode!"
+        return if (pinyin.isNotBlank()) pinyin else cleanPunctuation(text)
     }
 
     private fun isGenericPlaceholderTitle(candidate: String, rawTitle: String): Boolean {
@@ -706,23 +709,15 @@ object DramaTranslator {
             }
         }
         val coverage = matchedChars.toFloat() / totalCjk.toFloat()
-        if (coverage >= 0.38f) {
+        if (coverage >= 0.55f) {
             val cleaned = collapseDuplicateWords(cleanPunctuation(CJK_REGEX.replace(mappedPass, " ")))
             if (cleaned.isNotEmpty() && !isGenericPlaceholderTitle(cleaned, title)) {
                 return cleaned
             }
         }
 
-        // Hybrid pass: translate known semantic words in English and only transliterate unknown proper-noun characters
-        val hybridPass = CJK_REGEX.replace(mappedPass) { matchResult ->
-            val piece = transliterateHanToLatin(matchResult.value)
-            if (piece.isNotBlank()) " $piece " else " "
-        }
-        val hybridCleaned = collapseDuplicateWords(cleanPunctuation(hybridPass))
-        if (hybridCleaned.isNotEmpty() && !CJK_REGEX.containsMatchIn(hybridCleaned) && !isGenericPlaceholderTitle(hybridCleaned, title)) {
-            return hybridCleaned
-        }
-
+        // Avoid awkward half-pinyin + partial literal word mashups (e.g. "Hui Fu Shu Shi Zhong Qi Mortal Life"):
+        // when semantic coverage is low, emit clean full transliteration until Gemini/ML Kit provides the English title.
         val pinyin = collapseDuplicateWords(transliterateHanToLatin(title))
         if (pinyin.isNotEmpty() && !CJK_REGEX.containsMatchIn(pinyin)) {
             return pinyin

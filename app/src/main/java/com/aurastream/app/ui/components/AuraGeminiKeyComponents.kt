@@ -37,6 +37,7 @@ import com.aurastream.app.data.AuraGeminiKeyManager
 import com.aurastream.app.data.GeminiKeyPoolState
 import com.aurastream.app.data.GeminiKeySlot
 import com.aurastream.app.data.GeminiKeyStatus
+import com.aurastream.app.data.GroqWhisperTranslator
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.theme.JetBrainsMono
@@ -47,20 +48,13 @@ fun AuraFirstLaunchApiKeyDialog(
     uiState: AuraUiState,
     viewModel: AuraViewModel
 ) {
-    val context = LocalContext.current
     val poolState by AuraGeminiKeyManager.poolState.collectAsStateWithLifecycle()
-    val offlinePackState by com.aurastream.app.data.OfflineVoicePackManager.state.collectAsStateWithLifecycle()
     val isPublicEdition = AuraGeminiKeyManager.isPublicAdsEdition()
-
-    LaunchedEffect(context) {
-        com.aurastream.app.data.OfflineVoicePackManager.ensureInitialized(context)
-    }
 
     val shouldShowAutoFirstLaunch = isPublicEdition &&
         !uiState.isLoadingFeed &&
         !uiState.apiKeyPromptDismissed &&
-        !poolState.hasAnyKey &&
-        !offlinePackState.isInstalled
+        !poolState.hasAnyKey
 
     val visible = uiState.showApiKeySetupModal || shouldShowAutoFirstLaunch
     if (!visible) return
@@ -139,52 +133,6 @@ fun AuraFirstLaunchApiKeyDialog(
                             tint = auraColors.textSecondary
                         )
                     }
-                }
-
-                // 1-Tap Fast Offline AI option (zero API key required)
-                FilledTonalButton(
-                    onClick = {
-                        if (!offlinePackState.isInstalling) {
-                            if (offlinePackState.isInstalled) {
-                                viewModel.closeApiKeySetupModal(markDismissed = true)
-                                viewModel.showToast("Fast Offline AI Voice & Lip-Sync Pack is ready")
-                            } else {
-                                com.aurastream.app.data.OfflineVoicePackManager.installOfflineVoicePack(context) { ok ->
-                                    if (ok) {
-                                        viewModel.closeApiKeySetupModal(markDismissed = true)
-                                        viewModel.showToast("Fast Offline AI Voice & Lip-Sync Pack enabled (zero API key needed)")
-                                    } else {
-                                        viewModel.showToast("Could not finish installing Offline AI Pack")
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    enabled = !offlinePackState.isInstalling,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (offlinePackState.isInstalled) auraColors.success.copy(alpha = 0.14f) else auraColors.accentSoft,
-                        contentColor = if (offlinePackState.isInstalled) auraColors.success else auraColors.accent
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("enable_fast_offline_ai_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.GraphicEq,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = when {
-                            offlinePackState.isInstalling -> "Enabling Fast Offline AI (${offlinePackState.installProgressPercent}%)..."
-                            offlinePackState.isInstalled -> "Continue with Fast Offline AI (Zero Key)"
-                            else -> "Use Fast Offline AI (No API Key Needed)"
-                        },
-                        fontWeight = FontWeight.Bold
-                    )
                 }
 
                 AuraGeminiKeyPoolContent(
@@ -267,7 +215,9 @@ private fun AuraGeminiKeyPoolContent(
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
     val isPublicEdition = AuraGeminiKeyManager.isPublicAdsEdition()
+    val groqState by GroqWhisperTranslator.state.collectAsStateWithLifecycle()
     var keyInput by remember { mutableStateOf("") }
+    var groqKeyInput by remember { mutableStateOf("") }
     var showGuide by remember(alwaysExpandGuide) {
         mutableStateOf(alwaysExpandGuide)
     }
@@ -277,7 +227,7 @@ private fun AuraGeminiKeyPoolContent(
         GeminiKeyStatus.COOLDOWN_AMBER -> auraColors.warning
         GeminiKeyStatus.CHECKING -> auraColors.accent
         GeminiKeyStatus.UNCHECKED -> auraColors.warning
-        GeminiKeyStatus.INVALID_RED -> if (!isPublicEdition && !poolState.hasAnyKey) auraColors.success else auraColors.danger
+        GeminiKeyStatus.INVALID_RED -> if (!poolState.hasAnyKey) auraColors.success else auraColors.danger
     }
 
     val statusTitle = when {
@@ -289,23 +239,27 @@ private fun AuraGeminiKeyPoolContent(
             "Rate-Limit Cooldown"
         poolState.overallStatus == GeminiKeyStatus.UNCHECKED ->
             "${poolState.slots.size} Key(s) Saved"
-        !isPublicEdition && !poolState.hasAnyKey ->
-            "Built-In Firebase AI Active"
+        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) && !poolState.hasAnyKey ->
+            "Built-In AI + Free CC Voices Ready"
+        groqState.hasKey && !poolState.hasAnyKey ->
+            "Free CC + Groq Whisper Ready"
         poolState.slots.isEmpty() ->
-            "No API Key Added"
+            "Free Burned-In CC + Edge Neural Voices Ready"
         else ->
             "Key Verification Required"
     }
 
     val statusDescription = when {
         poolState.activeGreenCount > 0 ->
-            "Auto-rotation switches keys automatically if a rate limit occurs."
+            "Auto-rotation switches keys automatically. Burned-in English CC uses zero quota."
         poolState.overallStatus == GeminiKeyStatus.COOLDOWN_AMBER ->
-            "Keys are cooling down briefly. Add another key for seamless rotation."
-        !isPublicEdition && !poolState.hasAnyKey ->
-            "Personal Edition includes built-in AI. Add optional Google AI Studio keys below for extra throughput."
-        isPublicEdition ->
-            "Add one or more free Google AI Studio keys to unlock AI voice dubbing and translation."
+            "Keys are cooling down briefly. Burned-in CC and Edge Neural Voices remain free."
+        !isPublicEdition && AuraGeminiKeyManager.canCallFirebaseAiNow(context) && !poolState.hasAnyKey ->
+            "Built-in AI plus free burned-in CC OCR & Edge Neural multi-voices are active."
+        groqState.hasKey && !poolState.hasAnyKey ->
+            "Groq Whisper translates No-CC audio fast, paired with free Edge Neural voices."
+        poolState.slots.isEmpty() ->
+            "Episodes with English CC dub free with zero keys. Add a free Studio or Groq key below for No-CC videos."
         else ->
             "Tap Check All or paste a fresh Google AI Studio API key below."
     }
@@ -580,6 +534,246 @@ private fun AuraGeminiKeyPoolContent(
                     onRecheck = { viewModel.verifySingleGeminiKey(slot.rawKey) },
                     onRemove = { viewModel.removeGeminiKey(slot.rawKey) }
                 )
+            }
+        }
+    }
+
+    // 5. Optional Free Groq Whisper Key (Fast Audio Translation for Videos Without English CC)
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = auraColors.surface2,
+        border = BorderStroke(
+            0.75.dp,
+            if (groqState.isVerified) auraColors.success.copy(alpha = 0.45f) else auraColors.borderSubtle
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("groq_whisper_key_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    groqState.isVerified -> auraColors.success
+                                    groqState.hasKey -> auraColors.warning
+                                    else -> auraColors.textMuted
+                                }
+                            )
+                    )
+                    Column {
+                        Text(
+                            text = "Groq Whisper (Optional · Fast No-CC)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.textPrimary
+                        )
+                        Text(
+                            text = groqState.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.textSecondary
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(GroqWhisperTranslator.GROQ_CONSOLE_URL)).apply {
+                                if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        }.onFailure {
+                            viewModel.showToast("Open ${GroqWhisperTranslator.GROQ_CONSOLE_URL}")
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("open_groq_console_button")
+                ) {
+                    Text(
+                        text = "Get Free Key",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.accent
+                    )
+                }
+            }
+
+            if (groqState.slots.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Groq Pool (${groqState.slots.size}/${GroqWhisperTranslator.MAX_KEY_POOL_SIZE})",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = { viewModel.verifyAllGroqKeys() },
+                            enabled = !groqState.isChecking,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("recheck_groq_keys_button")
+                        ) {
+                            Text("Check All", style = MaterialTheme.typography.labelMedium)
+                        }
+                        TextButton(
+                            onClick = { viewModel.clearGroqKey() },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("clear_groq_key_button")
+                        ) {
+                            Text(
+                                text = "Clear",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = auraColors.danger
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    groqState.slots.forEachIndexed { idx, slot ->
+                        val slotColor = when (slot.status) {
+                            com.aurastream.app.data.GroqSlotStatus.ACTIVE -> auraColors.success
+                            com.aurastream.app.data.GroqSlotStatus.COOLDOWN -> auraColors.warning
+                            com.aurastream.app.data.GroqSlotStatus.INVALID -> auraColors.danger
+                            com.aurastream.app.data.GroqSlotStatus.UNCHECKED -> auraColors.textMuted
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(auraColors.surface1)
+                                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                                .testTag("groq_key_slot_${idx + 1}"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(slotColor)
+                                    )
+                                    Text(
+                                        text = "#${idx + 1} · ${slot.maskedKey}",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                }
+                                Text(
+                                    text = slot.statusMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontSize = 10.5.sp,
+                                    color = auraColors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.removeGroqKey(slot.rawKey) },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("remove_groq_key_${idx + 1}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Remove Groq Key #${idx + 1}",
+                                    tint = auraColors.danger,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = groqKeyInput,
+                onValueChange = { groqKeyInput = it },
+                label = { Text("Groq Whisper API Key(s)") },
+                placeholder = { Text("Paste 1-6 keys (comma or new line) for auto-rotation") },
+                singleLine = false,
+                maxLines = 2,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("groq_key_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val clip = readClipboardText(context)
+                        if (clip.isBlank()) {
+                            viewModel.showToast("Clipboard is empty")
+                        } else {
+                            groqKeyInput = if (groqKeyInput.isBlank()) clip else "$groqKeyInput\n$clip"
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("paste_groq_key_button")
+                ) {
+                    Text("Paste", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = {
+                        val toSubmit = groqKeyInput.trim()
+                        if (toSubmit.isBlank()) {
+                            viewModel.showToast("Paste a Groq API key first")
+                        } else {
+                            viewModel.saveAndVerifyGroqKey(toSubmit)
+                            groqKeyInput = ""
+                        }
+                    },
+                    enabled = !groqState.isChecking,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("save_verify_groq_key_button")
+                ) {
+                    Text(
+                        text = if (groqState.isChecking) "Verifying..." else "Add & Verify Groq Key",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }

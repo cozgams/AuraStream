@@ -47,6 +47,8 @@ data class PersistedVaultState(
     val audioSyncOffsetMs: Int = 0,
     val useEnglishDubAudio: Boolean = true,
     val autoDubOfflineVideos: Boolean = true,
+    val dubBackgroundMixLevel: String = DubBackgroundMixLevel.SOFT.name,
+    val dubVoiceStyle: String = DubVoiceStyle.CINEMATIC_US.name,
     val userProfile: UserProfile? = null,
     val customBaseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
     val pendingDownloads: List<PendingDownloadTask> = emptyList(),
