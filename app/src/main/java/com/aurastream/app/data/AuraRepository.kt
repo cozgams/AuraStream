@@ -226,11 +226,11 @@ class AuraRepository internal constructor(
                 ?: return true
             val network = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }.getOrDefault(true)
     }
 
@@ -269,11 +269,12 @@ class AuraRepository internal constructor(
                     transportLabel = "Offline",
                     turboLockHeld = false
                 )
-            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
             val isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             val isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
             val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                isWifi || isEthernet || isCellular || isVpn
             val transportLabel = when {
                 !hasInternet -> "Offline"
                 isWifi && isVpn -> "Wi-Fi + VPN"
@@ -347,6 +348,7 @@ class AuraRepository internal constructor(
                 val parsed = json.decodeFromString<PersistedVaultState>(raw)
                 api.preferHevc = parsed.preferHevc
                 api.strictSecurity = parsed.strictSecurity
+                api.autoLineFailover = parsed.autoLine
                 if (api.wifiTurboMode != parsed.wifiTurboMode) {
                     api.setWifiTurboEnabled(parsed.wifiTurboMode)
                 }
@@ -354,7 +356,14 @@ class AuraRepository internal constructor(
                 if (api.proxyMode != loadedProxyMode || api.customProxyUrl != parsed.customProxyUrl.trim()) {
                     api.setProxyConfig(loadedProxyMode, parsed.customProxyUrl)
                 }
-                val targetBase = AuraSecurityGuard.decodeNodeAliasFromStorage(parsed.customBaseLineUrl)
+                val decodedBase = AuraSecurityGuard.decodeNodeAliasFromStorage(parsed.customBaseLineUrl).trim()
+                val targetBase = if (decodedBase.startsWith("https://", ignoreCase = true) ||
+                    decodedBase.startsWith("http://", ignoreCase = true)
+                ) {
+                    decodedBase
+                } else {
+                    AuraApiClient.DEFAULT_BASE_URL
+                }
                 if (api.currentBase != targetBase) {
                     api.baseLineUrl = targetBase
                 }
@@ -373,10 +382,13 @@ class AuraRepository internal constructor(
                     parsed.themePreference
                 }
                 val decodedPrimaryKey = AuraSecurityGuard.decodeSecretTokenFromStorage(parsed.userGeminiApiKey)
-                val decodedKeyPool = (parsed.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
+                val accountKeys = (parsed.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
                     listOfNotNull(decodedPrimaryKey.takeIf { it.isNotBlank() }))
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
+                    .distinct()
+                val globalBackupKeys = loadGlobalGeminiKeys()
+                val decodedKeyPool = (accountKeys + globalBackupKeys)
                     .distinct()
                     .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
                 val resolvedPrimaryKey = decodedKeyPool.firstOrNull().orEmpty()
@@ -385,16 +397,20 @@ class AuraRepository internal constructor(
                     themePreference = effectiveTheme,
                     customBaseLineUrl = targetBase,
                     userGeminiApiKey = resolvedPrimaryKey,
-                    userGeminiApiKeys = decodedKeyPool
+                    userGeminiApiKeys = decodedKeyPool,
+                    apiKeyPromptDismissed = parsed.apiKeyPromptDismissed || decodedKeyPool.isNotEmpty()
                 )
                 val offlinePruned = validOffline.size != parsed.offlineEpisodes.size
+                val keysHydratedFromGlobal = decodedKeyPool.size > accountKeys.size
                 if (shouldMigrateLight) {
                     prefs.edit().putBoolean(lightMigratedKey, true).apply()
                 }
                 val needsPersist = shouldMigrateLight ||
                     recoveredFromBackup ||
                     migratingLegacy ||
-                    offlinePruned
+                    offlinePruned ||
+                    keysHydratedFromGlobal ||
+                    targetBase != decodedBase
                 if (needsPersist) {
                     saveVaultState(cleaned)
                 }
@@ -406,10 +422,47 @@ class AuraRepository internal constructor(
                 // Try next candidate (backup or legacy) before falling back to clean state
             }
         }
-        val clean = PersistedVaultState()
+        val globalBackupKeys = loadGlobalGeminiKeys()
+        val clean = PersistedVaultState(
+            userGeminiApiKey = globalBackupKeys.firstOrNull().orEmpty(),
+            userGeminiApiKeys = globalBackupKeys,
+            apiKeyPromptDismissed = globalBackupKeys.isNotEmpty()
+        )
         prefs.edit().putBoolean("light_theme_migrated_v4_$scopedKey", true).apply()
         saveVaultState(clean)
         return clean
+    }
+
+    @Synchronized
+    fun loadGlobalGeminiKeys(): List<String> {
+        val raw = prefs.getString(GLOBAL_GEMINI_KEYS_PREF, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val list = runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull().orEmpty()
+        return list
+            .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+    }
+
+    @Synchronized
+    fun setGlobalGeminiKeys(rawKeys: List<String>) {
+        val cleaned = rawKeys
+            .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+        val encodedList = cleaned.map { AuraSecurityGuard.encodeSecretTokenForStorage(it) }
+        val editor = prefs.edit()
+        if (encodedList.isEmpty()) {
+            editor.remove(GLOBAL_GEMINI_KEYS_PREF)
+        } else {
+            editor.putString(GLOBAL_GEMINI_KEYS_PREF, json.encodeToString(encodedList))
+        }
+        val onMainThread = runCatching {
+            android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
+        }.getOrDefault(false)
+        if (onMainThread) editor.apply() else editor.commit()
     }
 
     @Synchronized
@@ -431,6 +484,9 @@ class AuraRepository internal constructor(
             val editor = prefs.edit()
                 .putString(scopedKey, encoded)
                 .putString(backupKey, encoded)
+            if (encodedPool.isNotEmpty()) {
+                editor.putString(GLOBAL_GEMINI_KEYS_PREF, json.encodeToString(encodedPool))
+            }
             val onMainThread = runCatching {
                 android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
             }.getOrDefault(false)
@@ -522,6 +578,7 @@ class AuraRepository internal constructor(
     fun offlineDownloadsTotalBytes(): Long = measureDirectoryBytes(offlineMediaDir())
 
     companion object {
+        private const val GLOBAL_GEMINI_KEYS_PREF = "global_gemini_api_keys_v1"
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve
         const val DEFAULT_HEVC_EPISODE_BYTES: Long = 14L * 1024L * 1024L // ~14 MB per short drama episode (H.265)
         const val DEFAULT_STANDARD_EPISODE_BYTES: Long = 24L * 1024L * 1024L // ~24 MB per short drama episode (H.264)

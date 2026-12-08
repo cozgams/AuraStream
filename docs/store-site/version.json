@@ -1,19 +1,19 @@
 {
-  "tag_name": "v0.1.156",
-  "version": "0.1.156",
-  "name": "AuraStream v0.1.156",
+  "tag_name": "v0.1.158",
+  "version": "0.1.158",
+  "name": "AuraStream v0.1.158",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "Official AuraStream Android release adding Pre-Buffered Next-Episode AI Dubbing, Character-Consistent Cross-Episode Voice Memory (SeriesVoiceProfile), Smart 'Story So Far (AI Recap)' plot summaries and 1-tap 'Cache Next 3 + Dub' in the Episodes drawer, and Adaptive Network & Battery Saver resource scaling.",
+  "notes": "Official AuraStream Android release restoring Firebase Google Sign-In, Firestore Cloud Sync, and Firebase AI Logic across both Personal and Public editions; adding Android TTS binder auto-recovery without caching robotic formant fallback; expanding long-episode offline ASR and VAD fallback coverage past 2 minutes; preventing AQ. key TTS 404 model bans before Vertex Express retry; hardening atomic ML Kit translator caching, CJK translation prompts, background foreground-service backoff, and in-flight Firestore vault write protection.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.156_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.156/AuraStream_v0.1.156_personal_release.apk",
-      "size": 29822535
+      "name": "AuraStream_v0.1.158_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.158/AuraStream_v0.1.158_personal_release.apk",
+      "size": 29836827
     },
     {
-      "name": "AuraStream_v0.1.156_public_ads_release.apk",
+      "name": "AuraStream_v0.1.158_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 29822691
+      "size": 29837035
     }
   ]
 }

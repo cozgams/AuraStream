@@ -181,6 +181,7 @@ data class AuraUiState(
     val isBatchDubbing: Boolean = false,
     val batchDubProgress: String? = null,
     val storyRecapByVideo: Map<Int, String> = emptyMap(),
+    val storyRecapEpisodeByVideo: Map<Int, Int> = emptyMap(),
     val isGeneratingRecapByVideo: Set<Int> = emptySet(),
     val userProfile: UserProfile? = null,
     val authMode: AuthMode = AuthMode.GOOGLE,
@@ -252,6 +253,7 @@ class AuraViewModel(
     private var cloudVaultJob: Job? = null
     private var cloudHistoryJob: Job? = null
     private var cloudSyncPushJob: Job? = null
+    private val inFlightCloudVaultPushes = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
     private var lastLocalVaultMutationAtMs: Long = 0L
     private var localSaveJob: Job? = null
@@ -793,8 +795,9 @@ class AuraViewModel(
                     } else {
                         val curSnapshot = _uiState.value
                         val hasPendingLocalPush = initialVaultMerged && (
-                            cloudSyncPushJob?.isActive == true ||
-                                (System.currentTimeMillis() - lastLocalVaultMutationAtMs) in 0L..2_500L
+                            inFlightCloudVaultPushes.get() > 0 ||
+                                cloudSyncPushJob?.isActive == true ||
+                                (System.currentTimeMillis() - lastLocalVaultMutationAtMs) in 0L..5_000L
                             )
                         val remoteLikes = remote.likes.map { it.toInt() }.toSet()
                         val remoteFavs = remote.favs.map { it.toInt() }.toSet()
@@ -836,7 +839,8 @@ class AuraViewModel(
                         val mergedApiKeys = when {
                             !initialVaultMerged -> (localKeyPool + remoteKeyPool).distinct().take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
                             hasPendingLocalPush -> localKeyPool.take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-                            else -> remoteKeyPool.take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+                            remoteKeyPool.isEmpty() && localKeyPool.isNotEmpty() -> localKeyPool.take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
+                            else -> (remoteKeyPool + localKeyPool).distinct().take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
                         }
                         val mergedPrimaryApiKey = mergedApiKeys.firstOrNull().orEmpty()
                         val mergedApiKeyPromptDismissed =
@@ -859,7 +863,7 @@ class AuraViewModel(
                             remoteTheme
                         }
 
-                        val needsCloudPushBack = !initialVaultMerged && (
+                        val needsCloudPushBack = (!initialVaultMerged && (
                             mergedLikes.size > remoteLikes.size ||
                                 mergedFavs.size > remoteFavs.size ||
                                 mergedWatchLater.size > remoteWatchLater.size ||
@@ -867,15 +871,19 @@ class AuraViewModel(
                                 mergedSearchHist.size > remote.searchHist.size ||
                                 mergedApiKeys.size > remoteKeyPool.size ||
                                 resolvedTheme.name != remote.themePreference
-                            )
+                            )) || (!hasPendingLocalPush && mergedApiKeys.size > remoteKeyPool.size)
                         initialVaultMerged = true
 
                         if (!hasPendingLocalPush) {
                             api.preferHevc = remote.preferHevc
                             api.autoLineFailover = remote.autoLine
                             val syncedBaseUrl = remote.baseLineUrl.trim().trimEnd('/')
-                            val allowSyncedBase = syncedBaseUrl.startsWith("https://", ignoreCase = true) ||
-                                (!api.strictSecurity && syncedBaseUrl.startsWith("http://", ignoreCase = true))
+                            val isKnownOrCustomAllowed = !remote.autoLine ||
+                                AuraApiClient.FIXED_LINES.any { it.url == syncedBaseUrl }
+                            val allowSyncedBase = isKnownOrCustomAllowed && (
+                                syncedBaseUrl.startsWith("https://", ignoreCase = true) ||
+                                    (!api.strictSecurity && syncedBaseUrl.startsWith("http://", ignoreCase = true))
+                                )
                             if (allowSyncedBase && api.currentBase != syncedBaseUrl) {
                                 api.baseLineUrl = syncedBaseUrl
                             }
@@ -1140,25 +1148,30 @@ class AuraViewModel(
         cloudSyncPushJob?.cancel()
         cloudSyncPushJob = viewModelScope.launch(Dispatchers.IO) {
             if (!immediate) delay(350)
-            val s = _uiState.value
-            val result = cloud.saveUserVault(
-                userId = currentUserId,
-                displayName = s.userProfile?.nickname ?: accountDisplayName,
-                email = s.accountEmail ?: accountEmail,
-                state = buildPersistedState()
-            )
-            result.onSuccess {
-                _uiState.update {
-                    it.copy(
-                        cloudSynced = true,
-                        lastCloudSyncAtMs = System.currentTimeMillis(),
-                        cloudSyncError = null
-                    )
+            inFlightCloudVaultPushes.incrementAndGet()
+            try {
+                val s = _uiState.value
+                val result = cloud.saveUserVault(
+                    userId = currentUserId,
+                    displayName = s.userProfile?.nickname ?: accountDisplayName,
+                    email = s.accountEmail ?: accountEmail,
+                    state = buildPersistedState()
+                )
+                result.onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            cloudSynced = true,
+                            lastCloudSyncAtMs = System.currentTimeMillis(),
+                            cloudSyncError = null
+                        )
+                    }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(cloudSyncError = err.localizedMessage ?: "Cloud save failed")
+                    }
                 }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(cloudSyncError = err.localizedMessage ?: "Cloud save failed")
-                }
+            } finally {
+                inFlightCloudVaultPushes.decrementAndGet()
             }
         }
     }
@@ -1172,33 +1185,38 @@ class AuraViewModel(
         if (_uiState.value.isSyncingCloud) return
         _uiState.update { it.copy(isSyncingCloud = true, cloudSyncError = null) }
         viewModelScope.launch(Dispatchers.IO) {
-            val s = _uiState.value
-            val vaultRes = cloud.saveUserVault(
-                userId = currentUserId,
-                displayName = s.userProfile?.nickname ?: accountDisplayName,
-                email = s.accountEmail ?: accountEmail,
-                state = buildPersistedState()
-            )
-            val histRes = cloud.syncWatchHistoryBatch(currentUserId, s.history)
-            val err = vaultRes.exceptionOrNull() ?: histRes.exceptionOrNull()
-            if (err == null) {
-                _uiState.update {
-                    it.copy(
-                        isSyncingCloud = false,
-                        cloudSynced = true,
-                        lastCloudSyncAtMs = System.currentTimeMillis(),
-                        cloudSyncError = null
-                    )
+            inFlightCloudVaultPushes.incrementAndGet()
+            try {
+                val s = _uiState.value
+                val vaultRes = cloud.saveUserVault(
+                    userId = currentUserId,
+                    displayName = s.userProfile?.nickname ?: accountDisplayName,
+                    email = s.accountEmail ?: accountEmail,
+                    state = buildPersistedState()
+                )
+                val histRes = cloud.syncWatchHistoryBatch(currentUserId, s.history)
+                val err = vaultRes.exceptionOrNull() ?: histRes.exceptionOrNull()
+                if (err == null) {
+                    _uiState.update {
+                        it.copy(
+                            isSyncingCloud = false,
+                            cloudSynced = true,
+                            lastCloudSyncAtMs = System.currentTimeMillis(),
+                            cloudSyncError = null
+                        )
+                    }
+                    showToast("Synced library, watch history & settings to Firebase Cloud")
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isSyncingCloud = false,
+                            cloudSyncError = err.localizedMessage ?: "Cloud sync failed"
+                        )
+                    }
+                    showToast("Cloud sync error: ${err.localizedMessage ?: "Check connection"}")
                 }
-                showToast("Synced library, watch history & settings to Firebase Cloud")
-            } else {
-                _uiState.update {
-                    it.copy(
-                        isSyncingCloud = false,
-                        cloudSyncError = err.localizedMessage ?: "Cloud sync failed"
-                    )
-                }
-                showToast("Cloud sync error: ${err.localizedMessage ?: "Check connection"}")
+            } finally {
+                inFlightCloudVaultPushes.decrementAndGet()
             }
         }
     }
@@ -1849,7 +1867,12 @@ class AuraViewModel(
         }
         viewModelScope.launch {
             try {
-                val shortList = api.fetchCategory("ai-duanju", "latest")
+                var shortList = api.fetchCategory("ai-duanju", "latest")
+                val isLoopback = api.currentBase.contains("127.0.0.1") || api.currentBase.contains("localhost")
+                if (shortList.isEmpty() && !isLoopback) {
+                    api.discoverMirrors()
+                    shortList = api.fetchCategory("ai-duanju", "latest", forceRefresh = true)
+                }
                 indexVideos(shortList)
                 _uiState.update {
                     val shouldSeed = it.channelVideos["ai-duanju"].isNullOrEmpty() &&
@@ -1888,7 +1911,12 @@ class AuraViewModel(
         }
         viewModelScope.launch {
             try {
-                val animeList = api.fetchCategory("ai-manju", "latest")
+                var animeList = api.fetchCategory("ai-manju", "latest")
+                val isLoopback = api.currentBase.contains("127.0.0.1") || api.currentBase.contains("localhost")
+                if (animeList.isEmpty() && !isLoopback) {
+                    api.discoverMirrors()
+                    animeList = api.fetchCategory("ai-manju", "latest", forceRefresh = true)
+                }
                 indexVideos(animeList)
                 _uiState.update {
                     val shouldSeed = it.channelVideos["ai-manju"].isNullOrEmpty() &&
@@ -2821,7 +2849,9 @@ class AuraViewModel(
         if (vId <= 0) return
         val currentState = _uiState.value
         if (currentState.isGeneratingRecapByVideo.contains(vId)) return
-        if (!forceRefresh && !currentState.storyRecapByVideo[vId].isNullOrBlank()) return
+        val cachedRecap = currentState.storyRecapByVideo[vId]
+        val cachedForEp = currentState.storyRecapEpisodeByVideo[vId]
+        if (!forceRefresh && !cachedRecap.isNullOrBlank() && cachedForEp == currentEp) return
 
         _uiState.update { st ->
             st.copy(isGeneratingRecapByVideo = st.isGeneratingRecapByVideo + vId)
@@ -2864,6 +2894,7 @@ class AuraViewModel(
                 _uiState.update { st ->
                     st.copy(
                         storyRecapByVideo = st.storyRecapByVideo + (vId to recap),
+                        storyRecapEpisodeByVideo = st.storyRecapEpisodeByVideo + (vId to currentEp),
                         isGeneratingRecapByVideo = st.isGeneratingRecapByVideo - vId
                     )
                 }
@@ -2886,32 +2917,48 @@ class AuraViewModel(
             fromEp,
             1
         )
-        val candidates = (fromEp..total)
-            .filter { ep ->
-                val existing = state.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == ep }
-                val alreadyPlayable = existing != null &&
-                    (state.verifiedOfflineKeys.contains(video.id to ep) ||
-                        AuraRepository.isOfflineMediaPlayable(existing.videoUrl))
-                !alreadyPlayable
-            }
-            .take(count.coerceIn(1, 10))
+        val windowEndEp = minOf(total, fromEp + count.coerceIn(1, 10) - 1)
+        val windowEpisodes = (fromEp..windowEndEp).toList()
+        val candidates = windowEpisodes.filter { ep ->
+            val existing = state.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == ep }
+            val alreadyPlayable = existing != null &&
+                (state.verifiedOfflineKeys.contains(video.id to ep) ||
+                    AuraRepository.isOfflineMediaPlayable(existing.videoUrl))
+            !alreadyPlayable
+        }
         if (!state.autoDubOfflineVideos) {
             _uiState.update { it.copy(autoDubOfflineVideos = true) }
             saveLocalOnly()
         }
-        if (candidates.isEmpty()) {
-            // If episodes are already downloaded, make sure their English AI dubs are generated
-            val missingDubEps = (fromEp..minOf(total, fromEp + count - 1)).filter { ep ->
+        // Also queue English AI dubs for any episode in the window that is already downloaded offline
+        val alreadyDownloadedMissingDubEps = windowEpisodes.filter { ep ->
+            !candidates.contains(ep) && run {
                 val key = "${video.id}:$ep"
                 !state.dubbedAudioPathsByKey.containsKey(key) && !state.dubbingKeys.contains(key)
             }
-            if (missingDubEps.isNotEmpty()) {
-                val firstEp = missingDubEps.first()
-                dubOfflineEpisodeToEnglishVoice(video.id, firstEp, forceRegenerate = false, silent = false)
+        }
+        if (candidates.isEmpty()) {
+            if (alreadyDownloadedMissingDubEps.isNotEmpty()) {
+                alreadyDownloadedMissingDubEps.forEachIndexed { idx, ep ->
+                    dubOfflineEpisodeToEnglishVoice(
+                        videoId = video.id,
+                        epNum = ep,
+                        forceRegenerate = false,
+                        silent = idx > 0
+                    )
+                }
             } else {
                 showToast("Upcoming episodes and English AI dubs are already cached offline")
             }
             return
+        }
+        alreadyDownloadedMissingDubEps.forEach { ep ->
+            dubOfflineEpisodeToEnglishVoice(
+                videoId = video.id,
+                epNum = ep,
+                forceRegenerate = false,
+                silent = true
+            )
         }
         batchDownloadEpisodes(video = video, episodes = candidates)
     }
@@ -3794,6 +3841,7 @@ class AuraViewModel(
     fun removeGeminiKey(rawKey: String) {
         val updatedKeys = AuraGeminiKeyManager.removeKey(rawKey)
         val primaryKey = updatedKeys.firstOrNull().orEmpty()
+        repository.setGlobalGeminiKeys(updatedKeys)
         _uiState.update { st ->
             st.copy(
                 userGeminiApiKey = primaryKey,
@@ -3806,6 +3854,7 @@ class AuraViewModel(
 
     fun clearAllGeminiKeys() {
         AuraGeminiKeyManager.clearAllKeys()
+        repository.setGlobalGeminiKeys(emptyList())
         _uiState.update { st ->
             st.copy(
                 userGeminiApiKey = "",
@@ -6202,10 +6251,13 @@ class AuraViewModel(
                 dubVersionByKey = state.dubVersionByKey - toDeleteKeys,
                 dubbingKeys = state.dubbingKeys - toDeleteKeys,
                 dubbingStatusByKey = state.dubbingStatusByKey - toDeleteKeys,
-                dubbingErrorByKey = state.dubbingErrorByKey - toDeleteKeys
+                dubbingErrorByKey = state.dubbingErrorByKey - toDeleteKeys,
+                storyRecapByVideo = state.storyRecapByVideo - videoId,
+                storyRecapEpisodeByVideo = state.storyRecapEpisodeByVideo - videoId
             )
         }
         val baseDir = repository.offlineMediaDir()
+        com.aurastream.app.data.DubAudioTimelineProcessor.removeSeriesVoiceProfile(videoId, baseDir)
         viewModelScope.launch(Dispatchers.IO) {
             withTimeoutOrNull(1_500L) {
                 cancelledJobs.forEach { it.join() }
@@ -6254,6 +6306,7 @@ class AuraViewModel(
             )
         }
         val baseDir = repository.offlineMediaDir()
+        com.aurastream.app.data.DubAudioTimelineProcessor.clearAllSeriesVoiceProfiles(baseDir)
         viewModelScope.launch(Dispatchers.IO) {
             withTimeoutOrNull(1_500L) {
                 cancelledJobs.forEach { it.join() }

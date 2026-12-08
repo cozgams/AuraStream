@@ -1378,6 +1378,24 @@ fun HomeFeedScreen(
                         viewModel.loadRelatedAndSeasons(currentVideo)
                     }
                 }
+                val currentDubbedEpSet = remember(uiState.dubbedAudioPathsByKey, currentVideo.id) {
+                    val prefix = "${currentVideo.id}:"
+                    uiState.dubbedAudioPathsByKey.keys.mapNotNull { key ->
+                        if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
+                    }.toSet()
+                }
+                val currentDubbingEpSet = remember(uiState.dubbingKeys, currentVideo.id) {
+                    val prefix = "${currentVideo.id}:"
+                    uiState.dubbingKeys.mapNotNull { key ->
+                        if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
+                    }.toSet()
+                }
+                val currentActiveDownloadEpSet = remember(uiState.activeDownloads, currentVideo.id) {
+                    uiState.activeDownloads.values
+                        .filter { it.videoId == currentVideo.id }
+                        .map { it.epNum }
+                        .toSet()
+                }
                 EpisodesBottomSheet(
                     video = currentVideo,
                     currentEp = currentEp,
@@ -1388,7 +1406,11 @@ fun HomeFeedScreen(
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
                     storyRecap = uiState.storyRecapByVideo[currentVideo.id],
+                    storyRecapEpisode = uiState.storyRecapEpisodeByVideo[currentVideo.id],
                     isGeneratingRecap = uiState.isGeneratingRecapByVideo.contains(currentVideo.id),
+                    dubbedEpisodeSet = currentDubbedEpSet,
+                    dubbingEpisodeSet = currentDubbingEpSet,
+                    activeDownloadEpisodeSet = currentActiveDownloadEpSet,
                     onRequestStoryRecap = { force ->
                         viewModel.requestStorySoFarRecap(currentVideo, currentEp, forceRefresh = force)
                     },
@@ -2400,12 +2422,24 @@ private fun DramaPlayerPage(
     }
 
     // Hold low-latency Wi-Fi radio lock only during active online playback when Wi-Fi Max Speed Mode is enabled
-    val shouldHoldWifiTurbo = isActivePage &&
+    val isLiveStreamPlaying = isActivePage &&
         isPlaying &&
         !isPlayingOfflineFile &&
-        !activeStreamUrl.isNullOrBlank() &&
+        !activeStreamUrl.isNullOrBlank()
+    val shouldHoldWifiTurbo = isLiveStreamPlaying &&
         pageState.wifiTurboMode &&
         !isInPreviewOrRobolectric
+
+    DisposableEffect(isActivePage, isLiveStreamPlaying) {
+        if (isActivePage) {
+            AuraApiClient.isLivePlaybackActive = isLiveStreamPlaying
+        }
+        onDispose {
+            if (isActivePage) {
+                AuraApiClient.isLivePlaybackActive = false
+            }
+        }
+    }
 
     LaunchedEffect(shouldHoldWifiTurbo) {
         withContext(Dispatchers.IO) {
@@ -2487,21 +2521,21 @@ private fun DramaPlayerPage(
                     if (dubPlayer.playWhenReady != videoReadyAndPlaying) {
                         dubPlayer.playWhenReady = videoReadyAndPlaying
                     }
-                    val targetDubVol = if (latestIsMuted || dubPlaybackFailed) 0f else 1f
+                    val targetDubMs = (playerPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
+                    val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
+                    val withinPlayableWindow = dubDurMs <= 1_000L || targetDubMs < dubDurMs - 100L
+                    val targetDubVol = if (latestIsMuted || dubPlaybackFailed || !withinPlayableWindow) 0f else 1f
                     if (dubPlayer.volume != targetDubVol) {
                         dubPlayer.volume = targetDubVol
                     }
-                    val targetVideoVol = if (latestIsMuted || !dubPlaybackFailed) 0f else 1f
+                    val targetVideoVol = if (latestIsMuted || (!dubPlaybackFailed && withinPlayableWindow)) 0f else 1f
                     if (exoPlayer.volume != targetVideoVol) {
                         exoPlayer.volume = targetVideoVol
                     }
                     if (exoPlayer.playbackState == Player.STATE_READY) {
-                        val targetDubMs = (playerPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                        val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
                         val dubPosMs = dubPlayer.currentPosition.coerceAtLeast(0L)
                         val driftMs = dubPosMs - targetDubMs
                         val absDriftMs = kotlin.math.abs(driftMs)
-                        val withinPlayableWindow = dubDurMs <= 0L || targetDubMs < dubDurMs - 100L
                         if (withinPlayableWindow && absDriftMs > 180L) {
                             dubPlayer.seekTo(targetDubMs)
                             if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
@@ -4398,7 +4432,11 @@ private fun EpisodesBottomSheet(
     relatedVideos: List<VideoCard> = emptyList(),
     isLoadingRelated: Boolean = false,
     storyRecap: String? = null,
+    storyRecapEpisode: Int? = null,
     isGeneratingRecap: Boolean = false,
+    dubbedEpisodeSet: Set<Int> = emptySet(),
+    dubbingEpisodeSet: Set<Int> = emptySet(),
+    activeDownloadEpisodeSet: Set<Int> = emptySet(),
     onRequestStoryRecap: (Boolean) -> Unit = {},
     onCacheNextEpisodesWithDub: () -> Unit = {},
     onSelectEpisode: (Int) -> Unit,
@@ -4411,6 +4449,11 @@ private fun EpisodesBottomSheet(
     val auraColors = LocalAuraColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showStoryRecapCard by remember(video.id) { mutableStateOf(!storyRecap.isNullOrBlank()) }
+    LaunchedEffect(video.id, currentEp, showStoryRecapCard) {
+        if (showStoryRecapCard && !isGeneratingRecap && (storyRecap.isNullOrBlank() || storyRecapEpisode != currentEp)) {
+            onRequestStoryRecap(false)
+        }
+    }
     val total = maxOf(
         detail?.episodeCount ?: 0,
         detail?.totalEpisodes ?: 0,
@@ -4496,6 +4539,9 @@ private fun EpisodesBottomSheet(
                             append(if (video.isFinished) "Completed · All $total Episodes" else "Updating · $total Episodes")
                             if (downloadedEpSet.isNotEmpty()) {
                                 append(" · ${downloadedEpSet.size} offline")
+                            }
+                            if (dubbedEpisodeSet.isNotEmpty()) {
+                                append(" · ${dubbedEpisodeSet.size} AI dub")
                             }
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -4745,6 +4791,31 @@ private fun EpisodesBottomSheet(
                 }
 
                 // Clean Story So Far (AI Recap) & One-Tap Next-3 Offline + AI Dub Bar inside Episodes Sheet
+                val nextThreeWindow = remember(currentEp, total) {
+                    (currentEp..minOf(total, currentEp + 2)).toList()
+                }
+                val isNextThreeActivelyCachingOrDubbing = remember(
+                    nextThreeWindow,
+                    activeDownloadEpisodeSet,
+                    dubbingEpisodeSet
+                ) {
+                    nextThreeWindow.any { activeDownloadEpisodeSet.contains(it) || dubbingEpisodeSet.contains(it) }
+                }
+                val isNextThreeFullyCachedAndDubbed = remember(
+                    nextThreeWindow,
+                    downloadedEpSet,
+                    dubbedEpisodeSet
+                ) {
+                    nextThreeWindow.isNotEmpty() && nextThreeWindow.all {
+                        downloadedEpSet.contains(it) && dubbedEpisodeSet.contains(it)
+                    }
+                }
+                val cachePillLabel = when {
+                    isNextThreeActivelyCachingOrDubbing -> "Caching Next 3..."
+                    isNextThreeFullyCachedAndDubbed -> "Next 3 Ready + Dub"
+                    else -> "Cache Next 3 + Dub"
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4768,7 +4839,7 @@ private fun EpisodesBottomSheet(
                             .clickable {
                                 val nextShow = !showStoryRecapCard
                                 showStoryRecapCard = nextShow
-                                if (nextShow && storyRecap.isNullOrBlank() && !isGeneratingRecap) {
+                                if (nextShow && (storyRecap.isNullOrBlank() || storyRecapEpisode != currentEp) && !isGeneratingRecap) {
                                     onRequestStoryRecap(false)
                                 }
                             }
@@ -4796,8 +4867,18 @@ private fun EpisodesBottomSheet(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(auraColors.surface2)
-                            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
+                            .background(
+                                if (isNextThreeFullyCachedAndDubbed) auraColors.accentSoft else auraColors.surface2
+                            )
+                            .border(
+                                0.75.dp,
+                                when {
+                                    isNextThreeFullyCachedAndDubbed -> auraColors.accent.copy(alpha = 0.65f)
+                                    isNextThreeActivelyCachingOrDubbing -> auraColors.success.copy(alpha = 0.65f)
+                                    else -> auraColors.borderSubtle
+                                },
+                                RoundedCornerShape(10.dp)
+                            )
                             .clickable { onCacheNextEpisodesWithDub() }
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                             .testTag("episodes_sheet_cache_next_dub_button")
@@ -4805,11 +4886,11 @@ private fun EpisodesBottomSheet(
                         Icon(
                             imageVector = Icons.Default.OfflinePin,
                             contentDescription = "Cache next episodes with English AI dub",
-                            tint = auraColors.success,
+                            tint = if (isNextThreeFullyCachedAndDubbed) auraColors.accent else auraColors.success,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Cache Next 3 + Dub",
+                            text = cachePillLabel,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = auraColors.textPrimary,
@@ -4855,7 +4936,7 @@ private fun EpisodesBottomSheet(
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        if (isGeneratingRecap && storyRecap.isNullOrBlank()) {
+                        if (isGeneratingRecap && (storyRecap.isNullOrBlank() || storyRecapEpisode != currentEp)) {
                             Text(
                                 text = "Summarizing plot arc and character motives up to Episode $currentEp...",
                                 style = MaterialTheme.typography.bodySmall,
@@ -4968,6 +5049,8 @@ private fun EpisodesBottomSheet(
                     items(episodesInChunk, key = { it }) { ep ->
                         val isCurrent = ep == currentEp
                         val isDownloaded = downloadedEpSet.contains(ep)
+                        val isDubbed = dubbedEpisodeSet.contains(ep)
+                        val isDubbing = dubbingEpisodeSet.contains(ep)
                         val durSec = epDurationByNum[ep] ?: 0
                         val watchedFrac = watchedProgressByEp[ep] ?: 0f
                         val isCompleted = watchedFrac >= 0.90f
@@ -4986,7 +5069,9 @@ private fun EpisodesBottomSheet(
                                     width = 1.dp,
                                     color = when {
                                         isCurrent -> auraColors.accent
+                                        isDubbed && isDownloaded -> auraColors.accent.copy(alpha = 0.85f)
                                         isDownloaded -> auraColors.success
+                                        isDubbing -> auraColors.accent.copy(alpha = 0.55f)
                                         else -> auraColors.borderSubtle
                                     },
                                     shape = RoundedCornerShape(10.dp)
@@ -5019,15 +5104,37 @@ private fun EpisodesBottomSheet(
                                     )
                                 }
                             }
-                            if (isDownloaded) {
-                                Box(
+                            if (isDownloaded || isDubbed || isDubbing) {
+                                Row(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(4.dp)
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isCurrent) Color.White else auraColors.success)
-                                )
+                                        .padding(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (isDownloaded) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isCurrent) Color.White else auraColors.success)
+                                        )
+                                    }
+                                    if (isDubbed || isDubbing) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    when {
+                                                        isCurrent -> Color.White.copy(alpha = 0.90f)
+                                                        isDubbed -> auraColors.accent
+                                                        else -> auraColors.accent.copy(alpha = 0.50f)
+                                                    }
+                                                )
+                                        )
+                                    }
+                                }
                             }
                             if (watchedFrac > 0.02f) {
                                 Box(

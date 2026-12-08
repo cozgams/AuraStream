@@ -1192,9 +1192,6 @@ object AuraGeminiKeyManager {
         executeCancellableCall(client, request).use { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                if (response.code == 404 && !isApiKeyRejectionError(response.code, bodyStr)) {
-                    markRestModelUnavailable(modelName)
-                }
                 if (apiKey.startsWith(KEY_PREFIX_MODERN) &&
                     apiBaseUrl == GEMINI_API_BASE &&
                     (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 404)
@@ -1207,6 +1204,9 @@ object AuraGeminiKeyManager {
                         modelName = modelName,
                         apiBaseUrl = VERTEX_EXPRESS_API_BASE
                     )
+                }
+                if (shouldMarkTtsModelUnavailableOnError(apiKey, apiBaseUrl, response.code, bodyStr)) {
+                    markRestModelUnavailable(modelName)
                 }
                 if (modelName == MODEL_TTS &&
                     (response.code == 404 || response.code == 500 || response.code == 503 ||
@@ -1228,6 +1228,17 @@ object AuraGeminiKeyManager {
             return extractCandidateInlineAudio(bodyStr)
                 ?: throw IllegalStateException("No audio returned from Google AI Studio TTS")
         }
+    }
+
+    internal fun shouldMarkTtsModelUnavailableOnError(
+        apiKey: String,
+        apiBaseUrl: String,
+        statusCode: Int,
+        responseBody: String
+    ): Boolean {
+        if (statusCode != 404 || isApiKeyRejectionError(statusCode, responseBody)) return false
+        if (apiKey.startsWith(KEY_PREFIX_MODERN) && apiBaseUrl == GEMINI_API_BASE) return false
+        return true
     }
 
     internal fun extractCandidateText(responseJson: String): String {

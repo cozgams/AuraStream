@@ -74,6 +74,26 @@ object DubAudioTimelineProcessor {
         seriesVoiceProfiles.clear()
     }
 
+    internal fun removeSeriesVoiceProfile(videoId: Int, mediaDir: File? = null) {
+        if (videoId > 0) {
+            seriesVoiceProfiles.remove(videoId)
+            if (mediaDir != null && mediaDir.exists()) {
+                runCatching { File(mediaDir, "series_voice_profile_$videoId.json").delete() }
+            }
+        }
+    }
+
+    internal fun clearAllSeriesVoiceProfiles(mediaDir: File? = null) {
+        seriesVoiceProfiles.clear()
+        if (mediaDir != null && mediaDir.exists()) {
+            runCatching {
+                mediaDir.listFiles { f ->
+                    f.isFile && f.name.startsWith("series_voice_profile_") && f.name.endsWith(".json")
+                }?.forEach { it.delete() }
+            }
+        }
+    }
+
     /**
      * Resolves a character-consistent speaker ID (`F1`, `F2`, `M1`, `M2`, `M3`) across episodes
      * of the same drama series (`videoId`) by snapping voiced fundamental pitch (`medianF0Hz`)
@@ -940,7 +960,7 @@ object DubAudioTimelineProcessor {
             var sawOutputEos = false
             var iterations = 0
 
-            while (!sawOutputEos && iterations++ < 40_000) {
+            while (!sawOutputEos && iterations++ < 120_000) {
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(5_000L)
                     if (inIdx >= 0) {
@@ -2011,7 +2031,7 @@ object DubAudioTimelineProcessor {
                 runCatching { parseWavToPcm24k(chunk.file.readBytes()) }.getOrDefault(ShortArray(0))
             }
             tempDir != null && chunk.file.exists() && chunk.file.length() > 44L -> {
-                val wavFile = transcodeAudioFileToWav16k(chunk.file, tempDir)
+                val wavFile = runCatching { transcodeAudioFileToWav16k(chunk.file, tempDir) }.getOrNull()
                 if (wavFile != null && wavFile.exists() && wavFile.length() > 44L) {
                     runCatching { parseWavToPcm24k(wavFile.readBytes()) }.getOrDefault(ShortArray(0))
                 } else {
@@ -2275,6 +2295,84 @@ object DubAudioTimelineProcessor {
     }
 
     /**
+     * Aligns transcribed or translated `DubLine` entries with the drama series' learned character
+     * pitch centroids (`SeriesVoiceProfile`) using the extracted episode audio track, and updates
+     * the series voice profile on disk so cloud-transcribed episodes also maintain cross-episode
+     * character voice consistency.
+     */
+    internal fun alignLinesWithSeriesVoiceProfile(
+        lines: List<DubLine>,
+        extracted: ExtractedAudioChunks?,
+        tempDir: File? = null,
+        videoId: Int = 0,
+        mediaDir: File? = null
+    ): List<DubLine> {
+        if (lines.isEmpty() || extracted == null || videoId <= 0) return lines
+        val chunkPcms = extracted.chunks.mapNotNull { chunk ->
+            val pcm = chunk.cachedPcm24k ?: if (chunk.mimeType.equals("audio/wav", ignoreCase = true) && chunk.file.exists() && chunk.file.length() > 44L) {
+                runCatching { parseWavToPcm24k(chunk.file.readBytes()) }.getOrDefault(ShortArray(0)).also {
+                    if (it.isNotEmpty()) chunk.cachedPcm24k = it
+                }
+            } else {
+                ShortArray(0)
+            }
+            if (pcm.isEmpty()) null else (chunk to pcm)
+        }
+        if (chunkPcms.isEmpty()) return lines
+
+        val rolePitchSamples = LinkedHashMap<String, MutableList<Double>>()
+        val aligned = lines.map { line ->
+            val match = chunkPcms.firstOrNull { (chunk, _) ->
+                line.startMs >= chunk.startMs - 200L && line.startMs <= chunk.startMs + chunk.durationMs + 200L
+            } ?: return@map line
+            val (chunk, pcm) = match
+            val relStartMs = (line.startMs - chunk.startMs).coerceAtLeast(0L)
+            val relEndMs = (line.endMs - chunk.startMs).coerceAtLeast(relStartMs + 350L)
+            val startSample = ((relStartMs * OUTPUT_SAMPLE_RATE) / 1000L).toInt().coerceIn(0, pcm.size - 1)
+            val endSample = ((relEndMs * OUTPUT_SAMPLE_RATE) / 1000L).toInt().coerceIn(startSample + 1, pcm.size)
+            if (endSample - startSample < OUTPUT_SAMPLE_RATE / 5) return@map line
+
+            val slice = pcm.copyOfRange(startSample, endSample)
+            val hint = estimateGenderAndEnergyFromPcm(slice, OUTPUT_SAMPLE_RATE, 900.0)
+            val normalizedSpeaker = line.speaker.trim().uppercase()
+            val inferredGender = when {
+                hint.estimatedGender == "F" || hint.estimatedGender == "M" -> hint.estimatedGender
+                normalizedSpeaker.startsWith("M") -> "M"
+                else -> "F"
+            }
+            val fallbackSpeaker = when {
+                inferredGender == "F" && normalizedSpeaker in setOf("F1", "F2") -> normalizedSpeaker
+                inferredGender == "M" && normalizedSpeaker in setOf("M1", "M2", "M3") -> normalizedSpeaker
+                inferredGender == "F" -> if (hint.medianF0Hz >= 224.0 || hint.energyRatio > 1.32f) "F2" else "F1"
+                else -> when {
+                    hint.medianF0Hz in 75.0..112.0 -> "M3"
+                    hint.medianF0Hz >= 136.0 || hint.energyRatio > 1.32f -> "M2"
+                    else -> "M1"
+                }
+            }
+            val consistentSpeaker = resolveCharacterConsistentSpeaker(
+                videoId = videoId,
+                gender = inferredGender,
+                medianF0Hz = hint.medianF0Hz,
+                energyRatio = hint.energyRatio,
+                fallbackSpeaker = fallbackSpeaker
+            )
+            if (hint.medianF0Hz in 72.0..320.0) {
+                rolePitchSamples.getOrPut(consistentSpeaker) { mutableListOf() }.add(hint.medianF0Hz)
+            }
+            if (consistentSpeaker != line.speaker) {
+                line.copy(speaker = consistentSpeaker)
+            } else {
+                line
+            }
+        }
+        if (rolePitchSamples.isNotEmpty()) {
+            updateSeriesVoiceProfile(videoId = videoId, rolePitchSamplesHz = rolePitchSamples, mediaDir = mediaDir)
+        }
+        return aligned
+    }
+
+    /**
      * Pure-Kotlin on-device Voice Activity Detection (VAD) + F0 Pitch Speaker Diarization +
      * Syllable Nuclei Peak Counter + Intonation Contour Classifier.
      * Segments 24kHz mono PCM audio into natural speech windows (440ms..4,600ms) and classifies
@@ -2285,7 +2383,8 @@ object DubAudioTimelineProcessor {
         samples: ShortArray,
         sampleRate: Int = OUTPUT_SAMPLE_RATE,
         chunkStartMs: Long = 0L,
-        videoId: Int = 0
+        videoId: Int = 0,
+        mediaDir: File? = null
     ): List<OfflineSpeechSegment> {
         val frameMs = 20
         val frameSamples = ((sampleRate * frameMs) / 1000).coerceAtLeast(160)
@@ -2453,7 +2552,7 @@ object DubAudioTimelineProcessor {
             )
         }
         if (videoId > 0 && rolePitchSamples.isNotEmpty()) {
-            updateSeriesVoiceProfile(videoId = videoId, rolePitchSamplesHz = rolePitchSamples)
+            updateSeriesVoiceProfile(videoId = videoId, rolePitchSamplesHz = rolePitchSamples, mediaDir = mediaDir)
         }
         return segments
     }

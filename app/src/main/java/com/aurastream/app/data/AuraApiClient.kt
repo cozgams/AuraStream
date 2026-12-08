@@ -128,6 +128,9 @@ object AuraApiClient {
     var wifiTurboMode: Boolean = true
 
     @Volatile
+    var isLivePlaybackActive: Boolean = false
+
+    @Volatile
     var lastNetworkError: String? = null
         private set
 
@@ -365,12 +368,14 @@ object AuraApiClient {
     }
 
     internal fun resolveHlsWorkerPermits(isLowRam: Boolean, turbo: Boolean): Int = when {
+        isLivePlaybackActive -> 2
         isLowRam -> 4
         turbo -> 8
         else -> 6
     }
 
     internal fun resolveMp4ParallelParts(totalBytes: Long, isLowRam: Boolean, turbo: Boolean): Int = when {
+        isLivePlaybackActive -> 2
         isLowRam -> if (totalBytes >= 8L * 1024L * 1024L) 3 else 2
         turbo -> if (totalBytes >= 6L * 1024L * 1024L) 6 else 4
         else -> if (totalBytes >= 6L * 1024L * 1024L) 4 else 3
@@ -983,9 +988,10 @@ object AuraApiClient {
         return withContext(Dispatchers.IO) {
             val client = buildHttpClient(7L)
             val now = System.currentTimeMillis()
+            val isLocalLoopback = currentBase.contains("127.0.0.1") || currentBase.contains("localhost")
             val allCandidates = buildList {
                 add(currentBase)
-                if (autoLineFailover) {
+                if (autoLineFailover && !isLocalLoopback) {
                     availableLines().forEach { line ->
                         if (line.url != currentBase) add(line.url)
                     }
@@ -997,7 +1003,7 @@ object AuraApiClient {
             val candidates = healthyCandidates.ifEmpty { allCandidates }
 
             var lastErr: String? = null
-            for (base in candidates) {
+            fun tryCandidateBase(base: String, totalCandidates: Int): Any? {
                 try {
                     val lastStatus = intArrayOf(0)
                     val result = if (preferDx150) {
@@ -1011,14 +1017,15 @@ object AuraApiClient {
                     }
                     if (result != null) {
                         hostCooldownUntilMs.remove(base)
-                        if (base != currentBase && !isCustomLine) {
+                        if (base != currentBase) {
                             currentBase = base
+                            isCustomLine = FIXED_LINES.none { it.url == base }
                         }
                         lastNetworkError = null
-                        return@withContext result
+                        return result
                     } else {
                         val failedCode = lastStatus[0]
-                        if (candidates.size > 1 && (failedCode == 0 || failedCode >= 500 || failedCode == 403 || failedCode == 429)) {
+                        if (totalCandidates > 1 && (failedCode == 0 || failedCode >= 500 || failedCode == 403 || failedCode == 429)) {
                             hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
                         }
                         val nodeLabel = AuraSecurityGuard.publicSafeNodeName(base)
@@ -1029,14 +1036,29 @@ object AuraApiClient {
                         }
                     }
                 } catch (e: Exception) {
-                    if (candidates.size > 1) {
+                    if (totalCandidates > 1) {
                         hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
                     }
                     val nodeLabel = AuraSecurityGuard.publicSafeNodeName(base)
                     val safeMsg = AuraSecurityGuard.maskSecretDomains(e.message ?: e.javaClass.simpleName)
                     lastErr = "$nodeLabel: $safeMsg"
                 }
+                return null
             }
+
+            for (base in candidates) {
+                tryCandidateBase(base, candidates.size)?.let { return@withContext it }
+            }
+
+            // If all initial candidates failed on real upstream nodes and mirror discovery has not run yet, discover mirrors once and try any new ones
+            if (!isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
+                val discovered = runCatching { discoverMirrors(force = true) }.getOrNull().orEmpty()
+                val newMirrors = discovered.map { it.url }.filterNot { it in candidates }
+                for (base in newMirrors) {
+                    tryCandidateBase(base, candidates.size + newMirrors.size)?.let { return@withContext it }
+                }
+            }
+
             lastNetworkError = AuraSecurityGuard.maskSecretDomains(
                 lastErr ?: "Unable to reach Aura Cloud streaming nodes"
             )

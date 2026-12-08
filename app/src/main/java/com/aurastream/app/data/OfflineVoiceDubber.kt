@@ -406,6 +406,7 @@ object OfflineVoiceDubber {
             }
 
             // Stage 2: Transcribe & translate foreign speech -> timed multi-speaker English script
+            DubAudioTimelineProcessor.loadSeriesVoiceProfileFromDisk(mediaDir, videoId)
             val allLines = mutableListOf<DubLine>()
             var lastContextLine = ""
             var lastTranscriptionError: Throwable? = null
@@ -415,6 +416,7 @@ object OfflineVoiceDubber {
 
             if (extracted != null && (hasCloudTranscription || (resolvedSubtitles.isEmpty() && !hasOfflineVoicePack))) {
                 val totalChunks = extracted.chunks.size
+                val unfilledChunks = mutableListOf<DubAudioTimelineProcessor.TimelineAudioChunk>()
                 for ((idx, chunk) in extracted.chunks.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     onProgress(
@@ -430,7 +432,18 @@ object OfflineVoiceDubber {
                             lastTranscriptionError = IllegalStateException("Could not decode MPEG-TS audio stream for voice dubbing.")
                             emptyList()
                         } else {
-                            val audioBytes = chunk.file.readBytes()
+                            // Prefer transcoding raw ADTS AAC chunks to continuous 16kHz WAV first so multi-segment HLS boundaries never truncate early
+                            val preTranscodedWav = if (chunk.mimeType.equals("audio/aac", ignoreCase = true)) {
+                                DubAudioTimelineProcessor.transcodeAudioFileToWav16k(
+                                    inputFile = chunk.file,
+                                    tempDir = tempDir
+                                )?.takeIf { it.exists() && it.length() > 1024L }
+                            } else {
+                                null
+                            }
+                            val primaryFile = preTranscodedWav ?: chunk.file
+                            val primaryMime = if (preTranscodedWav != null) "audio/wav" else chunk.mimeType
+                            val audioBytes = runCatching { primaryFile.readBytes() }.getOrDefault(ByteArray(0))
                             if (audioBytes.isEmpty()) {
                                 emptyList()
                             } else {
@@ -447,7 +460,7 @@ object OfflineVoiceDubber {
                                 try {
                                     chunkResult = transcribeAudioChunkWithPoolOrFirebase(
                                         audioBytes = audioBytes,
-                                        mimeType = chunk.mimeType,
+                                        mimeType = primaryMime,
                                         promptText = promptText
                                     )
                                 } catch (ce: CancellationException) {
@@ -467,14 +480,14 @@ object OfflineVoiceDubber {
                                     } else if (!AuraGeminiKeyManager.hasActiveOrUsableKey() && isAppCheckOrAuthFailure(t)) {
                                         abortCloudLoop = true
                                     }
-                                    Log.w(TAG, "Chunk $idx audio transcription failed (${chunk.mimeType}): ${t.message}")
+                                    Log.w(TAG, "Chunk $idx audio transcription failed ($primaryMime): ${t.message}")
                                 }
                                 // If compressed audio (raw ADTS AAC / M4A / MP3) was rejected due to codec/format or produced 0 lines,
                                 // transcode locally to universal 16kHz mono RIFF/WAV and retry once.
                                 if (chunkResult.isEmpty() &&
                                     !abortCloudLoop &&
                                     !skipWavFormatRetry &&
-                                    !chunk.mimeType.equals("audio/wav", ignoreCase = true)
+                                    !primaryMime.equals("audio/wav", ignoreCase = true)
                                 ) {
                                     val wavRetryFile = DubAudioTimelineProcessor.transcodeAudioFileToWav16k(
                                         inputFile = chunk.file,
@@ -512,13 +525,80 @@ object OfflineVoiceDubber {
                     if (anchored.isNotEmpty()) {
                         allLines.addAll(anchored)
                         lastContextLine = anchored.last().text
+                    } else {
+                        unfilledChunks.add(chunk)
                     }
-                    if (abortCloudLoop) break
+                    if (abortCloudLoop) {
+                        if (idx + 1 < extracted.chunks.size) {
+                            unfilledChunks.addAll(extracted.chunks.subList(idx + 1, extracted.chunks.size))
+                        }
+                        break
+                    }
+                }
+                // Fill any failed or skipped chunks so multi-chunk episodes never go silent after the first chunk
+                if (allLines.isNotEmpty() && unfilledChunks.isNotEmpty()) {
+                    val remainingAfterSubs = mutableListOf<DubAudioTimelineProcessor.TimelineAudioChunk>()
+                    for (missingChunk in unfilledChunks) {
+                        val winStart = missingChunk.startMs
+                        val winEnd = missingChunk.startMs + missingChunk.durationMs.coerceAtLeast(5_000L)
+                        val chunkSubCues = resolvedSubtitles.filter { cue ->
+                            cue.endMs > winStart + 200L && cue.startMs < winEnd - 200L
+                        }
+                        if (chunkSubCues.isNotEmpty()) {
+                            val chunkExtract = DubAudioTimelineProcessor.ExtractedAudioChunks(
+                                chunks = listOf(missingChunk),
+                                totalDurationMs = extracted.totalDurationMs
+                            )
+                            val hints = DubAudioTimelineProcessor.estimateCueAcoustics(chunkExtract, chunkSubCues, tempDir)
+                            val subLines = buildDubLinesFromSubtitleCues(
+                                cues = chunkSubCues,
+                                acousticHints = hints,
+                                videoId = videoId,
+                                mediaDir = mediaDir
+                            )
+                            if (subLines.isNotEmpty()) {
+                                allLines.addAll(subLines)
+                            } else {
+                                remainingAfterSubs.add(missingChunk)
+                            }
+                        } else {
+                            remainingAfterSubs.add(missingChunk)
+                        }
+                    }
+                    if (remainingAfterSubs.isNotEmpty() && hasOfflineVoicePack) {
+                        val partialExtract = DubAudioTimelineProcessor.ExtractedAudioChunks(
+                            chunks = remainingAfterSubs,
+                            totalDurationMs = extracted.totalDurationMs
+                        )
+                        val offlineGapLines = OfflineVoicePackManager.synthesizeSmartOfflineScriptFromAudio(
+                            extracted = partialExtract,
+                            episodeTitle = episodeTitle,
+                            tempDir = tempDir,
+                            context = context,
+                            videoId = videoId,
+                            mediaDir = mediaDir
+                        )
+                        if (offlineGapLines.isNotEmpty()) {
+                            allLines.addAll(offlineGapLines)
+                        }
+                    }
+                }
+                if (allLines.isNotEmpty() && videoId > 0) {
+                    val aligned = DubAudioTimelineProcessor.alignLinesWithSeriesVoiceProfile(
+                        lines = allLines.toList(),
+                        extracted = extracted,
+                        tempDir = tempDir,
+                        videoId = videoId,
+                        mediaDir = mediaDir.takeIf { it.exists() }
+                    )
+                    if (aligned !== allLines) {
+                        allLines.clear()
+                        allLines.addAll(aligned)
+                    }
                 }
             }
 
             // Fallback / Local-First Path: Build timed, acoustically differentiated English lines from subtitle cues
-            DubAudioTimelineProcessor.loadSeriesVoiceProfileFromDisk(mediaDir, videoId)
             if (allLines.isEmpty() && resolvedSubtitles.isNotEmpty()) {
                 onProgress("Building English voice script from subtitles...")
                 val acousticHints = DubAudioTimelineProcessor.estimateCueAcoustics(extracted, resolvedSubtitles, tempDir)
@@ -540,7 +620,9 @@ object OfflineVoiceDubber {
                     extracted = extracted,
                     episodeTitle = episodeTitle,
                     tempDir = tempDir,
-                    context = context
+                    context = context,
+                    videoId = videoId,
+                    mediaDir = mediaDir
                 )
                 if (offlineLines.isNotEmpty()) {
                     allLines.addAll(offlineLines)
@@ -709,11 +791,11 @@ object OfflineVoiceDubber {
                 ?: return@runCatching true
             val network = cm.activeNetwork ?: return@runCatching false
             val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
-            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
         }.getOrDefault(true)
     }
 
@@ -1250,11 +1332,23 @@ object OfflineVoiceDubber {
             }
         }
 
+        private fun isEnglishVoice(v: AndroidTtsVoice): Boolean {
+            val lang = v.locale?.language.orEmpty()
+            val iso3 = runCatching { v.locale?.isO3Language.orEmpty() }.getOrDefault("")
+            val name = v.name.orEmpty()
+            return lang.startsWith("en", ignoreCase = true) ||
+                iso3.equals("eng", ignoreCase = true) ||
+                name.startsWith("en-", ignoreCase = true) ||
+                name.startsWith("en_", ignoreCase = true) ||
+                name.startsWith("eng-", ignoreCase = true) ||
+                name.startsWith("eng_", ignoreCase = true)
+        }
+
         private fun configureEnglishLocaleAndVoices(instance: TextToSpeech, allowNetworkFallback: Boolean): Int {
             var langSupported = false
             for (loc in listOf(Locale.US, Locale.UK, Locale.ENGLISH)) {
                 val res = runCatching { instance.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-                if (res >= TextToSpeech.LANG_AVAILABLE) {
+                if (res >= TextToSpeech.LANG_AVAILABLE || res == TextToSpeech.SUCCESS) {
                     langSupported = true
                     break
                 }
@@ -1277,10 +1371,10 @@ object OfflineVoiceDubber {
             }
 
             val englishOffline = voices.filter { v ->
-                v.locale?.language.equals("en", ignoreCase = true) && !v.isNetworkConnectionRequired
+                isEnglishVoice(v) && !v.isNetworkConnectionRequired
             }
             val englishAny = if (allowNetworkFallback) {
-                voices.filter { it.locale?.language.equals("en", ignoreCase = true) }
+                voices.filter(::isEnglishVoice)
             } else {
                 emptyList()
             }
@@ -1290,7 +1384,7 @@ object OfflineVoiceDubber {
                     .thenBy { it.name }
             )
             if (pool.isEmpty()) {
-                usableEnglishVoiceCountValue = if (langSupported) 1 else 0
+                usableEnglishVoiceCountValue = 1
                 return usableEnglishVoiceCountValue
             }
             usableEnglishVoiceCountValue = pool.size
@@ -1395,6 +1489,28 @@ object OfflineVoiceDubber {
             }.getOrNull()
         }
 
+        suspend fun invalidateAndRebind(appCtx: Context): TextToSpeech? = bindMutex.withLock {
+            if ("robolectric" in android.os.Build.FINGERPRINT.lowercase()) {
+                return@withLock null
+            }
+            val current = engine
+            if (current != null) {
+                runCatching { current.stop() }
+                runCatching { current.shutdown() }
+            }
+            engine = null
+            boundContextHash = 0
+            speakerVoiceMap.clear()
+            speakerHasNativeGenderVoice.clear()
+            val recreated = bindSpecificEngine(appCtx, null)
+                ?: bindSpecificEngine(appCtx, "com.google.android.tts")
+            if (recreated != null) {
+                engine = recreated
+                boundContextHash = System.identityHashCode(appCtx)
+            }
+            recreated
+        }
+
         suspend fun getOrBind(appCtx: Context): TextToSpeech? = bindMutex.withLock {
             if ("robolectric" in android.os.Build.FINGERPRINT.lowercase()) {
                 return@withLock null
@@ -1417,6 +1533,10 @@ object OfflineVoiceDubber {
             }
             created
         }
+    }
+
+    internal fun shouldCacheOfflineSynthesizedPcm(fromRealTtsEngine: Boolean, pcm: ShortArray): Boolean {
+        return fromRealTtsEngine && pcm.isNotEmpty()
     }
 
     /**
@@ -1447,27 +1567,26 @@ object OfflineVoiceDubber {
                 getCachedPhrasePcm(cacheKey)?.let { cachedPcm ->
                     if (cachedPcm.isNotEmpty()) return@withLock cachedPcm
                 }
-                val tts = SharedAndroidTtsEngine.getOrBind(appCtx)
-                if (tts == null || isClosed.get()) {
-                    val formant = OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
-                    if (formant.isNotEmpty()) putCachedPhrasePcm(cacheKey, formant)
-                    return@withLock formant
+                var activeTts = SharedAndroidTtsEngine.getOrBind(appCtx)
+                if (activeTts == null || isClosed.get()) {
+                    // Never cache robotic formant fallback output so real Android TTS can replace it once bound
+                    return@withLock OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
                 }
                 val outWav = File(tempDir, "android_tts_${System.nanoTime()}.wav")
-                suspend fun attemptSynthesize(useSpeakerVoice: Boolean): Boolean {
+                suspend fun attemptSynthesize(targetTts: TextToSpeech, useSpeakerVoice: Boolean): Boolean {
                     runCatching { if (outWav.exists()) outWav.delete() }
                     return runCatching {
                         withTimeout(8_000L) {
                             suspendCancellableCoroutine<Boolean> { cont ->
                                 val uttId = "aura_dub_${System.nanoTime()}"
-                                cont.invokeOnCancellation { runCatching { tts.stop() } }
+                                cont.invokeOnCancellation { runCatching { targetTts.stop() } }
                                 runCatching {
                                     if (useSpeakerVoice) {
                                         SharedAndroidTtsEngine.speakerVoiceMap[speakerKey]?.let { chosenVoice ->
-                                            runCatching { tts.voice = chosenVoice }
+                                            runCatching { targetTts.voice = chosenVoice }
                                         }
                                     } else {
-                                        runCatching { tts.setLanguage(Locale.US) }
+                                        runCatching { targetTts.setLanguage(Locale.US) }
                                     }
                                     val hasNativeVoice = useSpeakerVoice &&
                                         SharedAndroidTtsEngine.speakerHasNativeGenderVoice[speakerKey] == true
@@ -1500,9 +1619,9 @@ object OfflineVoiceDubber {
                                         "gentle", "calm" -> 0.98f to 0.95f
                                         else -> 1.0f to 1.0f
                                     }
-                                    tts.setPitch((basePitch * emotionPitchMul).coerceIn(0.74f, 1.32f))
-                                    tts.setSpeechRate((targetRate * emotionRateMul).coerceIn(0.88f, 1.38f))
-                                    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                    targetTts.setPitch((basePitch * emotionPitchMul).coerceIn(0.74f, 1.32f))
+                                    targetTts.setSpeechRate((targetRate * emotionRateMul).coerceIn(0.88f, 1.38f))
+                                    targetTts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                         override fun onStart(utteranceId: String?) {}
                                         override fun onDone(utteranceId: String?) {
                                             if (utteranceId == uttId && cont.isActive) {
@@ -1521,7 +1640,7 @@ object OfflineVoiceDubber {
                                             }
                                         }
                                     })
-                                    val res = tts.synthesizeToFile(spokenText, Bundle(), outWav, uttId)
+                                    val res = targetTts.synthesizeToFile(spokenText, Bundle(), outWav, uttId)
                                     if (res != TextToSpeech.SUCCESS && cont.isActive) {
                                         cont.resume(false)
                                     }
@@ -1533,11 +1652,22 @@ object OfflineVoiceDubber {
                     }.getOrDefault(false)
                 }
 
-                var ok = attemptSynthesize(useSpeakerVoice = true)
+                var ok = attemptSynthesize(activeTts, useSpeakerVoice = true)
                 if (!ok || !outWav.exists() || outWav.length() <= 44L) {
                     SharedAndroidTtsEngine.speakerVoiceMap.remove(speakerKey)
                     SharedAndroidTtsEngine.speakerHasNativeGenderVoice[speakerKey] = false
-                    ok = attemptSynthesize(useSpeakerVoice = false)
+                    ok = attemptSynthesize(activeTts, useSpeakerVoice = false)
+                }
+                if ((!ok || !outWav.exists() || outWav.length() <= 44L) && !isClosed.get()) {
+                    // OEM TTS service binder can die after backgrounding; rebind once and retry cleanly
+                    val rebound = SharedAndroidTtsEngine.invalidateAndRebind(appCtx)
+                    if (rebound != null && !isClosed.get()) {
+                        activeTts = rebound
+                        ok = attemptSynthesize(activeTts, useSpeakerVoice = true)
+                        if (!ok || !outWav.exists() || outWav.length() <= 44L) {
+                            ok = attemptSynthesize(activeTts, useSpeakerVoice = false)
+                        }
+                    }
                 }
 
                 try {
@@ -1553,15 +1683,13 @@ object OfflineVoiceDubber {
                     } else {
                         ShortArray(0)
                     }
-                    val finalPcm = if (parsedPcm.isNotEmpty()) {
+                    if (shouldCacheOfflineSynthesizedPcm(fromRealTtsEngine = true, pcm = parsedPcm)) {
+                        putCachedPhrasePcm(cacheKey, parsedPcm)
                         parsedPcm
                     } else {
+                        // Return formant fallback without caching so future lines never inherit synthetic buzzing
                         OfflineVoicePackManager.synthesizeFormantSpeechPcm24k(line)
                     }
-                    if (finalPcm.isNotEmpty()) {
-                        putCachedPhrasePcm(cacheKey, finalPcm)
-                    }
-                    finalPcm
                 } finally {
                     runCatching { outWav.delete() }
                 }
@@ -1601,13 +1729,12 @@ object OfflineVoiceDubber {
     ): List<DubLine> {
         if (rawLines.isEmpty()) return emptyList()
         val safeChunkDurMs = chunkDurationMs.coerceAtLeast(5_000L)
-        // Auto-detect models accidentally returning seconds (e.g., 1..44 instead of 1000..44000)
+        // Auto-detect models returning seconds (e.g., 1..48 instead of 1000..48000) even for 1-line chunks
         val maxRawEnd = rawLines.maxOf { it.endMs }
         val avgRawSpan = rawLines.map { (it.endMs - it.startMs).coerceAtLeast(0L) }.average()
-        val looksLikeSecondsScale = safeChunkDurMs >= 10_000L &&
-            rawLines.size >= 2 &&
-            maxRawEnd in 2L..((safeChunkDurMs / 1000L) + 4L) &&
-            avgRawSpan < 25.0
+        val looksLikeSecondsScale = safeChunkDurMs >= 4_000L &&
+            maxRawEnd in 1L..maxOf(360L, (safeChunkDurMs / 1000L) + 30L) &&
+            avgRawSpan <= 45.0
         val scaledLines = if (looksLikeSecondsScale) {
             rawLines.map { it.copy(startMs = it.startMs * 1000L, endMs = it.endMs * 1000L) }
         } else {
@@ -1749,6 +1876,11 @@ object OfflineVoiceDubber {
                 if (prev != null && prev.endMs > line.startMs) {
                     val trimmedEnd = (line.startMs - 40L).coerceAtLeast(prev.startMs + 300L)
                     out[out.lastIndex] = prev.copy(endMs = trimmedEnd)
+                    if (line.startMs < trimmedEnd + 20L) {
+                        val shiftedStart = trimmedEnd + 20L
+                        out.add(line.copy(startMs = shiftedStart, endMs = maxOf(line.endMs, shiftedStart + 450L)))
+                        continue
+                    }
                 }
                 out.add(line)
             }

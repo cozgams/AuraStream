@@ -340,12 +340,19 @@ object OfflineVoicePackManager {
         MARRIAGE_FAMILY,
         MEDICAL_MIRACLE,
         ROYAL_HISTORICAL,
+        ANIME_FANTASY,
         GENERAL_DRAMA
     }
 
     internal fun classifyDramaTheme(episodeTitle: String): DramaTheme {
         val lower = episodeTitle.lowercase()
         return when {
+            listOf(
+                "anime", "isekai", "redo of healer", "demon", "hero", "magic", "mage", "guild",
+                "dungeon", "sword", "dragon", "level", "skill", "mana", "sorcerer", "alchemist",
+                "勇者", "回復", "術士", "異世界", "魔王", "魔法", "転生", "冒険", "动漫", "漫剧", "修仙", "宗门"
+            ).any { it in lower } ->
+                DramaTheme.ANIME_FANTASY
             listOf("ceo", "billionaire", "president", "boss", "tycoon", "heiress", "group", "总裁", "霸总", "首富", "豪门", "千金", "董事长").any { it in lower } ->
                 DramaTheme.CEO_BILLIONAIRE
             listOf("revenge", "betray", "payback", "return", "secret", "expose", "复仇", "背叛", "打脸", "归来", "真相", "马甲").any { it in lower } ->
@@ -360,16 +367,19 @@ object OfflineVoicePackManager {
         }
     }
 
-    private fun inferAsrLocaleTag(episodeTitle: String): String {
+    internal fun inferAsrLocaleTag(episodeTitle: String): String {
         val t = episodeTitle.trim()
         if (t.isNotEmpty()) {
             if (t.any { it in '\uAC00'..'\uD7AF' || it in '\u1100'..'\u11FF' } ||
-                listOf("kdrama", "k-drama", "korean", "seoul").any { t.contains(it, ignoreCase = true) }
+                listOf("kdrama", "k-drama", "korean", "seoul", "chaebol", "oppa", "noona", "unnie", "gangnam", "joseon").any { t.contains(it, ignoreCase = true) }
             ) {
                 return "ko-KR"
             }
             if (t.any { it in '\u3040'..'\u30FF' } ||
-                listOf("jdrama", "j-drama", "anime", "japanese", "tokyo", "dongman").any { t.contains(it, ignoreCase = true) }
+                listOf(
+                    "jdrama", "j-drama", "anime", "japanese", "tokyo", "dongman", "healer",
+                    "isekai", "sensei", "senpai", "monogatari", "shoujo", "shonen", "回復", "勇者", "異世界", "魔王"
+                ).any { t.contains(it, ignoreCase = true) }
             ) {
                 return "ja-JP"
             }
@@ -388,12 +398,16 @@ object OfflineVoicePackManager {
         extracted: DubAudioTimelineProcessor.ExtractedAudioChunks,
         episodeTitle: String = "",
         tempDir: File,
-        context: Context? = null
+        context: Context? = null,
+        videoId: Int = 0,
+        mediaDir: File? = null
     ): List<DubLine> {
         val baseLines = synthesizeOfflineTimedScriptFromAudio(
             extracted = extracted,
             episodeTitle = episodeTitle,
-            tempDir = tempDir
+            tempDir = tempDir,
+            videoId = videoId,
+            mediaDir = mediaDir
         )
         if (baseLines.isEmpty() || context == null || !checkOnDeviceAsrAvailable(context)) {
             return baseLines
@@ -401,11 +415,13 @@ object OfflineVoicePackManager {
 
         val upgradedLines = baseLines.toMutableList()
         var permanentAsrUnavailable = false
-        val maxSegmentsToTranscribe = minOf(baseLines.size, 24)
-        val asrLanguageTag = inferAsrLocaleTag(episodeTitle)
+        val maxSegmentsToTranscribe = minOf(baseLines.size, 96)
+        val asrLocaleChain = buildAsrLocaleFallbackChain(inferAsrLocaleTag(episodeTitle))
+        var activeLocaleIndex = 0
+        val asrDeadlineMs = System.currentTimeMillis() + 45_000L
 
         for (idx in 0 until maxSegmentsToTranscribe) {
-            if (permanentAsrUnavailable) break
+            if (permanentAsrUnavailable || System.currentTimeMillis() >= asrDeadlineMs) break
             val line = upgradedLines[idx]
             val matchingChunk = extracted.chunks.firstOrNull { chunk ->
                 line.startMs >= chunk.startMs - 150L && line.startMs < chunk.startMs + chunk.durationMs
@@ -423,8 +439,17 @@ object OfflineVoicePackManager {
                 minOf(relEndSample, relStartSample + DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE * 7)
             )
             val pcm16k = downsample24kTo16k(slice24k)
-            val (recognizedText, fatalError) = recognizePcm16kOnDevice(context, pcm16k, languageTag = asrLanguageTag)
-            if (fatalError) {
+            var recognizedText: String? = null
+            while (activeLocaleIndex < asrLocaleChain.size) {
+                val localeTag = asrLocaleChain[activeLocaleIndex]
+                val (textOut, fatalError) = recognizePcm16kOnDevice(context, pcm16k, languageTag = localeTag)
+                if (!fatalError) {
+                    recognizedText = textOut
+                    break
+                }
+                activeLocaleIndex += 1
+            }
+            if (activeLocaleIndex >= asrLocaleChain.size) {
                 permanentAsrUnavailable = true
                 break
             }
@@ -442,6 +467,11 @@ object OfflineVoicePackManager {
             }
         }
         return upgradedLines
+    }
+
+    internal fun buildAsrLocaleFallbackChain(primaryLocaleTag: String): List<String> {
+        val normalized = primaryLocaleTag.trim().ifBlank { "zh-CN" }
+        return listOf(normalized, "zh-CN", "en-US").distinct()
     }
 
     private fun downsample24kTo16k(samples24k: ShortArray): ShortArray {
@@ -553,7 +583,9 @@ object OfflineVoicePackManager {
     internal fun synthesizeOfflineTimedScriptFromAudio(
         extracted: DubAudioTimelineProcessor.ExtractedAudioChunks,
         episodeTitle: String = "",
-        tempDir: File
+        tempDir: File,
+        videoId: Int = 0,
+        mediaDir: File? = null
     ): List<DubLine> {
         val detectedSegments = mutableListOf<DubAudioTimelineProcessor.OfflineSpeechSegment>()
         for (chunk in extracted.chunks) {
@@ -562,7 +594,9 @@ object OfflineVoicePackManager {
                 val chunkSegs = DubAudioTimelineProcessor.detectSpeechSegmentsFromPcm(
                     samples = pcm24k,
                     sampleRate = DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE,
-                    chunkStartMs = chunk.startMs
+                    chunkStartMs = chunk.startMs,
+                    videoId = videoId,
+                    mediaDir = mediaDir
                 )
                 detectedSegments.addAll(chunkSegs)
             }
@@ -571,10 +605,10 @@ object OfflineVoicePackManager {
         val effectiveSegments = if (detectedSegments.isNotEmpty()) {
             detectedSegments
         } else {
-            val totalMs = extracted.totalDurationMs.coerceIn(6_000L, 120_000L)
-            val turnSpacingMs = 2_400L
-            val turnLengthMs = 1_750L
-            val maxTurns = ((totalMs - 600L) / turnSpacingMs).toInt().coerceIn(2, 16)
+            val totalMs = extracted.totalDurationMs.coerceIn(6_000L, 1_800_000L)
+            val turnSpacingMs = if (totalMs > 180_000L) 6_000L else 2_400L
+            val turnLengthMs = if (totalMs > 180_000L) 2_400L else 1_750L
+            val maxTurns = ((totalMs - 600L) / turnSpacingMs).toInt().coerceIn(2, 180)
             List(maxTurns) { idx ->
                 val start = 500L + idx * turnSpacingMs
                 val end = (start + turnLengthMs).coerceAtMost(totalMs - 250L).coerceAtLeast(start + 700L)
@@ -711,6 +745,12 @@ object OfflineVoicePackManager {
                     "You plotted in the shadows of the royal court for years, never expecting the crown prince to return alive.",
                     "From this day forward inside the capital, anyone who harms her answers directly to the throne."
                 )
+                DramaTheme.ANIME_FANTASY -> listOf(
+                    "When I awakened my true healing power, I gained EVERY memory from my previous timeline.",
+                    "This time I will choose my own path, and no one in the kingdom can ever use me as a pawn again.",
+                    "Stand back and watch closely, because my magic has already surpassed the royal court's strongest mages.",
+                    "I swore that in this second life I would protect the allies who stood beside me when the world turned away."
+                )
                 DramaTheme.GENERAL_DRAMA -> listOf(
                     "For three whole years I stayed silent, waiting for the moment you would finally tell me the truth.",
                     "You underestimated how far I would go to protect the people who trusted me from the very beginning.",
@@ -731,6 +771,11 @@ object OfflineVoicePackManager {
                     "After three years together under the same roof, do you still not recognize who I truly am?",
                     "Are you really going to sign those divorce papers without hearing what happened that night?"
                 )
+                DramaTheme.ANIME_FANTASY -> listOf(
+                    "Wait, how did a support healer awaken an ancient skill that even the hero party could not master?",
+                    "Are you telling me you already knew what the royal order was planning before the expedition began?",
+                    "How can your mana level be this high when the guild crystal registered you at rank one?"
+                )
                 else -> listOf(
                     "Did you really believe I would forget what you promised me that night?",
                     "Why did you hide the truth from everyone when you knew what was at stake?",
@@ -749,6 +794,11 @@ object OfflineVoicePackManager {
                     "I kept every single recording from that night, and the truth is already on its way out.",
                     "Because I promised myself I would never rest until the real culprit answered for everything.",
                     "You left a trail of evidence behind, and now there is nowhere left for you to hide."
+                )
+                DramaTheme.ANIME_FANTASY -> listOf(
+                    "Because my healing magic restores the original blueprint of the world, including every skill I touch.",
+                    "I already foresaw your next move, and my barrier was in place before you even drew your blade.",
+                    "That curse no longer works on me now that I have unlocked the philosopher's stone."
                 )
                 else -> listOf(
                     "I kept quiet until today because I needed undeniable proof in my own hands.",
@@ -790,6 +840,11 @@ object OfflineVoicePackManager {
                 DramaTheme.ROYAL_HISTORICAL -> listOf(
                     "The imperial guards have surrounded the courtyard, so no one leaves without my order.",
                     "Return the royal jade token to the palace before sunrise or face the emperor."
+                )
+                DramaTheme.ANIME_FANTASY -> listOf(
+                    "Stay close behind me, the next floor of this labyrinth is guarded by an ancient guardian.",
+                    "My restoration magic can rewrite any injury, so focus everything you have on the front line.",
+                    "This time I am in full control of my destiny, and our party starts from here."
                 )
                 else -> listOf(
                     "You thought you could hide the truth from me forever.",

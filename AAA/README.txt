@@ -1,30 +1,24 @@
-AuraStream v0.1.156 (Build 256) — Official Release Bundle
+AuraStream v0.1.158 (versionCode 258)
 This App Created by AAA. All rights reserved.
 
-Included Release Artifacts:
-1. AuraStream_v0.1.156_personal_release.apk
+Included Signed Release APKs (Strictly Two Editions):
+1. AuraStream_v0.1.158_personal_release.apk
    - Package ID: com.aurastream.app
-   - Edition: Personal Ad-Free Edition
-   - Size: 29,822,535 bytes
-   - SHA-256: 6cba1dc82ed5a1cccbff1c662b33b3884037e6fb38876f09931a9a4a6026dcfc
+   - Edition: Personal Edition (Ad-Free)
+   - Size: 29,836,827 bytes
 
-2. AuraStream_v0.1.156_public_ads_release.apk
+2. AuraStream_v0.1.158_public_ads_release.apk
    - Package ID: com.aurastream.publicapp
-   - Edition: Public Ads Edition (Adsterra + Monetag)
-   - Size: 29,822,691 bytes
-   - SHA-256: 41e5e5608c7fb0c8c6caad9437569559f6ebfe3bf0f21a959b724fd7b6d9ffe2
+   - Edition: Public Edition (Adsterra Ads)
+   - Size: 29,837,035 bytes
 
-3. SHA256SUMS.txt
-   - Standard SHA-256 checksum manifest for both release APKs.
+Release Highlights (v0.1.158):
+- Restored Firebase Google Sign-In, Firestore Cloud Sync, and Firebase AI Logic configuration across both Personal (com.aurastream.app) and Public (com.aurastream.publicapp) editions.
+- Added automatic Android TextToSpeech binder invalidation and rebind recovery in OfflineVoiceDubber and prevented robotic formant fallback PCM from ever poisoning the TTS phrase cache.
+- Expanded long-episode offline ASR transcription capacity (up to 96 segments with locale fallback across Japanese, Korean, Chinese, and English) and removed the 2-minute duration ceiling on VAD-empty offline fallback dubbing.
+- Fixed AQ. Vertex Express keys prematurely marking Gemini TTS models unavailable on initial GEMINI_API_BASE 404 responses before retrying Vertex Express.
+- Made ML Kit translator initialization atomic via computeIfAbsent, applied cooldown gating to the user key pool during offline periods, and updated the Gemini metadata prompt for Chinese, Japanese, and Korean dramas and anime.
+- Added 15-second retry backoff after background startForegroundService rejections in DownloadForegroundService and strengthened in-flight Firestore vault push protection against stale snapshots.
 
-What's New in v0.1.156 (Build 256):
-- Pre-Buffered Next-Episode AI Dubbing: Automatically pre-synthesizes the next episode's English AI dub track in the background once current episode playback reaches >=58%, eliminating dub startup latency on episode transitions.
-- Character-Consistent Cross-Episode Voice Memory: Learns and persists per-series fundamental pitch centroids (SeriesVoiceProfile for F1, F2, M1, M2, M3) across episodes so lead characters keep their exact assigned English AI voice throughout a drama series.
-- Smart AI Recap ("Story So Far"): Added an on-demand collapsible "Story So Far (AI Recap)" card inside the Episodes drawer that summarizes prior plot context and watched episodes using the hybrid AI engine with a 100% offline deterministic fallback.
-- One-Tap Offline Episode + AI Dub Caching: Added a "Cache Next 3 + Dub" quick action inside the Episodes drawer to batch-cache upcoming episodes along with their English AI voice dub tracks for zero-data offline playback.
-- Adaptive Network & Battery Optimization: Dynamically scales video prebuffer depth and TTS synthesis concurrency (1x on Battery Saver / low-RAM, 2x balanced, 3x on unmetered Wi-Fi Turbo) while automatically pausing background next-episode dub pre-synthesis when Android Battery Saver is active.
-
-Public Distribution Endpoints:
-- Direct APK Download: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
-- Release Metadata JSON: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json
-- GitHub Release: https://github.com/cozgams/AuraStream/releases/tag/v0.1.156
+Verification:
+- Verify APK checksums against SHA256SUMS.txt before installation.

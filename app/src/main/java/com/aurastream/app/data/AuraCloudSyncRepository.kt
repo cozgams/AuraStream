@@ -224,7 +224,17 @@ class AuraCloudSyncRepository(
             val filtered = mutableFields.filterValues { it != null } as Map<String, Any>
 
             if (existing.exists()) {
-                docRef.update(filtered).await()
+                val existingUserId = existing.getString("userId")
+                val existingCreatedAt = existing.getTimestamp("createdAt")
+                if (existingUserId == userId && existingCreatedAt != null) {
+                    docRef.update(filtered).await()
+                } else {
+                    val repairPayload = filtered + mapOf(
+                        "userId" to userId,
+                        "createdAt" to (existingCreatedAt ?: FieldValue.serverTimestamp())
+                    )
+                    docRef.set(repairPayload).await()
+                }
             } else {
                 val createPayload = filtered + mapOf(
                     "userId" to userId,

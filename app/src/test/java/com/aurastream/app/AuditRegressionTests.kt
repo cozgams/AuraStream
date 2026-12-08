@@ -377,4 +377,302 @@ class AuditRegressionTests {
             com.aurastream.app.data.AuraApiClient.wifiTurboMode = prevTurbo
         }
     }
+
+    @Test
+    fun dubAudioTimelineProcessor_alignLinesWithSeriesVoiceProfileAndCleanupWorksAcrossEngines() {
+        com.aurastream.app.data.DubAudioTimelineProcessor.clearSeriesVoiceProfilesForTesting()
+        val tempDir = kotlin.io.path.createTempDirectory("aura_voice_align_test").toFile()
+        try {
+            val videoId = 808
+            // Pre-seed series voice profile where F1 is 190 Hz and F2 is 250 Hz
+            com.aurastream.app.data.DubAudioTimelineProcessor.updateSeriesVoiceProfile(
+                videoId = videoId,
+                rolePitchSamplesHz = mapOf(
+                    "F1" to listOf(190.0),
+                    "F2" to listOf(250.0),
+                    "M1" to listOf(120.0),
+                    "M3" to listOf(92.0)
+                ),
+                mediaDir = tempDir
+            )
+            val profileFile = java.io.File(tempDir, "series_voice_profile_$videoId.json")
+            assertTrue("Series voice profile JSON must exist on disk", profileFile.exists())
+
+            // Synthesize 2 seconds of 24kHz PCM where 0.2s..1.4s is a 190 Hz harmonic signal (F1 character)
+            val sampleRate = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
+            val pcm = ShortArray(sampleRate * 2)
+            val startIdx = (sampleRate * 0.2).toInt()
+            val endIdx = (sampleRate * 1.4).toInt()
+            for (i in startIdx until endIdx) {
+                val t = i.toDouble() / sampleRate.toDouble()
+                val s = (kotlin.math.sin(2.0 * Math.PI * 190.0 * t) * 7500.0 +
+                    kotlin.math.sin(2.0 * Math.PI * 380.0 * t) * 2800.0).toInt()
+                pcm[i] = s.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+
+            val dummyChunkFile = java.io.File(tempDir, "chunk0.wav").apply { writeBytes(ByteArray(64)) }
+            val chunk = com.aurastream.app.data.DubAudioTimelineProcessor.TimelineAudioChunk(
+                file = dummyChunkFile,
+                mimeType = "audio/wav",
+                startMs = 0L,
+                durationMs = 2_000L,
+                cachedPcm24k = pcm
+            )
+            val extracted = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
+                chunks = listOf(chunk),
+                totalDurationMs = 2_000L
+            )
+
+            // Cloud LLM mistakenly labeled the 190 Hz female lead as F2; alignLinesWithSeriesVoiceProfile must snap it back to F1
+            val rawCloudLines = listOf(
+                com.aurastream.app.data.DubLine(
+                    startMs = 200L,
+                    endMs = 1400L,
+                    speaker = "F2",
+                    emotion = "neutral",
+                    text = "I have been waiting for you."
+                )
+            )
+            val aligned = com.aurastream.app.data.DubAudioTimelineProcessor.alignLinesWithSeriesVoiceProfile(
+                lines = rawCloudLines,
+                extracted = extracted,
+                tempDir = tempDir,
+                videoId = videoId,
+                mediaDir = tempDir
+            )
+            assertEquals("F1", aligned.first().speaker)
+
+            // OfflineVoicePackManager must also honor and persist SeriesVoiceProfile when videoId + mediaDir are provided
+            val offlineLines = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
+                extracted = extracted,
+                episodeTitle = "Secret Heir",
+                tempDir = tempDir,
+                videoId = videoId,
+                mediaDir = tempDir
+            )
+            assertTrue(offlineLines.isNotEmpty())
+            assertEquals("F1", offlineLines.first().speaker)
+
+            // Deleting the series must remove both in-memory entry and disk JSON file
+            com.aurastream.app.data.DubAudioTimelineProcessor.removeSeriesVoiceProfile(videoId, tempDir)
+            assertNull(com.aurastream.app.data.DubAudioTimelineProcessor.getSeriesVoiceProfile(videoId))
+            assertFalse("Deleted series profile JSON must be removed from disk", profileFile.exists())
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+            com.aurastream.app.data.DubAudioTimelineProcessor.clearSeriesVoiceProfilesForTesting()
+        }
+    }
+
+    @Test
+    fun offlineVoiceDubber_anchorChunkLinesScalesSecondsAndShiftsCollidingLinesAcrossFullTimeline() {
+        val singleSecLine = listOf(
+            com.aurastream.app.data.DubLine(startMs = 12L, endMs = 18L, text = "Stay behind me now.", speaker = "M1", emotion = "neutral")
+        )
+        val anchoredSingle = com.aurastream.app.data.OfflineVoiceDubber.anchorChunkLines(
+            rawLines = singleSecLine,
+            chunkStartMs = 45_000L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals(1, anchoredSingle.size)
+        assertEquals(57_000L, anchoredSingle.first().startMs)
+        assertEquals(63_000L, anchoredSingle.first().endMs)
+
+        // Even when a model returns endMs = 50 on a 45s chunk in seconds, it must scale by * 1000L
+        val multiSecLines = listOf(
+            com.aurastream.app.data.DubLine(startMs = 2L, endMs = 6L, text = "First line at two seconds.", speaker = "F1", emotion = "neutral"),
+            com.aurastream.app.data.DubLine(startMs = 44L, endMs = 50L, text = "Final line at forty four seconds.", speaker = "M1", emotion = "angry")
+        )
+        val anchoredMulti = com.aurastream.app.data.OfflineVoiceDubber.anchorChunkLines(
+            rawLines = multiSecLines,
+            chunkStartMs = 0L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals(2_000L, anchoredMulti[0].startMs)
+        assertEquals(44_000L, anchoredMulti[1].startMs)
+
+        // Colliding timestamps must shift forward sequentially rather than stacking at t=0
+        val colliding = listOf(
+            com.aurastream.app.data.DubLine(startMs = 100L, endMs = 1_500L, text = "First spoken turn.", speaker = "F1"),
+            com.aurastream.app.data.DubLine(startMs = 120L, endMs = 1_600L, text = "Second spoken turn.", speaker = "M1"),
+            com.aurastream.app.data.DubLine(startMs = 140L, endMs = 1_700L, text = "Third spoken turn.", speaker = "F1")
+        )
+        val normalized = com.aurastream.app.data.OfflineVoiceDubber.normalizeDubLines(colliding)
+        assertEquals(3, normalized.size)
+        assertTrue(normalized[1].startMs > normalized[0].endMs)
+        assertTrue(normalized[2].startMs > normalized[1].endMs)
+    }
+
+    @Test
+    fun auraRepository_preservesGlobalGeminiKeysAcrossAccountSwitchesAndResetsStaleBaseLine() {
+        val prefs = AuraPlatformFeatureTests.InMemorySharedPreferences()
+        val guestRepo = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = prefs,
+            mediaDirOverride = null,
+            accountKey = "default"
+        )
+        val sampleKey = "AIza" + "SyTestKeyPoolPersistence1234567890"
+        guestRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                userGeminiApiKey = sampleKey,
+                userGeminiApiKeys = listOf(sampleKey),
+                autoLine = true,
+                customBaseLineUrl = "invalid-non-http-url"
+            )
+        )
+        val loadedGuest = guestRepo.loadVaultState(verifyOfflineFiles = false)
+        assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE_URL, loadedGuest.customBaseLineUrl)
+        assertEquals(listOf(sampleKey), loadedGuest.userGeminiApiKeys)
+
+        // Switching to a brand-new Google account uid must automatically inherit the device's saved API key pool
+        val googleAccountRepo = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = prefs,
+            mediaDirOverride = null,
+            accountKey = "google_uid_998877"
+        )
+        val loadedAccount = googleAccountRepo.loadVaultState(verifyOfflineFiles = false)
+        assertEquals(sampleKey, loadedAccount.userGeminiApiKey)
+        assertEquals(listOf(sampleKey), loadedAccount.userGeminiApiKeys)
+        assertTrue(loadedAccount.apiKeyPromptDismissed)
+
+        // Explicit key clear removes global backup
+        googleAccountRepo.setGlobalGeminiKeys(emptyList())
+        assertTrue(googleAccountRepo.loadGlobalGeminiKeys().isEmpty())
+    }
+
+    @Test
+    fun offlineVoicePack_classifiesAnimeFantasyThemeAndThrottlesDownloadWorkersDuringLivePlayback() {
+        assertEquals(
+            com.aurastream.app.data.OfflineVoicePackManager.DramaTheme.ANIME_FANTASY,
+            com.aurastream.app.data.OfflineVoicePackManager.classifyDramaTheme("Redo of Healer - EP 1")
+        )
+        assertEquals(
+            "ja-JP",
+            com.aurastream.app.data.OfflineVoicePackManager.inferAsrLocaleTag("Redo of Healer - EP 1")
+        )
+        val animeLine = com.aurastream.app.data.OfflineVoicePackManager.selectSyllableMatchedEnglishLine(
+            segmentIndex = 0,
+            durationMs = 3_200L,
+            speaker = "M1",
+            emotion = "neutral",
+            episodeTitle = "Redo of Healer - EP 1",
+            syllableCount = 14
+        )
+        assertTrue(animeLine.isNotBlank())
+
+        try {
+            com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = true
+            assertEquals(2, com.aurastream.app.data.AuraApiClient.resolveHlsWorkerPermits(isLowRam = false, turbo = true))
+            assertEquals(2, com.aurastream.app.data.AuraApiClient.resolveMp4ParallelParts(12L * 1024L * 1024L, isLowRam = false, turbo = true))
+        } finally {
+            com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = false
+        }
+        assertEquals(8, com.aurastream.app.data.AuraApiClient.resolveHlsWorkerPermits(isLowRam = false, turbo = true))
+    }
+
+    @Test
+    fun v158Audit_ttsCacheRejectsFormant_aqKeyDoesNotPrematurelyBanTts_longEpisodeFallbackAndForegroundBackoff() {
+        // 1. Robotic formant fallback PCM must never be cached into ttsPhrasePcmCache
+        assertFalse(
+            com.aurastream.app.data.OfflineVoiceDubber.shouldCacheOfflineSynthesizedPcm(
+                fromRealTtsEngine = false,
+                pcm = shortArrayOf(120, -120, 240)
+            )
+        )
+        assertTrue(
+            com.aurastream.app.data.OfflineVoiceDubber.shouldCacheOfflineSynthesizedPcm(
+                fromRealTtsEngine = true,
+                pcm = shortArrayOf(120, -120, 240)
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.OfflineVoiceDubber.shouldCacheOfflineSynthesizedPcm(
+                fromRealTtsEngine = true,
+                pcm = ShortArray(0)
+            )
+        )
+
+        // 2. Modern AQ. key 404 on GEMINI_API_BASE must NOT prematurely ban MODEL_TTS before Vertex Express fallback
+        val sampleAqKey = "AQ." + "Ab8RN6TestVertexExpressKey123456789"
+        val sampleClassicKey = "AIza" + "SyClassicGeminiKey1234567890"
+        assertFalse(
+            com.aurastream.app.data.AuraGeminiKeyManager.shouldMarkTtsModelUnavailableOnError(
+                apiKey = sampleAqKey,
+                apiBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
+                statusCode = 404,
+                responseBody = """{"error":{"message":"Model not found"}}"""
+            )
+        )
+        assertTrue(
+            com.aurastream.app.data.AuraGeminiKeyManager.shouldMarkTtsModelUnavailableOnError(
+                apiKey = sampleAqKey,
+                apiBaseUrl = "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
+                statusCode = 404,
+                responseBody = """{"error":{"message":"Model not found"}}"""
+            )
+        )
+        assertTrue(
+            com.aurastream.app.data.AuraGeminiKeyManager.shouldMarkTtsModelUnavailableOnError(
+                apiKey = sampleClassicKey,
+                apiBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
+                statusCode = 404,
+                responseBody = """{"error":{"message":"Model not found"}}"""
+            )
+        )
+
+        // 3. Offline ASR locale fallback chain + full-episode (>2 min) VAD-empty fallback coverage
+        assertEquals(
+            listOf("ja-JP", "zh-CN", "en-US"),
+            com.aurastream.app.data.OfflineVoicePackManager.buildAsrLocaleFallbackChain("ja-JP")
+        )
+        assertEquals(
+            listOf("zh-CN", "en-US"),
+            com.aurastream.app.data.OfflineVoicePackManager.buildAsrLocaleFallbackChain("zh-CN")
+        )
+        val tempDir = java.io.File(System.getProperty("java.io.tmpdir"), "aura_v158_long_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val extractedLong = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
+                chunks = emptyList(),
+                totalDurationMs = 900_000L // 15-minute anime episode
+            )
+            val lines = com.aurastream.app.data.OfflineVoicePackManager.synthesizeOfflineTimedScriptFromAudio(
+                extracted = extractedLong,
+                episodeTitle = "Redo of Healer - EP 1",
+                tempDir = tempDir
+            )
+            assertTrue("Long episode fallback should cover past 2 minutes", lines.last().endMs > 500_000L)
+            assertTrue("Long episode fallback should generate more than 16 turns", lines.size > 40)
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+
+        // 4. DownloadForegroundService start backoff prevents 1.1s ForegroundServiceStartNotAllowedException spam
+        assertTrue(
+            com.aurastream.app.data.DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = false,
+                nowMs = 100_000L,
+                lastFailureMs = 0L
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = false,
+                nowMs = 105_000L,
+                lastFailureMs = 100_000L
+            )
+        )
+        assertTrue(
+            com.aurastream.app.data.DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = false,
+                nowMs = 116_000L,
+                lastFailureMs = 100_000L
+            )
+        )
+    }
 }
+
+

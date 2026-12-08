@@ -621,7 +621,7 @@ object HybridDramaTranslator {
     }
 
     private fun getOrCreateMlKitTranslator(sourceLang: String): Translator {
-        return mlKitTranslators.getOrPut(sourceLang) {
+        return mlKitTranslators.computeIfAbsent(sourceLang) {
             val options = TranslatorOptions.Builder()
                 .setSourceLanguage(sourceLang)
                 .setTargetLanguage(TranslateLanguage.ENGLISH)
@@ -775,7 +775,7 @@ object HybridDramaTranslator {
 
         // Step B: Cloud AI Batch Translation via User Multi-Key Pool (Google AI Studio) or Firebase AI Logic (Personal Edition)
         val needsGemini = batch.filter { (cache[it.cacheKey]?.tier ?: 0) < TIER_GEMINI }
-        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
+        val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey() && now >= geminiCooldownUntilMs
         val canUseFirebaseAi = AuraGeminiKeyManager.canCallFirebaseAiNow(appContext, now) && now >= geminiCooldownUntilMs
         if (needsGemini.isNotEmpty() && (testBatchTranslatorOverride != null || hasUserKeyPool || canUseFirebaseAi)) {
             val geminiResults = translateBatchWithGemini(needsGemini)
@@ -854,10 +854,10 @@ object HybridDramaTranslator {
         }
 
         val prompt = buildString {
-            appendLine("Translate the following Chinese short-drama metadata items into natural, idiomatic English.")
+            appendLine("Translate the following East Asian (Chinese, Japanese, Korean) short-drama and anime metadata items into natural, idiomatic English.")
             appendLine("Rules:")
             appendLine("- Return valid JSON object {\"items\":[{\"id\":\"...\",\"en\":\"...\"}]} with the exact same 'id' for each item.")
-            appendLine("- NEVER include any emojis, Chinese characters, or quotes around titles.")
+            appendLine("- NEVER include any emojis, CJK characters, or quotes around titles.")
             appendLine("- For titles (kind=t): concise, punchy English drama Title Case.")
             appendLine("- For genre tags (kind=g): 1-3 words Title Case.")
             appendLine("- For creator handles (kind=a): clean English creator name with no spaces.")

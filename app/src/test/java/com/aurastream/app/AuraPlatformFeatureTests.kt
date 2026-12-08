@@ -1124,7 +1124,7 @@ class AuraPlatformFeatureTests {
         assertTrue("Duplicate repeated words must be collapsed: $collapsed", words.size < 4)
     }
 
-    private class InMemorySharedPreferences : SharedPreferences {
+    internal class InMemorySharedPreferences : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
 
         override fun getAll(): MutableMap<String, *> = data.toMutableMap()
