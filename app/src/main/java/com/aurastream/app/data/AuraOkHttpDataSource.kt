@@ -42,6 +42,8 @@ class AuraOkHttpDataSource private constructor(
     private var responseByteStream: InputStream? = null
     @Volatile
     private var opened = false
+    @Volatile
+    private var closed = false
     private var bytesToRead: Long = 0L
     private var bytesRead: Long = 0L
 
@@ -101,6 +103,7 @@ class AuraOkHttpDataSource private constructor(
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun open(dataSpec: DataSpec): Long {
         closeConnectionQuietly()
+        this.closed = false
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L
@@ -130,6 +133,14 @@ class AuraOkHttpDataSource private constructor(
             if (activeCall === call) {
                 activeCall = null
             }
+        }
+        if (closed || call.isCanceled()) {
+            runCatching { executedResponse.close() }
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                InterruptedIOException("Stream open cancelled"),
+                dataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
         }
         response = executedResponse
         val body = executedResponse.body
@@ -227,6 +238,7 @@ class AuraOkHttpDataSource private constructor(
 
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun close() {
+        closed = true
         if (opened) {
             opened = false
             transferEnded()

@@ -223,23 +223,23 @@ class AuraCloudSyncRepository(
             @Suppress("UNCHECKED_CAST")
             val filtered = mutableFields.filterValues { it != null } as Map<String, Any>
 
+            val createPayload = filtered + mapOf(
+                "userId" to userId,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
             if (existing.exists()) {
-                val existingUserId = existing.getString("userId")
-                val existingCreatedAt = existing.getTimestamp("createdAt")
-                if (existingUserId == userId && existingCreatedAt != null) {
+                try {
                     docRef.update(filtered).await()
-                } else {
-                    val repairPayload = filtered + mapOf(
-                        "userId" to userId,
-                        "createdAt" to (existingCreatedAt ?: FieldValue.serverTimestamp())
-                    )
-                    docRef.set(repairPayload).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (updateErr: Exception) {
+                    if (isFirestoreNotFound(updateErr)) {
+                        docRef.set(createPayload).await()
+                    } else {
+                        throw updateErr
+                    }
                 }
             } else {
-                val createPayload = filtered + mapOf(
-                    "userId" to userId,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
                 docRef.set(createPayload).await()
             }
             Result.success(Unit)
@@ -272,14 +272,24 @@ class AuraCloudSyncRepository(
                 "finished" to entry.isFinished,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            val createPayload = updateFields + mapOf(
+                "userId" to userId,
+                "videoId" to entry.id,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
             if (existing.exists()) {
-                docRef.update(updateFields).await()
+                try {
+                    docRef.update(updateFields).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (updateErr: Exception) {
+                    if (isFirestoreNotFound(updateErr)) {
+                        docRef.set(createPayload).await()
+                    } else {
+                        throw updateErr
+                    }
+                }
             } else {
-                val createPayload = updateFields + mapOf(
-                    "userId" to userId,
-                    "videoId" to entry.id,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
                 docRef.set(createPayload).await()
             }
             Result.success(Unit)
@@ -375,7 +385,18 @@ class AuraCloudSyncRepository(
                         batch.set(docRef, createPayload)
                     }
                 }
-                batch.commit().await()
+                try {
+                    batch.commit().await()
+                } catch (batchErr: Exception) {
+                    if (batchErr is CancellationException) throw batchErr
+                    if (isFirestoreNotFound(batchErr)) {
+                        for (entry in chunk) {
+                            upsertWatchHistory(userId, entry).getOrThrow()
+                        }
+                    } else {
+                        throw batchErr
+                    }
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -388,6 +409,21 @@ class AuraCloudSyncRepository(
 
     companion object {
         const val FIRESTORE_DISK_CACHE_BYTES: Long = 20L * 1024L * 1024L // 20 MB bounded offline cache
+
+        internal fun isFirestoreNotFound(t: Throwable): Boolean {
+            var cur: Throwable? = t
+            while (cur != null) {
+                if (cur is com.google.firebase.firestore.FirebaseFirestoreException &&
+                    cur.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND
+                ) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            val msg = t.message.orEmpty()
+            return msg.contains("NOT_FOUND", ignoreCase = true) ||
+                msg.contains("No document to update", ignoreCase = true)
+        }
 
         fun createOrNull(context: Context): AuraCloudSyncRepository? = runCatching {
             val appCtx = context.applicationContext ?: context

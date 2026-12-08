@@ -197,11 +197,13 @@ object OfflineVoiceDubber {
         else -> "Kore"
     }
 
+    internal const val MAX_SUBTITLE_DUB_CUES = 450
+
     @OptIn(PublicPreviewAPI::class)
     private fun getOrCreateTtsModel(voiceName: String, useFallbackModel: Boolean = false): GenerativeModel {
         val map = if (useFallbackModel) fallbackTtsModelsByVoice else ttsModelsByVoice
         val modelName = if (useFallbackModel) AuraGeminiKeyManager.MODEL_FALLBACK_TTS else AuraGeminiKeyManager.MODEL_TTS
-        return map.getOrPut(voiceName) {
+        return map.computeIfAbsent(voiceName) {
             Firebase.ai.generativeModel(
                 modelName = modelName,
                 generationConfig = generationConfig {
@@ -952,7 +954,7 @@ object OfflineVoiceDubber {
         mediaDir: File? = null
     ): List<DubLine> {
         if (cues.isEmpty()) return emptyList()
-        val rawCues = cues.take(120)
+        val rawCues = cues.take(MAX_SUBTITLE_DUB_CUES)
         // Batch-translate CJK cues in chunks of 30 via User Multi-Key Pool or Personal Edition Firebase AI Logic
         val translatedByIndex = mutableMapOf<Int, String>()
         val hasUserKeyPool = AuraGeminiKeyManager.hasActiveOrUsableKey()
@@ -966,7 +968,7 @@ object OfflineVoiceDubber {
                 currentCoroutineContext().ensureActive()
                 if (!hasUserKeyPool && !AuraGeminiKeyManager.canCallFirebaseAiNow()) break
                 val prompt = buildString {
-                    appendLine("Translate these drama subtitle lines into concise spoken English dubbing lines.")
+                    appendLine("Translate these Chinese, Japanese, or Korean drama and anime subtitle lines into concise spoken English dubbing lines. Use ASCII English only with zero emojis or CJK characters.")
                     appendLine("Return JSON: {\"items\":[{\"id\":\"0\",\"en\":\"...\"}]}")
                     for (idx in batch) {
                         val safe = rawCues[idx].text.replace("\"", "'").replace("\n", " ").take(160)

@@ -2523,7 +2523,12 @@ private fun DramaPlayerPage(
                     }
                     val targetDubMs = (playerPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
                     val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
-                    val withinPlayableWindow = dubDurMs <= 1_000L || targetDubMs < dubDurMs - 100L
+                    val dubEnded = dubPlayer.playbackState == Player.STATE_ENDED
+                    val withinPlayableWindow = if (dubDurMs > 1_000L) {
+                        targetDubMs < dubDurMs - 100L
+                    } else {
+                        !dubEnded
+                    }
                     val targetDubVol = if (latestIsMuted || dubPlaybackFailed || !withinPlayableWindow) 0f else 1f
                     if (dubPlayer.volume != targetDubVol) {
                         dubPlayer.volume = targetDubVol
@@ -2536,7 +2541,7 @@ private fun DramaPlayerPage(
                         val dubPosMs = dubPlayer.currentPosition.coerceAtLeast(0L)
                         val driftMs = dubPosMs - targetDubMs
                         val absDriftMs = kotlin.math.abs(driftMs)
-                        if (withinPlayableWindow && absDriftMs > 180L) {
+                        if (withinPlayableWindow && (absDriftMs > 180L || dubEnded)) {
                             dubPlayer.seekTo(targetDubMs)
                             if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
                                 dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)

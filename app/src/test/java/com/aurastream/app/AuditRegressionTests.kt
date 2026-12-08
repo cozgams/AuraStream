@@ -673,6 +673,55 @@ class AuditRegressionTests {
             )
         )
     }
+
+    @Test
+    fun v159Audit_firestoreNotFoundSubtitleCueCapacityAndSmoothBufferBudgets() = kotlinx.coroutines.runBlocking {
+        // 1. Firestore NOT_FOUND detector matches NOT_FOUND / missing doc errors and ignores PERMISSION_DENIED
+        val notFoundEx = com.google.firebase.firestore.FirebaseFirestoreException(
+            "No document to update: users/u1",
+            com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND
+        )
+        val permDeniedEx = com.google.firebase.firestore.FirebaseFirestoreException(
+            "Missing or insufficient permissions",
+            com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
+        )
+        assertTrue(com.aurastream.app.data.AuraCloudSyncRepository.isFirestoreNotFound(notFoundEx))
+        assertTrue(
+            com.aurastream.app.data.AuraCloudSyncRepository.isFirestoreNotFound(
+                RuntimeException("wrapped", notFoundEx)
+            )
+        )
+        assertFalse(com.aurastream.app.data.AuraCloudSyncRepository.isFirestoreNotFound(permDeniedEx))
+
+        // 2. Subtitle dubbing supports full-length 24-minute anime episodes (> 150 cues, no 120-cue cutoff)
+        assertTrue(
+            "Subtitle dub cue capacity must support full-length anime episodes",
+            com.aurastream.app.data.OfflineVoiceDubber.MAX_SUBTITLE_DUB_CUES >= 400
+        )
+        val longCues = (1..220).map { idx ->
+            com.aurastream.app.data.SubtitleCue(
+                startMs = idx * 4_000L,
+                endMs = idx * 4_000L + 3_200L,
+                text = "Line number $idx continues the full episode dialogue cleanly."
+            )
+        }
+        val dubbedLines = com.aurastream.app.data.OfflineVoiceDubber.buildDubLinesFromSubtitleCues(cues = longCues)
+        assertTrue("Dubbed lines should exceed the old 120-cue ceiling", dubbedLines.size >= 200)
+        assertTrue("Last dubbed line should extend near the end of the episode", dubbedLines.last().endMs >= 800_000L)
+
+        // 3. Steady-state ExoPlayer buffer budgets provide smooth headroom while keeping 500ms fast start
+        val lowRam = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = true, totalRamMb = 3072L)
+        assertTrue(lowRam.playerMinBufferMs >= 8_000)
+        assertTrue(lowRam.playerMaxBufferMs in 16_000..16_000)
+        assertEquals(12 * 1024 * 1024, lowRam.playerTargetBufferBytes)
+        assertEquals(500, lowRam.playerBufferForPlaybackMs)
+
+        val standard = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
+        assertTrue(standard.playerMinBufferMs >= 12_000)
+        assertTrue(standard.playerMaxBufferMs >= 30_000)
+        assertEquals(500, standard.playerBufferForPlaybackMs)
+    }
 }
+
 
 
