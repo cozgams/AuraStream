@@ -53,7 +53,8 @@ data class PersistedVaultState(
     val pendingDownloads: List<PendingDownloadTask> = emptyList(),
     val videoScaleMode: String = VideoScaleMode.SHORTS.name,
     val episodeReminders: List<EpisodeReminder> = emptyList(),
-    val episodeReleaseNotificationsEnabled: Boolean = true
+    val episodeReleaseNotificationsEnabled: Boolean = true,
+    val pictureInPictureEnabled: Boolean = true
 )
 
 class AuraRepository internal constructor(

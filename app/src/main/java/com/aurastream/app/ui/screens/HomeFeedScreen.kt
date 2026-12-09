@@ -687,6 +687,19 @@ fun HomeFeedScreen(
             wasPlayingBeforeBackground = false
         }
     }
+    LaunchedEffect(isInPipMode, sharedExoPlayer) {
+        if (isInPipMode && wasPlayingBeforeBackground) {
+            wasPlayingBeforeBackground = false
+            runCatching {
+                if (latestActiveBridge.isPlayingState.value &&
+                    sharedExoPlayer != null &&
+                    sharedExoPlayer.playbackState != Player.STATE_IDLE
+                ) {
+                    sharedExoPlayer.play()
+                }
+            }
+        }
+    }
     DisposableEffect(lifecycleOwner, sharedExoPlayer, playerBundle, hostMainActivity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -2235,11 +2248,11 @@ private fun DramaPlayerPage(
             val playerPosMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
             val playerBuf = runCatching { (exoPlayer.bufferedPosition.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
 
-            val playerDuration = playerDurationMs / 1000L
+            val playerDuration = (playerDurationMs / 1000L).coerceAtMost(Int.MAX_VALUE.toLong())
             if (playerDuration > 0L) {
-                val durInt = playerDuration.toInt()
-                val posInt = (playerPosMs / 1000L).toInt().coerceIn(0, durInt)
-                val bufInt = playerBuf.toInt().coerceIn(0, durInt)
+                val durInt = playerDuration.toInt().coerceAtLeast(1)
+                val posInt = (playerPosMs / 1000L).coerceIn(0L, durInt.toLong()).toInt()
+                val bufInt = playerBuf.coerceIn(0L, durInt.toLong()).toInt()
                 if (durInt != timelineState.durationSec) timelineState.durationSec = durInt
                 if (bufInt != timelineState.bufferedSec) timelineState.bufferedSec = bufInt
                 val manualSeekCooldownActive =
@@ -4682,7 +4695,7 @@ private fun EpisodesBottomSheet(
                     }
                 } else {
                     val orderedRelated = remember(siblingSeasons, otherRelated) {
-                        siblingSeasons + otherRelated
+                        (siblingSeasons + otherRelated).distinctBy { it.id }
                     }
                     LazyColumn(
                         modifier = Modifier
@@ -5519,12 +5532,14 @@ private fun MoreControlsSheet(
             val activeSummary = remember(
                 uiState.stopAfterOneEp,
                 uiState.loopSingleEpisode,
+                uiState.pictureInPictureEnabled,
                 uiState.autoSkipIntroSec,
                 activeSleepMin
             ) {
                 buildList {
                     if (uiState.loopSingleEpisode) add("Loop EP")
                     if (uiState.stopAfterOneEp) add("1-EP")
+                    if (!uiState.pictureInPictureEnabled) add("PiP Off")
                     if (uiState.autoSkipIntroSec > 0) add("Skip ${uiState.autoSkipIntroSec}s")
                     if (activeSleepMin > 0) add("Sleep ${activeSleepMin}m")
                 }.joinToString(" · ")
@@ -5713,6 +5728,35 @@ private fun MoreControlsSheet(
                             checked = uiState.stopAfterOneEp,
                             onCheckedChange = { viewModel.setStopAfterOneEp(it) },
                             modifier = Modifier.testTag("more_stop_one_ep_switch")
+                        )
+                    }
+
+                    // Picture-in-Picture Mode
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { viewModel.setPictureInPictureEnabled(!uiState.pictureInPictureEnabled) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Picture-in-Picture",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = "Float video when switching apps",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = uiState.pictureInPictureEnabled,
+                            onCheckedChange = { viewModel.setPictureInPictureEnabled(it) },
+                            modifier = Modifier.testTag("more_pip_switch")
                         )
                     }
 

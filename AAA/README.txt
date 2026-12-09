@@ -1,22 +1,24 @@
-AuraStream v0.1.172 (versionCode 272) Release Package
+AuraStream v0.1.174 (versionCode 274) Release Bundle
 This App Created by AAA. All rights reserved.
 
-Included Release APKs:
-1. AuraStream_v0.1.172_personal_release.apk
-   - Edition: Personal Edition (100% Ad-Free)
-   - Package ID: com.aurastream.app
-   - Size: 5,424,895 bytes
-   - SHA-256: 04ce7ef4acec83fb4ca885440c8663819563fd290e4f36df979da29bc69f4e95
+Included Release APKs (Strictly Two Editions):
+1. AuraStream_v0.1.174_personal_release.apk
+   - Edition: Personal Edition (Ad-Free)
+   - Application ID: com.aurastream.app
+   - Size: 5,428,963 bytes
+   - SHA-256: 764af68aa9d15da1988c83700a0850fa9a2e85f1446141a0193cb001fd955a3d
 
-2. AuraStream_v0.1.172_public_ads_release.apk
-   - Edition: Public Ads Edition (Adsterra SmartLink & Banner Pacing)
-   - Package ID: com.aurastream.publicapp
-   - Size: 5,425,099 bytes
-   - SHA-256: e7c10d0faa58c68afcae4380284740506c83ab9e8f65334f7104a0fb19bf2ed8
+2. AuraStream_v0.1.174_public_ads_release.apk
+   - Edition: Public Edition (Adsterra)
+   - Application ID: com.aurastream.publicapp
+   - Size: 5,429,003 bytes
+   - SHA-256: d7c19586cda3a49d84409a53a160953d847779a3541c3ddd9bea697031f33ce8
 
-What Is New in v0.1.172:
-- Redesigned the Profile tab with a crisp YouTube-inspired hierarchy: borderless identity header with tonal quick-stat pills, high-contrast Download Folder vault promoted directly above the 16:9 History shelf, and a unified Library & Alerts Hub combining Release Reminders, Favorites, and Watch Later.
-- Fixed a crash risk in segmented device storage bars across Profile, Downloads, and Settings when StatFs reports zero or invalid storage bounds, guarding all Compose Row weights against NaN and non-positive values.
-- Hardened AuraApiClient.coalesceInFlight to evict completed, failed, or cancelled deferreds atomically so subsequent requests recover immediately without inheriting stale failures.
-- Fixed Episode Release Reminders edge cases: atomic state updates in markReminderEpisodesSeen, merged episode counts and completion flags when opening reminded dramas from stale cached cards, expanded deep-link fallback to watch history and offline media, generic-title overwrite protection during checks, and automatic retry recovery after cold-start network errors.
-- Verified 100% passing unit and Robolectric test suites (154 tests) across both Personal and Public editions with zero Android Lint errors.
+Highlights in v0.1.174:
+- Added a persisted Picture-in-Picture switch in Settings (and synced inside the player More menu) so users can turn floating Picture-in-Picture on or off at any time.
+- Upgraded Light Mode surfaces, Settings hero header and color-coded menu badges, Download Folder hero card, welcome brand badge, avatars, and thumbnail overlays with bright royal-blue, sky, indigo, and emerald palettes instead of dark cards.
+- Hardened app stability against Compose duplicate-key crashes across Profile, Downloads, Auth, and Related Dramas, popup WebView initialization failures, HLS duration and download ETA integer overflows, and finishing-activity Picture-in-Picture lifecycle crashes.
+
+Verification:
+- Verify APK checksums with: sha256sum -c SHA256SUMS.txt
+- Release page: https://github.com/cozgams/AuraStream/releases/tag/v0.1.174

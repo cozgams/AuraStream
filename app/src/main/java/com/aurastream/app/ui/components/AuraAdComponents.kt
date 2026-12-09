@@ -539,36 +539,38 @@ private fun AdsterraWebBannerCard(
                         resultMsg: Message?
                     ): Boolean {
                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                        val popupWebView = WebView(context).apply {
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    popup: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val popupUrl = request?.url?.toString().orEmpty()
-                                    val resolved = AuraAdsManager.resolveNonHttpOfferUrl(popupUrl) ?: popupUrl
-                                    if (resolved.startsWith("https://", ignoreCase = true) ||
-                                        resolved.startsWith("http://", ignoreCase = true)
-                                    ) {
-                                        AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
+                        val popupWebView = runCatching {
+                            WebView(context).apply {
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        popup: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val popupUrl = request?.url?.toString().orEmpty()
+                                        val resolved = AuraAdsManager.resolveNonHttpOfferUrl(popupUrl) ?: popupUrl
+                                        if (resolved.startsWith("https://", ignoreCase = true) ||
+                                            resolved.startsWith("http://", ignoreCase = true)
+                                        ) {
+                                            AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
+                                        }
+                                        runCatching { popup?.destroy() }
+                                        return true
                                     }
-                                    runCatching { popup?.destroy() }
-                                    return true
-                                }
 
-                                override fun onReceivedError(
-                                    popup: WebView?,
-                                    request: WebResourceRequest?,
-                                    error: WebResourceError?
-                                ) {
-                                    runCatching { popup?.destroy() }
-                                }
+                                    override fun onReceivedError(
+                                        popup: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        runCatching { popup?.destroy() }
+                                    }
 
-                                override fun onPageFinished(popup: WebView?, url: String?) {
-                                    popup?.postDelayed({ runCatching { popup.destroy() } }, 1_500L)
+                                    override fun onPageFinished(popup: WebView?, url: String?) {
+                                        popup?.postDelayed({ runCatching { popup.destroy() } }, 1_500L)
+                                    }
                                 }
                             }
-                        }
+                        }.getOrNull() ?: return false
                         view?.postDelayed({ runCatching { popupWebView.destroy() } }, 5_000L)
                         transport.webView = popupWebView
                         resultMsg.sendToTarget()

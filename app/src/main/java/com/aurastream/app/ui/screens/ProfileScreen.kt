@@ -396,8 +396,8 @@ fun ProfileScreen(
                         AuthMode.GUEST -> "Guest Viewer"
                     }
                     val avatarGradient = when (uiState.authMode) {
-                        AuthMode.EMAIL -> listOf(Color(0xFF16A34A), Color(0xFF15803D))
-                        AuthMode.GUEST -> listOf(Color(0xFF334155), Color(0xFF1E293B))
+                        AuthMode.EMAIL -> listOf(Color(0xFF10B981), Color(0xFF059669))
+                        AuthMode.GUEST -> listOf(Color(0xFF38BDF8), Color(0xFF6366F1))
                     }
                     val rawBio = profile?.desc?.trim().orEmpty()
                     val customBio = rawBio.takeIf {
@@ -713,13 +713,13 @@ fun ProfileScreen(
                         } / activeList.size).coerceIn(0, 100)
                     } else 0
                     val hasOnlyFailed = activeList.isNotEmpty() && failedQueueCount == activeList.size
-                    val vaultAccent = if (hasOnlyFailed) auraColors.danger else auraColors.accent
-                    val vaultSurface = if (auraColors.isDark) Color(0xFF141C2E) else Color(0xFF0F172A)
-                    val vaultBorder = if (hasOnlyFailed) {
-                        auraColors.danger.copy(alpha = 0.55f)
+                    val vaultAccent = if (hasOnlyFailed) Color(0xFFE11D48) else auraColors.accent
+                    val vaultGradientColors = if (hasOnlyFailed) {
+                        listOf(Color(0xFFE11D48), Color(0xFFF97316))
                     } else {
-                        auraColors.accent.copy(alpha = 0.38f)
+                        listOf(auraColors.accent, Color(0xFF0EA5E9))
                     }
+                    val vaultBorder = Color.White.copy(alpha = 0.28f)
                     val vaultSubtitle = when {
                         hasOnlyFailed -> "$failedQueueCount failed · Tap to retry"
                         activeWorkers.isNotEmpty() && totalSpeed > 0L ->
@@ -745,9 +745,9 @@ fun ProfileScreen(
                                 SubScreen.Downloads(if (activeList.isNotEmpty() && downloadsCount == 0) 1 else 0)
                             )
                         },
-                        shape = RoundedCornerShape(20.dp),
-                        color = vaultSurface,
-                        shadowElevation = if (auraColors.isDark) 0.dp else 5.dp,
+                        shape = RoundedCornerShape(22.dp),
+                        color = Color.Transparent,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 6.dp,
                         border = BorderStroke(1.dp, vaultBorder),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -756,18 +756,19 @@ fun ProfileScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .background(Brush.linearGradient(vaultGradientColors))
                                 .drawBehind {
                                     drawCircle(
                                         brush = Brush.radialGradient(
-                                            colors = listOf(vaultAccent.copy(alpha = 0.24f), Color.Transparent),
-                                            center = Offset(size.width * 0.14f, size.height * 0.25f),
+                                            colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                                            center = Offset(size.width * 0.88f, size.height * 0.15f),
                                             radius = size.width * 0.55f
                                         ),
                                         radius = size.width * 0.55f,
-                                        center = Offset(size.width * 0.14f, size.height * 0.25f)
+                                        center = Offset(size.width * 0.88f, size.height * 0.15f)
                                     )
                                 }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                .padding(horizontal = 16.dp, vertical = 15.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Row(
@@ -777,9 +778,9 @@ fun ProfileScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(44.dp)
-                                        .clip(RoundedCornerShape(13.dp))
-                                        .background(vaultAccent.copy(alpha = 0.22f))
-                                        .border(0.9.dp, vaultAccent.copy(alpha = 0.45f), RoundedCornerShape(13.dp)),
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color.White.copy(alpha = 0.20f))
+                                        .border(0.9.dp, Color.White.copy(alpha = 0.42f), RoundedCornerShape(14.dp)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
@@ -790,7 +791,7 @@ fun ProfileScreen(
                                         },
                                         contentDescription = "Download Folder",
                                         tint = Color.White,
-                                        modifier = Modifier.size(21.dp)
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(12.dp))
@@ -811,8 +812,8 @@ fun ProfileScreen(
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(50))
-                                                    .background(vaultAccent.copy(alpha = 0.28f))
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    .background(Color.White.copy(alpha = 0.24f))
+                                                    .padding(horizontal = 7.dp, vertical = 2.dp)
                                             ) {
                                                 Text(
                                                     text = "$activePercent%",
@@ -828,7 +829,7 @@ fun ProfileScreen(
                                     Text(
                                         text = vaultSubtitle,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFFCBD5E1),
+                                        color = Color.White.copy(alpha = 0.90f),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -837,14 +838,14 @@ fun ProfileScreen(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(50))
-                                        .background(vaultAccent)
+                                        .background(Color.White)
                                         .padding(horizontal = 15.dp, vertical = 8.dp)
                                 ) {
                                     Text(
                                         text = vaultCtaLabel,
                                         style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = vaultAccent
                                     )
                                 }
                             }
@@ -856,10 +857,10 @@ fun ProfileScreen(
                                         progress = { (activePercent / 100f).coerceIn(0f, 1f) },
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(4.5.dp)
+                                            .height(5.dp)
                                             .clip(RoundedCornerShape(50)),
-                                        color = auraColors.accent,
-                                        trackColor = Color.White.copy(alpha = 0.16f)
+                                        color = Color.White,
+                                        trackColor = Color.White.copy(alpha = 0.28f)
                                     )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -869,7 +870,7 @@ fun ProfileScreen(
                                         Text(
                                             text = activeFirst.title.substringBefore(" - EP").ifBlank { "Episode ${activeFirst.epNum}" },
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = Color(0xFFCBD5E1),
+                                            color = Color.White.copy(alpha = 0.92f),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
@@ -880,7 +881,7 @@ fun ProfileScreen(
                                             fontFamily = JetBrainsMono,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = Color(0xFF93C5FD)
+                                            color = Color.White
                                         )
                                     }
                                 }
@@ -895,9 +896,9 @@ fun ProfileScreen(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(4.5.dp)
+                                            .height(5.dp)
                                             .clip(RoundedCornerShape(50))
-                                            .background(Color.White.copy(alpha = 0.12f)),
+                                            .background(Color.White.copy(alpha = 0.24f)),
                                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         if (offlineFrac > 0f) {
@@ -905,20 +906,20 @@ fun ProfileScreen(
                                                 modifier = Modifier
                                                     .weight(offlineFrac)
                                                     .fillMaxHeight()
-                                                    .background(auraColors.accent)
+                                                    .background(Color.White)
                                             )
                                         }
                                         Box(
                                             modifier = Modifier
                                                 .weight(systemFrac)
                                                 .fillMaxHeight()
-                                                .background(Color.White.copy(alpha = 0.22f))
+                                                .background(Color.White.copy(alpha = 0.34f))
                                         )
                                         Box(
                                             modifier = Modifier
                                                 .weight(freeFrac)
                                                 .fillMaxHeight()
-                                                .background(Color(0xFF22C55E))
+                                                .background(Color(0xFF6EE7B7))
                                         )
                                     }
                                     Row(
@@ -930,7 +931,7 @@ fun ProfileScreen(
                                             text = "${formatBytes(freeDeviceBytes)} free · ~$capacityHevc HEVC eps fit",
                                             fontFamily = JetBrainsMono,
                                             fontSize = 10.sp,
-                                            color = Color(0xFF94A3B8),
+                                            color = Color.White.copy(alpha = 0.90f),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
@@ -941,8 +942,8 @@ fun ProfileScreen(
                                                 text = "$downloadedSeriesCount ${if (downloadedSeriesCount == 1) "folder" else "folders"}",
                                                 fontFamily = JetBrainsMono,
                                                 fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = Color(0xFF93C5FD)
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
                                             )
                                         }
                                     }
@@ -1016,7 +1017,7 @@ fun ProfileScreen(
                             }
                         } else {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(uiState.history.take(12), key = { it.id }) { item ->
+                                items(uiState.history.distinctBy { it.id }.take(12), key = { it.id }) { item ->
                                     val progressFraction = if (item.dur > 0) {
                                         (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.05f, 1f)
                                     } else 0.14f
@@ -1076,7 +1077,7 @@ fun ProfileScreen(
                                                     .align(Alignment.BottomEnd)
                                                     .padding(end = 6.dp, bottom = 7.dp)
                                                     .clip(RoundedCornerShape(5.dp))
-                                                    .background(Color(0xD9090D16))
+                                                    .background(auraColors.accent.copy(alpha = 0.90f))
                                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                                             ) {
                                                 Text(
@@ -1247,7 +1248,7 @@ fun ProfileScreen(
                                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 12.dp),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        items(reminders.take(8), key = { it.videoId }) { reminder ->
+                                        items(reminders.distinctBy { it.videoId }.take(8), key = { it.videoId }) { reminder ->
                                             ProfileReminderCard(
                                                 reminder = reminder,
                                                 onClick = { viewModel.openRemindedDrama(reminder) }
@@ -1315,7 +1316,8 @@ fun ProfileScreen(
                                 onAction = { viewModel.pushSubScreen(SubScreen.CommunityPosts) }
                             )
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                items(followedCreators, key = { it.id }) { creator ->
+                                val uniqueFollowedCreators = followedCreators.distinctBy { viewModel.creatorKey(it) }
+                                items(uniqueFollowedCreators, key = { viewModel.creatorKey(it) }) { creator ->
                                     Surface(
                                         onClick = { viewModel.pushSubScreen(SubScreen.CreatorProfile(creator)) },
                                         shape = RoundedCornerShape(14.dp),
@@ -1419,8 +1421,8 @@ fun ProfileScreen(
             currentName.ifBlank { uiState.authMode.label }
         }
         val dialogAvatarGradient = when (uiState.authMode) {
-            AuthMode.EMAIL -> listOf(Color(0xFF16A34A), Color(0xFF15803D))
-            AuthMode.GUEST -> listOf(Color(0xFF475569), Color(0xFF1E293B))
+            AuthMode.EMAIL -> listOf(Color(0xFF10B981), Color(0xFF059669))
+            AuthMode.GUEST -> listOf(Color(0xFF38BDF8), Color(0xFF6366F1))
         }
 
         ModalBottomSheet(
@@ -2033,7 +2035,7 @@ fun ProfileCollectionDetailScreen(
                                 )
                             }
                         } else {
-                            items(uiState.episodeReminders, key = { it.videoId }) { reminder ->
+                            items(uiState.episodeReminders.distinctBy { it.videoId }, key = { it.videoId }) { reminder ->
                                 val nextEp = (reminder.latestSeenEpisodeCount + 1)
                                     .coerceIn(1, reminder.lastKnownEpisodeCount.coerceAtLeast(1))
                                 Surface(
@@ -2162,7 +2164,7 @@ fun ProfileCollectionDetailScreen(
                                 )
                             }
                         } else {
-                            items(uiState.history, key = { it.id }) { item ->
+                            items(uiState.history.distinctBy { it.id }, key = { it.id }) { item ->
                                 val progress = if (item.dur > 0) {
                                     (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.03f, 1f)
                                 } else 0.1f
@@ -2374,7 +2376,7 @@ private fun ProfileReminderCard(
                         .align(Alignment.TopStart)
                         .padding(7.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (reminder.hasNewEpisodes) auraColors.accent else Color(0xCC090D16))
+                        .background(if (reminder.hasNewEpisodes) auraColors.accent else Color(0xE62563EB))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
@@ -2395,7 +2397,7 @@ private fun ProfileReminderCard(
                         .padding(end = 7.dp, bottom = 7.dp)
                         .size(26.dp)
                         .clip(CircleShape)
-                        .background(Color(0xCC090D16)),
+                        .background(auraColors.accent.copy(alpha = 0.90f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(

@@ -13,8 +13,10 @@ import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
 import com.sun.net.httpserver.HttpServer
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
@@ -40,13 +42,14 @@ class EpisodeReleaseRemindersAndHardeningTest {
     fun reminderTogglePersistsReloadsAndMergesAcrossAccounts() = runBlocking {
         Dispatchers.setMain(Dispatchers.Unconfined)
         val prevBase = AuraApiClient.currentBase
+        val createdVms = mutableListOf<AuraViewModel>()
         try {
             AuraApiClient.baseLineUrl = "http://127.0.0.1:9"
             val ctx = ApplicationProvider.getApplicationContext<Context>()
             val guestKey = "reminder_guest_${System.nanoTime()}"
             val emailKey = "reminder_email_${System.nanoTime()}"
             val guestRepo = AuraRepository(ctx, accountKey = guestKey)
-            val vm = AuraViewModel(guestRepo)
+            val vm = AuraViewModel(guestRepo).also { createdVms += it }
 
             val drama = VideoCard(
                 id = 7011,
@@ -70,7 +73,7 @@ class EpisodeReleaseRemindersAndHardeningTest {
             delay(200L)
 
             // Reload fresh ViewModel and confirm persistence
-            val reloaded = AuraViewModel(AuraRepository(ctx, accountKey = guestKey))
+            val reloaded = AuraViewModel(AuraRepository(ctx, accountKey = guestKey)).also { createdVms += it }
             assertTrue(reloaded.isEpisodeReminderEnabled(7011))
             assertEquals("Shadow Contract", reloaded.uiState.value.episodeReminders.first().title)
 
@@ -105,6 +108,7 @@ class EpisodeReleaseRemindersAndHardeningTest {
             reloaded.toggleEpisodeReminder(drama)
             assertFalse(reloaded.isEpisodeReminderEnabled(7011))
         } finally {
+            createdVms.forEach { it.viewModelScope.cancel() }
             AuraApiClient.baseLineUrl = prevBase
             Dispatchers.resetMain()
         }
@@ -116,6 +120,7 @@ class EpisodeReleaseRemindersAndHardeningTest {
         Dispatchers.setMain(Dispatchers.Unconfined)
         val prevBase = AuraApiClient.currentBase
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        var vm: AuraViewModel? = null
         try {
             server.createContext("/api/videos/8802") { exchange ->
                 val body = """
@@ -146,7 +151,7 @@ class EpisodeReleaseRemindersAndHardeningTest {
 
             val ctx = ApplicationProvider.getApplicationContext<Context>()
             val repo = AuraRepository(ctx, accountKey = "reminder_check_${System.nanoTime()}")
-            val vm = AuraViewModel(repo)
+            vm = AuraViewModel(repo)
 
             val initialCard = VideoCard(
                 id = 8802,
@@ -189,6 +194,8 @@ class EpisodeReleaseRemindersAndHardeningTest {
             assertEquals(0, vm.uiState.value.episodeReminders.first { it.videoId == 8802 }.newEpisodeCount)
             assertNull(EpisodeReleaseNotifier.buildNotificationCopy(vm.uiState.value.episodeReminders))
         } finally {
+            vm?.viewModelScope?.cancel()
+            delay(50L)
             server.stop(0)
             AuraApiClient.baseLineUrl = prevBase
             AuraApiClient.clearApiCache()
@@ -201,11 +208,12 @@ class EpisodeReleaseRemindersAndHardeningTest {
     fun recordWatchProgressNeverRegressesMetadataAndAdvancesReminderSeenCount() = runBlocking {
         Dispatchers.setMain(Dispatchers.Unconfined)
         val prevBase = AuraApiClient.currentBase
+        var vm: AuraViewModel? = null
         try {
             AuraApiClient.baseLineUrl = "http://127.0.0.1:9"
             val ctx = ApplicationProvider.getApplicationContext<Context>()
             val repo = AuraRepository(ctx, accountKey = "progress_guard_${System.nanoTime()}")
-            val vm = AuraViewModel(repo)
+            vm = AuraViewModel(repo)
 
             val richCard = VideoCard(
                 id = 9104,
@@ -238,6 +246,8 @@ class EpisodeReleaseRemindersAndHardeningTest {
             assertTrue(savedHist.isFinished)
             assertEquals(listOf("Revenge", "CEO"), savedHist.tags)
         } finally {
+            vm?.viewModelScope?.cancel()
+            delay(50L)
             AuraApiClient.baseLineUrl = prevBase
             Dispatchers.resetMain()
         }
@@ -333,11 +343,12 @@ class EpisodeReleaseRemindersAndHardeningTest {
     fun openRemindedDramaMergesUpdatedEpisodeCountIntoCachedCard() {
         Dispatchers.setMain(Dispatchers.Unconfined)
         val prevBase = AuraApiClient.currentBase
+        var vm: AuraViewModel? = null
         try {
             AuraApiClient.baseLineUrl = "http://127.0.0.1:9"
             val ctx = ApplicationProvider.getApplicationContext<Context>()
             val repo = AuraRepository(ctx, accountKey = "reminder_merge_${System.nanoTime()}")
-            val vm = AuraViewModel(repo)
+            vm = AuraViewModel(repo)
             val staleCard = VideoCard(
                 id = 61001,
                 title = "Moonlight Contract",
@@ -370,6 +381,54 @@ class EpisodeReleaseRemindersAndHardeningTest {
             assertTrue(openedCard.isFinished)
             assertEquals(11, vm.getActiveEpisode(61001))
         } finally {
+            vm?.viewModelScope?.cancel()
+            AuraApiClient.baseLineUrl = prevBase
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun appUpdaterCheckForUpdateRespectsCancellation() = runBlocking {
+        val job = kotlinx.coroutines.Job().apply { cancel() }
+        val thrown = runCatching {
+            kotlinx.coroutines.withContext(job) {
+                com.aurastream.app.data.AppUpdater.checkForUpdate("0.1.174")
+            }
+        }.exceptionOrNull()
+        assertTrue(
+            "Expected CancellationException when coroutine is already cancelled, got: $thrown",
+            thrown is kotlinx.coroutines.CancellationException
+        )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pictureInPicturePreferencePersistsAcrossReloadAndCreatorsUseUniqueKeys() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val prevBase = AuraApiClient.currentBase
+        val createdVms = mutableListOf<AuraViewModel>()
+        try {
+            AuraApiClient.baseLineUrl = "http://127.0.0.1:9"
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            val key = "pip_pref_${System.nanoTime()}"
+            val vm = AuraViewModel(AuraRepository(ctx, accountKey = key)).also { createdVms += it }
+
+            assertTrue("Picture-in-Picture should default to enabled", vm.uiState.value.pictureInPictureEnabled)
+            vm.setPictureInPictureEnabled(false)
+            assertFalse(vm.uiState.value.pictureInPictureEnabled)
+
+            delay(200L)
+
+            val reloaded = AuraViewModel(AuraRepository(ctx, accountKey = key)).also { createdVms += it }
+            assertFalse("Disabled Picture-in-Picture preference must persist across reload", reloaded.uiState.value.pictureInPictureEnabled)
+
+            // Verify two id=0 creators produce distinct keys so Compose LazyRow never crashes
+            val creatorA = Author(id = 0, name = "Studio Alpha")
+            val creatorB = Author(id = 0, name = "Studio Beta")
+            assertTrue(reloaded.creatorKey(creatorA) != reloaded.creatorKey(creatorB))
+        } finally {
+            createdVms.forEach { it.viewModelScope.cancel() }
+            delay(50L)
             AuraApiClient.baseLineUrl = prevBase
             Dispatchers.resetMain()
         }

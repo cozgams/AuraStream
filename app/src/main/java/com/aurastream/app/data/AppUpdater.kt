@@ -500,6 +500,8 @@ object AppUpdater {
                 }
             }
         }.recoverCatching { err ->
+            if (err is CancellationException) throw err
+            currentCoroutineContext().ensureActive()
             fetchStoreManifestFallback(currentVersion) ?: throw err
         }
     }
@@ -592,7 +594,9 @@ object AppUpdater {
 
                         override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                             if (cont.isActive) {
-                                cont.resumeWith(Result.success(response))
+                                cont.resume(response) { _, value, _ ->
+                                    runCatching { value.close() }
+                                }
                             } else {
                                 runCatching { response.close() }
                             }

@@ -164,6 +164,7 @@ class MainActivity : ComponentActivity() {
 
     internal fun syncPipParams(eligible: Boolean) {
         isVideoOrAdEligibleForPip = eligible
+        if (isFinishing || isDestroyed) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         ) {
@@ -187,6 +188,8 @@ class MainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         // Android 12+ (API 31+) enters PiP seamlessly via setAutoEnterEnabled(true) in syncPipParams.
         if (isVideoOrAdEligibleForPip &&
+            !isFinishing &&
+            !isDestroyed &&
             Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
             !isInPictureInPictureMode
@@ -457,8 +460,8 @@ fun AuraStreamApp(
 
         val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
 
-        LaunchedEffect(isOverVideo) {
-            (context as? MainActivity)?.syncPipParams(isOverVideo)
+        LaunchedEffect(isOverVideo, uiState.pictureInPictureEnabled) {
+            (context as? MainActivity)?.syncPipParams(isOverVideo && uiState.pictureInPictureEnabled)
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -860,8 +863,8 @@ private fun AuraBottomNavBar(
     }
 
     val useDarkDock = auraColors.isDark
-    val capsuleBg = if (useDarkDock) Color(0xEB0C1018) else Color(0xFCFFFFFF)
-    val capsuleBorder = if (useDarkDock) Color.White.copy(alpha = 0.14f) else Color(0x1F0F172A)
+    val capsuleBg = if (useDarkDock) auraColors.surface1.copy(alpha = 0.96f) else Color(0xFCFFFFFF)
+    val capsuleBorder = if (useDarkDock) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.16f)
 
     androidx.compose.material3.Surface(
         modifier = modifier.fillMaxWidth(),

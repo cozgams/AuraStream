@@ -225,9 +225,9 @@ fun AuthScreen(
                 // Official Brand Header with Cinema Badge
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = Color(0xFF000931),
-                    shadowElevation = if (auraColors.isDark) 6.dp else 12.dp,
-                    border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.35f)),
+                    color = if (auraColors.isDark) auraColors.surface2 else auraColors.surface1,
+                    shadowElevation = if (auraColors.isDark) 6.dp else 10.dp,
+                    border = BorderStroke(1.2.dp, auraColors.accent.copy(alpha = 0.35f)),
                     modifier = Modifier.size(68.dp)
                 ) {
                     Image(
@@ -288,7 +288,7 @@ fun AuthScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    items(savedAccounts, key = { it.email }) { acct ->
+                                    items(savedAccounts.distinctBy { it.email.lowercase() }, key = { it.email.lowercase() }) { acct ->
                                         val isSelectedEmail = email.trim().equals(acct.email, ignoreCase = true)
                                         Row(
                                             modifier = Modifier

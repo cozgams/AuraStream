@@ -368,76 +368,90 @@ object AesImageDecryptor {
 
         val sizeBucket = if (targetDim > 240) "lg" else "sm"
         val inFlightKey = "$sizeBucket:$resolved"
-        val existingDeferred = inFlight[inFlightKey]
-        if (existingDeferred != null && !existingDeferred.isCancelled) {
-            return existingDeferred.await()
-        }
+        while (true) {
+            val existingDeferred = inFlight[inFlightKey]
+            if (existingDeferred != null) {
+                if (!existingDeferred.isCompleted && !existingDeferred.isCancelled) {
+                    existingDeferred.start()
+                    return existingDeferred.await()
+                }
+                inFlight.remove(inFlightKey, existingDeferred)
+            }
 
-        // Run shared decode/download on a supervised scope so scrolling one card off-screen
-        // never cancels cover loading for other visible cards awaiting the same URL.
-        val candidate = fetchScope.async(start = CoroutineStart.LAZY) {
-            try {
-                // 1. Fast local disk cache hit without waiting on network fetch permits
-                readDiskCache(resolved)?.let { diskBytes ->
-                    val decoded = decodeSemaphore.withPermit {
-                        decodeScaledBitmap(diskBytes, targetDim)
+            // Run shared decode/download on a supervised scope so scrolling one card off-screen
+            // never cancels cover loading for other visible cards awaiting the same URL.
+            lateinit var candidate: Deferred<Bitmap?>
+            candidate = fetchScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    // 1. Fast local disk cache hit without waiting on network fetch permits
+                    readDiskCache(resolved)?.let { diskBytes ->
+                        val decoded = decodeSemaphore.withPermit {
+                            decodeScaledBitmap(diskBytes, targetDim)
+                        }
+                        if (decoded != null) {
+                            putInMemoryCache(resolved, decoded)
+                            return@async decoded
+                        }
                     }
-                    if (decoded != null) {
-                        putInMemoryCache(resolved, decoded)
-                        return@async decoded
+
+                    // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling,
+                    // unless caller explicitly requested a cooldown-bypassing retry.
+                    val now = System.currentTimeMillis()
+                    val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
+                    if (!bypassCooldown && blockedUntil > now) {
+                        return@async null
                     }
-                }
 
-                // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling,
-                // unless caller explicitly requested a cooldown-bypassing retry.
-                val now = System.currentTimeMillis()
-                val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
-                if (!bypassCooldown && blockedUntil > now) {
-                    return@async null
-                }
+                    // 2. Bounded-concurrency network download (separated from decode semaphore)
+                    val rawBytes = networkFetchSemaphore.withPermit {
+                        downloadWithFallback(resolved, refererBase)
+                    }
+                    if (rawBytes == null) {
+                        failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+                        return@async null
+                    }
 
-                // 2. Bounded-concurrency network download (separated from decode semaphore)
-                val rawBytes = networkFetchSemaphore.withPermit {
-                    downloadWithFallback(resolved, refererBase)
-                }
-                if (rawBytes == null) {
-                    failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
-                    return@async null
-                }
+                    val (plain, bitmap) = decodeSemaphore.withPermit {
+                        val dec = decryptCoverBytes(rawBytes)
+                        val bmp = decodeScaledBitmap(dec, targetDim)
+                            ?: if (dec !== rawBytes) decodeScaledBitmap(rawBytes, targetDim) else null
+                        dec to bmp
+                    }
 
-                val (plain, bitmap) = decodeSemaphore.withPermit {
-                    val dec = decryptCoverBytes(rawBytes)
-                    val bmp = decodeScaledBitmap(dec, targetDim)
-                        ?: if (dec !== rawBytes) decodeScaledBitmap(rawBytes, targetDim) else null
-                    dec to bmp
+                    if (bitmap != null) {
+                        failedUrlUntilMs.remove(resolved)
+                        putInMemoryCache(resolved, bitmap)
+                        val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
+                        writeDiskCache(resolved, bytesToStore)
+                    } else {
+                        failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+                    }
+                    bitmap
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    inFlight.remove(inFlightKey, candidate)
                 }
+            }
 
-                if (bitmap != null) {
-                    failedUrlUntilMs.remove(resolved)
-                    putInMemoryCache(resolved, bitmap)
-                    val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
-                    writeDiskCache(resolved, bytesToStore)
-                } else {
-                    failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+            val raced = inFlight.putIfAbsent(inFlightKey, candidate)
+            if (raced == null) {
+                candidate.invokeOnCompletion {
+                    inFlight.remove(inFlightKey, candidate)
                 }
-                bitmap
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
+                candidate.start()
+                return candidate.await()
+            } else {
+                candidate.cancel()
+                if (!raced.isCompleted && !raced.isCancelled) {
+                    raced.start()
+                    return raced.await()
+                }
+                inFlight.remove(inFlightKey, raced)
             }
         }
-
-        val activeDeferred = inFlight.putIfAbsent(inFlightKey, candidate) ?: candidate
-        if (activeDeferred === candidate) {
-            candidate.invokeOnCompletion {
-                inFlight.remove(inFlightKey, candidate)
-            }
-            candidate.start()
-        } else {
-            candidate.cancel()
-        }
-        return activeDeferred.await()
     }
 
     private fun putInMemoryCache(key: String, bitmap: Bitmap) {

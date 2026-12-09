@@ -135,9 +135,20 @@ class AuraComposeUiCujTests {
             }
             composeRule.waitForIdle()
 
-            // Verify defaults and toggle Instant Episode Pre-Buffering + 1-Episode Home Mode
+            // Verify defaults and toggle Picture-in-Picture, Instant Episode Pre-Buffering + 1-Episode Home Mode
+            assertTrue(viewModel.uiState.value.pictureInPictureEnabled)
             assertTrue(viewModel.uiState.value.nextEpisodePreload)
             assertFalse(viewModel.uiState.value.stopAfterOneEp)
+
+            composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_pip_switch"))
+            composeRule.onNodeWithTag("settings_pip_switch")
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+            assertFalse("Picture-in-Picture switch should toggle off", viewModel.uiState.value.pictureInPictureEnabled)
+            composeRule.onNodeWithTag("settings_pip_switch").performClick()
+            composeRule.waitForIdle()
+            assertTrue("Picture-in-Picture switch should toggle back on", viewModel.uiState.value.pictureInPictureEnabled)
 
             composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_prebuffer_switch"))
             composeRule.onNodeWithTag("settings_prebuffer_switch")

@@ -816,7 +816,7 @@ fun DownloadsStudioScreen(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomCenter)
                                                     .fillMaxWidth()
-                                                    .background(Color(0xCC090D16))
+                                                    .background(auraColors.accent.copy(alpha = 0.90f))
                                                     .padding(vertical = 2.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
@@ -985,7 +985,7 @@ fun DownloadsStudioScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                                             ) {
                                                 items(
-                                                    items = sortedEps,
+                                                    items = sortedEps.distinctBy { it.epNum },
                                                     key = { "${it.videoId}_${it.epNum}" }
                                                 ) { epItem ->
                                                     val hist = seriesHistory
@@ -1034,7 +1034,7 @@ fun DownloadsStudioScreen(
                                                                     .align(Alignment.TopStart)
                                                                     .padding(5.dp)
                                                                     .clip(RoundedCornerShape(5.dp))
-                                                                    .background(Color(0xCC090D16))
+                                                                    .background(auraColors.accent.copy(alpha = 0.90f))
                                                                     .padding(horizontal = 5.dp, vertical = 1.5.dp)
                                                             ) {
                                                                 Text(
@@ -1052,7 +1052,7 @@ fun DownloadsStudioScreen(
                                                                         .padding(5.dp)
                                                                         .clip(RoundedCornerShape(5.dp))
                                                                         .background(
-                                                                            if (isWatchedEp) Color(0xD9065F46) else auraColors.accent
+                                                                            if (isWatchedEp) Color(0xFF059669) else auraColors.accent
                                                                         )
                                                                         .padding(horizontal = 5.dp, vertical = 1.5.dp)
                                                                 ) {
@@ -1282,7 +1282,7 @@ fun DownloadsStudioScreen(
                             }
                         }
 
-                        items(activeList, key = { it.key }) { item ->
+                        items(activeList.distinctBy { it.key }, key = { it.key }) { item ->
                             val knownMeta = uiState.knownVideos[item.videoId]
                             val detailMeta = uiState.detailCache[item.videoId]
                             val bestTitle = sequenceOf(
@@ -1464,7 +1464,7 @@ fun DownloadsStudioScreen(
                             .heightIn(max = 320.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(folderEps, key = { it.epNum }) { ep ->
+                        items(folderEps.distinctBy { it.epNum }, key = { it.epNum }) { ep ->
                             val isChecked = selectedEpNums.contains(ep.epNum)
                             val isWatched = watchedEpNums.contains(ep.epNum)
                             val isResume = seriesHistory?.ep == ep.epNum && !isWatched
@@ -2048,7 +2048,9 @@ private fun QueueItemCard(
     val isActive = item.isActivelyDownloading && !isFailed && !isPaused && waiting == null
     val cleanTitle = resolvedTitle.ifBlank { item.title.substringBefore(" - EP").ifBlank { item.title } }
     val etaSeconds = if (isActive && item.speedBytesPerSec > 0L && displayTotal > displayDownloaded) {
-        ((displayTotal - displayDownloaded) / item.speedBytesPerSec).toInt()
+        ((displayTotal - displayDownloaded) / item.speedBytesPerSec)
+            .coerceIn(0L, Int.MAX_VALUE.toLong())
+            .toInt()
     } else 0
     val etaLabel = if (etaSeconds >= 60) "ETA ${etaSeconds / 60}m ${etaSeconds % 60}s" else "ETA ${etaSeconds}s"
     val borderColor = when {
@@ -2095,7 +2097,7 @@ private fun QueueItemCard(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .background(Color(0xD9090D16))
+                            .background(auraColors.accent.copy(alpha = 0.90f))
                             .padding(vertical = 2.dp),
                         contentAlignment = Alignment.Center
                     ) {

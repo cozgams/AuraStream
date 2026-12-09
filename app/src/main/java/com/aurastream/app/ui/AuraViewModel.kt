@@ -185,6 +185,7 @@ data class AuraUiState(
     val manualDownloadRequestCount: Int = 0,
     val episodeReminders: List<EpisodeReminder> = emptyList(),
     val episodeReleaseNotificationsEnabled: Boolean = true,
+    val pictureInPictureEnabled: Boolean = true,
     val isCheckingEpisodeReminders: Boolean = false,
     val lastEpisodeReminderCheckAt: Long = 0L,
     val reminderOptInRequestCount: Int = 0,
@@ -389,7 +390,8 @@ class AuraViewModel(
                 accountEmail = accountEmail,
                 baseLineUrl = api.currentBase,
                 episodeReminders = sortEpisodeReminders(vault.episodeReminders),
-                episodeReleaseNotificationsEnabled = vault.episodeReleaseNotificationsEnabled
+                episodeReleaseNotificationsEnabled = vault.episodeReleaseNotificationsEnabled,
+                pictureInPictureEnabled = vault.pictureInPictureEnabled
             )
         }
 
@@ -664,7 +666,8 @@ class AuraViewModel(
             pendingDownloads = pendingList,
             videoScaleMode = s.videoScaleMode.name,
             episodeReminders = s.episodeReminders,
-            episodeReleaseNotificationsEnabled = s.episodeReleaseNotificationsEnabled
+            episodeReleaseNotificationsEnabled = s.episodeReleaseNotificationsEnabled,
+            pictureInPictureEnabled = s.pictureInPictureEnabled
         )
     }
 
@@ -5600,6 +5603,12 @@ class AuraViewModel(
         persistVault()
     }
 
+    fun setPictureInPictureEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(pictureInPictureEnabled = enabled) }
+        persistVault()
+        showToast(if (enabled) "Picture-in-Picture enabled" else "Picture-in-Picture turned off")
+    }
+
     fun setSwipeEp(enabled: Boolean) {
         _uiState.update { it.copy(swipeEp = enabled) }
         saveLocalOnly()
@@ -6179,7 +6188,9 @@ class AuraViewModel(
                 }
                 if (_uiState.value.autoLine) {
                     val fastest = results.filter { it.ok }.minByOrNull { it.ms }
-                    if (fastest != null) {
+                    if (fastest != null &&
+                        !fastest.url.trim().trimEnd('/').equals(api.currentBase.trim().trimEnd('/'), ignoreCase = true)
+                    ) {
                         selectBaseLine(fastest.url, silent = true)
                     }
                 }
@@ -6216,7 +6227,12 @@ class AuraViewModel(
                         )
                     }
                     saveLocalOnly()
-                    showToast("Switched to fastest mirror (${fastest.name}, ${fastest.ms} ms)")
+                    val displayNode = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                        com.aurastream.app.data.AuraSecurityGuard.publicSafeNodeName(fastest.url)
+                    } else {
+                        fastest.name
+                    }
+                    showToast("Switched to fastest mirror ($displayNode, ${fastest.ms} ms)")
                     if (videoId > 0 && epNum > 0) {
                         ensureVideoDetailLoaded(videoId, epNum, forceRefreshPlay = true)
                     }

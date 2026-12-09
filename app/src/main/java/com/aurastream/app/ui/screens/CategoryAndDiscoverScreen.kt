@@ -1936,8 +1936,8 @@ fun PostDetailScreen(
                                 .align(Alignment.Center)
                                 .size(54.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xAA090D16))
-                                .border(1.2.dp, Color.White.copy(alpha = 0.75f), CircleShape),
+                                .background(auraColors.accent.copy(alpha = 0.92f))
+                                .border(1.5.dp, Color.White.copy(alpha = 0.9f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -1955,14 +1955,14 @@ fun PostDetailScreen(
                                     .align(Alignment.TopEnd)
                                     .padding(10.dp)
                                     .clip(RoundedCornerShape(50))
-                                    .background(Color(0xCC090D16))
-                                    .border(0.8.dp, Color(0xFF34D399), RoundedCornerShape(50))
+                                    .background(Color(0xFF059669).copy(alpha = 0.92f))
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(50))
                                     .padding(horizontal = 9.dp, vertical = 4.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.OfflinePin,
                                     contentDescription = "Saved offline",
-                                    tint = Color(0xFF34D399),
+                                    tint = Color.White,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(

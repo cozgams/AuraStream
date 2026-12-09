@@ -310,6 +310,7 @@ fun SettingsScreen(
                             title = "Instant Pre-Buffering",
                             subtitle = "Warm up the next episode for zero-wait starts",
                             checked = uiState.nextEpisodePreload,
+                            iconTint = Color(0xFFF59E0B),
                             testTag = "settings_prebuffer_switch",
                             onCheckedChange = { viewModel.setNextEpisodePreload(it) }
                         )
@@ -319,6 +320,7 @@ fun SettingsScreen(
                             title = "1-Episode Home Mode",
                             subtitle = "Advance to the next drama after one episode on Home",
                             checked = uiState.stopAfterOneEp,
+                            iconTint = Color(0xFF6366F1),
                             testTag = "settings_stop_one_ep_switch",
                             onCheckedChange = { viewModel.setStopAfterOneEp(it) }
                         )
@@ -328,7 +330,18 @@ fun SettingsScreen(
                             title = "Mute on Startup",
                             subtitle = "Begin video playback muted when opening the app",
                             checked = uiState.muteOnStartup,
+                            iconTint = Color(0xFFE11D48),
                             onCheckedChange = { viewModel.setMuteOnStartup(it) }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.PictureInPictureAlt,
+                            title = "Picture-in-Picture",
+                            subtitle = "Float video and ad breaks when switching apps",
+                            checked = uiState.pictureInPictureEnabled,
+                            iconTint = Color(0xFF0EA5E9),
+                            testTag = "settings_pip_switch",
+                            onCheckedChange = { viewModel.setPictureInPictureEnabled(it) }
                         )
                         SettingsDivider()
                         SettingsToggleRow(
@@ -336,6 +349,7 @@ fun SettingsScreen(
                             title = "Episode Release Alerts",
                             subtitle = "Notify when reminded dramas drop new episodes",
                             checked = uiState.episodeReleaseNotificationsEnabled,
+                            iconTint = Color(0xFF8B5CF6),
                             testTag = "settings_release_alerts_switch",
                             onCheckedChange = { viewModel.setEpisodeReleaseNotificationsEnabled(it) }
                         )
@@ -351,6 +365,7 @@ fun SettingsScreen(
                                 else -> "Run"
                             },
                             trailingColor = if (uiState.systemHealthReport?.allHealthy == true) auraColors.success else auraColors.accent,
+                            iconTint = Color(0xFF10B981),
                             testTag = "settings_system_health_button",
                             onClick = {
                                 showHealthDialog = true
@@ -410,8 +425,8 @@ fun SettingsScreen(
                         ) {
                             SettingsIconBadge(
                                 icon = Icons.Default.CleaningServices,
-                                tint = auraColors.accent,
-                                containerColor = auraColors.accentSoft
+                                tint = Color(0xFF0D9488),
+                                containerColor = Color(0xFF0D9488).copy(alpha = 0.13f)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -462,8 +477,8 @@ fun SettingsScreen(
                         ) {
                             SettingsIconBadge(
                                 icon = Icons.Default.Tune,
-                                tint = auraColors.textSecondary,
-                                containerColor = auraColors.surface2
+                                tint = Color(0xFF6366F1),
+                                containerColor = Color(0xFF6366F1).copy(alpha = 0.13f)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -889,70 +904,84 @@ private fun SettingsHeroOverviewCard(
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = auraColors.surface1,
-        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
-        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+        border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.22f)),
+        shadowElevation = if (auraColors.isDark) 0.dp else 4.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(auraColors.accent, Color(0xFF0EA5E9))
+                        )
+                    )
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.aura_logo),
-                        contentDescription = "AuraStream",
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                    )
-                    Column {
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = auraColors.textPrimary
-                        )
-                        Text(
-                            text = if (AuraSecurityGuard.isPublicRestrictedUi) {
-                                "v${BuildConfig.VERSION_NAME} · Created by AAA"
-                            } else {
-                                "v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = auraColors.textMuted
-                        )
-                    }
-                }
-                if (hasUpdate) {
-                    Surface(
-                        onClick = onCheckUpdates,
-                        shape = RoundedCornerShape(50),
-                        color = auraColors.accent
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = "Update",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = auraColors.onAccent,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(13.dp),
+                            color = Color.White,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.aura_logo),
+                                contentDescription = "AuraStream",
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(13.dp))
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                                    "v${BuildConfig.VERSION_NAME} · Created by AAA"
+                                } else {
+                                    "v${BuildConfig.VERSION_NAME} · ${AuraAdsManager.editionShortLabel()}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.88f)
+                            )
+                        }
+                    }
+                    if (hasUpdate) {
+                        Surface(
+                            onClick = onCheckUpdates,
+                            shape = RoundedCornerShape(50),
+                            color = Color.White
+                        ) {
+                            Text(
+                                text = "Update",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = auraColors.accent,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 HeroStatTile(
@@ -960,6 +989,7 @@ private fun SettingsHeroOverviewCard(
                     label = "Network",
                     value = networkLabel,
                     dotColor = networkDotColor,
+                    accentTint = Color(0xFF10B981),
                     onClick = onOpenNetworkCheck,
                     testTag = "settings_hero_network_tile",
                     modifier = Modifier.weight(1f)
@@ -969,6 +999,7 @@ private fun SettingsHeroOverviewCard(
                     label = "Storage",
                     value = storageLabel,
                     dotColor = auraColors.accent,
+                    accentTint = auraColors.accent,
                     onClick = onOpenDownloads,
                     testTag = "settings_hero_storage_tile",
                     modifier = Modifier.weight(1f)
@@ -978,6 +1009,7 @@ private fun SettingsHeroOverviewCard(
                     label = "Version",
                     value = updateLabel,
                     dotColor = if (hasUpdate) auraColors.accent else auraColors.success,
+                    accentTint = Color(0xFF6366F1),
                     onClick = onCheckUpdates,
                     testTag = "settings_hero_update_tile",
                     modifier = Modifier.weight(1f)
@@ -993,6 +1025,7 @@ private fun HeroStatTile(
     label: String,
     value: String,
     dotColor: Color,
+    accentTint: Color,
     onClick: () -> Unit,
     testTag: String,
     modifier: Modifier = Modifier
@@ -1001,8 +1034,8 @@ private fun HeroStatTile(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(16.dp),
-        color = auraColors.surface2,
-        border = BorderStroke(0.6.dp, auraColors.borderSubtle.copy(alpha = 0.7f)),
+        color = if (auraColors.isDark) auraColors.surface2 else accentTint.copy(alpha = 0.08f),
+        border = BorderStroke(0.75.dp, accentTint.copy(alpha = if (auraColors.isDark) 0.25f else 0.20f)),
         modifier = modifier
             .heightIn(min = 66.dp)
             .testTag(testTag)
@@ -1021,8 +1054,8 @@ private fun HeroStatTile(
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = auraColors.textMuted,
-                    modifier = Modifier.size(14.dp)
+                    tint = accentTint,
+                    modifier = Modifier.size(15.dp)
                 )
                 Box(
                     modifier = Modifier
