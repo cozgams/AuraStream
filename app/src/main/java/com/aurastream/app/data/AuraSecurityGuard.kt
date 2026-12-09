@@ -166,8 +166,7 @@ object AuraSecurityGuard {
     /**
      * Encodes internal upstream node URLs into opaque storage aliases (`aura://node-alpha`,
      * `aura://node-beta`, `aura://node-gamma`) so raw upstream domain names are never persisted in
-     * plaintext inside SharedPreferences or Firebase Firestore documents. Custom third-party or
-     * local test URLs pass through unchanged.
+     * plaintext inside SharedPreferences. Custom third-party or local test URLs pass through unchanged.
      */
     fun encodeNodeAliasForStorage(urlOrAlias: String?): String {
         val cleaned = urlOrAlias?.trim()?.trimEnd('/').orEmpty()
@@ -202,8 +201,8 @@ object AuraSecurityGuard {
     }
 
     /**
-     * XOR-encodes a user-provided API key into an opaque `obf1:<hex>` token so raw `AIza...`
-     * strings are never stored in plaintext inside SharedPreferences or Firebase Firestore documents.
+     * XOR-encodes a secret string into an opaque `obf1:<hex>` token so sensitive strings
+     * are never stored in plaintext inside SharedPreferences.
      */
     fun encodeSecretTokenForStorage(rawSecret: String?): String {
         val clean = rawSecret?.trim().orEmpty()

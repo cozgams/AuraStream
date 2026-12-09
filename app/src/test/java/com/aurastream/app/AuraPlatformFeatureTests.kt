@@ -110,9 +110,9 @@ class AuraPlatformFeatureTests {
         assertTrue(store.listSavedEmailAccounts().isEmpty())
         assertFalse(store.removeSavedEmailAccount("alice.cooper@example.com"))
 
-        // Google account key sanitization
-        val gKey = LocalAccountStore.computeGoogleAccountKey("uid/123?abc_XYZ-9")
-        assertEquals("google_uid123abc_XYZ-9", gKey)
+        // Email account key normalization
+        val eKey = LocalAccountStore.computeEmailAccountKey("  Alice.Cooper@Example.COM ")
+        assertTrue(eKey.startsWith("email_"))
     }
 
     @Test
@@ -309,8 +309,6 @@ class AuraPlatformFeatureTests {
 
             val vm = AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = AuthMode.GUEST,
                 accountDisplayName = "Tester"
             )
@@ -341,9 +339,6 @@ class AuraPlatformFeatureTests {
             vm.setPlaybackSpeed(1.5f)
             vm.toggleMute()
             vm.setAutoSkipIntro(15)
-            vm.setAudioSyncOffset(-100)
-            vm.setUseEnglishDubAudio(false)
-            vm.setAutoDubOfflineVideos(false)
 
             val st = vm.uiState.value
             assertTrue(st.likes.contains(8801))
@@ -357,9 +352,6 @@ class AuraPlatformFeatureTests {
             assertEquals(1.5f, st.playbackSpeed, 0.01f)
             assertTrue(st.isMuted)
             assertEquals(15, st.autoSkipIntroSec)
-            assertEquals(-100, st.audioSyncOffsetMs)
-            assertFalse(st.useEnglishDubAudio)
-            assertFalse(st.autoDubOfflineVideos)
 
             // Record progress and verify resume position lookup
             vm.recordWatchProgress(drama, epNum = 2, positionSec = 42, durationSec = 120)
@@ -508,8 +500,6 @@ class AuraPlatformFeatureTests {
 
             val vm = AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = AuthMode.GUEST,
                 accountDisplayName = "Tester"
             )
@@ -638,24 +628,9 @@ class AuraPlatformFeatureTests {
             val repo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "test_player")
             val vm = AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = AuthMode.GUEST,
                 accountDisplayName = "Viewer"
             )
-
-            // English voice dub toggle defaults to enabled (original muted)
-            assertTrue(vm.uiState.value.useEnglishDubAudio)
-            vm.setUseEnglishDubAudio(false)
-            assertFalse(vm.uiState.value.useEnglishDubAudio)
-            vm.setUseEnglishDubAudio(true)
-            assertTrue(vm.uiState.value.useEnglishDubAudio)
-
-            // Audio sync offset clamping
-            vm.setAudioSyncOffset(125)
-            assertEquals(125, vm.uiState.value.audioSyncOffsetMs)
-            vm.setAudioSyncOffset(-650)
-            assertEquals(-500, vm.uiState.value.audioSyncOffsetMs)
 
             // Stream quality mode
             vm.setStreamQualityMode(com.aurastream.app.data.StreamQualityMode.HIGH)
@@ -789,8 +764,6 @@ class AuraPlatformFeatureTests {
             val repo = AuraRepository(null, prefs, mediaDirOverride = tempDir, accountKey = "guard_test")
             val vm = AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = AuthMode.GUEST,
                 accountDisplayName = "GuardTester"
             )
@@ -855,8 +828,6 @@ class AuraPlatformFeatureTests {
             )
             val vm = AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = AuthMode.GUEST,
                 accountDisplayName = "Tester"
             )
@@ -978,57 +949,6 @@ class AuraPlatformFeatureTests {
     }
 
     @Test
-    fun dubAudioTimelineProcessor_concatFilesRespectsByteCapAndResolvesHls() {
-        val tempDir = Files.createTempDirectory("aura_dub_cap_test").toFile()
-        try {
-            val part1 = File(tempDir, "p1.bin").apply { writeBytes(ByteArray(300_000) { 0x11 }) }
-            val part2 = File(tempDir, "p2.bin").apply { writeBytes(ByteArray(300_000) { 0x22 }) }
-            val merged = File(tempDir, "merged.bin")
-
-            val ok = DubAudioTimelineProcessor.concatFiles(listOf(part1, part2), merged, 350_000L)
-            assertTrue(ok)
-            assertEquals("concatFiles must enforce maxBytes inside copy loop", 350_000L, merged.length())
-
-            val episodeDir = OfflineVoiceDubber.resolveEpisodeDir(tempDir, 777, 1).apply { mkdirs() }
-            val segFile = File(episodeDir, "seg_0001.ts").apply { writeBytes(byteArrayOf(0x47, 0x01, 0x02)) }
-
-            val resolvedRel = DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "seg_0001.ts")
-            assertEquals(segFile.canonicalPath, resolvedRel?.canonicalPath)
-
-            val resolvedFileSlashUri = DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, segFile.toURI().toString())
-            assertEquals(segFile.canonicalPath, resolvedFileSlashUri?.canonicalPath)
-
-            val resolvedFileDoubleSlashUri = DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "file://${segFile.absolutePath}")
-            assertEquals(segFile.canonicalPath, resolvedFileDoubleSlashUri?.canonicalPath)
-
-            assertNull(DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "https://cdn.example.com/seg.ts"))
-            assertNull(DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "http://cdn.example.com/seg.ts"))
-            assertNull(DubAudioTimelineProcessor.resolveLocalHlsEntry(episodeDir, "   "))
-
-            val appCheckMsg = OfflineVoiceDubber.formatFriendlyDubError(
-                IllegalStateException("Error fetching App Check token: attestation invalid")
-            )
-            assertTrue(appCheckMsg.contains("App Check", ignoreCase = true))
-
-            val quotaMsg = OfflineVoiceDubber.formatFriendlyDubError(
-                IllegalStateException("HTTP 429 RESOURCE_EXHAUSTED quota")
-            )
-            if (AuraGeminiKeyManager.isPublicAdsEdition()) {
-                assertTrue(quotaMsg.contains("rate limit", ignoreCase = true))
-            } else {
-                assertTrue(quotaMsg.contains("busy", ignoreCase = true))
-            }
-
-            val cjkCleanMsg = OfflineVoiceDubber.formatFriendlyDubError(
-                IllegalStateException("配音失败 \u274C please retry")
-            )
-            assertFalse(DramaTranslator.containsCjk(cjkCleanMsg))
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun hybridDramaTranslator_preservesConcurrentInFlightFallbacksAndContextSessionId() = runBlocking {
         val prefs = InMemorySharedPreferences()
         val mediaRoot = Files.createTempDirectory("aura_inflight_test").toFile()
@@ -1076,8 +996,6 @@ class AuraPlatformFeatureTests {
             val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "ctx_sess_test")
             val vm = AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = AuthMode.GUEST,
                 accountDisplayName = "Tester"
             )

@@ -6,7 +6,7 @@
     <string name="nav_search">Search</string>
     <string name="nav_categories">Categories</string>
     <string name="nav_profile">Profile</string>
-    <string name="search_placeholder">Search dramas, actors, genres...</string>
+    <string name="search_placeholder">Search dramas, actors, genres&#8230;</string>
     <string name="continue_watching">Continue Watching</string>
     <string name="offline_hub">Offline Downloads Hub</string>
     <string name="settings_title">Settings</string>

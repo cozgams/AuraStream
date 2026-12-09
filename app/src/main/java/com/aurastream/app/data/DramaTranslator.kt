@@ -10,9 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
  * Combines:
  * - Tier 0: Persistent local disk + memory cache (instant O(1) hits)
  * - Tier 1: Curated drama/tag/studio glossary
- * - Tier 2: Firebase AI Logic (Gemini) batch translation for natural English
- * - Tier 3: Google ML Kit On-Device Zh->En neural translation (offline/fast fallback)
- * - Tier 4: Expanded phrase/character + Android ICU Pinyin transliteration fallback
+ * - Tier 2: Expanded phrase/character + Android ICU Pinyin transliteration fallback
  *   so distinct dramas never collapse into duplicate "Short Drama" placeholders.
  *
  * Guarantees zero untranslated Chinese characters in English mode and zero emojis.
@@ -22,7 +20,6 @@ object DramaTranslator {
 
     val translationVersion: StateFlow<Long> get() = HybridDramaTranslator.translationVersion
     val translationUpdates: SharedFlow<TranslationBatchDelta> get() = HybridDramaTranslator.translationUpdates
-    val lastAiError: StateFlow<String?> get() = HybridDramaTranslator.lastAiError
 
     fun init(context: Context) {
         HybridDramaTranslator.init(context)
@@ -545,7 +542,7 @@ object DramaTranslator {
         if (title.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(title)) return cleanPunctuation(title)
 
-        // Tier 0: Cached Gemini / ML Kit translation
+        // Tier 0: Cached local glossary translation
         HybridDramaTranslator.getCached(TranslationFieldKind.TITLE, title)?.let { cached ->
             if (!isGenericPlaceholderTitle(cached, title)) return cached
         }
@@ -717,7 +714,7 @@ object DramaTranslator {
         }
 
         // Avoid awkward half-pinyin + partial literal word mashups (e.g. "Hui Fu Shu Shi Zhong Qi Mortal Life"):
-        // when semantic coverage is low, emit clean full transliteration until Gemini/ML Kit provides the English title.
+        // when semantic coverage is low, emit clean full transliteration.
         val pinyin = collapseDuplicateWords(transliterateHanToLatin(title))
         if (pinyin.isNotEmpty() && !CJK_REGEX.containsMatchIn(pinyin)) {
             return pinyin
@@ -804,7 +801,7 @@ object DramaTranslator {
         val q = englishQuery.trim().lowercase()
         if (q.length < 2 || containsCjk(q)) return emptyList()
         val matches = linkedSetOf<String>()
-        // Include learned Gemini / ML Kit translations so searching any translated title works!
+        // Include learned local glossary translations so searching any translated title works.
         HybridDramaTranslator.reverseLookupChineseTerms(q, limit = 3).forEach { matches.add(it) }
         KNOWN_DRAMAS.forEach { (cn, en) ->
             if (en.lowercase().contains(q) || q.contains(en.lowercase())) {

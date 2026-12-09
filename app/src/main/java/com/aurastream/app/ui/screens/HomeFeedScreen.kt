@@ -124,9 +124,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
-import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -173,11 +171,7 @@ private data class DramaPlayerPageState(
     val autoSkipIntroSec: Int,
     val wifiTurboMode: Boolean,
     val sleepTimerTriggeredCount: Int,
-    val isProbingLines: Boolean,
-    val audioSyncOffsetMs: Int,
-    val activeDubAudioPath: String?,
-    val activeDubVersion: Long,
-    val dubBackgroundMixLevel: DubBackgroundMixLevel
+    val isProbingLines: Boolean
 )
 
 @Stable
@@ -520,15 +514,9 @@ fun HomeFeedScreen(
 
     DisposableEffect(sharedExoPlayer, context) {
         val appContext = context.applicationContext
-        val companionDubPlayer = playerBundle?.dubPlayer
         onDispose {
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching { WifiTurboController.setPlaybackTurboActive(appContext, false) }
-            }
-            runCatching {
-                companionDubPlayer?.stop()
-                companionDubPlayer?.clearMediaItems()
-                companionDubPlayer?.release()
             }
             runCatching {
                 sharedExoPlayer?.stop()
@@ -700,7 +688,6 @@ fun HomeFeedScreen(
         }
     }
     DisposableEffect(lifecycleOwner, sharedExoPlayer, playerBundle, hostMainActivity) {
-        val companionDub = playerBundle?.dubPlayer
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
@@ -712,7 +699,6 @@ fun HomeFeedScreen(
                                 wasPlayingBeforeBackground = true
                             }
                             sharedExoPlayer?.pause()
-                            companionDub?.pause()
                             WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
                         }
                     }
@@ -723,7 +709,6 @@ fun HomeFeedScreen(
                             wasPlayingBeforeBackground = true
                         }
                         sharedExoPlayer?.pause()
-                        companionDub?.pause()
                         WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
                     }
                 }
@@ -736,9 +721,6 @@ fun HomeFeedScreen(
                                 sharedExoPlayer.playbackState != Player.STATE_IDLE
                             ) {
                                 sharedExoPlayer.play()
-                                if (companionDub != null && companionDub.mediaItemCount > 0) {
-                                    companionDub.playWhenReady = true
-                                }
                             }
                         }
                     }
@@ -795,10 +777,9 @@ fun HomeFeedScreen(
         }
     }
 
-    // Pause video and companion dub decoders after actual vertical swipe movement so micro touch jitter never stutters
+    // Pause video decoder after actual vertical swipe movement so micro touch jitter never stutters
     LaunchedEffect(pagerState, sharedExoPlayer, playerBundle) {
         if (sharedExoPlayer == null) return@LaunchedEffect
-        val companionDub = playerBundle?.dubPlayer
         snapshotFlow {
             pagerState.isScrollInProgress &&
                 kotlin.math.abs(pagerState.currentPageOffsetFraction) > 0.05f
@@ -809,9 +790,6 @@ fun HomeFeedScreen(
                     runCatching {
                         if (sharedExoPlayer.isPlaying) {
                             sharedExoPlayer.pause()
-                        }
-                        if (companionDub?.isPlaying == true) {
-                            companionDub.pause()
                         }
                     }
                 }
@@ -910,8 +888,6 @@ fun HomeFeedScreen(
             val commentsCount = uiState.commentsByVideo[video.id]?.size ?: 0
             val activeEpisodeDownload = uiState.activeDownloads[playKey]
             val playError = uiState.playErrorByKey[playKey]
-            val activeDubAudioPath: String? = null
-            val activeDubVersion = 0L
             val pageState = remember(
                 pageDetail,
                 isFav,
@@ -933,11 +909,7 @@ fun HomeFeedScreen(
                 uiState.autoSkipIntroSec,
                 uiState.wifiTurboMode,
                 uiState.sleepTimerTriggeredCount,
-                uiState.isProbingLines,
-                uiState.audioSyncOffsetMs,
-                activeDubAudioPath,
-                activeDubVersion,
-                uiState.dubBackgroundMixLevel
+                uiState.isProbingLines
             ) {
                 DramaPlayerPageState(
                     detail = pageDetail,
@@ -960,11 +932,7 @@ fun HomeFeedScreen(
                     autoSkipIntroSec = uiState.autoSkipIntroSec,
                     wifiTurboMode = uiState.wifiTurboMode,
                     sleepTimerTriggeredCount = uiState.sleepTimerTriggeredCount,
-                    isProbingLines = uiState.isProbingLines,
-                    audioSyncOffsetMs = uiState.audioSyncOffsetMs,
-                    activeDubAudioPath = activeDubAudioPath,
-                    activeDubVersion = activeDubVersion,
-                    dubBackgroundMixLevel = uiState.dubBackgroundMixLevel
+                    isProbingLines = uiState.isProbingLines
                 )
             }
             val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size
@@ -1377,18 +1345,6 @@ fun HomeFeedScreen(
                         viewModel.loadRelatedAndSeasons(currentVideo)
                     }
                 }
-                val currentDubbedEpSet = remember(uiState.dubbedAudioPathsByKey, currentVideo.id) {
-                    val prefix = "${currentVideo.id}:"
-                    uiState.dubbedAudioPathsByKey.keys.mapNotNull { key ->
-                        if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
-                    }.toSet()
-                }
-                val currentDubbingEpSet = remember(uiState.dubbingKeys, currentVideo.id) {
-                    val prefix = "${currentVideo.id}:"
-                    uiState.dubbingKeys.mapNotNull { key ->
-                        if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
-                    }.toSet()
-                }
                 val currentActiveDownloadEpSet = remember(uiState.activeDownloads, currentVideo.id) {
                     uiState.activeDownloads.values
                         .filter { it.videoId == currentVideo.id }
@@ -1404,22 +1360,7 @@ fun HomeFeedScreen(
                     history = uiState.history,
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
-                    storyRecap = uiState.storyRecapByVideo[currentVideo.id],
-                    storyRecapEpisode = uiState.storyRecapEpisodeByVideo[currentVideo.id],
-                    isGeneratingRecap = uiState.isGeneratingRecapByVideo.contains(currentVideo.id),
-                    dubbedEpisodeSet = currentDubbedEpSet,
-                    dubbingEpisodeSet = currentDubbingEpSet,
                     activeDownloadEpisodeSet = currentActiveDownloadEpSet,
-                    onRequestStoryRecap = { force ->
-                        viewModel.requestStorySoFarRecap(currentVideo, currentEp, forceRefresh = force)
-                    },
-                    onCacheNextEpisodesWithDub = {
-                        viewModel.cacheNextEpisodesOfflineWithDub(
-                            video = currentVideo,
-                            fromEp = currentEp,
-                            count = 3
-                        )
-                    },
                     onSelectEpisode = { ep ->
                         val offlineIdx = contextEpisodeNumbers?.indexOf(ep) ?: -1
                         if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
@@ -1596,9 +1537,6 @@ private fun DramaPlayerPage(
     var bakedLetterboxZoom by remember(video.id, epNum) { mutableFloatStateOf(1f) }
     var activeTextureViewRef by remember(video.id) { mutableStateOf<TextureView?>(null) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
-    var lastPreparedDubPath by remember(video.id, epNum) { mutableStateOf<String?>(null) }
-    var lastPreparedDubVersion by remember(video.id, epNum) { mutableLongStateOf(-1L) }
-    var dubPlaybackFailed by remember(video.id, epNum, pageState.activeDubAudioPath, pageState.activeDubVersion) { mutableStateOf(false) }
 
     // Isolated timeline holder so 500ms playback updates NEVER recompose DramaPlayerPage or AndroidView
     val timelineState = bridge.timelineState
@@ -1680,8 +1618,6 @@ private fun DramaPlayerPage(
             delay(if (autoPlayerRetryCount <= 1) 900L else 2200L)
             pendingAutoPlayerRetry = false
             lastPreparedUrl = null
-            lastPreparedDubPath = null
-            lastPreparedDubVersion = -1L
             fallbackIndex = 0
             isBuffering = true
             isPlaying = true
@@ -1696,8 +1632,6 @@ private fun DramaPlayerPage(
             autoPlayerRetryCount = 0
             pendingAutoPlayerRetry = false
             lastPreparedUrl = null
-            lastPreparedDubPath = null
-            lastPreparedDubVersion = -1L
             fallbackIndex = 0
             isBuffering = true
             isPlaying = true
@@ -1760,7 +1694,6 @@ private fun DramaPlayerPage(
     }
 
     val exoPlayer = if (isActivePage) playerBundle?.player else null
-    val dubPlayer = if (isActivePage) playerBundle?.dubPlayer else null
 
     val latestCandidateStreams by rememberUpdatedState(candidateStreams)
     val latestTotalEpisodes by rememberUpdatedState(totalEpisodes)
@@ -1774,7 +1707,6 @@ private fun DramaPlayerPage(
     val latestOnAdvanceToNextSeries by rememberUpdatedState(onAdvanceToNextSeries)
     val latestPlayHeaders by rememberUpdatedState(playInfo?.headers)
     val latestAutoSkipIntroSec by rememberUpdatedState(pageState.autoSkipIntroSec)
-    val latestAudioSyncOffsetMs by rememberUpdatedState(pageState.audioSyncOffsetMs)
     val latestVideoScaleMode by rememberUpdatedState(videoScaleMode)
     val latestOnSetVideoScaleMode by rememberUpdatedState(onSetVideoScaleMode)
     val latestIsMuted by rememberUpdatedState(pageState.isMuted)
@@ -1825,22 +1757,6 @@ private fun DramaPlayerPage(
                 override fun onIsPlayingChanged(playingNow: Boolean) {
                     if (!isPreparedForActiveStream()) return
                     val readyPlaying = playingNow && exoPlayer.playbackState == Player.STATE_READY
-                    if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                        runCatching {
-                            if (dubPlayer.playWhenReady != readyPlaying) {
-                                dubPlayer.playWhenReady = readyPlaying
-                            }
-                            if (readyPlaying) {
-                                val targetDubMs = (exoPlayer.currentPosition + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                                val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
-                                if ((dubDurMs <= 0L || targetDubMs < dubDurMs - 100L) &&
-                                    kotlin.math.abs(dubPlayer.currentPosition - targetDubMs) > 65L
-                                ) {
-                                    dubPlayer.seekTo(targetDubMs)
-                                }
-                            }
-                        }
-                    }
                     if (readyPlaying) {
                         isBuffering = false
                         if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) {
@@ -1857,40 +1773,12 @@ private fun DramaPlayerPage(
                             reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
                     if (isExternalSystemChange && isPlaying != playWhenReady) {
                         isPlaying = playWhenReady
-                        if (!playWhenReady) {
-                            runCatching { dubPlayer?.playWhenReady = false }
-                        }
-                    }
-                }
-
-                override fun onPositionDiscontinuity(
-                    oldPosition: Player.PositionInfo,
-                    newPosition: Player.PositionInfo,
-                    reason: Int
-                ) {
-                    if (!isPreparedForActiveStream()) return
-                    if (dubPlayer != null && dubPlayer.mediaItemCount > 0 &&
-                        (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION || reason == Player.DISCONTINUITY_REASON_SEEK)
-                    ) {
-                        runCatching {
-                            val targetDubMs = (newPosition.positionMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                            dubPlayer.seekTo(targetDubMs)
-                            if (dubPlayer.playbackState == Player.STATE_IDLE) {
-                                dubPlayer.prepare()
-                            }
-                            dubPlayer.volume = if (latestIsMuted || dubPlaybackFailed) 0f else 1f
-                            dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
-                            dubPlayer.playWhenReady = exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying
-                        }
                     }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (!isPreparedForActiveStream()) return
                     isBuffering = playbackState == Player.STATE_BUFFERING
-                    if (playbackState == Player.STATE_BUFFERING && dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                        runCatching { dubPlayer.playWhenReady = false }
-                    }
                     if (playbackState == Player.STATE_READY) {
                         isBuffering = false
                         syncReadyFrameAndAspect(exoPlayer.videoSize)
@@ -1908,28 +1796,11 @@ private fun DramaPlayerPage(
                                 runCatching {
                                     val skipMs = skipSec * 1000L
                                     exoPlayer.seekTo(skipMs)
-                                    if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                                        dubPlayer.seekTo((skipMs + latestAudioSyncOffsetMs).coerceAtLeast(0L))
-                                    }
                                     timelineState.positionSec = skipSec
                                     timelineState.positionMs = skipMs
                                 }
                             } else {
                                 appliedIntroSkip = true
-                            }
-                        }
-                        if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                            runCatching {
-                                val targetDubMs = (exoPlayer.currentPosition + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                                val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
-                                if ((dubDurMs <= 0L || targetDubMs < dubDurMs - 140L) &&
-                                    kotlin.math.abs(dubPlayer.currentPosition - targetDubMs) > 80L
-                                ) {
-                                    dubPlayer.seekTo(targetDubMs)
-                                }
-                                dubPlayer.volume = if (latestIsMuted || dubPlaybackFailed) 0f else 1f
-                                dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
-                                dubPlayer.playWhenReady = exoPlayer.isPlaying
                             }
                         }
                     } else if (playbackState == Player.STATE_ENDED) {
@@ -1938,10 +1809,6 @@ private fun DramaPlayerPage(
                             runCatching {
                                 exoPlayer.seekTo(0L)
                                 exoPlayer.playWhenReady = true
-                                if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                                    dubPlayer.seekTo(latestAudioSyncOffsetMs.toLong().coerceAtLeast(0L))
-                                    dubPlayer.playWhenReady = true
-                                }
                             }
                         }
                         if (latestLoopSingleEpisode) {
@@ -1958,7 +1825,6 @@ private fun DramaPlayerPage(
                             isPlaying = false
                             runCatching {
                                 exoPlayer.pause()
-                                dubPlayer?.pause()
                             }
                             latestOnAdvanceToNextSeries?.invoke()
                         } else {
@@ -1997,22 +1863,16 @@ private fun DramaPlayerPage(
                         // Offline file failed while online: invalidate broken local verification and fall back cleanly to online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
                         lastPreparedUrl = null
-                        lastPreparedDubPath = null
-                        lastPreparedDubVersion = -1L
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
                     } else if (nextIndex < streams.size) {
                         lastPreparedUrl = null
-                        lastPreparedDubPath = null
-                        lastPreparedDubVersion = -1L
                         fallbackIndex = nextIndex
                     } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
                         autoRefreshedToken = true
                         autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
                         lastPreparedUrl = null
-                        lastPreparedDubPath = null
-                        lastPreparedDubVersion = -1L
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
@@ -2030,39 +1890,9 @@ private fun DramaPlayerPage(
                     }
                 }
             }
-            val dubListener = if (dubPlayer != null) {
-                object : Player.Listener {
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (!isPreparedForActiveStream()) return
-                        if (playbackState == Player.STATE_READY) {
-                            runCatching {
-                                val targetDubMs = (exoPlayer.currentPosition + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                                val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
-                                if ((dubDurMs <= 0L || targetDubMs < dubDurMs - 140L) &&
-                                    kotlin.math.abs(dubPlayer.currentPosition - targetDubMs) > 80L
-                                ) {
-                                    dubPlayer.seekTo(targetDubMs)
-                                }
-                                dubPlayer.volume = if (latestIsMuted || dubPlaybackFailed) 0f else 1f
-                                dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
-                                dubPlayer.playWhenReady =
-                                    exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying
-                            }
-                        }
-                    }
-                }
-            } else {
-                null
-            }
             exoPlayer.addListener(listener)
-            if (dubPlayer != null && dubListener != null) {
-                dubPlayer.addListener(dubListener)
-            }
             onDispose {
                 exoPlayer.removeListener(listener)
-                if (dubPlayer != null && dubListener != null) {
-                    dubPlayer.removeListener(dubListener)
-                }
             }
         }
     }
@@ -2153,9 +1983,6 @@ private fun DramaPlayerPage(
     LaunchedEffect(
         video.id,
         activeStreamUrl,
-        pageState.activeDubAudioPath,
-        pageState.activeDubVersion,
-        dubPlaybackFailed,
         isActivePage,
         isPagerSettled,
         streamExhausted,
@@ -2163,14 +1990,6 @@ private fun DramaPlayerPage(
         epNum
     ) {
         val activeBundle = playerBundle
-        val activeDubPath = if (!dubPlaybackFailed) {
-            pageState.activeDubAudioPath?.takeIf { path ->
-                path.isNotBlank() && File(path).let { f -> f.exists() && f.length() > 44L }
-            }
-        } else {
-            null
-        }
-        val activeDubVer = if (activeDubPath != null) pageState.activeDubVersion else 0L
         val expectedMediaUri = resolveExpectedMediaUri(activeStreamUrl)
         if (exoPlayer != null && isActivePage) {
             val loadedUri = runCatching {
@@ -2179,12 +1998,6 @@ private fun DramaPlayerPage(
             if (loadedUri != null && loadedUri != expectedMediaUri) {
                 firstFrameRendered = false
                 lastPreparedUrl = null
-                lastPreparedDubPath = null
-                lastPreparedDubVersion = -1L
-                runCatching {
-                    dubPlayer?.pause()
-                    dubPlayer?.clearMediaItems()
-                }
                 runCatching {
                     if (exoPlayer.isPlaying) {
                         exoPlayer.pause()
@@ -2231,46 +2044,7 @@ private fun DramaPlayerPage(
                 }
             }
 
-            // Sync companion English Voice Dub audio player seamlessly (0ms video hot-swap)
-            if (dubPlayer != null) {
-                if (activeDubPath != null) {
-                    if (lastPreparedDubPath != activeDubPath || lastPreparedDubVersion != activeDubVer) {
-                        lastPreparedDubPath = activeDubPath
-                        lastPreparedDubVersion = activeDubVer
-                        runCatching {
-                            val dubFile = File(activeDubPath)
-                            val dubItem = MediaItem.Builder()
-                                .setUri(Uri.fromFile(dubFile))
-                                .setMimeType(MimeTypes.AUDIO_WAV)
-                                .build()
-                            val dubSource = activeBundle.localProgressiveFactory.createMediaSource(dubItem)
-                            val startDubMs = (resolvedStartPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                            dubPlayer.setMediaSource(dubSource, startDubMs)
-                            dubPlayer.prepare()
-                        }.onFailure {
-                            dubPlaybackFailed = true
-                            lastPreparedDubPath = null
-                            lastPreparedDubVersion = -1L
-                        }
-                    }
-                    runCatching {
-                        dubPlayer.volume = if (pageState.isMuted) 0f else 1f
-                        dubPlayer.playbackParameters = PlaybackParameters(effectiveSpeedNow)
-                        dubPlayer.playWhenReady = shouldPlayNow &&
-                            exoPlayer.playbackState == Player.STATE_READY &&
-                            exoPlayer.isPlaying
-                    }
-                } else if (lastPreparedDubPath != null || dubPlayer.mediaItemCount > 0) {
-                    lastPreparedDubPath = null
-                    lastPreparedDubVersion = -1L
-                    runCatching {
-                        dubPlayer.pause()
-                        dubPlayer.clearMediaItems()
-                    }
-                }
-            }
-
-            val videoVolume = if (pageState.isMuted || (activeDubPath != null && !dubPlaybackFailed)) 0f else 1f
+            val videoVolume = if (pageState.isMuted) 0f else 1f
             if (videoAlreadyPrepared) {
                 exoPlayer.volume = videoVolume
                 exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeedNow)
@@ -2305,12 +2079,6 @@ private fun DramaPlayerPage(
                 exoPlayer.volume = videoVolume
                 exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeedNow)
                 exoPlayer.playWhenReady = shouldPlayNow
-                if (activeDubPath != null && dubPlayer != null) {
-                    runCatching {
-                        dubPlayer.seekTo((startPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L))
-                        dubPlayer.playWhenReady = false
-                    }
-                }
             }.onFailure {
                 lastPreparedUrl = null
                 val nextIndex = safeFallbackIndex + 1
@@ -2323,19 +2091,13 @@ private fun DramaPlayerPage(
         } else if (isActivePage && isPagerSettled && exoPlayer != null && (streamExhausted || activeStreamUrl.isNullOrBlank())) {
             firstFrameRendered = false
             lastPreparedUrl = null
-            lastPreparedDubPath = null
-            lastPreparedDubVersion = -1L
             runCatching {
-                dubPlayer?.pause()
-                dubPlayer?.clearMediaItems()
                 exoPlayer.pause()
                 exoPlayer.clearMediaItems()
             }
         } else if (!isActivePage) {
             firstFrameRendered = false
             lastPreparedUrl = null
-            lastPreparedDubPath = null
-            lastPreparedDubVersion = -1L
         }
     }
 
@@ -2376,45 +2138,15 @@ private fun DramaPlayerPage(
         }
     }
 
-    DisposableEffect(dubPlayer, isActivePage, exoPlayer) {
-        if (dubPlayer == null || !isActivePage) {
-            onDispose { }
-        } else {
-            val dubErrorListener = object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    if (!dubPlaybackFailed) {
-                        dubPlaybackFailed = true
-                        lastPreparedDubPath = null
-                        lastPreparedDubVersion = -1L
-                        runCatching {
-                            dubPlayer.pause()
-                            dubPlayer.clearMediaItems()
-                            exoPlayer?.volume = if (pageState.isMuted) 0f else 1f
-                        }
-                        viewModel.showToast("English voice track unavailable for this episode — playing original audio")
-                    }
-                }
-            }
-            dubPlayer.addListener(dubErrorListener)
-            onDispose {
-                runCatching { dubPlayer.removeListener(dubErrorListener) }
-            }
-        }
-    }
-
-    LaunchedEffect(isPlaying, isActivePage, exoPlayer, dubPlayer, activeStreamUrl) {
+    LaunchedEffect(isPlaying, isActivePage, exoPlayer, activeStreamUrl) {
         if (exoPlayer != null && isActivePage) {
             runCatching {
                 val loadedUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
                 val expectedUri = resolveExpectedMediaUri(activeStreamUrl)
                 if (!isPlaying) {
                     exoPlayer.playWhenReady = false
-                    dubPlayer?.playWhenReady = false
                 } else if (!expectedUri.isNullOrBlank() && loadedUri == expectedUri) {
                     exoPlayer.playWhenReady = true
-                    if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                        dubPlayer.playWhenReady = exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying
-                    }
                 }
             }
         }
@@ -2446,66 +2178,19 @@ private fun DramaPlayerPage(
         }
     }
 
-    var dubSpeechWindows by remember(pageState.activeDubAudioPath, pageState.activeDubVersion) {
-        mutableStateOf<List<Long>>(emptyList())
-    }
-    LaunchedEffect(pageState.activeDubAudioPath, pageState.activeDubVersion, video.id, epNum) {
-        val path = pageState.activeDubAudioPath
-        dubSpeechWindows = if (!path.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
-                val mediaDir = File(path).parentFile?.parentFile
-                if (mediaDir != null) {
-                    com.aurastream.app.data.OfflineVoiceDubber
-                        .loadSavedDubMeta(mediaDir, video.id, epNum)
-                        ?.speechWindows
-                        .orEmpty()
-                } else {
-                    emptyList()
-                }
-            }
-        } else {
-            emptyList()
-        }
-    }
-    val latestDubSpeechWindows by rememberUpdatedState(dubSpeechWindows)
-    val latestDubBackgroundMixLevel by rememberUpdatedState(pageState.dubBackgroundMixLevel)
-
-    LaunchedEffect(pageState.isMuted, pageState.activeDubAudioPath, pageState.dubBackgroundMixLevel, dubPlaybackFailed, dubSpeechWindows, isActivePage, exoPlayer, dubPlayer) {
+    LaunchedEffect(pageState.isMuted, isActivePage, exoPlayer) {
         if (exoPlayer != null && isActivePage) {
-            val hasActiveDub = !dubPlaybackFailed &&
-                !pageState.activeDubAudioPath.isNullOrBlank() &&
-                File(pageState.activeDubAudioPath).let { it.exists() && it.length() > 44L }
             runCatching {
-                val posMs = (exoPlayer.currentPosition.coerceAtLeast(0L) + pageState.audioSyncOffsetMs).coerceAtLeast(0L)
-                val inSpeechNow = hasActiveDub && (
-                    dubSpeechWindows.size < 2 ||
-                        com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(posMs, dubSpeechWindows)
-                    )
-                exoPlayer.volume = when {
-                    pageState.isMuted -> 0f
-                    inSpeechNow -> pageState.dubBackgroundMixLevel.duckedVolume
-                    else -> 1f
-                }
-                dubPlayer?.volume = if (pageState.isMuted || !hasActiveDub) 0f else 1f
-            }
-        }
-    }
-
-    LaunchedEffect(pageState.audioSyncOffsetMs, isActivePage, exoPlayer, dubPlayer) {
-        if (exoPlayer != null && isActivePage && dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-            runCatching {
-                val targetDubMs = (exoPlayer.currentPosition.coerceAtLeast(0L) + pageState.audioSyncOffsetMs).coerceAtLeast(0L)
-                dubPlayer.seekTo(targetDubMs)
+                exoPlayer.volume = if (pageState.isMuted) 0f else 1f
             }
         }
     }
 
     val effectiveSpeed = if (isHolding2x) 2.0f else pageState.playbackSpeed
-    LaunchedEffect(effectiveSpeed, isActivePage, exoPlayer, dubPlayer) {
+    LaunchedEffect(effectiveSpeed, isActivePage, exoPlayer) {
         if (exoPlayer != null && isActivePage) {
             runCatching {
                 exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeed)
-                dubPlayer?.playbackParameters = PlaybackParameters(effectiveSpeed)
             }
         }
     }
@@ -2520,7 +2205,6 @@ private fun DramaPlayerPage(
                 isPlaying = false
                 runCatching {
                     exoPlayer?.pause()
-                    dubPlayer?.pause()
                 }
             }
         }
@@ -2529,11 +2213,10 @@ private fun DramaPlayerPage(
     var lastManualSeekRealtimeMs by remember(video.id, epNum) { mutableLongStateOf(0L) }
 
     // Isolated timeline polling writing ONLY to PlaybackTimelineState (zero DramaPlayerPage recomposition)
-    LaunchedEffect(isActivePage, video.id, epNum, exoPlayer, dubPlayer, bridge) {
+    LaunchedEffect(isActivePage, video.id, epNum, exoPlayer, bridge) {
         var lastPersistedSec = -1
         while (isActivePage && exoPlayer != null) {
-            val hasDubTrack = dubPlayer != null && dubPlayer.mediaItemCount > 0
-            delay(if (!isPlaying) 700L else if (hasDubTrack) 60L else 500L)
+            delay(if (!isPlaying) 700L else 500L)
             val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
             val currentLoadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -2544,77 +2227,6 @@ private fun DramaPlayerPage(
             val playerDurationMs = runCatching { exoPlayer.duration.coerceAtLeast(0L) }.getOrDefault(0L)
             val playerPosMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
             val playerBuf = runCatching { (exoPlayer.bufferedPosition.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
-
-            // Phase-Locked Loop (PLL) Lip-Sync Controller: locks companion English Voice Dub audio within <35ms of video
-            if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                runCatching {
-                    val videoReadyAndPlaying = isPlaying &&
-                        exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying
-                    if (dubPlayer.playWhenReady != videoReadyAndPlaying) {
-                        dubPlayer.playWhenReady = videoReadyAndPlaying
-                    }
-                    val targetDubMs = (playerPosMs + latestAudioSyncOffsetMs).coerceAtLeast(0L)
-                    val dubDurMs = dubPlayer.duration.coerceAtLeast(0L)
-                    val dubEnded = dubPlayer.playbackState == Player.STATE_ENDED
-                    val withinPlayableWindow = if (dubDurMs > 1_000L) {
-                        targetDubMs < dubDurMs - 100L
-                    } else {
-                        !dubEnded
-                    }
-                    val targetDubVol = if (latestIsMuted || dubPlaybackFailed || !withinPlayableWindow) 0f else 1f
-                    if (dubPlayer.volume != targetDubVol) {
-                        dubPlayer.volume = targetDubVol
-                    }
-                    val activeSpeechNow = if (latestDubSpeechWindows.size >= 2) {
-                        com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(
-                            positionMs = targetDubMs,
-                            speechWindows = latestDubSpeechWindows,
-                            padMs = 220L
-                        )
-                    } else {
-                        withinPlayableWindow
-                    }
-                    val targetVideoVol = when {
-                        latestIsMuted -> 0f
-                        dubPlaybackFailed || !withinPlayableWindow -> 1f
-                        activeSpeechNow -> latestDubBackgroundMixLevel.duckedVolume
-                        else -> 1f
-                    }
-                    // Smooth ~180ms crossfade ramp (max 0.28 delta per 60ms tick) for studio-grade ducking transitions
-                    val currentVol = exoPlayer.volume
-                    val volDiff = targetVideoVol - currentVol
-                    if (kotlin.math.abs(volDiff) > 0.01f) {
-                        val rampedVol = if (latestIsMuted) {
-                            0f
-                        } else {
-                            (currentVol + volDiff.coerceIn(-0.28f, 0.28f)).coerceIn(0f, 1f)
-                        }
-                        exoPlayer.volume = rampedVol
-                    }
-                    if (exoPlayer.playbackState == Player.STATE_READY) {
-                        val dubPosMs = dubPlayer.currentPosition.coerceAtLeast(0L)
-                        val driftMs = dubPosMs - targetDubMs
-                        val absDriftMs = kotlin.math.abs(driftMs)
-                        if (withinPlayableWindow && (absDriftMs > 180L || dubEnded)) {
-                            dubPlayer.seekTo(targetDubMs)
-                            if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
-                                dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
-                            }
-                        } else if (withinPlayableWindow && videoReadyAndPlaying && absDriftMs in 35L..180L) {
-                            // Smooth click-free PLL micro-speed nudge (±3.5%) to pull lip-sync phase under 25ms without audio pops
-                            val nudgeFactor = if (driftMs > 0L) 0.965f else 1.035f
-                            val pllSpeed = (latestEffectiveSpeed * nudgeFactor).coerceIn(0.25f, 3.0f)
-                            if (kotlin.math.abs(dubPlayer.playbackParameters.speed - pllSpeed) > 0.005f) {
-                                dubPlayer.playbackParameters = PlaybackParameters(pllSpeed)
-                            }
-                        } else if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
-                            dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
-                        }
-                    } else if (kotlin.math.abs(dubPlayer.playbackParameters.speed - latestEffectiveSpeed) > 0.005f) {
-                        dubPlayer.playbackParameters = PlaybackParameters(latestEffectiveSpeed)
-                    }
-                }
-            }
 
             val playerDuration = playerDurationMs / 1000L
             if (playerDuration > 0L) {
@@ -2655,8 +2267,7 @@ private fun DramaPlayerPage(
                     video = latestVideoForSave,
                     epNum = latestEpForSave,
                     positionSec = timelineState.positionSec,
-                    durationSec = timelineState.durationSec,
-                    syncToCloud = !latestIsOfflineOnlyFeed && !latestIsPlayingOfflineFile
+                    durationSec = timelineState.durationSec
                 )
             }
         }
@@ -2673,14 +2284,10 @@ private fun DramaPlayerPage(
                 val nextIndex = safeFallbackIndex + 1
                 if (nextIndex < latestCandidateStreams.size) {
                     lastPreparedUrl = null
-                    lastPreparedDubPath = null
-                    lastPreparedDubVersion = -1L
                     fallbackIndex = nextIndex
                 } else if (!autoRefreshedToken) {
                     autoRefreshedToken = true
                     lastPreparedUrl = null
-                    lastPreparedDubPath = null
-                    lastPreparedDubVersion = -1L
                     fallbackIndex = 0
                     viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
                 }
@@ -2754,9 +2361,6 @@ private fun DramaPlayerPage(
             timelineState.positionMs = target * 1000L
             runCatching {
                 exoPlayer.seekTo(target * 1000L)
-                if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                    dubPlayer.seekTo((target * 1000L + latestAudioSyncOffsetMs).coerceAtLeast(0L))
-                }
             }
             val nextAccum = if (isContinuingStreak) {
                 seekAccumulatorSec + delta
@@ -2790,10 +2394,7 @@ private fun DramaPlayerPage(
         seekAccumulatorSec = 0
         if (latestStreamExhausted) {
             streamExhausted = false
-            dubPlaybackFailed = false
             lastPreparedUrl = null
-            lastPreparedDubPath = null
-            lastPreparedDubVersion = -1L
             fallbackIndex = 0
             isPlaying = true
             if (!latestIsOfflineOnlyFeed) {
@@ -2816,9 +2417,6 @@ private fun DramaPlayerPage(
                 lastManualSeekRealtimeMs = android.os.SystemClock.elapsedRealtime()
                 runCatching {
                     exoPlayer?.seekTo(targetSec * 1000L)
-                    if (dubPlayer != null && dubPlayer.mediaItemCount > 0) {
-                        dubPlayer.seekTo((targetSec * 1000L + latestAudioSyncOffsetMs).coerceAtLeast(0L))
-                    }
                 }
             }
             bridge.onSeekBySeconds = { delta, side ->
@@ -2839,13 +2437,10 @@ private fun DramaPlayerPage(
             }
             bridge.onRetryStream = {
                 streamExhausted = false
-                dubPlaybackFailed = false
                 autoRefreshedToken = false
                 autoPlayerRetryCount = 0
                 pendingAutoPlayerRetry = false
                 lastPreparedUrl = null
-                lastPreparedDubPath = null
-                lastPreparedDubVersion = -1L
                 fallbackIndex = 0
                 isBuffering = true
                 isPlaying = true
@@ -2853,13 +2448,10 @@ private fun DramaPlayerPage(
             }
             bridge.onSwitchMirror = {
                 streamExhausted = false
-                dubPlaybackFailed = false
                 autoRefreshedToken = false
                 autoPlayerRetryCount = 0
                 pendingAutoPlayerRetry = false
                 lastPreparedUrl = null
-                lastPreparedDubPath = null
-                lastPreparedDubVersion = -1L
                 fallbackIndex = 0
                 isBuffering = true
                 isPlaying = true
@@ -3093,7 +2685,6 @@ private fun DramaPlayerPage(
                         isFocusableInTouchMode = false
                         clipChildren = true
                         clipToPadding = true
-                        setOnTouchListener { _, _ -> false }
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
@@ -4490,14 +4081,7 @@ private fun EpisodesBottomSheet(
     history: List<WatchProgress> = emptyList(),
     relatedVideos: List<VideoCard> = emptyList(),
     isLoadingRelated: Boolean = false,
-    storyRecap: String? = null,
-    storyRecapEpisode: Int? = null,
-    isGeneratingRecap: Boolean = false,
-    dubbedEpisodeSet: Set<Int> = emptySet(),
-    dubbingEpisodeSet: Set<Int> = emptySet(),
     activeDownloadEpisodeSet: Set<Int> = emptySet(),
-    onRequestStoryRecap: (Boolean) -> Unit = {},
-    onCacheNextEpisodesWithDub: () -> Unit = {},
     onSelectEpisode: (Int) -> Unit,
     onOpenRelatedVideo: (VideoCard, List<VideoCard>) -> Unit = { _, _ -> },
     onRetryRelated: () -> Unit = {},
@@ -4507,12 +4091,6 @@ private fun EpisodesBottomSheet(
 ) {
     val auraColors = LocalAuraColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var showStoryRecapCard by remember(video.id) { mutableStateOf(!storyRecap.isNullOrBlank()) }
-    LaunchedEffect(video.id, currentEp, showStoryRecapCard) {
-        if (showStoryRecapCard && !isGeneratingRecap && (storyRecap.isNullOrBlank() || storyRecapEpisode != currentEp)) {
-            onRequestStoryRecap(false)
-        }
-    }
     val total = maxOf(
         detail?.episodeCount ?: 0,
         detail?.totalEpisodes ?: 0,
@@ -4942,8 +4520,6 @@ private fun EpisodesBottomSheet(
                     items(episodesInChunk, key = { it }) { ep ->
                         val isCurrent = ep == currentEp
                         val isDownloaded = downloadedEpSet.contains(ep)
-                        val isDubbed = dubbedEpisodeSet.contains(ep)
-                        val isDubbing = dubbingEpisodeSet.contains(ep)
                         val durSec = epDurationByNum[ep] ?: 0
                         val watchedFrac = watchedProgressByEp[ep] ?: 0f
                         val isCompleted = watchedFrac >= 0.90f
@@ -4962,9 +4538,7 @@ private fun EpisodesBottomSheet(
                                     width = 1.dp,
                                     color = when {
                                         isCurrent -> auraColors.accent
-                                        isDubbed && isDownloaded -> auraColors.accent.copy(alpha = 0.85f)
                                         isDownloaded -> auraColors.success
-                                        isDubbing -> auraColors.accent.copy(alpha = 0.55f)
                                         else -> auraColors.borderSubtle
                                     },
                                     shape = RoundedCornerShape(10.dp)
@@ -4997,37 +4571,15 @@ private fun EpisodesBottomSheet(
                                     )
                                 }
                             }
-                            if (isDownloaded || isDubbed || isDubbing) {
-                                Row(
+                            if (isDownloaded) {
+                                Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (isDownloaded) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isCurrent) Color.White else auraColors.success)
-                                        )
-                                    }
-                                    if (isDubbed || isDubbing) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    when {
-                                                        isCurrent -> Color.White.copy(alpha = 0.90f)
-                                                        isDubbed -> auraColors.accent
-                                                        else -> auraColors.accent.copy(alpha = 0.50f)
-                                                    }
-                                                )
-                                        )
-                                    }
-                                }
+                                        .padding(4.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isCurrent) Color.White else auraColors.success)
+                                )
                             }
                             if (watchedFrac > 0.02f) {
                                 Box(
@@ -5212,6 +4764,7 @@ private fun CommentsBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -5242,6 +4795,7 @@ private fun CommentsBottomSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .heightIn(max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -5799,28 +5353,26 @@ private fun MoreControlsSheet(
                             color = auraColors.accent
                         )
                     }
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { speed ->
                             val selected = uiState.playbackSpeed == speed
-                            val labelText = if (speed == 0.75f || speed == 1.25f) {
-                                "${speed}x"
-                            } else {
-                                "${speed}x"
+                            val labelText = when (speed) {
+                                1.0f -> "1x"
+                                2.0f -> "2x"
+                                else -> "${speed}x"
                             }
                             FilterChip(
                                 selected = selected,
                                 onClick = { viewModel.setPlaybackSpeed(speed) },
-                                modifier = Modifier.weight(1f),
                                 label = {
                                     Text(
                                         text = labelText,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        textAlign = TextAlign.Center,
                                         fontFamily = JetBrainsMono,
-                                        fontSize = 10.5.sp,
+                                        fontSize = 11.sp,
                                         maxLines = 1,
                                         softWrap = false
                                     )
@@ -6225,7 +5777,6 @@ private fun formatCount(count: Int): String {
 @AndroidOptIn(UnstableApi::class)
 private class AuraPlayerBundle(
     val player: ExoPlayer,
-    val dubPlayer: ExoPlayer,
     val hlsFactory: HlsMediaSource.Factory,
     val progressiveFactory: ProgressiveMediaSource.Factory,
     val defaultFactory: DefaultMediaSourceFactory,
@@ -6388,18 +5939,8 @@ private fun buildLowRamExoPlayer(
                 videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
             }
 
-        val dubPlayer = ExoPlayer.Builder(context)
-            .setMediaSourceFactory(localProgressiveFactory)
-            .setAudioAttributes(audioAttributes, false)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
-            .build()
-            .apply {
-                repeatMode = Player.REPEAT_MODE_OFF
-            }
-
         AuraPlayerBundle(
             player = player,
-            dubPlayer = dubPlayer,
             hlsFactory = hlsFactory,
             progressiveFactory = progressiveFactory,
             defaultFactory = defaultFactory,

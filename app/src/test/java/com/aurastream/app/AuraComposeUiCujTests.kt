@@ -75,8 +75,6 @@ class AuraComposeUiCujTests {
         val repo = AuraRepository(context, accountKey = "test_${UUID.randomUUID()}")
         val vm = AuraViewModel(
             repository = repo,
-            cloudRepository = null,
-            currentUserId = "",
             authMode = AuthMode.GUEST,
             accountDisplayName = "Test Viewer"
         )
@@ -115,8 +113,6 @@ class AuraComposeUiCujTests {
         )
         val viewModel = AuraViewModel(
             repository = repo,
-            cloudRepository = null,
-            currentUserId = "",
             authMode = AuthMode.GUEST,
             accountDisplayName = "Test Viewer"
         )
@@ -773,29 +769,6 @@ class AuraComposeUiCujTests {
     }
 
     @Test
-    fun offlineVoiceDubber_assemblesWavAtomicallyWithoutTmpLeftovers() {
-        val tempDir = java.nio.file.Files.createTempDirectory("aura_robo_dub_save").toFile()
-        try {
-            val episodeDir = com.aurastream.app.data.OfflineVoiceDubber.resolveEpisodeDir(tempDir, 777, 1).apply { mkdirs() }
-            val outWav = com.aurastream.app.data.OfflineVoiceDubber.dubAudioFile(tempDir, 777, 1)
-            val savedWav = com.aurastream.app.data.DubAudioTimelineProcessor.assembleSyncedDubWav(
-                lines = listOf(com.aurastream.app.data.DubLine(100L, 900L, "Hello world", "F1")),
-                synthesizedClips = listOf(ShortArray(12_000) { 12_000 }),
-                totalDurationMs = 2_000L,
-                outputWavFile = outWav
-            )
-            assertTrue(savedWav.exists() && savedWav.length() > 44L)
-            assertTrue(episodeDir.listFiles()?.none { it.name.endsWith(".tmp") } == true)
-            assertEquals(
-                savedWav.absolutePath,
-                com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tempDir, 777, 1)
-            )
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun settingsScreen_redesignedHubOpensAndClosesSystemHealthDialog() {
         val (_, viewModel) = createIsolatedViewModel()
 
@@ -824,145 +797,5 @@ class AuraComposeUiCujTests {
         composeRule.onNodeWithTag("close_system_health_button").performClick()
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("system_health_dialog").assertCountEquals(0)
-    }
-
-    @Test
-    fun offlineVoiceDubber_parsesFlexibleTimestampsAndRescalesSeconds() {
-        val rawJson = """
-            {
-              "dialogue": [
-                {"start": "00:01.500", "end": "3.2s", "text": "Stay right there!", "speaker": "F1", "emotion": "angry"},
-                {"start_ms": 4000, "end_ms": 5000, "text": "...", "speaker": "M1"},
-                {"startTime": "00:00:06.000", "endTime": "00:00:08.500", "text": "I will explain everything.", "speaker": "M1", "emotion": "calm"}
-              ]
-            }
-        """.trimIndent()
-        val parsed = com.aurastream.app.data.OfflineVoiceDubber.parseDubLinesJson(rawJson)
-        assertEquals(2, parsed.size)
-        assertEquals(1500L, parsed[0].startMs)
-        assertEquals(3200L, parsed[0].endMs)
-        assertEquals("Stay right there!", parsed[0].text)
-        assertEquals(6000L, parsed[1].startMs)
-        assertEquals(8500L, parsed[1].endMs)
-
-        // Verify seconds-scale outputs (e.g., 1..18 in a 30s chunk) rescale cleanly to milliseconds
-        val secondsScaleLines = listOf(
-            com.aurastream.app.data.DubLine(1L, 4L, "First line", "F1"),
-            com.aurastream.app.data.DubLine(6L, 12L, "Second line", "M1"),
-            com.aurastream.app.data.DubLine(14L, 18L, "Third line", "F1")
-        )
-        val anchored = com.aurastream.app.data.OfflineVoiceDubber.anchorChunkLines(
-            rawLines = secondsScaleLines,
-            chunkStartMs = 30_000L,
-            chunkDurationMs = 30_000L
-        )
-        assertEquals(3, anchored.size)
-        assertEquals(31_000L, anchored[0].startMs)
-        assertEquals(34_000L, anchored[0].endMs)
-        assertEquals(44_000L, anchored[2].startMs)
-        assertEquals(48_000L, anchored[2].endMs)
-    }
-
-    @Test
-    fun dubAudioTimelineProcessor_trimsLeadingGarbageBeforeAdtsSync() {
-        val tempDir = java.nio.file.Files.createTempDirectory("aura_adts_trim_test").toFile()
-        try {
-            val aacFile = java.io.File(tempDir, "sample.aac")
-            // Construct 5 leading garbage bytes + valid 16-byte ADTS frame 1 + ADTS frame 2 sync
-            val payload = ByteArray(28)
-            payload[0] = 0x11
-            payload[1] = 0x22
-            payload[2] = 0x33
-            payload[3] = 0x44
-            payload[4] = 0x55
-            // Frame 1 at offset 5, frameLength = 16 bytes (0x010)
-            payload[5] = 0xFF.toByte()
-            payload[6] = 0xF1.toByte()
-            payload[7] = 0x50.toByte()
-            payload[8] = 0x80.toByte()
-            payload[9] = 0x02.toByte() // bits 10..3 of frameLength=16 -> (16 >> 3) = 2
-            payload[10] = 0x1F.toByte() // bits 2..0 = 0 + buffer fullness
-            payload[11] = 0xFC.toByte()
-            // Frame 2 sync at offset 5 + 16 = 21
-            payload[21] = 0xFF.toByte()
-            payload[22] = 0xF1.toByte()
-            aacFile.writeBytes(payload)
-
-            com.aurastream.app.data.DubAudioTimelineProcessor.trimLeadingBytesToAdtsSync(aacFile)
-            val trimmed = aacFile.readBytes()
-            assertEquals(23, trimmed.size)
-            assertEquals(0xFF.toByte(), trimmed[0])
-            assertEquals(0xF1.toByte(), trimmed[1])
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun acousticLipSyncSnappingAndWsolaWorkEndToEnd() = runBlocking {
-        val tempDir = java.nio.file.Files.createTempDirectory("aura_lipsync_test").toFile()
-        try {
-            // 1. Build a 3-second 24kHz WAV file with a voiced speech burst from 800ms to 1800ms
-            val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
-            val totalSamples = sr * 3
-            val voicedPcm = ShortArray(totalSamples) { idx ->
-                val timeMs = (idx * 1000L) / sr
-                if (timeMs in 800L..1800L) {
-                    (kotlin.math.sin(2.0 * Math.PI * 210.0 * idx / sr) * 14_000.0).toInt().toShort()
-                } else {
-                    0
-                }
-            }
-            val wavFile = File(tempDir, "chunk_0.wav")
-            com.aurastream.app.data.DubAudioTimelineProcessor.assembleSyncedDubWav(
-                lines = listOf(com.aurastream.app.data.DubLine(800L, 1800L, "Hello", "F1")),
-                synthesizedClips = listOf(voicedPcm.copyOfRange((sr * 800) / 1000, (sr * 1800) / 1000)),
-                totalDurationMs = 3_000L,
-                outputWavFile = wavFile
-            )
-
-            // 2. Verify on-device Acoustic VAD segments the speech burst and diarizes female fundamental pitch (~210 Hz -> F1/F2)
-            val parsedPcm = com.aurastream.app.data.DubAudioTimelineProcessor.parseWavToPcm24k(wavFile.readBytes())
-            val segments = com.aurastream.app.data.DubAudioTimelineProcessor.detectSpeechSegmentsFromPcm(
-                samples = parsedPcm,
-                sampleRate = sr,
-                chunkStartMs = 0L
-            )
-            assertTrue("Acoustic VAD must detect speech burst", segments.isNotEmpty())
-            assertTrue("210 Hz voiced burst must classify as female speaker", segments.first().speaker.startsWith("F"))
-
-            // 3. Verify acoustic speech envelope snapping pulls an early 600ms subtitle start onto the real ~800ms vocal onset
-            val extracted = com.aurastream.app.data.DubAudioTimelineProcessor.ExtractedAudioChunks(
-                chunks = listOf(
-                    com.aurastream.app.data.DubAudioTimelineProcessor.TimelineAudioChunk(
-                        file = wavFile,
-                        mimeType = "audio/wav",
-                        startMs = 0L,
-                        durationMs = 3_000L
-                    )
-                ),
-                totalDurationMs = 3_000L
-            )
-            val unsnapped = listOf(com.aurastream.app.data.DubLine(600L, 1950L, "Wait right there.", "F1"))
-            val snapped = com.aurastream.app.data.DubAudioTimelineProcessor.snapLinesToAcousticSpeechEnvelope(
-                lines = unsnapped,
-                extracted = extracted
-            )
-            assertEquals(1, snapped.size)
-            assertTrue("Snapped startMs (${snapped[0].startMs}) must align near 800ms onset", snapped[0].startMs in 760L..850L)
-
-            // 4. Verify bidirectional WSOLA expands a short 1.0s clip when speedFactor = 0.85
-            val oneSecClip = ShortArray(sr) { i ->
-                (kotlin.math.sin(2.0 * Math.PI * 180.0 * i / sr) * 10_000.0).toInt().toShort()
-            }
-            val expanded = com.aurastream.app.data.DubAudioTimelineProcessor.timeScaleWsola(
-                pcm = oneSecClip,
-                speedFactor = 0.85,
-                sampleRate = sr
-            )
-            assertTrue("Bidirectional WSOLA with speedFactor=0.85 must expand clip length", expanded.size > (sr * 1.10).toInt())
-        } finally {
-            tempDir.deleteRecursively()
-        }
     }
 }

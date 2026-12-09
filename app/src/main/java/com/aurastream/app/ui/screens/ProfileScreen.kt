@@ -162,7 +162,6 @@ fun ProfileScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showAccountSheet by remember { mutableStateOf(false) }
-    var isLinkingGoogle by remember { mutableStateOf(false) }
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(showAccountSheet) {
@@ -276,12 +275,9 @@ fun ProfileScreen(
     val profileListState = rememberPreservedLazyListState("tab:profile")
 
     PullToRefreshBox(
-        isRefreshing = uiState.isRefreshingCatalog || uiState.isSyncingCloud,
+        isRefreshing = uiState.isRefreshingCatalog,
         onRefresh = {
             viewModel.refreshDiscoveryCatalog()
-            if (uiState.authMode == AuthMode.GOOGLE) {
-                viewModel.forceCloudSyncNow()
-            }
         },
         modifier = Modifier
             .fillMaxSize()
@@ -403,16 +399,14 @@ fun ProfileScreen(
                     }
                 }
 
-                // 2. Unified Studio Identity & Cloud Sync Card
+                // 2. Unified Studio Identity Card
                 item(key = "profile_identity_card") {
                     val profile = uiState.userProfile
                     val displayName = profile?.nickname?.ifBlank { null } ?: when (uiState.authMode) {
-                        AuthMode.GOOGLE -> "AuraStream Viewer"
                         AuthMode.EMAIL -> "Email Member"
                         AuthMode.GUEST -> "Guest Viewer"
                     }
                     val avatarGradient = when (uiState.authMode) {
-                        AuthMode.GOOGLE -> listOf(auraColors.accent, auraColors.accent.copy(alpha = 0.72f))
                         AuthMode.EMAIL -> listOf(Color(0xFF16A34A), Color(0xFF15803D))
                         AuthMode.GUEST -> if (auraColors.isDark) {
                             listOf(Color(0xFF334155), Color(0xFF1E293B))
@@ -421,31 +415,14 @@ fun ProfileScreen(
                         }
                     }
                     val statusDotColor = when (uiState.authMode) {
-                        AuthMode.GOOGLE -> when {
-                            uiState.cloudSyncError != null -> auraColors.warning
-                            uiState.cloudSynced -> auraColors.success
-                            else -> auraColors.accent
-                        }
-                        AuthMode.EMAIL -> auraColors.accent
+                        AuthMode.EMAIL -> auraColors.success
                         AuthMode.GUEST -> auraColors.textMuted
                     }
                     val rawBio = profile?.desc?.trim().orEmpty()
                     val customBio = rawBio.takeIf {
                         it.isNotBlank() && !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true)
                     }
-                    val syncRecency = remember(uiState.lastCloudSyncAtMs) {
-                        val at = uiState.lastCloudSyncAtMs
-                        if (at <= 0L) "" else {
-                            val deltaSec = ((System.currentTimeMillis() - at) / 1000L).coerceAtLeast(0L)
-                            when {
-                                deltaSec < 60L -> "Just now"
-                                deltaSec < 3600L -> "${deltaSec / 60L}m ago"
-                                else -> "${deltaSec / 3600L}h ago"
-                            }
-                        }
-                    }
                     val subtitleText = customBio ?: when (uiState.authMode) {
-                        AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in with Google"
                         AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
                         AuthMode.GUEST -> "Local session · Tap to edit profile"
                     }
@@ -544,7 +521,7 @@ fun ProfileScreen(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(6.dp))
                                                 .background(
-                                                    if (uiState.authMode == AuthMode.GOOGLE) auraColors.accentSoft
+                                                    if (uiState.authMode == AuthMode.EMAIL) auraColors.accentSoft
                                                     else auraColors.surface2
                                                 )
                                                 .padding(horizontal = 7.dp, vertical = 2.dp)
@@ -554,7 +531,7 @@ fun ProfileScreen(
                                                 fontFamily = JetBrainsMono,
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (uiState.authMode == AuthMode.GOOGLE) auraColors.accent else auraColors.textSecondary
+                                                color = if (uiState.authMode == AuthMode.EMAIL) auraColors.accent else auraColors.textSecondary
                                             )
                                         }
                                     }
@@ -1484,40 +1461,12 @@ fun ProfileScreen(
             currentName.ifBlank { uiState.authMode.label }
         }
         val dialogAvatarGradient = when (uiState.authMode) {
-            AuthMode.GOOGLE -> listOf(auraColors.accent, auraColors.accent.copy(alpha = 0.72f))
             AuthMode.EMAIL -> listOf(Color(0xFF16A34A), Color(0xFF15803D))
             AuthMode.GUEST -> listOf(Color(0xFF475569), Color(0xFF1E293B))
         }
-        val googleAuthAvailable = remember(context) { isGoogleCloudAuthAvailable(context) }
-        val syncSummaryText = when (uiState.authMode) {
-            AuthMode.GOOGLE -> when {
-                uiState.cloudSyncError != null -> "Sync issue: ${uiState.cloudSyncError}"
-                uiState.cloudSynced && uiState.lastCloudSyncAtMs > 0L -> {
-                    val deltaSec = ((System.currentTimeMillis() - uiState.lastCloudSyncAtMs) / 1000L).coerceAtLeast(0L)
-                    val ago = when {
-                        deltaSec < 60L -> "just now"
-                        deltaSec < 3600L -> "${deltaSec / 60L}m ago"
-                        else -> "${deltaSec / 3600L}h ago"
-                    }
-                    "Cloud backup active · Synced $ago"
-                }
-                uiState.cloudSynced -> "Favorites, Watch Later, History & Settings synced to Cloud"
-                else -> "Connecting to Cloud sync..."
-            }
-            AuthMode.EMAIL -> if (googleAuthAvailable) {
-                "Saved on this device. Connect Google anytime for cloud backup."
-            } else {
-                "Saved locally in your private on-device vault."
-            }
-            AuthMode.GUEST -> if (googleAuthAvailable) {
-                "Guest session stays on this device. Connect Google for cloud sync."
-            } else {
-                "Guest session saved locally on this device."
-            }
-        }
 
         ModalBottomSheet(
-            onDismissRequest = { if (!isSigningOut && !isLinkingGoogle) showAccountSheet = false },
+            onDismissRequest = { if (!isSigningOut) showAccountSheet = false },
             containerColor = auraColors.surface1,
             contentColor = auraColors.textPrimary,
             shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
@@ -1561,7 +1510,6 @@ fun ProfileScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when (uiState.authMode) {
-                                AuthMode.GOOGLE -> "Google Cloud Account"
                                 AuthMode.EMAIL -> "Email Account"
                                 AuthMode.GUEST -> "Guest Session"
                             },
@@ -1571,7 +1519,6 @@ fun ProfileScreen(
                         )
                         Text(
                             text = when (uiState.authMode) {
-                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Signed in"
                                 AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email Account"
                                 AuthMode.GUEST -> "Guest Mode"
                             },
@@ -1663,7 +1610,7 @@ fun ProfileScreen(
                     }
 
                     Button(
-                        enabled = !isSigningOut && !isLinkingGoogle,
+                        enabled = !isSigningOut,
                         onClick = {
                             viewModel.updateUserProfile(nickname, bioText)
                             showAccountSheet = false
@@ -2061,15 +2008,18 @@ fun ProfileCollectionDetailScreen(
         }
 
         HorizontalDivider(color = auraColors.borderSubtle, thickness = 0.7.dp)
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "profile",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
 
         val collectionListState = rememberPreservedLazyListState("sub:collection:$section")
         PullToRefreshBox(
-            isRefreshing = uiState.isSyncingCloud || uiState.isRefreshingCatalog,
+            isRefreshing = uiState.isRefreshingCatalog,
             onRefresh = {
                 viewModel.refreshDiscoveryCatalog()
-                if (uiState.authMode == AuthMode.GOOGLE) {
-                    viewModel.forceCloudSyncNow()
-                }
             },
             modifier = Modifier.fillMaxSize()
         ) {

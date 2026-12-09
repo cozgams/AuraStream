@@ -51,12 +51,12 @@ object AuraAdsManager {
         "https://auctionr.org/4/a31294850c38d8989496b84e96560174"
     const val DEFAULT_ADSTERRA_BACKUP_SMARTLINK_URL: String =
         "https://ardance.org/4/9ae2f795e34bf2bd627e7488c71a77a2"
-    const val EPISODES_PER_AD_BREAK: Int = 2
-    const val INTERSTITIAL_COOLDOWN_MS: Long = 35_000L
-    const val VIDEO_WATCH_AD_COOLDOWN_MS: Long = 25_000L
-    const val MIN_TRANSITIONS_BEFORE_INTERSTITIAL: Int = 2
-    const val PROVIDER_FAILURE_COOLDOWN_MS: Long = 120_000L
-    const val SMARTLINK_CLICK_DEBOUNCE_MS: Long = 1_200L
+    const val EPISODES_PER_AD_BREAK: Int = 1
+    const val INTERSTITIAL_COOLDOWN_MS: Long = 12_000L
+    const val VIDEO_WATCH_AD_COOLDOWN_MS: Long = 8_000L
+    const val MIN_TRANSITIONS_BEFORE_INTERSTITIAL: Int = 1
+    const val PROVIDER_FAILURE_COOLDOWN_MS: Long = 90_000L
+    const val SMARTLINK_CLICK_DEBOUNCE_MS: Long = 800L
 
     private const val PREFS_NAME = "aurastream_ad_pacing_prefs"
     private const val KEY_EPISODE_COUNTER = "episode_transition_counter"
@@ -943,6 +943,30 @@ object AuraAdsManager {
             return@synchronized false
         }
 
+        val activeActivity = resolveActiveActivity(context)
+        val launched = launchRotatedSmartlinkWithFailover(
+            context = activeActivity ?: context ?: appContext,
+            nowMs = nowMs
+        )
+        if (launched) {
+            lastShownAtMs = nowMs
+        }
+        launched
+    }
+
+    /**
+     * Triggers Adsterra Smartlink when a Public Edition viewer performs a browse filter/search action.
+     */
+    fun onBrowseActionTriggered(
+        context: Context? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = synchronized(pacingLock) {
+        if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
+            return@synchronized false
+        }
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
+            return@synchronized false
+        }
         val activeActivity = resolveActiveActivity(context)
         val launched = launchRotatedSmartlinkWithFailover(
             context = activeActivity ?: context ?: appContext,

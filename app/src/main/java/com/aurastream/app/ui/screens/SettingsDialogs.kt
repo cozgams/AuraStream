@@ -13,7 +13,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -37,7 +36,6 @@ import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraSecurityGuard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
-import com.aurastream.app.ui.components.AuraGeminiKeyPoolSection
 import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
@@ -474,90 +472,6 @@ private fun StorageLegendItem(
             style = MaterialTheme.typography.labelSmall,
             color = auraColors.textSecondary
         )
-    }
-}
-
-@Composable
-internal fun SettingsAiKeyPoolDialog(
-    uiState: AuraUiState,
-    viewModel: AuraViewModel,
-    onDismiss: () -> Unit
-) {
-    val auraColors = LocalAuraColors.current
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .widthIn(max = 560.dp)
-                .testTag("settings_ai_key_pool_dialog"),
-            shape = RoundedCornerShape(24.dp),
-            color = auraColors.surface1,
-            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
-            tonalElevation = 8.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        SettingsIconBadge(
-                            icon = Icons.Default.Key,
-                            tint = auraColors.accent,
-                            containerColor = auraColors.accentSoft
-                        )
-                        Column {
-                            Text(
-                                text = "AI Voice & API Keys",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = auraColors.textPrimary
-                            )
-                            Text(
-                                text = "Google AI Studio multi-key rotation pool",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("close_settings_ai_keys_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close AI Keys",
-                            tint = auraColors.textSecondary
-                        )
-                    }
-                }
-
-                SettingsFullDivider()
-
-                AuraGeminiKeyPoolSection(
-                    uiState = uiState,
-                    viewModel = viewModel
-                )
-            }
-        }
     }
 }
 

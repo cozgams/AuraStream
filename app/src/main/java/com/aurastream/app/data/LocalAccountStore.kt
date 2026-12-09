@@ -12,7 +12,6 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
 enum class AuthMode(val label: String) {
-    GOOGLE("Google Cloud"),
     EMAIL("Email Account"),
     GUEST("Guest")
 }
@@ -71,34 +70,6 @@ class LocalAccountStore internal constructor(
             email = "",
             displayName = resolvedName,
             accountKey = GUEST_ACCOUNT_KEY
-        )
-        saveActiveSession(session)
-        session
-    }
-
-    fun startGoogleFallbackSession(
-        email: String,
-        displayName: String,
-        googleUid: String = ""
-    ): LocalSession = synchronized(accountLock) {
-        val normalizedEmail = normalizeEmail(email)
-        val cleanName = displayName.trim().take(60).ifBlank {
-            normalizedEmail.substringBefore("@").take(40).ifBlank { "Google Account" }
-        }
-        val uidSeed = googleUid.trim().ifBlank {
-            if (normalizedEmail.isNotBlank()) {
-                val digest = MessageDigest.getInstance("SHA-256")
-                    .digest(normalizedEmail.toByteArray(Charsets.UTF_8))
-                digest.take(10).joinToString("") { "%02x".format(Locale.US, it) }
-            } else {
-                "google_local"
-            }
-        }
-        val session = LocalSession(
-            mode = AuthMode.GOOGLE,
-            email = normalizedEmail,
-            displayName = cleanName,
-            accountKey = computeGoogleAccountKey(uidSeed)
         )
         saveActiveSession(session)
         session
@@ -205,9 +176,6 @@ class LocalAccountStore internal constructor(
                     persistEmailAccounts(accounts)
                 }
                 saveActiveSession(updated.copy(email = normalizedKey.ifBlank { session.email }))
-            }
-            AuthMode.GOOGLE -> {
-                saveActiveSession(updated)
             }
         }
         updated
@@ -344,11 +312,6 @@ class LocalAccountStore internal constructor(
                 .digest(normalizeEmail(email).toByteArray(Charsets.UTF_8))
             val hex = digest.take(10).joinToString("") { "%02x".format(Locale.US, it) }
             return "email_$hex"
-        }
-
-        fun computeGoogleAccountKey(uid: String): String {
-            val safe = uid.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(48)
-            return "google_${safe.ifBlank { "user" }}"
         }
 
         private fun bytesToHex(bytes: ByteArray): String =

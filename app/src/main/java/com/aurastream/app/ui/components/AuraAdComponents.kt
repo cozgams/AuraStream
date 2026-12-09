@@ -478,8 +478,11 @@ private fun AdsterraWebBannerCard(
         val warmOk = kotlinx.coroutines.withTimeoutOrNull(1_600L) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 runCatching {
-                    val pkg = android.webkit.WebView.getCurrentWebViewPackage()
-                    pkg != null
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        android.webkit.WebView.getCurrentWebViewPackage() != null
+                    } else {
+                        context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WEBVIEW)
+                    }
                 }.getOrDefault(false)
             }
         } ?: false

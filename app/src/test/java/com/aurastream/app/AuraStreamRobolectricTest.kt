@@ -390,10 +390,7 @@ class AuraStreamRobolectricTest {
             favs = setOf(1003),
             themePreference = ThemePreference.DARK.name,
             accentColor = AccentColor.CYAN.name,
-            useEnglishDubAudio = false,
-            autoDubOfflineVideos = false,
             autoSkipIntroSec = 15,
-            audioSyncOffsetMs = -50,
             streamQualityMode = StreamQualityMode.DATA_SAVER.name
         )
 
@@ -403,10 +400,7 @@ class AuraStreamRobolectricTest {
         assertEquals(original.likes, decoded.likes)
         assertEquals(original.favs, decoded.favs)
         assertEquals(AccentColor.CYAN.name, decoded.accentColor)
-        assertFalse(decoded.useEnglishDubAudio)
-        assertFalse(decoded.autoDubOfflineVideos)
         assertEquals(15, decoded.autoSkipIntroSec)
-        assertEquals(-50, decoded.audioSyncOffsetMs)
         assertEquals(StreamQualityMode.DATA_SAVER.name, decoded.streamQualityMode)
     }
 

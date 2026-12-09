@@ -189,39 +189,45 @@ class AuraAdsManagerTest {
         val copy = AuraAdsManager.directLinkBannerCopy("categories")
         assertEquals("SPONSORED • ADSTERRA", copy.badge)
 
-        // Every 2 episodes opens Adsterra Smartlink normally in external browser (rotating primary + backup)
+        // Every episode (EPISODES_PER_AD_BREAK = 1) opens Adsterra Smartlink normally, respecting INTERSTITIAL_COOLDOWN_MS (12s)
         val t0 = 500_000L
-        assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = t0))
-        assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 1_000L))
+        assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = t0))
+        assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = t0 + 1_000L))
         assertEquals(listOf(AuraAdsManager.adsterraSmartlinkUrl), launchedUrls)
 
         // Download trigger respects cooldown, then rotates to backup Smartlink after cooldown elapses
         assertFalse(AuraAdsManager.onDownloadTriggered(nowMs = t0 + 5_000L))
-        val tAfterCooldown = t0 + 1_000L + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
+        val tAfterCooldown = t0 + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
         assertTrue(AuraAdsManager.onDownloadTriggered(nowMs = tAfterCooldown))
         assertEquals(
             listOf(AuraAdsManager.adsterraSmartlinkUrl, AuraAdsManager.adsterraBackupSmartlinkUrl),
             launchedUrls
         )
 
-        // Video watch trigger respects cooldown, then rotates back to primary Smartlink
-        assertFalse(AuraAdsManager.onVideoWatchRequested(nowMs = tAfterCooldown + 10_000L))
+        // Video watch trigger respects VIDEO_WATCH_AD_COOLDOWN_MS (8s), then rotates back to primary Smartlink
+        assertFalse(AuraAdsManager.onVideoWatchRequested(nowMs = tAfterCooldown + 3_000L))
         val tWatch = tAfterCooldown + AuraAdsManager.VIDEO_WATCH_AD_COOLDOWN_MS
         assertTrue(AuraAdsManager.onVideoWatchRequested(nowMs = tWatch))
         assertEquals(3, launchedUrls.size)
 
-        // Meaningful non-video navigation triggers on 2nd transition after cooldown
+        // Meaningful non-video navigation triggers on 1st transition (MIN_TRANSITIONS_BEFORE_INTERSTITIAL = 1) after cooldown
         val tNav = tWatch + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
-        assertFalse(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav))
-        assertTrue(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 1_000L))
+        assertTrue(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav))
+        assertFalse(AuraAdsManager.onMeaningfulNavigation(null, isVideoScreen = false, isCleanViewOrLocked = false, nowMs = tNav + 1_000L))
         assertEquals(4, launchedUrls.size)
 
-        // Rapid double-tap on sponsored banner is debounced (1200ms)
-        val tTap = tNav + 10_000L
+        // Browse action trigger fires after cooldown in Public Edition and respects cooldown/PiP/Personal Edition guards
+        val tBrowse = tNav + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
+        assertTrue(AuraAdsManager.onBrowseActionTriggered(nowMs = tBrowse))
+        assertFalse(AuraAdsManager.onBrowseActionTriggered(nowMs = tBrowse + 1_000L))
+        assertEquals(5, launchedUrls.size)
+
+        // Rapid double-tap on sponsored banner is debounced (800ms)
+        val tTap = tBrowse + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS
         assertTrue(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap))
         assertFalse(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap + 400L))
-        assertTrue(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap + 1_300L))
-        assertEquals(6, launchedUrls.size)
+        assertTrue(AuraAdsManager.openExternalAdUrl(context = null, rawUrl = AuraAdsManager.adsterraSmartlinkUrl, nowMs = tTap + 900L))
+        assertEquals(7, launchedUrls.size)
     }
 
     @Test
@@ -441,202 +447,39 @@ class AuraAdsManagerTest {
     }
 
     @Test
-    fun hybridDramaTranslatorExpandsEnglishSearchQueriesViaFreeTierAiLogicAndParsesSchemaJson() = kotlinx.coroutines.test.runTest {
+    fun hybridDramaTranslatorExpandsEnglishSearchQueriesLocallyWithCaching() = kotlinx.coroutines.test.runTest {
         com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
         try {
-            val parsed = com.aurastream.app.data.HybridDramaTranslator.parseSearchExpansionJson(
-                """{"keywords":["闪婚","豪门","总裁"]}"""
-            )
-            assertEquals(listOf("闪婚", "豪门", "总裁"), parsed)
+            val localKeywords = com.aurastream.app.data.HybridDramaTranslator.expandEnglishSearchToChineseKeywords("flash marriage billionaire")
+            assertTrue("Offline search expansion should yield Chinese keywords", localKeywords.isNotEmpty())
+            assertTrue(localKeywords.any { it in setOf("闪婚", "先婚后爱", "总裁", "霸总", "首富") })
 
             var callCount = 0
             com.aurastream.app.data.HybridDramaTranslator.testSearchExpanderOverride = { query ->
                 callCount++
-                if (query.contains("flash marriage", ignoreCase = true)) {
-                    listOf("闪婚", "总裁")
+                if (query.contains("time travel", ignoreCase = true)) {
+                    listOf("穿越", "重生")
                 } else {
                     emptyList()
                 }
             }
-            val first = com.aurastream.app.data.HybridDramaTranslator.expandEnglishSearchToChineseKeywords("flash marriage billionaire")
-            val second = com.aurastream.app.data.HybridDramaTranslator.expandEnglishSearchToChineseKeywords("Flash Marriage Billionaire")
-            assertEquals(listOf("闪婚", "总裁"), first)
-            assertEquals(listOf("闪婚", "总裁"), second)
-            assertEquals("Cached expansion should avoid duplicate AI call", 1, callCount)
+            val first = com.aurastream.app.data.HybridDramaTranslator.expandEnglishSearchToChineseKeywords("time travel heiress")
+            val second = com.aurastream.app.data.HybridDramaTranslator.expandEnglishSearchToChineseKeywords("Time Travel Heiress")
+            assertEquals(listOf("穿越", "重生"), first)
+            assertEquals(listOf("穿越", "重生"), second)
+            assertEquals("Cached expansion should avoid duplicate call", 1, callCount)
         } finally {
             com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
         }
     }
 
     @Test
-    fun geminiKeyManagerDisablesFirebaseAiOnPublicEditionAndSupportsMultiKeyRotationAndHealthChecker() = kotlinx.coroutines.test.runTest {
-        com.aurastream.app.data.AuraGeminiKeyManager.resetForTesting()
-        try {
-            com.aurastream.app.data.AuraGeminiKeyManager.testAdsEnabledOverride = true
-            assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isPublicAdsEdition())
-            assertFalse(com.aurastream.app.data.AuraGeminiKeyManager.shouldUseFirebaseAiLogic())
-
-            com.aurastream.app.data.AuraGeminiKeyManager.testAdsEnabledOverride = false
-            assertFalse(com.aurastream.app.data.AuraGeminiKeyManager.isPublicAdsEdition())
-            assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.shouldUseFirebaseAiLogic())
-
-            val classicPrefix = "AI" + "za"
-            val sampleKey1 = "${classicPrefix}SyA1111111111111111111111111111K1"
-            val modernPrefix = "A" + "Q."
-            val sampleKey2 = "${modernPrefix}Ab8RN6SampleModernKey222222222222222222222222K2"
-            val sampleKey3 = "${classicPrefix}SyC3333333333333333333333333333K3"
-            assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isValidGeminiKeyFormat(sampleKey1))
-            assertTrue(com.aurastream.app.data.AuraGeminiKeyManager.isValidGeminiKeyFormat(sampleKey2))
-            val storedToken = AuraSecurityGuard.encodeSecretTokenForStorage(sampleKey1)
-            assertTrue(storedToken.startsWith("obf1:"))
-            assertFalse(storedToken.contains(sampleKey1))
-            assertEquals(sampleKey1, AuraSecurityGuard.decodeSecretTokenFromStorage(storedToken))
-
-            val parsedKeys = com.aurastream.app.data.AuraGeminiKeyManager.parseBulkKeys(
-                "$sampleKey1,\n$sampleKey2  $sampleKey3"
-            )
-            assertEquals(listOf(sampleKey1, sampleKey2, sampleKey3), parsedKeys)
-            assertEquals("${classicPrefix}Sy••••••11K1", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey1))
-            assertEquals("${modernPrefix}Ab8••••••22K2", com.aurastream.app.data.AuraGeminiKeyManager.maskKey(sampleKey2))
-
-            com.aurastream.app.data.AuraGeminiKeyManager.testKeyVerifierOverride = { key ->
-                when (key) {
-                    sampleKey1 -> 200 to """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
-                    sampleKey2 -> 200 to """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
-                    sampleKey3 -> 400 to """{"error":{"message":"API key not valid. Please pass a valid API key."}}"""
-                    else -> 403 to """{"error":{"message":"Forbidden"}}"""
-                }
-            }
-
-            val added = com.aurastream.app.data.AuraGeminiKeyManager.addAndVerifyKeys(
-                "$sampleKey1\n$sampleKey2\n$sampleKey3"
-            )
-            assertEquals(3, added.size)
-            val poolState = com.aurastream.app.data.AuraGeminiKeyManager.poolState.value
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.ACTIVE_GREEN, poolState.overallStatus)
-            assertEquals(2, poolState.activeGreenCount)
-            val slot1 = poolState.slots.first { it.rawKey == sampleKey1 }
-            val slot3 = poolState.slots.first { it.rawKey == sampleKey3 }
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.ACTIVE_GREEN, slot1.status)
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.INVALID_RED, slot3.status)
-
-            val triedKeys = mutableListOf<String>()
-            val rotatedResult = com.aurastream.app.data.AuraGeminiKeyManager.executeWithKeyRotation { activeKey ->
-                triedKeys.add(activeKey)
-                if (activeKey == sampleKey1) {
-                    throw com.aurastream.app.data.GeminiKeyHttpException(429, "Resource has been exhausted (e.g. check quota).")
-                }
-                "translated_with_$activeKey"
-            }
-            assertEquals("translated_with_$sampleKey2", rotatedResult)
-            assertTrue(triedKeys.contains(sampleKey1))
-            assertTrue(triedKeys.contains(sampleKey2))
-
-            val afterFailoverPool = com.aurastream.app.data.AuraGeminiKeyManager.poolState.value
-            val key1After429 = afterFailoverPool.slots.first { it.rawKey == sampleKey1 }
-            val key2AfterSuccess = afterFailoverPool.slots.first { it.rawKey == sampleKey2 }
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.COOLDOWN_AMBER, key1After429.status)
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.ACTIVE_GREEN, key2AfterSuccess.status)
-            assertEquals(1, key2AfterSuccess.requestsServed)
-        } finally {
-            com.aurastream.app.data.AuraGeminiKeyManager.resetForTesting()
-        }
-    }
-
-    @Test
-    fun geminiKeyManager_nonKeyHttp400DoesNotPoisonValidGreenKeyAndScrubsSecretUrls() = kotlinx.coroutines.runBlocking {
-        com.aurastream.app.data.AuraGeminiKeyManager.resetForTesting()
-        try {
-            val classicPrefix = "AI" + "za"
-            val validKey1 = "${classicPrefix}SyA111111111111111111111111111111111"
-            val validKey2 = "${classicPrefix}SyB222222222222222222222222222222222"
-            com.aurastream.app.data.AuraGeminiKeyManager.testKeyVerifierOverride = { _ ->
-                200 to """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
-            }
-            com.aurastream.app.data.AuraGeminiKeyManager.addAndVerifyKeys("$validKey1\n$validKey2")
-            assertEquals(2, com.aurastream.app.data.AuraGeminiKeyManager.poolState.value.activeGreenCount)
-
-            var caughtNonKey400 = false
-            try {
-                com.aurastream.app.data.AuraGeminiKeyManager.executeWithKeyRotation { _ ->
-                    throw com.aurastream.app.data.GeminiKeyHttpException(
-                        400,
-                        "Invalid argument: responseModalities AUDIO is not supported in this region"
-                    )
-                }
-            } catch (_: com.aurastream.app.data.GeminiKeyHttpException) {
-                caughtNonKey400 = true
-            }
-            assertTrue("Expected non-key HTTP 400 to propagate without poisoning keys", caughtNonKey400)
-            assertEquals(
-                "Both keys must stay ACTIVE_GREEN after a payload/modality 400 error",
-                2,
-                com.aurastream.app.data.AuraGeminiKeyManager.poolState.value.activeGreenCount
-            )
-
-            var rejectedKey: String? = null
-            val result = com.aurastream.app.data.AuraGeminiKeyManager.executeWithKeyRotation { activeKey ->
-                if (rejectedKey == null) {
-                    rejectedKey = activeKey
-                    throw com.aurastream.app.data.GeminiKeyHttpException(400, "API key not valid. Please pass a valid API key.")
-                }
-                "ok_from_$activeKey"
-            }
-            val expectedHealthyKey = if (rejectedKey == validKey1) validKey2 else validKey1
-            assertEquals("ok_from_$expectedHealthyKey", result)
-            val rejectedSlot = com.aurastream.app.data.AuraGeminiKeyManager.poolState.value.slots.first { it.rawKey == rejectedKey }
-            val healthySlot = com.aurastream.app.data.AuraGeminiKeyManager.poolState.value.slots.first { it.rawKey == expectedHealthyKey }
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.INVALID_RED, rejectedSlot.status)
-            assertEquals(com.aurastream.app.data.GeminiKeyStatus.ACTIVE_GREEN, healthySlot.status)
-
-            val leakyError = "Request failed for https://generativelanguage.googleapis.com/v1beta/models?key=$validKey1 with token $validKey2"
-            val scrubbed = com.aurastream.app.data.AuraGeminiKeyManager.sanitizeSensitiveKeyInfo(leakyError)
-            assertFalse("Scrubbed error must never expose raw key 1", scrubbed.contains(validKey1))
-            assertFalse("Scrubbed error must never expose raw key 2", scrubbed.contains(validKey2))
-            assertTrue("Scrubbed error should mask query key", scrubbed.contains("key=***"))
-        } finally {
-            com.aurastream.app.data.AuraGeminiKeyManager.resetForTesting()
-        }
-    }
-
-    @Test
-    fun geminiModelStack_usesHydrogenFlashLiteTtsWithThinkingConfigAndFiltersThoughtParts() {
-        assertEquals("gemini-4-hydrogen", com.aurastream.app.data.AuraGeminiKeyManager.MODEL_PRIMARY)
-        assertEquals("gemini-3.5-flash-lite", com.aurastream.app.data.AuraGeminiKeyManager.MODEL_FAST_LITE)
-        assertEquals("gemini-3.1-flash-tts-preview", com.aurastream.app.data.AuraGeminiKeyManager.MODEL_TTS)
-
-        assertEquals("LOW", com.aurastream.app.data.AuraGeminiKeyManager.thinkingLevelForModel("gemini-4-hydrogen"))
-        assertEquals("MINIMAL", com.aurastream.app.data.AuraGeminiKeyManager.thinkingLevelForModel("gemini-3.5-flash-lite"))
-
-        val responseWithThoughts = """
-            {
-              "candidates": [
-                {
-                  "content": {
-                    "parts": [
-                      {"thought": true, "text": "Let me think about translating this title..."},
-                      {"text": "{\"items\":[{\"id\":\"t:1\",\"en\":\"Hidden Billionaire\"}]}"}
-                    ]
-                  }
-                }
-              ]
-            }
-        """.trimIndent()
-        val extracted = com.aurastream.app.data.AuraGeminiKeyManager.extractCandidateText(responseWithThoughts)
-        assertFalse("Thought part must be filtered out", extracted.contains("Let me think"))
-        val parsedBatch = com.aurastream.app.data.HybridDramaTranslator.parseGeminiBatchJson(extracted)
-        assertEquals("Hidden Billionaire", parsedBatch["t:1"])
-
-        val dubJson = """
-            ```json
-            {"lines":[{"startMs":500,"endMs":2400,"speaker":"F1","emotion":"excited","text":"You finally came back!"}]}
-            ```
-        """.trimIndent()
-        val dubLines = com.aurastream.app.data.OfflineVoiceDubber.parseDubLinesJson(dubJson)
-        assertEquals(1, dubLines.size)
-        assertEquals(500L, dubLines.first().startMs)
-        assertEquals("You finally came back!", dubLines.first().text)
-        assertEquals("F1", dubLines.first().speaker)
+    fun securityGuardMasksSecretTokensForLocalStorageCleanly() {
+        val sampleToken = "local_session_token_9876543210"
+        val storedToken = AuraSecurityGuard.encodeSecretTokenForStorage(sampleToken)
+        assertTrue(storedToken.startsWith("obf1:"))
+        assertFalse(storedToken.contains(sampleToken))
+        assertEquals(sampleToken, AuraSecurityGuard.decodeSecretTokenFromStorage(storedToken))
     }
 
     @Test

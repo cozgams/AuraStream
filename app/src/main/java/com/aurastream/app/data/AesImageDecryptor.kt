@@ -284,15 +284,33 @@ object AesImageDecryptor {
     }
 
     private fun decodeBase64Compat(input: String): ByteArray? {
-        return runCatching {
+        runCatching {
             Base64.decode(input, Base64.DEFAULT)?.takeIf { it.isNotEmpty() }
-        }.getOrNull() ?: if (android.os.Build.VERSION.SDK_INT == 0 || android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            runCatching {
-                java.util.Base64.getMimeDecoder().decode(input)?.takeIf { it.isNotEmpty() }
-            }.getOrNull()
-        } else {
-            null
+        }.getOrNull()?.let { return it }
+        // Pure-Kotlin RFC-4648 fallback for unit-test JVMs where android.util.Base64 is stubbed
+        val cleaned = input.filter { !it.isWhitespace() }
+        if (cleaned.length < 4) return null
+        val out = java.io.ByteArrayOutputStream((cleaned.length * 3) / 4)
+        var acc = 0
+        var bits = 0
+        for (ch in cleaned) {
+            if (ch == '=') break
+            val v = when (ch) {
+                in 'A'..'Z' -> ch - 'A'
+                in 'a'..'z' -> ch - 'a' + 26
+                in '0'..'9' -> ch - '0' + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                else -> return null
+            }
+            acc = (acc shl 6) or v
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out.write((acc shr bits) and 0xFF)
+            }
         }
+        return out.toByteArray().takeIf { it.isNotEmpty() }
     }
 
     private fun stripPkcs7Padding(buf: ByteArray): ByteArray {

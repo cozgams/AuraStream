@@ -44,18 +44,10 @@ data class PersistedVaultState(
     val fullEpisodePreCache: Boolean = true,
     val nextEpisodePreload: Boolean = true,
     val autoSkipIntroSec: Int = 0,
-    val audioSyncOffsetMs: Int = 0,
-    val useEnglishDubAudio: Boolean = true,
-    val autoDubOfflineVideos: Boolean = true,
-    val dubBackgroundMixLevel: String = DubBackgroundMixLevel.SOFT.name,
-    val dubVoiceStyle: String = DubVoiceStyle.CINEMATIC_US.name,
     val userProfile: UserProfile? = null,
     val customBaseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
     val pendingDownloads: List<PendingDownloadTask> = emptyList(),
-    val videoScaleMode: String = VideoScaleMode.SHORTS.name,
-    val userGeminiApiKey: String = "",
-    val userGeminiApiKeys: List<String> = emptyList(),
-    val apiKeyPromptDismissed: Boolean = false
+    val videoScaleMode: String = VideoScaleMode.SHORTS.name
 )
 
 class AuraRepository internal constructor(
@@ -383,27 +375,12 @@ class AuraRepository internal constructor(
                 } else {
                     parsed.themePreference
                 }
-                val decodedPrimaryKey = AuraSecurityGuard.decodeSecretTokenFromStorage(parsed.userGeminiApiKey)
-                val accountKeys = (parsed.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
-                    listOfNotNull(decodedPrimaryKey.takeIf { it.isNotBlank() }))
-                    .map { it.trim() }
-                    .filter { it.isNotBlank() }
-                    .distinct()
-                val globalBackupKeys = loadGlobalGeminiKeys()
-                val decodedKeyPool = (accountKeys + globalBackupKeys)
-                    .distinct()
-                    .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-                val resolvedPrimaryKey = decodedKeyPool.firstOrNull().orEmpty()
                 val cleaned = parsed.copy(
                     offlineEpisodes = validOffline,
                     themePreference = effectiveTheme,
-                    customBaseLineUrl = targetBase,
-                    userGeminiApiKey = resolvedPrimaryKey,
-                    userGeminiApiKeys = decodedKeyPool,
-                    apiKeyPromptDismissed = parsed.apiKeyPromptDismissed || decodedKeyPool.isNotEmpty()
+                    customBaseLineUrl = targetBase
                 )
                 val offlinePruned = validOffline.size != parsed.offlineEpisodes.size
-                val keysHydratedFromGlobal = decodedKeyPool.size > accountKeys.size
                 if (shouldMigrateLight) {
                     prefs.edit().putBoolean(lightMigratedKey, true).apply()
                 }
@@ -411,7 +388,6 @@ class AuraRepository internal constructor(
                     recoveredFromBackup ||
                     migratingLegacy ||
                     offlinePruned ||
-                    keysHydratedFromGlobal ||
                     targetBase != decodedBase
                 if (needsPersist) {
                     saveVaultState(cleaned)
@@ -424,71 +400,22 @@ class AuraRepository internal constructor(
                 // Try next candidate (backup or legacy) before falling back to clean state
             }
         }
-        val globalBackupKeys = loadGlobalGeminiKeys()
-        val clean = PersistedVaultState(
-            userGeminiApiKey = globalBackupKeys.firstOrNull().orEmpty(),
-            userGeminiApiKeys = globalBackupKeys,
-            apiKeyPromptDismissed = globalBackupKeys.isNotEmpty()
-        )
+        val clean = PersistedVaultState()
         prefs.edit().putBoolean("light_theme_migrated_v4_$scopedKey", true).apply()
         saveVaultState(clean)
         return clean
     }
 
     @Synchronized
-    fun loadGlobalGeminiKeys(): List<String> {
-        val raw = prefs.getString(GLOBAL_GEMINI_KEYS_PREF, null).orEmpty()
-        if (raw.isBlank()) return emptyList()
-        val list = runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull().orEmpty()
-        return list
-            .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-    }
-
-    @Synchronized
-    fun setGlobalGeminiKeys(rawKeys: List<String>) {
-        val cleaned = rawKeys
-            .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-        val encodedList = cleaned.map { AuraSecurityGuard.encodeSecretTokenForStorage(it) }
-        val editor = prefs.edit()
-        if (encodedList.isEmpty()) {
-            editor.remove(GLOBAL_GEMINI_KEYS_PREF)
-        } else {
-            editor.putString(GLOBAL_GEMINI_KEYS_PREF, json.encodeToString(encodedList))
-        }
-        val onMainThread = runCatching {
-            android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
-        }.getOrDefault(false)
-        if (onMainThread) editor.apply() else editor.commit()
-    }
-
-    @Synchronized
     fun saveVaultState(state: PersistedVaultState) {
         runCatching {
-            val cleanPool = (state.userGeminiApiKeys + listOfNotNull(state.userGeminiApiKey.takeIf { it.isNotBlank() }))
-                .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-            val encodedPool = cleanPool.map { AuraSecurityGuard.encodeSecretTokenForStorage(it) }
-            val encodedPrimary = encodedPool.firstOrNull().orEmpty()
             val storageSafeState = state.copy(
-                customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl),
-                userGeminiApiKey = encodedPrimary,
-                userGeminiApiKeys = encodedPool
+                customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl)
             )
             val encoded = json.encodeToString(storageSafeState)
             val editor = prefs.edit()
                 .putString(scopedKey, encoded)
                 .putString(backupKey, encoded)
-            if (encodedPool.isNotEmpty()) {
-                editor.putString(GLOBAL_GEMINI_KEYS_PREF, json.encodeToString(encodedPool))
-            }
             val onMainThread = runCatching {
                 android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
             }.getOrDefault(false)
@@ -519,21 +446,6 @@ class AuraRepository internal constructor(
         val mergedOffline = (target.offlineEpisodes + source.offlineEpisodes)
             .filter { isOfflineMediaPlayable(it.videoUrl) }
             .distinctBy { "${it.videoId}:${it.epNum}" }
-        val sourcePrimaryKey = AuraSecurityGuard.decodeSecretTokenFromStorage(source.userGeminiApiKey)
-        val sourceKeys = (source.userGeminiApiKeys.map { AuraSecurityGuard.decodeSecretTokenFromStorage(it) } +
-            listOfNotNull(sourcePrimaryKey.takeIf { it.isNotBlank() }))
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-        val mergedApiKeys = (
-            target.userGeminiApiKeys +
-                listOfNotNull(target.userGeminiApiKey.takeIf { it.isNotBlank() }) +
-                sourceKeys
-            )
-            .map { AuraSecurityGuard.decodeSecretTokenFromStorage(it).trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .take(AuraGeminiKeyManager.MAX_KEY_POOL_SIZE)
-        val mergedPrimaryApiKey = mergedApiKeys.firstOrNull().orEmpty()
         val merged = target.copy(
             likes = target.likes + source.likes,
             favs = target.favs + source.favs,
@@ -545,28 +457,17 @@ class AuraRepository internal constructor(
                 .filter { it.isNotEmpty() }
                 .distinctBy { it.lowercase() }
                 .take(20),
-            offlineEpisodes = mergedOffline,
-            userGeminiApiKey = mergedPrimaryApiKey,
-            userGeminiApiKeys = mergedApiKeys,
-            apiKeyPromptDismissed = target.apiKeyPromptDismissed || source.apiKeyPromptDismissed || mergedApiKeys.isNotEmpty()
+            offlineEpisodes = mergedOffline
         )
         saveVaultState(merged)
         return merged
     }
 
-    fun syncDownloadNotification(
-        activeDownloads: Map<String, ActiveDownload>,
-        activeDubbingCount: Int = 0,
-        activeDubbingTitle: String = "",
-        activeDubbingStatus: String = ""
-    ) {
+    fun syncDownloadNotification(activeDownloads: Map<String, ActiveDownload>) {
         val ctx = context ?: return
         DownloadForegroundService.sync(
             context = ctx,
-            activeDownloads = activeDownloads,
-            activeDubbingCount = activeDubbingCount,
-            activeDubbingTitle = activeDubbingTitle,
-            activeDubbingStatus = activeDubbingStatus
+            activeDownloads = activeDownloads
         )
     }
 
@@ -580,7 +481,6 @@ class AuraRepository internal constructor(
     fun offlineDownloadsTotalBytes(): Long = measureDirectoryBytes(offlineMediaDir())
 
     companion object {
-        private const val GLOBAL_GEMINI_KEYS_PREF = "global_gemini_api_keys_v1"
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve
         const val DEFAULT_HEVC_EPISODE_BYTES: Long = 14L * 1024L * 1024L // ~14 MB per short drama episode (H.265)
         const val DEFAULT_STANDARD_EPISODE_BYTES: Long = 24L * 1024L * 1024L // ~24 MB per short drama episode (H.264)

@@ -73,9 +73,7 @@ import android.content.ComponentCallbacks2
 import com.aurastream.app.data.AesImageDecryptor
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
-import com.aurastream.app.data.AuraCloudSyncRepository
 import com.aurastream.app.data.AuraRepository
-import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.DramaTranslator
@@ -90,26 +88,9 @@ import com.aurastream.app.ui.components.ToastOverlay
 import com.aurastream.app.ui.screens.*
 import com.aurastream.app.ui.theme.AuraStreamTheme
 import com.aurastream.app.ui.theme.LocalAuraColors
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-
-private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
-    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-        trySend(firebaseAuth.currentUser)
-    }
-    addAuthStateListener(listener)
-    awaitClose { removeAuthStateListener(listener) }
-}
 
 internal enum class TrimMemoryAction {
     NONE,
@@ -153,7 +134,6 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.Default) {
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
             runCatching { DramaTranslator.init(appCtx) }
-            runCatching { java.io.File(appCtx.filesDir, "offline_ai_voice_pack").deleteRecursively() }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
         }
         setContent {
@@ -172,6 +152,10 @@ class MainActivity : ComponentActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     builder.setAutoEnterEnabled(eligible)
                     builder.setSeamlessResizeEnabled(true)
+                    val rect = android.graphics.Rect()
+                    if (window?.decorView?.getGlobalVisibleRect(rect) == true && rect.width() > 0 && rect.height() > 0) {
+                        builder.setSourceRectHint(rect)
+                    }
                 }
                 setPictureInPictureParams(builder.build())
             }
@@ -294,8 +278,6 @@ fun AuraStreamRoot() {
                                     app.applicationContext,
                                     accountKey = latestLocal.accountKey
                                 ),
-                                cloudRepository = null,
-                                currentUserId = "",
                                 authMode = latestLocal.mode,
                                 accountDisplayName = latestLocal.displayName,
                                 accountEmail = latestLocal.email.ifBlank { null },

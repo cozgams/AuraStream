@@ -133,8 +133,7 @@ class DownloadForegroundService : Service() {
                             speedText = "",
                             paused = lastPausedState == true,
                             waitingReason = lastWaitingState,
-                            failed = lastFailedState,
-                            isDubOnly = lastDubOnlyState
+                            failed = lastFailedState
                         )
                         val needPromote = !isServiceRunning
                         if (!needPromote) {
@@ -214,11 +213,10 @@ class DownloadForegroundService : Service() {
                 val paused = intent?.getBooleanExtra(EXTRA_PAUSED, false) ?: false
                 val waitingReason = intent?.getStringExtra(EXTRA_WAITING_REASON).orEmpty()
                 val failed = intent?.getBooleanExtra(EXTRA_FAILED, false) ?: false
-                val isDubOnly = intent?.getBooleanExtra(EXTRA_DUB_ONLY, false) ?: false
                 val holdLocks = intent?.getBooleanExtra(EXTRA_HOLD_LOCKS, !paused && !failed && !isNetworkWaitReason(waitingReason))
                     ?: (!paused && !failed && !isNetworkWaitReason(waitingReason))
-                val holdWifi = intent?.getBooleanExtra(EXTRA_HOLD_WIFI_LOCK, holdLocks && !isDubOnly)
-                    ?: (holdLocks && !isDubOnly)
+                val holdWifi = intent?.getBooleanExtra(EXTRA_HOLD_WIFI_LOCK, holdLocks)
+                    ?: holdLocks
 
                 if (holdLocks) {
                     acquireLocks(needWifiLock = holdWifi)
@@ -235,8 +233,7 @@ class DownloadForegroundService : Service() {
                     speedText = speedText,
                     paused = paused,
                     waitingReason = waitingReason,
-                    failed = failed,
-                    isDubOnly = isDubOnly
+                    failed = failed
                 )
                 val promoted = promoteForegroundCompat(notification)
                 synchronized(stateLock) {
@@ -365,12 +362,7 @@ class DownloadForegroundService : Service() {
 
     private fun stopForegroundCompat() {
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
 
@@ -394,7 +386,6 @@ class DownloadForegroundService : Service() {
         private const val EXTRA_FAILED = "extra_failed"
         private const val EXTRA_HOLD_LOCKS = "extra_hold_locks"
         private const val EXTRA_HOLD_WIFI_LOCK = "extra_hold_wifi_lock"
-        private const val EXTRA_DUB_ONLY = "extra_dub_only"
 
         private val _commands = MutableSharedFlow<DownloadNotificationCommand>(extraBufferCapacity = 8)
         val commands: SharedFlow<DownloadNotificationCommand> = _commands.asSharedFlow()
@@ -444,9 +435,6 @@ class DownloadForegroundService : Service() {
 
         @Volatile
         private var lastHoldWifiState: Boolean? = null
-
-        @Volatile
-        private var lastDubOnlyState: Boolean = false
 
         @Volatile
         private var lastActiveCount: Int = 0
@@ -516,10 +504,10 @@ class DownloadForegroundService : Service() {
                 if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
                     val channel = NotificationChannel(
                         CHANNEL_ID,
-                        "Offline Downloads & AI Dubbing",
+                        "Offline Downloads",
                         NotificationManager.IMPORTANCE_LOW
                     ).apply {
-                        description = "Shows progress while episodes are downloading or generating offline English AI voice dubs"
+                        description = "Shows progress while episodes are downloading for offline viewing"
                         setShowBadge(false)
                     }
                     mgr.createNotificationChannel(channel)
@@ -547,8 +535,7 @@ class DownloadForegroundService : Service() {
             speedText: String,
             paused: Boolean,
             waitingReason: String,
-            failed: Boolean,
-            isDubOnly: Boolean = false
+            failed: Boolean
         ): Notification {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -561,35 +548,28 @@ class DownloadForegroundService : Service() {
             )
 
             val statusLine = buildString {
-                if (isDubOnly) {
-                    append(waitingReason.ifBlank { "Generating English AI voice track..." })
-                    if (activeCount > 1) {
-                        append(" · $activeCount episodes")
+                when {
+                    paused -> {
+                        append("Paused · $progress%")
                     }
-                } else {
-                    when {
-                        paused -> {
-                            append("Paused · $progress%")
-                        }
-                        failed -> {
-                            append(waitingReason.ifBlank { "Failed · Tap Retry" })
-                            if (progress > 0) append(" · $progress%")
-                        }
-                        waitingReason.isNotBlank() -> {
-                            append(waitingReason)
-                            if (progress > 0) append(" · $progress%")
-                        }
-                        else -> {
-                            append("$progress%")
-                            if (speedText.isNotBlank()) {
-                                append(" · ")
-                                append(speedText)
-                            }
+                    failed -> {
+                        append(waitingReason.ifBlank { "Failed · Tap Retry" })
+                        if (progress > 0) append(" · $progress%")
+                    }
+                    waitingReason.isNotBlank() -> {
+                        append(waitingReason)
+                        if (progress > 0) append(" · $progress%")
+                    }
+                    else -> {
+                        append("$progress%")
+                        if (speedText.isNotBlank()) {
+                            append(" · ")
+                            append(speedText)
                         }
                     }
-                    if (activeCount > 1) {
-                        append(" · $activeCount in queue")
-                    }
+                }
+                if (activeCount > 1) {
+                    append(" · $activeCount in queue")
                 }
             }
 
@@ -605,30 +585,28 @@ class DownloadForegroundService : Service() {
                 .setProgress(
                     100,
                     progress,
-                    if (isDubOnly) progress <= 0 else (progress <= 0 && !paused && !failed && waitingReason.isBlank())
+                    progress <= 0 && !paused && !failed && waitingReason.isBlank()
                 )
                 .setContentIntent(contentIntent)
 
-            if (!isDubOnly) {
-                val toggleAction = when {
-                    failed -> NotificationCompat.Action.Builder(
-                        0,
-                        "Retry",
-                        actionPendingIntent(context, ACTION_CMD_RESUME, 101)
-                    ).build()
-                    paused -> NotificationCompat.Action.Builder(
-                        0,
-                        "Resume",
-                        actionPendingIntent(context, ACTION_CMD_RESUME, 101)
-                    ).build()
-                    else -> NotificationCompat.Action.Builder(
-                        0,
-                        "Pause",
-                        actionPendingIntent(context, ACTION_CMD_PAUSE, 102)
-                    ).build()
-                }
-                builder.addAction(toggleAction)
+            val toggleAction = when {
+                failed -> NotificationCompat.Action.Builder(
+                    0,
+                    "Retry",
+                    actionPendingIntent(context, ACTION_CMD_RESUME, 101)
+                ).build()
+                paused -> NotificationCompat.Action.Builder(
+                    0,
+                    "Resume",
+                    actionPendingIntent(context, ACTION_CMD_RESUME, 101)
+                ).build()
+                else -> NotificationCompat.Action.Builder(
+                    0,
+                    "Pause",
+                    actionPendingIntent(context, ACTION_CMD_PAUSE, 102)
+                ).build()
             }
+            builder.addAction(toggleAction)
             val cancelAction = NotificationCompat.Action.Builder(
                 0,
                 "Cancel",
@@ -641,10 +619,7 @@ class DownloadForegroundService : Service() {
 
         fun sync(
             context: Context,
-            activeDownloads: Map<String, ActiveDownload>,
-            activeDubbingCount: Int = 0,
-            activeDubbingTitle: String = "",
-            activeDubbingStatus: String = ""
+            activeDownloads: Map<String, ActiveDownload>
         ) {
             runCatching {
                 val appCtx = context.applicationContext
@@ -657,7 +632,7 @@ class DownloadForegroundService : Service() {
                     ?: values.firstOrNull { !it.paused && it.failedReason == null }
                     ?: values.firstOrNull { it.failedReason != null }
                     ?: values.firstOrNull()
-                if (displayItem == null && activeDubbingCount <= 0) {
+                if (displayItem == null) {
                     val stopAction = synchronized(stateLock) {
                         lastUpdateSentMs = 0L
                         lastLockRefreshSyncMs = 0L
@@ -666,7 +641,6 @@ class DownloadForegroundService : Service() {
                         lastWaitingState = ""
                         lastHoldLocksState = null
                         lastHoldWifiState = null
-                        lastDubOnlyState = false
                         lastActiveCount = 0
                         lastItemKey = ""
                         lastItemTitle = ""
@@ -696,69 +670,34 @@ class DownloadForegroundService : Service() {
                 }
 
                 val now = System.currentTimeMillis()
-                val isDubOnly = displayItem == null && activeDubbingCount > 0
-                val notifTitle: String
-                val notifKey: String
-                val notifProgress: Int
-                val notifCount: Int
-                val isPaused: Boolean
-                val isFailed: Boolean
-                val waitingText: String
-                val speedText: String
-                val holdLocksNow: Boolean
-                val holdWifiNow: Boolean
-
-                if (isDubOnly) {
-                    notifTitle = activeDubbingTitle.ifBlank { "English AI Voice Dubbing" }
-                    notifKey = "dub:$notifTitle"
-                    notifProgress = parsePercentFromStatus(activeDubbingStatus)
-                    notifCount = activeDubbingCount.coerceAtLeast(1)
-                    isPaused = false
-                    isFailed = false
-                    waitingText = activeDubbingStatus.ifBlank { "Generating English AI voice track..." }
-                    speedText = ""
-                    holdLocksNow = true
-                    holdWifiNow = false
-                } else {
-                    val item = displayItem!!
-                    notifTitle = item.title
-                    notifKey = item.key
-                    notifProgress = item.progressPercent.coerceIn(0, 100)
-                    notifCount = activeDownloads.size.coerceAtLeast(1)
-                    isPaused = item.paused
-                    isFailed = item.failedReason != null
-                    val baseWaiting = item.waitingReason.orEmpty()
-                    waitingText = if (baseWaiting.isNotBlank() && activeDubbingCount > 0) {
-                        "$baseWaiting · AI Dubbing ($activeDubbingCount)"
-                    } else {
-                        baseWaiting
-                    }
-                    val hasActiveDownloadTransfer = activeWorkers.isNotEmpty() || values.any { dl ->
-                        !dl.paused && dl.failedReason == null && !isNetworkWaitReason(dl.waitingReason)
-                    }
-                    holdWifiNow = hasActiveDownloadTransfer
-                    holdLocksNow = hasActiveDownloadTransfer || activeDubbingCount > 0
-                    val aggregateSpeed = activeWorkers.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
-                        .coerceAtLeast(item.speedBytesPerSec.coerceAtLeast(0L))
-                    val remainingBytes = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
-                    val etaText = if (item.totalBytes > item.downloadedBytes && item.downloadedBytes > 0L) {
-                        formatEtaText(remainingBytes, aggregateSpeed)
-                    } else ""
-                    speedText = if (!isPaused && !isFailed && baseWaiting.isBlank() && aggregateSpeed > 0L) {
-                        buildString {
-                            append("${AuraApiClient.formatBytes(aggregateSpeed)}/s")
-                            if (etaText.isNotBlank()) {
-                                append(" · ")
-                                append(etaText)
-                            }
-                            if (activeDubbingCount > 0) {
-                                append(" · AI Dub ($activeDubbingCount)")
-                            }
-                        }
-                    } else if (!isPaused && !isFailed && baseWaiting.isBlank() && activeDubbingCount > 0) {
-                        "AI Dub ($activeDubbingCount)"
-                    } else ""
+                val item = displayItem
+                val notifTitle = item.title
+                val notifKey = item.key
+                val notifProgress = item.progressPercent.coerceIn(0, 100)
+                val notifCount = activeDownloads.size.coerceAtLeast(1)
+                val isPaused = item.paused
+                val isFailed = item.failedReason != null
+                val waitingText = item.waitingReason.orEmpty()
+                val hasActiveDownloadTransfer = activeWorkers.isNotEmpty() || values.any { dl ->
+                    !dl.paused && dl.failedReason == null && !isNetworkWaitReason(dl.waitingReason)
                 }
+                val holdWifiNow = hasActiveDownloadTransfer
+                val holdLocksNow = hasActiveDownloadTransfer
+                val aggregateSpeed = activeWorkers.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
+                    .coerceAtLeast(item.speedBytesPerSec.coerceAtLeast(0L))
+                val remainingBytes = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
+                val etaText = if (item.totalBytes > item.downloadedBytes && item.downloadedBytes > 0L) {
+                    formatEtaText(remainingBytes, aggregateSpeed)
+                } else ""
+                val speedText = if (!isPaused && !isFailed && waitingText.isBlank() && aggregateSpeed > 0L) {
+                    buildString {
+                        append("${AuraApiClient.formatBytes(aggregateSpeed)}/s")
+                        if (etaText.isNotBlank()) {
+                            append(" · ")
+                            append(etaText)
+                        }
+                    }
+                } else ""
 
                 // Determine under stateLock whether to throttle, update notification, startService, or startForegroundService
                 val syncMode: Int // 0 = skip, 1 = notify only, 2 = notify + startService, 3 = startForegroundService + notify
@@ -770,7 +709,6 @@ class DownloadForegroundService : Service() {
                         waitingText != lastWaitingState ||
                         holdLocksNow != lastHoldLocksState ||
                         holdWifiNow != lastHoldWifiState ||
-                        isDubOnly != lastDubOnlyState ||
                         notifCount != lastActiveCount ||
                         notifKey != lastItemKey ||
                         notifTitle != lastItemTitle
@@ -788,7 +726,6 @@ class DownloadForegroundService : Service() {
                         lastWaitingState = waitingText
                         lastHoldLocksState = holdLocksNow
                         lastHoldWifiState = holdWifiNow
-                        lastDubOnlyState = isDubOnly
                         lastActiveCount = notifCount
                         lastItemKey = notifKey
                         lastItemTitle = notifTitle
@@ -826,8 +763,7 @@ class DownloadForegroundService : Service() {
                     speedText = speedText,
                     paused = isPaused,
                     waitingReason = waitingText,
-                    failed = isFailed,
-                    isDubOnly = isDubOnly
+                    failed = isFailed
                 )
                 synchronized(stateLock) {
                     lastNotification = notification
@@ -852,7 +788,6 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_FAILED, isFailed)
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                             putExtra(EXTRA_HOLD_WIFI_LOCK, holdWifiNow)
-                            putExtra(EXTRA_DUB_ONLY, isDubOnly)
                         }
                         runCatching { appCtx.startService(syncLockIntent) }
                             .onFailure {
@@ -873,7 +808,6 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_FAILED, isFailed)
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                             putExtra(EXTRA_HOLD_WIFI_LOCK, holdWifiNow)
-                            putExtra(EXTRA_DUB_ONLY, isDubOnly)
                         }
                         val started = runCatching {
                             ContextCompat.startForegroundService(appCtx, intent)

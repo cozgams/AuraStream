@@ -306,18 +306,6 @@ enum class VideoScaleMode(val label: String) {
     FIT("Fit")
 }
 
-enum class DubBackgroundMixLevel(val id: String, val label: String, val duckedVolume: Float) {
-    OFF("off", "Off", 0.0f),
-    SOFT("soft", "Soft", 0.14f),
-    BALANCED("balanced", "Balanced", 0.30f)
-}
-
-enum class DubVoiceStyle(val id: String, val label: String, val subtitle: String) {
-    CINEMATIC_US("cinematic_us", "Cinematic US", "Expressive American drama cast"),
-    EXPRESSIVE_MIX("expressive_mix", "Global Mix", "US, UK & Australian multi-accent cast"),
-    CALM_NARRATIVE("calm_narrative", "Calm Story", "Warm, composed documentary pacing")
-}
-
 data class NetDiagReport(
     val verdict: String,
     val summary: String,

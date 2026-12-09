@@ -109,6 +109,8 @@ object AuraApiClient {
     var isCustomLine: Boolean = false
         private set
 
+    private val lineEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
     @Volatile
     var proxyMode: ProxyMode = ProxyMode.SYSTEM
 
@@ -418,6 +420,7 @@ object AuraApiClient {
             currentBase = cleaned
             isCustomLine = custom
             if (changed) {
+                lineEpoch.incrementAndGet()
                 memoryCache.clear()
                 hostCooldownUntilMs.clear()
                 cancelAndClearInFlightRequests()
@@ -428,6 +431,7 @@ object AuraApiClient {
     fun resetLine() {
         currentBase = DEFAULT_BASE
         isCustomLine = false
+        lineEpoch.incrementAndGet()
         memoryCache.clear()
         dxSessions.clear()
         hostCooldownUntilMs.clear()
@@ -442,6 +446,7 @@ object AuraApiClient {
         for (k in keys) {
             inFlightRequests.remove(k)?.cancel()
         }
+        runCatching { sharedBaseClient.dispatcher.cancelAll() }
     }
 
     fun setStrictSecurityEnabled(enabled: Boolean) {
@@ -449,6 +454,7 @@ object AuraApiClient {
         if (enabled && currentBase.startsWith("http://", ignoreCase = true)) {
             currentBase = DEFAULT_BASE
             isCustomLine = false
+            lineEpoch.incrementAndGet()
             memoryCache.clear()
             dxSessions.clear()
             hostCooldownUntilMs.clear()
@@ -991,13 +997,15 @@ object AuraApiClient {
     ): Any? {
         return withContext(Dispatchers.IO) {
             val client = buildHttpClient(7L)
+            val startEpoch = lineEpoch.get()
+            val startBase = currentBase
             val now = System.currentTimeMillis()
-            val isLocalLoopback = currentBase.contains("127.0.0.1") || currentBase.contains("localhost")
+            val isLocalLoopback = startBase.contains("127.0.0.1") || startBase.contains("localhost")
             val allCandidates = buildList {
-                add(currentBase)
+                add(startBase)
                 if (autoLineFailover && !isLocalLoopback) {
                     availableLines().forEach { line ->
-                        if (line.url != currentBase) add(line.url)
+                        if (line.url != startBase) add(line.url)
                     }
                 }
             }.distinct()
@@ -1008,6 +1016,7 @@ object AuraApiClient {
 
             var lastErr: String? = null
             fun tryCandidateBase(base: String, totalCandidates: Int): Any? {
+                if (lineEpoch.get() != startEpoch) return null
                 try {
                     val lastStatus = intArrayOf(0)
                     val result = if (preferDx150) {
@@ -1021,7 +1030,7 @@ object AuraApiClient {
                     }
                     if (result != null) {
                         hostCooldownUntilMs.remove(base)
-                        if (base != currentBase) {
+                        if (base != currentBase && lineEpoch.get() == startEpoch) {
                             currentBase = base
                             isCustomLine = FIXED_LINES.none { it.url == base }
                         }
@@ -1051,14 +1060,16 @@ object AuraApiClient {
             }
 
             for (base in candidates) {
+                if (lineEpoch.get() != startEpoch) break
                 tryCandidateBase(base, candidates.size)?.let { return@withContext it }
             }
 
             // If all initial candidates failed on real upstream nodes and mirror discovery has not run yet, discover mirrors once and try any new ones
-            if (!isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
+            if (lineEpoch.get() == startEpoch && !isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
                 val discovered = runCatching { discoverMirrors(force = true) }.getOrNull().orEmpty()
                 val newMirrors = discovered.map { it.url }.filterNot { it in candidates }
                 for (base in newMirrors) {
+                    if (lineEpoch.get() != startEpoch) break
                     tryCandidateBase(base, candidates.size + newMirrors.size)?.let { return@withContext it }
                 }
             }

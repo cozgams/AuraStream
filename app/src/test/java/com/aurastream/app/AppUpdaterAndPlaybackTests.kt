@@ -17,10 +17,7 @@ import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.DramaTranslator
-import com.aurastream.app.data.DubAudioTimelineProcessor
-import com.aurastream.app.data.DubLine
 import com.aurastream.app.data.OfflineEpisode
-import com.aurastream.app.data.OfflineVoiceDubber
 import com.aurastream.app.data.PendingDownloadTask
 import com.aurastream.app.data.PersistedVaultState
 import com.aurastream.app.data.PlayInfo
@@ -590,35 +587,41 @@ class AppUpdaterAndPlaybackTests {
     fun strictSecurityResetsHttpLineProfileUpdatesBioAndServiceSyncStopsCleanly() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val repo = AuraRepository(ctx, accountKey = "security_profile_fgs_test")
+        val vmStore = androidx.lifecycle.ViewModelStore()
         val vm = AuraViewModel(repo)
+        vmStore.put("security_vm", vm)
+        try {
+            com.aurastream.app.data.AuraApiClient.strictSecurity = false
+            vm.selectBaseLine("http://insecure.mirror.local", silent = true)
+            assertEquals("http://insecure.mirror.local", com.aurastream.app.data.AuraApiClient.currentBase)
 
-        com.aurastream.app.data.AuraApiClient.strictSecurity = false
-        vm.selectBaseLine("http://insecure.mirror.local", silent = true)
-        assertEquals("http://insecure.mirror.local", com.aurastream.app.data.AuraApiClient.currentBase)
+            vm.setStrictSecurity(true)
+            assertTrue(vm.uiState.value.strictSecurity)
+            assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE, com.aurastream.app.data.AuraApiClient.currentBase)
+            assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE, vm.uiState.value.baseLineUrl)
 
-        vm.setStrictSecurity(true)
-        assertTrue(vm.uiState.value.strictSecurity)
-        assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE, com.aurastream.app.data.AuraApiClient.currentBase)
-        assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE, vm.uiState.value.baseLineUrl)
+            vm.updateUserProfile("AAA Viewer", "Thriller & Romance")
+            assertEquals("AAA Viewer", vm.uiState.value.userProfile?.nickname)
+            assertEquals("Thriller & Romance", vm.uiState.value.userProfile?.desc)
 
-        vm.updateUserProfile("AAA Viewer", "Thriller & Romance")
-        assertEquals("AAA Viewer", vm.uiState.value.userProfile?.nickname)
-        assertEquals("Thriller & Romance", vm.uiState.value.userProfile?.desc)
-
-        val dummyDownload = com.aurastream.app.data.ActiveDownload(
-            key = "99:1",
-            videoId = 99,
-            epNum = 1,
-            title = "Test Drama - EP 1",
-            cover = "",
-            progressPercent = 42,
-            speedBytesPerSec = 1024L,
-            totalBytes = 10_000L,
-            downloadedBytes = 4_200L
-        )
-        com.aurastream.app.data.DownloadForegroundService.sync(ctx, mapOf("99:1" to dummyDownload))
-        com.aurastream.app.data.DownloadForegroundService.sync(ctx, emptyMap())
-        vm.setStrictSecurity(false)
+            val dummyDownload = com.aurastream.app.data.ActiveDownload(
+                key = "99:1",
+                videoId = 99,
+                epNum = 1,
+                title = "Test Drama - EP 1",
+                cover = "",
+                progressPercent = 42,
+                speedBytesPerSec = 1024L,
+                totalBytes = 10_000L,
+                downloadedBytes = 4_200L
+            )
+            com.aurastream.app.data.DownloadForegroundService.sync(ctx, mapOf("99:1" to dummyDownload))
+            com.aurastream.app.data.DownloadForegroundService.sync(ctx, emptyMap())
+            vm.setStrictSecurity(false)
+        } finally {
+            com.aurastream.app.data.AuraApiClient.strictSecurity = false
+            vmStore.clear()
+        }
     }
 
     @Test
@@ -987,7 +990,7 @@ class AppUpdaterAndPlaybackTests {
             AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
             val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "retry_recover")
             repo.saveVaultState(PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port", autoLine = false))
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            val vm = AuraViewModel(repo, AuthMode.GUEST, "Tester")
             vmStore.put("retry_vm", vm)
 
             val video = VideoCard(id = 9101, title = "Storm Recovery", cover = "", episodeCount = 2)
@@ -1105,7 +1108,7 @@ class AppUpdaterAndPlaybackTests {
             AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
             val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "failed_retry")
             repo.saveVaultState(PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port", autoLine = false))
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            val vm = AuraViewModel(repo, AuthMode.GUEST, "Tester")
             vmStore.put("failed_retry_vm", vm)
 
             val video = VideoCard(id = 9102, title = "Retryable Show", cover = "", episodeCount = 1)
@@ -1236,7 +1239,7 @@ class AppUpdaterAndPlaybackTests {
                 )
             )
 
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            val vm = AuraViewModel(repo, AuthMode.GUEST, "Tester")
             vmStore.put("startup_vm", vm)
 
             val start = System.currentTimeMillis()
@@ -1708,18 +1711,10 @@ class AppUpdaterAndPlaybackTests {
             }
         }
 
-        suspend fun awaitUntil(timeoutMs: Long = 12_000L, predicate: () -> Boolean) {
-            val start = System.currentTimeMillis()
-            while (!predicate() && System.currentTimeMillis() - start < timeoutMs) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                delay(25)
-            }
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertTrue("Timed out waiting for channel pagination state", predicate())
-        }
-
         val prevLine = AuraApiClient.currentBase
+        val prevStrict = AuraApiClient.strictSecurity
         try {
+            AuraApiClient.setStrictSecurityEnabled(false)
             AuraApiClient.setLine("http://127.0.0.1:$port", custom = true)
             AuraApiClient.clearApiCache()
             val prefs = ctx.getSharedPreferences("channel_append_robo_prefs", android.content.Context.MODE_PRIVATE)
@@ -1728,12 +1723,23 @@ class AppUpdaterAndPlaybackTests {
             repo.saveVaultState(com.aurastream.app.data.PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port"))
             val vm = com.aurastream.app.ui.AuraViewModel(
                 repository = repo,
-                cloudRepository = null,
-                currentUserId = "",
                 authMode = com.aurastream.app.data.AuthMode.GUEST,
                 accountDisplayName = "Tester"
             )
             vmStore.put("append_robo_vm", vm)
+
+            suspend fun awaitUntil(timeoutMs: Long = 12_000L, predicate: () -> Boolean) {
+                val start = System.currentTimeMillis()
+                while (!predicate() && System.currentTimeMillis() - start < timeoutMs) {
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    delay(25)
+                }
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                assertTrue(
+                    "Timed out waiting for channel pagination state (isLoading=${vm.uiState.value.isLoadingChannel}, isLoadingMore=${vm.uiState.value.isLoadingMoreChannel}, size=${vm.uiState.value.channelVideos["ai-duanju"]?.size}, hasMore=${vm.uiState.value.channelHasMoreByCate["ai-duanju"]}, base=${AuraApiClient.currentBase}, err=${AuraApiClient.lastNetworkError})",
+                    predicate()
+                )
+            }
 
             vm.loadChannelVideos("ai-duanju", sort = "hot", forceRefresh = true)
             awaitUntil {
@@ -1753,6 +1759,7 @@ class AppUpdaterAndPlaybackTests {
             assertEquals("hot", vm.uiState.value.channelSortByCate["ai-duanju"])
             assertEquals(2, vm.uiState.value.channelPageByCate["ai-duanju"])
         } finally {
+            AuraApiClient.setStrictSecurityEnabled(prevStrict)
             AuraApiClient.setLine(prevLine, custom = false)
             AuraApiClient.clearApiCache()
             running.set(false)
@@ -1863,7 +1870,7 @@ class AppUpdaterAndPlaybackTests {
             AuraApiClient.clearApiCache()
             val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "parallel_two")
             repo.saveVaultState(PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port", autoLine = false))
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            val vm = AuraViewModel(repo, AuthMode.GUEST, "Tester")
             vmStore.put("parallel_two_vm", vm)
 
             val drama1 = VideoCard(id = 9201, title = "Session Drama One", cover = "", episodeCount = 3)
@@ -1963,7 +1970,7 @@ class AppUpdaterAndPlaybackTests {
             AuraApiClient.clearApiCache()
             val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "pause_queued")
             repo.saveVaultState(PersistedVaultState(customBaseLineUrl = "http://127.0.0.1:$port", autoLine = false))
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            val vm = AuraViewModel(repo, AuthMode.GUEST, "Tester")
             vmStore.put("pause_queued_vm", vm)
 
             val drama = VideoCard(id = 9301, title = "Queue Control", cover = "", episodeCount = 3)
@@ -2090,7 +2097,7 @@ class AppUpdaterAndPlaybackTests {
                     )
                 )
             )
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
+            val vm = AuraViewModel(repo, AuthMode.GUEST, "Tester")
             vmStore.put("offline_zero_net_vm", vm)
             delay(150)
             video9401NetworkHits.set(0)
@@ -2588,10 +2595,7 @@ class AppUpdaterAndPlaybackTests {
             assertFalse("Unknown title must not collapse to generic Short Drama", fallbackA.equals("Short Drama", ignoreCase = true))
             assertTrue("Distinct unknown titles must produce distinct fallback labels", fallbackA != fallbackB)
 
-            // Wire deterministic ML Kit + Gemini overrides and verify Gemini (tier 2) upgrades ML Kit (tier 1)
-            hybrid.testMlKitTranslatorOverride = { raw ->
-                if (raw == rawA) "Sky Boat Wave" else null
-            }
+            // Wire deterministic batch translator override and verify translation upgrades fallback labels
             hybrid.testBatchTranslatorOverride = { items ->
                 items.associate { (cacheKey, raw) ->
                     cacheKey to when (raw) {
@@ -2774,45 +2778,50 @@ class AppUpdaterAndPlaybackTests {
     fun retryDownloadEvictsStalePlayInfoCacheEntryForFreshUrl() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val repo = AuraRepository(ctx, accountKey = "retry_evict_cache_test")
+        val vmStore = androidx.lifecycle.ViewModelStore()
         val vm = AuraViewModel(repo)
-
-        val key = "9501:1"
-        val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
-        mutableState.value = mutableState.value.copy(
-            playInfoCache = mapOf(
-                key to com.aurastream.app.data.PlayInfo(
-                    id = 9501,
-                    epNum = 1,
-                    duration = 120,
-                    title = "Sample Drama",
-                    videoUrl = "https://expired.cdn.example.com/old_token.m3u8"
-                )
-            ),
-            activeDownloads = mapOf(
-                key to ActiveDownload(
-                    key = key,
-                    videoId = 9501,
-                    epNum = 1,
-                    title = "Sample Drama - EP 1",
-                    cover = "",
-                    progressPercent = 0,
-                    speedBytesPerSec = 0L,
-                    totalBytes = 0L,
-                    downloadedBytes = 0L,
-                    failedReason = "Stream link expired or unauthorized (HTTP 403)"
+        vmStore.put("retry_evict_vm", vm)
+        try {
+            val key = "9501:1"
+            val uiStateField = AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            mutableState.value = mutableState.value.copy(
+                playInfoCache = mapOf(
+                    key to com.aurastream.app.data.PlayInfo(
+                        id = 9501,
+                        epNum = 1,
+                        duration = 120,
+                        title = "Sample Drama",
+                        videoUrl = "https://expired.cdn.example.com/old_token.m3u8"
+                    )
+                ),
+                activeDownloads = mapOf(
+                    key to ActiveDownload(
+                        key = key,
+                        videoId = 9501,
+                        epNum = 1,
+                        title = "Sample Drama - EP 1",
+                        cover = "",
+                        progressPercent = 0,
+                        speedBytesPerSec = 0L,
+                        totalBytes = 0L,
+                        downloadedBytes = 0L,
+                        failedReason = "Stream link expired or unauthorized (HTTP 403)"
+                    )
                 )
             )
-        )
 
-        vm.retryDownload(key, silent = true)
-        assertFalse(
-            "retryDownload must evict stale playInfoCache token so a fresh signed stream URL is fetched",
-            vm.uiState.value.playInfoCache.containsKey(key)
-        )
-        assertNull(vm.uiState.value.activeDownloads[key]?.failedReason)
-        vm.cancelActiveDownload(key)
+            vm.retryDownload(key, silent = true)
+            assertFalse(
+                "retryDownload must evict stale playInfoCache token so a fresh signed stream URL is fetched",
+                vm.uiState.value.playInfoCache.containsKey(key)
+            )
+            assertNull(vm.uiState.value.activeDownloads[key]?.failedReason)
+            vm.cancelActiveDownload(key)
+        } finally {
+            vmStore.clear()
+        }
     }
 
     @Test
@@ -2861,183 +2870,6 @@ class AppUpdaterAndPlaybackTests {
         fullBmp.eraseColor(android.graphics.Color.rgb(140, 160, 200))
         val noZoom = com.aurastream.app.ui.screens.detectBakedLetterboxZoom(fullBmp)
         assertEquals(1.0f, noZoom, 0.01f)
-    }
-
-    @Test
-    fun dubDownloadedEpisodeAssemblesSyncedMultiVoiceWavAndCleansTempFiles() = runBlocking {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val repo = AuraRepository(ctx, accountKey = "offline_dub_test")
-        val mediaRoot = repo.offlineMediaDir()
-        val videoId = 8842
-        val epNum = 1
-        val epDir = File(mediaRoot, "${videoId}_ep$epNum").apply { mkdirs() }
-        val dummyMp4 = File(epDir, "episode.mp4")
-        dummyMp4.writeBytes(ByteArray(4096) { (it % 127).toByte() })
-
-        val seenVoices = java.util.Collections.synchronizedList(mutableListOf<String>())
-        OfflineVoiceDubber.testScriptTranscriberOverride = { _, _, _ ->
-            listOf(
-                DubLine(startMs = 500L, endMs = 1500L, text = "Wait for me at the palace gate.", speaker = "F1", emotion = "gentle"),
-                DubLine(startMs = 2000L, endMs = 3200L, text = "I will never let anyone hurt you again.", speaker = "M1", emotion = "angry")
-            )
-        }
-        OfflineVoiceDubber.testVoiceSynthesizerOverride = { _, voiceName ->
-            seenVoices.add(voiceName)
-            // 0.6s synthetic 440Hz tone at 24kHz mono
-            ShortArray(14_400) { i ->
-                (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / 24_000.0) * 16_000.0).toInt().toShort()
-            }
-        }
-        try {
-            val res = OfflineVoiceDubber.dubDownloadedEpisode(
-                context = ctx,
-                mediaDir = mediaRoot,
-                videoId = videoId,
-                epNum = epNum,
-                localPath = dummyMp4.absolutePath,
-                forceRegenerate = true
-            )
-            assertTrue("Expected offline English voice dubbing to succeed: ${res.exceptionOrNull()}", res.isSuccess)
-            val dub = res.getOrThrow()
-            assertEquals(2, dub.lineCount)
-            assertEquals(2, dub.speakerCount)
-            assertTrue("Multi-voice speakers must map to distinct Gemini voices", seenVoices.contains("Kore") && seenVoices.contains("Charon"))
-            assertTrue("Saved dub_en.wav must exist and contain audio data", dub.wavFile.exists() && dub.wavFile.length() > 44L)
-            assertEquals(dub.wavFile.absolutePath, OfflineVoiceDubber.findSavedDubPath(mediaRoot, videoId, epNum))
-
-            // Verify silence before 500ms and non-zero speech energy at 600ms (sample 14,400)
-            val parsedPcm = DubAudioTimelineProcessor.parseWavToPcm24k(dub.wavFile.readBytes())
-            assertTrue("Parsed 24kHz PCM must span timeline", parsedPcm.size >= 72_000)
-            val silentIntroPeak = (0 until 6_000).maxOf { kotlin.math.abs(parsedPcm[it].toInt()) }
-            val line1SpeechPeak = (13_000 until 20_000).maxOf { kotlin.math.abs(parsedPcm[it].toInt()) }
-            assertEquals("Intro before first dialogue must be silent", 0, silentIntroPeak)
-            assertTrue("First English line must play right at its synced timestamp", line1SpeechPeak > 5_000)
-        } finally {
-            OfflineVoiceDubber.testScriptTranscriberOverride = null
-            OfflineVoiceDubber.testVoiceSynthesizerOverride = null
-            epDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun mpegTsAudioDemuxerExtractsAdtsAacAndMultiChunkHlsAnchorsGlobalTimeline() = runBlocking {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val repo = AuraRepository(ctx, accountKey = "offline_dub_ts_test")
-        val mediaRoot = repo.offlineMediaDir()
-
-        // 1. Build valid 188-byte MPEG-TS packets: PAT (PID 0) -> PMT (PID 0x100, stream_type 0x0F -> PID 0x101) -> PES ADTS AAC
-        val expectedAacPayload = ByteArray(120) { i ->
-            when (i) {
-                0 -> 0xFF.toByte()
-                1 -> 0xF1.toByte()
-                2 -> 0x50.toByte()
-                3 -> 0x80.toByte()
-                else -> ((i * 7) and 0xFF).toByte()
-            }
-        }
-        fun makeTsPacket(pid: Int, pusi: Boolean, payload: ByteArray): ByteArray {
-            val pkt = ByteArray(188) { 0xFF.toByte() }
-            pkt[0] = 0x47
-            pkt[1] = ((if (pusi) 0x40 else 0x00) or ((pid shr 8) and 0x1F)).toByte()
-            pkt[2] = (pid and 0xFF).toByte()
-            pkt[3] = 0x10 // payload only
-            payload.copyInto(pkt, 4, 0, minOf(payload.size, 184))
-            return pkt
-        }
-        // PAT pointing program 1 -> PMT PID 0x0100
-        val patPayload = byteArrayOf(
-            0x00, // pointer field
-            0x00, 0xB0.toByte(), 0x0D, // table_id=0, section_length=13
-            0x00, 0x01, 0xC1.toByte(), 0x00, 0x00,
-            0x00, 0x01, 0xE1.toByte(), 0x00, // prog 1 -> PID 0x0100
-            0x00, 0x00, 0x00, 0x00 // CRC placeholder
-        )
-        // PMT declaring stream_type 0x0F (ADTS AAC) on elementary PID 0x0101
-        val pmtPayload = byteArrayOf(
-            0x00, // pointer field
-            0x02, 0xB0.toByte(), 0x12, // table_id=2, section_length=18
-            0x00, 0x01, 0xC1.toByte(), 0x00, 0x00,
-            0xE1.toByte(), 0x01, 0xF0.toByte(), 0x00, // PCR PID, prog_info_len=0
-            0x0F, 0xE1.toByte(), 0x01, 0xF0.toByte(), 0x00, // ADTS AAC on PID 0x0101
-            0x00, 0x00, 0x00, 0x00 // CRC placeholder
-        )
-        // PES header (stream_id 0xC0, no PTS/DTS, header_data_length = 0) + ADTS AAC payload
-        val pesHeader = byteArrayOf(0x00, 0x00, 0x01, 0xC0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x00, 0x00)
-        val audioPes = pesHeader + expectedAacPayload
-        val validTsBytes = makeTsPacket(0x0000, true, patPayload) +
-            makeTsPacket(0x0100, true, pmtPayload) +
-            makeTsPacket(0x0101, true, audioPes)
-
-        val hlsVideoId = 8844
-        val hlsEpDir = File(mediaRoot, "${hlsVideoId}_ep2").apply { mkdirs() }
-        val keyBytes = ByteArray(16) { (it + 10).toByte() }
-        val ivHex = "00000000000000000000000000000005"
-        val ivBytes = DubAudioTimelineProcessor.hexTo16ByteIv(ivHex)
-        assertEquals(5, DubAudioTimelineProcessor.sequenceToIv(5L)[15].toInt())
-
-        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
-            init(
-                javax.crypto.Cipher.ENCRYPT_MODE,
-                javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
-                javax.crypto.spec.IvParameterSpec(ivBytes)
-            )
-        }
-        val encryptedSeg = cipher.doFinal(validTsBytes)
-        File(hlsEpDir, "key_0.key").writeBytes(keyBytes)
-        File(hlsEpDir, "seg_0.ts").writeBytes(encryptedSeg)
-        File(hlsEpDir, "seg_1.ts").writeBytes(encryptedSeg)
-        // Two 30s segments -> exceeds 45s chunk threshold -> split into 2 timeline chunks anchored at 0ms and 60_000ms
-        val playlist = File(hlsEpDir, "index.m3u8").apply {
-            writeText(
-                """
-                #EXTM3U
-                #EXT-X-VERSION:3
-                #EXT-X-MEDIA-SEQUENCE:5
-                #EXT-X-KEY:METHOD=AES-128,URI="key_0.key",IV=0x$ivHex
-                #EXTINF:30.0,
-                seg_0.ts
-                #EXTINF:30.0,
-                seg_1.ts
-                #EXT-X-ENDLIST
-                """.trimIndent()
-            )
-        }
-
-        // Verify demuxer produces audio/aac (NEVER unsupported video/mp2t)
-        val seenMimes = mutableListOf<String>()
-        val seenChunkStarts = mutableListOf<Long>()
-        OfflineVoiceDubber.testScriptTranscriberOverride = { _, mimeType, chunkStartMs ->
-            seenMimes.add(mimeType)
-            seenChunkStarts.add(chunkStartMs)
-            listOf(DubLine(startMs = 1_000L, endMs = 2_500L, text = "The truth is finally out.", speaker = "F1"))
-        }
-        OfflineVoiceDubber.testVoiceSynthesizerOverride = { _, _ ->
-            ShortArray(12_000) { i -> ((i % 200) * 60).toShort() }
-        }
-        try {
-            val hlsRes = OfflineVoiceDubber.dubDownloadedEpisode(
-                context = ctx,
-                mediaDir = mediaRoot,
-                videoId = hlsVideoId,
-                epNum = 2,
-                localPath = playlist.absolutePath,
-                forceRegenerate = true
-            )
-            assertTrue("Expected AES-128 HLS MPEG-TS demux + dub to succeed: ${hlsRes.exceptionOrNull()}", hlsRes.isSuccess)
-            assertTrue("Demuxed TS audio must use audio/aac, got $seenMimes", seenMimes.all { it == "audio/aac" })
-            assertEquals("Expected 1 chunk (60s total splits after >=45s)", listOf(0L), seenChunkStarts)
-
-            // Verify WSOLA time-scale shrinks a 2-second clip smoothly when compressed 1.4x
-            val twoSecClip = ShortArray(48_000) { i ->
-                (kotlin.math.sin(2.0 * kotlin.math.PI * 300.0 * i / 24_000.0) * 14_000.0).toInt().toShort()
-            }
-            val compressed = DubAudioTimelineProcessor.timeScaleWsola(twoSecClip, speedFactor = 1.4)
-            assertTrue("WSOLA must compress clip length cleanly: ${compressed.size}", compressed.size in 30_000..36_500)
-        } finally {
-            OfflineVoiceDubber.testScriptTranscriberOverride = null
-            OfflineVoiceDubber.testVoiceSynthesizerOverride = null
-            hlsEpDir.deleteRecursively()
-        }
     }
 
     @Test
@@ -3203,21 +3035,14 @@ class AppUpdaterAndPlaybackTests {
                 )
             )
 
-            val vm = AuraViewModel(targetRepo, pendingMergeAccountKey = "source_cjk_vault")
+            targetRepo.mergeFromAccount("source_cjk_vault")
+            val vm = AuraViewModel(targetRepo)
             val pendingTitle = vm.uiState.value.activeDownloads["7703:1"]?.title.orEmpty()
             assertEquals("The Gynecology Master - EP 1", pendingTitle)
 
-            var mergedReady = false
-            for (i in 0 until 25) {
-                val hasHistory = vm.uiState.value.history.any { it.id == 7701 }
-                val hasOffline = vm.uiState.value.offlineEpisodes.any { it.videoId == 7702 }
-                if (hasHistory && hasOffline) {
-                    mergedReady = true
-                    break
-                }
-                delay(100L)
-            }
-            assertTrue("Expected pendingMergeAccountKey vault merge to complete", mergedReady)
+            val hasHistory = vm.uiState.value.history.any { it.id == 7701 }
+            val hasOffline = vm.uiState.value.offlineEpisodes.any { it.videoId == 7702 }
+            assertTrue("Expected merged vault history and offline episodes to load", hasHistory && hasOffline)
             assertEquals("Path of Deception", vm.uiState.value.history.first { it.id == 7701 }.title)
             assertEquals("Winter Passion", vm.uiState.value.offlineEpisodes.first { it.videoId == 7702 }.title)
         } finally {
@@ -3582,32 +3407,6 @@ class AppUpdaterAndPlaybackTests {
     }
 
     @Test
-    fun englishVoiceDubSettingsPersistAcrossRestart() {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val accountKey = "voice_dub_persist_test"
-        val repo = AuraRepository(ctx, accountKey = accountKey)
-        val vm = AuraViewModel(repo)
-
-        assertTrue(vm.uiState.value.useEnglishDubAudio)
-        assertTrue(vm.uiState.value.autoDubOfflineVideos)
-
-        vm.setUseEnglishDubAudio(false)
-        vm.setAutoDubOfflineVideos(false)
-
-        assertFalse(vm.uiState.value.useEnglishDubAudio)
-        assertFalse(vm.uiState.value.autoDubOfflineVideos)
-
-        val deadline = System.currentTimeMillis() + 1_500L
-        var reloaded = AuraRepository(ctx, accountKey = accountKey).loadVaultState()
-        while (reloaded.useEnglishDubAudio && System.currentTimeMillis() < deadline) {
-            Thread.sleep(35L)
-            reloaded = AuraRepository(ctx, accountKey = accountKey).loadVaultState()
-        }
-        assertFalse(reloaded.useEnglishDubAudio)
-        assertFalse(reloaded.autoDubOfflineVideos)
-    }
-
-    @Test
     fun mainActivityMediaKeysRouteToActivePlaybackControlCallback() {
         val activity = MainActivity()
         val received = mutableListOf<Int>()
@@ -3684,220 +3483,6 @@ class AppUpdaterAndPlaybackTests {
     }
 
     @Test
-    fun streamingDubWavAssemblerPlacesClipsAcrossMultipleBlocksWithExactSilenceAndHeader() {
-        val tempDir = Files.createTempDirectory("aura_stream_wav_test").toFile()
-        try {
-            val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
-            val clip1Samples = ShortArray((sr * 0.4).toInt()) { i ->
-                (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / sr) * 16_000.0).toInt().toShort()
-            }
-            val clip2Samples = ShortArray((sr * 0.5).toInt()) { i ->
-                (kotlin.math.sin(2.0 * kotlin.math.PI * 660.0 * i / sr) * 16_000.0).toInt().toShort()
-            }
-            val lines = listOf(
-                com.aurastream.app.data.DubLine(startMs = 200L, endMs = 700L, speaker = "S1", text = "Hello there."),
-                com.aurastream.app.data.DubLine(startMs = 2_300L, endMs = 2_900L, speaker = "S2", text = "I am ready now.")
-            )
-            val outWav = File(tempDir, "dub_en.wav")
-            com.aurastream.app.data.DubAudioTimelineProcessor.assembleSyncedDubWav(
-                lines = lines,
-                synthesizedClips = listOf(clip1Samples, clip2Samples),
-                totalDurationMs = 3_500L,
-                outputWavFile = outWav
-            )
-
-            assertTrue("Output WAV must exist", outWav.exists())
-            val expectedSamples = (3_500L * sr) / 1000L
-            assertEquals("WAV byte length must match 44-byte header + exact PCM bytes", 44L + expectedSamples * 2L, outWav.length())
-
-            val bytes = outWav.readBytes()
-            assertEquals("RIFF", String(bytes, 0, 4, Charsets.US_ASCII))
-            assertEquals("WAVE", String(bytes, 8, 4, Charsets.US_ASCII))
-
-            val pcm = com.aurastream.app.data.DubAudioTimelineProcessor.parseWavToPcm24k(bytes)
-            assertEquals(expectedSamples.toInt(), pcm.size)
-
-            fun peakInWindow(startMs: Int, endMs: Int): Int {
-                val s = (startMs * sr) / 1000
-                val e = ((endMs * sr) / 1000).coerceAtMost(pcm.size)
-                var peak = 0
-                for (i in s until e) {
-                    val v = kotlin.math.abs(pcm[i].toInt())
-                    if (v > peak) peak = v
-                }
-                return peak
-            }
-
-            assertEquals("Pre-speech intro must be completely silent", 0, peakInWindow(0, 150))
-            assertTrue("First line at 200ms must contain strong normalized speech", peakInWindow(250, 550) > 10_000)
-            assertEquals("Gap across block boundary (1000ms..2200ms) must be completely silent", 0, peakInWindow(1_000, 2_200))
-            assertTrue("Second line in 3rd 1-second streaming block must contain strong speech", peakInWindow(2_350, 2_750) > 10_000)
-            assertEquals("Post-speech tail must be completely silent", 0, peakInWindow(3_000, 3_450))
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun encryptedHlsExtractorPreservesRfc8216SequenceIvAcrossMissingSegment() {
-        val tempDir = Files.createTempDirectory("aura_hls_iv_seq_test").toFile()
-        try {
-            val mediaDir = File(tempDir, "ep").apply { mkdirs() }
-            val workDir = File(tempDir, "work").apply { mkdirs() }
-            val keyBytes = ByteArray(16) { (0x10 + it).toByte() }
-            val keyFile = File(mediaDir, "enc.key").apply { writeBytes(keyBytes) }
-
-            // Build a valid 188-byte MPEG-TS audio payload (PAT + PMT + PES AAC) for segment #1 (seq = 5 + 1 = 6)
-            val tsFilePlain = File(tempDir, "plain_seg1.ts")
-            val pat = ByteArray(188).apply {
-                this[0] = 0x47; this[1] = 0x40; this[2] = 0x00; this[3] = 0x10
-                this[4] = 0x00; this[5] = 0x00; this[6] = 0xB0.toByte(); this[7] = 0x0D
-                this[13] = 0x00; this[14] = 0x01; this[15] = 0xE1.toByte(); this[16] = 0x00 // PMT PID 0x0100
-            }
-            val pmt = ByteArray(188).apply {
-                this[0] = 0x47; this[1] = 0x41; this[2] = 0x00; this[3] = 0x10
-                this[4] = 0x00; this[5] = 0x02; this[6] = 0xB0.toByte(); this[7] = 0x12
-                this[15] = 0xF0.toByte(); this[16] = 0x00 // program_info_length = 0
-                this[17] = 0x0F // AAC stream type
-                this[18] = 0xE1.toByte(); this[19] = 0x01 // elementary PID 0x0101
-                this[20] = 0xF0.toByte(); this[21] = 0x00
-            }
-            // Write 3 PES packets carrying > 256 bytes of synthetic ADTS-like payload
-            val aacPayload = ByteArray(320) { idx -> if (idx % 2 == 0) 0xFF.toByte() else 0xF1.toByte() }
-            val tsOut = java.io.ByteArrayOutputStream()
-            tsOut.write(pat)
-            tsOut.write(pmt)
-            var offset = 0
-            var first = true
-            while (offset < aacPayload.size) {
-                val pkt = ByteArray(188)
-                pkt[0] = 0x47
-                pkt[1] = if (first) 0x41 else 0x01
-                pkt[2] = 0x01
-                pkt[3] = 0x10
-                var pos = 4
-                if (first) {
-                    pkt[pos++] = 0x00; pkt[pos++] = 0x00; pkt[pos++] = 0x01; pkt[pos++] = 0xC0.toByte()
-                    pkt[pos++] = 0x00; pkt[pos++] = 0x00; pkt[pos++] = 0x80.toByte(); pkt[pos++] = 0x00; pkt[pos++] = 0x00
-                    first = false
-                }
-                val chunk = minOf(188 - pos, aacPayload.size - offset)
-                System.arraycopy(aacPayload, offset, pkt, pos, chunk)
-                offset += chunk
-                tsOut.write(pkt)
-            }
-            tsFilePlain.writeBytes(tsOut.toByteArray())
-
-            // Encrypt seg1.ts using RFC 8216 IV for mediaSequence=5 + index=1 => seq=6
-            val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-            cipher.init(
-                javax.crypto.Cipher.ENCRYPT_MODE,
-                javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
-                javax.crypto.spec.IvParameterSpec(com.aurastream.app.data.DubAudioTimelineProcessor.sequenceToIv(6L))
-            )
-            File(mediaDir, "seg1.ts").writeBytes(cipher.doFinal(tsFilePlain.readBytes()))
-
-            // Playlist declares seg0.ts (missing on disk) followed by seg1.ts (exists, seq=6)
-            val m3u8 = File(mediaDir, "index.m3u8").apply {
-                writeText(
-                    """
-                    #EXTM3U
-                    #EXT-X-VERSION:3
-                    #EXT-X-MEDIA-SEQUENCE:5
-                    #EXT-X-KEY:METHOD=AES-128,URI="${keyFile.name}"
-                    #EXTINF:2.0,
-                    seg0_missing.ts
-                    #EXTINF:2.0,
-                    seg1.ts
-                    #EXT-X-ENDLIST
-                    """.trimIndent()
-                )
-            }
-
-            val extracted = com.aurastream.app.data.DubAudioTimelineProcessor.prepareTimelineAudioChunks(
-                sourceFile = m3u8,
-                tempDir = workDir,
-                allowRawTsFallback = false
-            )
-            assertNotNull("seg1.ts must decrypt with seq=6 IV even when seg0 is missing", extracted)
-            assertEquals(1, extracted!!.chunks.size)
-            assertEquals("audio/aac", extracted.chunks.first().mimeType)
-            assertTrue("Demuxed AAC output must contain expected payload bytes", extracted.chunks.first().file.length() >= 320L)
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun viewModelCleansStaleDubTempDirectoriesOnStartup() {
-        val mediaRoot = Files.createTempDirectory("aura_dub_tmp_sweep_test").toFile()
-        val prefs = TestMemoryPrefs()
-        val vmStore = ViewModelStore()
-        try {
-            val epDir = File(mediaRoot, "501_ep1").apply { mkdirs() }
-            val epMp4 = File(epDir, "episode.mp4").apply { writeBytes(validTestMp4Bytes()) }
-            val staleNestedTmp = File(epDir, "dub_tmp_501_1_123456").apply { mkdirs() }
-            File(staleNestedTmp, "leftover.aac").writeBytes(byteArrayOf(1, 2, 3, 4))
-            val staleRootTmp = File(mediaRoot, "dub_tmp_orphan").apply { mkdirs() }
-            val validDub = File(epDir, "dub_en.wav").apply { writeBytes(ByteArray(128) { 0x42 }) }
-
-            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "dub_tmp_sweep")
-            repo.saveVaultState(
-                PersistedVaultState(
-                    offlineEpisodes = listOf(
-                        OfflineEpisode(
-                            videoId = 501,
-                            epNum = 1,
-                            title = "Dub Sweep Drama",
-                            epTitle = "Episode 1",
-                            cover = "",
-                            videoUrl = "file://${epMp4.absolutePath}",
-                            sizeBytes = epMp4.length()
-                        )
-                    )
-                )
-            )
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
-            vmStore.put("sweep_vm", vm)
-
-            val deadline = System.currentTimeMillis() + 3_000L
-            while ((staleNestedTmp.exists() || staleRootTmp.exists()) && System.currentTimeMillis() < deadline) {
-                Thread.sleep(30L)
-            }
-
-            assertFalse("Stale dub_tmp_* inside live episode folder must be swept on startup", staleNestedTmp.exists())
-            assertFalse("Stale top-level dub_tmp_* directory must be swept on startup", staleRootTmp.exists())
-            assertTrue("Completed dub_en.wav must be preserved during temp sweep", validDub.exists())
-            assertTrue("Downloaded episode.mp4 must be preserved during temp sweep", epMp4.exists())
-        } finally {
-            vmStore.clear()
-            mediaRoot.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun parseDubLinesJsonHandlesMarkdownFencesAndStripsEmojisAndCjk() {
-        val fenced = """
-            Here is your English dub script:
-            ```json
-            {
-              "lines": [
-                {"startMs": 100, "endMs": 1400, "speaker": "F1", "emotion": "excited", "text": "[sigh] Hello there! \uD83D\uDD25 你好"},
-                {"startMs": 1600, "endMs": 2800, "speaker": "M1", "emotion": "neutral", "text": "Let us go now \u2728"}
-              ]
-            }
-            ```
-        """.trimIndent()
-
-        val parsed = com.aurastream.app.data.OfflineVoiceDubber.parseDubLinesJson(fenced)
-        assertEquals("Fenced JSON with prose prefix must parse both lines", 2, parsed.size)
-        assertEquals("Hello there!", parsed[0].text)
-        assertEquals("F1", parsed[0].speaker)
-        assertEquals("Let us go now", parsed[1].text)
-        assertEquals("M1", parsed[1].speaker)
-    }
-
-    @Test
     fun appUpdaterStripsEmojisFromReleaseTitleAndBody() {
         val json = """
             {
@@ -3923,108 +3508,6 @@ class AppUpdaterAndPlaybackTests {
         assertEquals("AuraStream v9.9.9 Turbo Release", info!!.title)
         assertFalse("Release title must contain zero surrogate emojis", info.title.any { it.isSurrogate() })
         assertFalse("Release notes must contain zero surrogate emojis", info.releaseNotes.any { it.isSurrogate() })
-    }
-
-    @Test
-    fun redubIncrementsDubVersionAndSilentAutoDubPreservesOriginalAudioPreference() {
-        val mediaRoot = Files.createTempDirectory("aura_dub_ver_test").toFile()
-        val prefs = TestMemoryPrefs()
-        val vmStore = ViewModelStore()
-        try {
-            val epDir = File(mediaRoot, "610_ep1").apply { mkdirs() }
-            val epMp4 = File(epDir, "episode.mp4").apply { writeBytes(validTestMp4Bytes()) }
-            val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
-            val tone = ShortArray((sr * 0.3).toInt()) { i ->
-                (kotlin.math.sin(2.0 * kotlin.math.PI * 520.0 * i / sr) * 14_000.0).toInt().toShort()
-            }
-
-            com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = { _, _, _ ->
-                listOf(com.aurastream.app.data.DubLine(startMs = 200L, endMs = 900L, speaker = "F1", text = "Hello world."))
-            }
-            com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = { _, _ -> tone }
-
-            val repo = AuraRepository(null, prefs, mediaDirOverride = mediaRoot, accountKey = "dub_ver_test")
-            repo.saveVaultState(
-                PersistedVaultState(
-                    useEnglishDubAudio = false,
-                    offlineEpisodes = listOf(
-                        OfflineEpisode(
-                            videoId = 610,
-                            epNum = 1,
-                            title = "Versioned Dub Show",
-                            epTitle = "Episode 1",
-                            cover = "",
-                            videoUrl = "file://${epMp4.absolutePath}",
-                            sizeBytes = epMp4.length()
-                        )
-                    )
-                )
-            )
-            val vm = AuraViewModel(repo, null, "", AuthMode.GUEST, "Tester")
-            vmStore.put("ver_vm", vm)
-
-            assertFalse("Initial preference must be original audio (false)", vm.uiState.value.useEnglishDubAudio)
-
-            // 1. Silent background auto-dub must NOT override user's useEnglishDubAudio=false
-            vm.dubOfflineEpisodeToEnglishVoice(videoId = 610, epNum = 1, forceRegenerate = true, silent = true)
-            val d1 = System.currentTimeMillis() + 5_000L
-            while (vm.uiState.value.dubVersionByKey["610:1"] == null && System.currentTimeMillis() < d1) {
-                Thread.sleep(30L)
-            }
-            val v1 = vm.uiState.value.dubVersionByKey["610:1"] ?: 0L
-            assertTrue("First dub must record positive dubVersionByKey", v1 > 0L)
-            assertFalse("Silent auto-dub must preserve user's useEnglishDubAudio=false preference", vm.uiState.value.useEnglishDubAudio)
-
-            // 2. Explicit user re-dub must strictly increment dubVersionByKey and activate English audio
-            vm.dubOfflineEpisodeToEnglishVoice(videoId = 610, epNum = 1, forceRegenerate = true, silent = false)
-            val d2 = System.currentTimeMillis() + 5_000L
-            while ((vm.uiState.value.dubVersionByKey["610:1"] ?: 0L) <= v1 && System.currentTimeMillis() < d2) {
-                Thread.sleep(30L)
-            }
-            val v2 = vm.uiState.value.dubVersionByKey["610:1"] ?: 0L
-            assertTrue("Re-dub must strictly increase dubVersionByKey ($v2 > $v1) for ExoPlayer hot-swap", v2 > v1)
-            assertTrue("Explicit user dub must enable useEnglishDubAudio", vm.uiState.value.useEnglishDubAudio)
-        } finally {
-            com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = null
-            com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = null
-            vmStore.clear()
-            mediaRoot.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun dubDownloadedEpisodeAbortsWithoutRecreatingFolderWhenDeletedMidSynthesis() = runBlocking {
-        val mediaRoot = Files.createTempDirectory("aura_dub_delete_race_test").toFile()
-        try {
-            val epDir = File(mediaRoot, "620_ep1").apply { mkdirs() }
-            val epMp4 = File(epDir, "episode.mp4").apply { writeBytes(validTestMp4Bytes()) }
-            val sr = com.aurastream.app.data.DubAudioTimelineProcessor.OUTPUT_SAMPLE_RATE
-            val tone = ShortArray((sr * 0.2).toInt()) { 8000 }
-
-            com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = { _, _, _ ->
-                listOf(com.aurastream.app.data.DubLine(startMs = 100L, endMs = 600L, speaker = "M1", text = "Test line."))
-            }
-            com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = { _, _ ->
-                // Simulate user deleting the offline episode directory while TTS is in progress
-                epDir.deleteRecursively()
-                tone
-            }
-
-            val result = com.aurastream.app.data.OfflineVoiceDubber.dubDownloadedEpisode(
-                context = null,
-                mediaDir = mediaRoot,
-                videoId = 620,
-                epNum = 1,
-                localPath = "file://${epMp4.absolutePath}",
-                forceRegenerate = true
-            )
-            assertTrue("Dubbing must fail cleanly when episode was deleted mid-synthesis", result.isFailure)
-            assertFalse("Deleted episode directory must NOT be recreated by Stage 4 WAV assembly", epDir.exists())
-        } finally {
-            com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = null
-            com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = null
-            mediaRoot.deleteRecursively()
-        }
     }
 
     @Test
@@ -4098,37 +3581,6 @@ class AppUpdaterAndPlaybackTests {
     }
 
     @Test
-    fun firebaseFreeRuntimeGuardsHandleMissingGoogleServicesCleanly() {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
-        com.google.firebase.FirebaseApp.clearInstancesForTest()
-
-        // 1. Without an initialized FirebaseApp, Google Cloud Auth and Firebase AI Logic must report unavailable
-        assertFalse(
-            "Google Cloud Auth must report unavailable when FirebaseApp is not initialized",
-            com.aurastream.app.ui.screens.isGoogleCloudAuthAvailable(ctx)
-        )
-        assertFalse(
-            "Firebase AI Logic must report unavailable when FirebaseApp is not initialized",
-            com.aurastream.app.data.AuraGeminiKeyManager.isFirebaseAiAvailable(ctx)
-        )
-
-        // 2. Cloud sync factory must safely return null instead of throwing when FirebaseApp is uninitialized
-        assertEquals(null, com.aurastream.app.data.AuraCloudSyncRepository.createOrNull(ctx))
-
-        // 3. Requesting voice dubbing without FirebaseApp or an API key must open the API key setup modal cleanly instead of crashing
-        com.aurastream.app.data.OfflineVoiceDubber.testScriptTranscriberOverride = null
-        com.aurastream.app.data.OfflineVoiceDubber.testVoiceSynthesizerOverride = null
-        com.aurastream.app.data.AuraGeminiKeyManager.syncKeysFromStorage("", emptyList())
-        val repo = AuraRepository(ctx, accountKey = "firebase_free_guard_test")
-        val vm = AuraViewModel(repo)
-        vm.dubOfflineEpisodeToEnglishVoice(videoId = 999888, epNum = 1, forceRegenerate = true, silent = false)
-        assertTrue(
-            "When FirebaseApp is absent and no user API key is configured, dubbing must prompt for a Google AI Studio API key",
-            vm.uiState.value.showApiKeySetupModal
-        )
-    }
-
-    @Test
     fun officialStoreDownloadPageAndManifestFallbackWorkEndToEnd() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         assertEquals(
@@ -4187,10 +3639,10 @@ class AppUpdaterAndPlaybackTests {
     }
 
     @Test
-    fun backgroundServiceEtaSignedUrlExpiryAndOfflineAiFailoverWorkEndToEnd() {
+    fun backgroundServiceEtaAndSignedUrlExpiryWorkEndToEnd() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
 
-        // 1. DownloadForegroundService ETA formatter and AI dub status percentage parser
+        // 1. DownloadForegroundService ETA formatter
         assertEquals(
             "~15s left",
             com.aurastream.app.data.DownloadForegroundService.formatEtaText(
@@ -4205,34 +3657,34 @@ class AppUpdaterAndPlaybackTests {
                 speedBytesPerSec = 1024L * 1024L
             )
         )
-        assertEquals(
-            50,
-            com.aurastream.app.data.DownloadForegroundService.parsePercentFromStatus("Generating English voices (4/8)...")
-        )
-        assertEquals(
-            65,
-            com.aurastream.app.data.DownloadForegroundService.parsePercentFromStatus("Caching live stream audio (65%)...")
-        )
 
-        // 2. DownloadForegroundService stays active for background AI voice dubbing and shuts down cleanly when done
+        // 2. DownloadForegroundService holds active lock while downloading and releases when cleared
+        val sampleDl = ActiveDownload(
+            key = "901:1",
+            videoId = 901,
+            epNum = 1,
+            title = "CEO's Secret Bride - EP 1",
+            cover = "",
+            progressPercent = 45,
+            speedBytesPerSec = 1024L * 1024L,
+            totalBytes = 10L * 1024L * 1024L,
+            downloadedBytes = 4_500_000L,
+            isActivelyDownloading = true
+        )
         com.aurastream.app.data.DownloadForegroundService.sync(
             context = ctx,
-            activeDownloads = emptyMap(),
-            activeDubbingCount = 2,
-            activeDubbingTitle = "CEO's Secret Bride - EP 1",
-            activeDubbingStatus = "Generating English voices (3/6)..."
+            activeDownloads = mapOf(sampleDl.key to sampleDl)
         )
         assertTrue(
-            "DownloadForegroundService must hold active WakeLock while background AI dubbing is running",
+            "DownloadForegroundService must remain active while downloads are running",
             com.aurastream.app.data.DownloadForegroundService.hasActiveDownloads()
         )
         com.aurastream.app.data.DownloadForegroundService.sync(
             context = ctx,
-            activeDownloads = emptyMap(),
-            activeDubbingCount = 0
+            activeDownloads = emptyMap()
         )
         assertFalse(
-            "DownloadForegroundService must release locks when both downloads and AI dubbing finish",
+            "DownloadForegroundService must clear active state when downloads finish",
             com.aurastream.app.data.DownloadForegroundService.hasActiveDownloads()
         )
 
@@ -4260,106 +3712,6 @@ class AppUpdaterAndPlaybackTests {
                 nowEpochSec = nowSec
             )
         )
-
-        // 4. OfflineVoiceDubber network/quota exhaustion detector skips redundant WAV transcode retries
-        assertTrue(
-            com.aurastream.app.data.OfflineVoiceDubber.isNetworkOrQuotaExhaustionError(
-                java.net.UnknownHostException("Unable to resolve host generativelanguage.googleapis.com")
-            )
-        )
-        assertTrue(
-            com.aurastream.app.data.OfflineVoiceDubber.isNetworkOrQuotaExhaustionError(
-                IllegalStateException("HTTP 429 RESOURCE_EXHAUSTED")
-            )
-        )
-        assertFalse(
-            com.aurastream.app.data.OfflineVoiceDubber.isNetworkOrQuotaExhaustionError(
-                IllegalStateException("HTTP 400 Unsupported audio codec")
-            )
-        )
-    }
-
-    @Test
-    fun googleAuthFallback_andOfflineAiFormantSafetyNetWorkEndToEnd() {
-        // 1. Firebase API key rejection triggers verified Google Sign-In local fallback while USER_DISABLED does not
-        assertTrue(
-            com.aurastream.app.ui.screens.shouldCompleteWithLocalGoogleFallback(
-                IllegalStateException("An internal error has occurred. [ API key not valid. Please pass a valid API key. ]")
-            )
-        )
-        assertTrue(
-            com.aurastream.app.ui.screens.shouldCompleteWithLocalGoogleFallback(
-                com.google.firebase.FirebaseException("API_KEY_INVALID")
-            )
-        )
-
-        // 2. JWT claim extraction parses email, name, and sub cleanly
-        val header = android.util.Base64.encodeToString(
-            """{"alg":"RS256"}""".toByteArray(),
-            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
-        )
-        val payload = android.util.Base64.encodeToString(
-            """{"email":"fan@example.com","name":"Drama Fan","sub":"sub_4242"}""".toByteArray(),
-            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
-        )
-        val (jwtEmail, jwtName, jwtSub) = com.aurastream.app.ui.screens.parseGoogleJwtClaims("$header.$payload.sig")
-        assertEquals("fan@example.com", jwtEmail)
-        assertEquals("Drama Fan", jwtName)
-        assertEquals("sub_4242", jwtSub)
-
-        // 3. Legacy broken Offline AI / Formant cached dubs must be detected and purged automatically
-        val tmpDir = Files.createTempDirectory("aura_dub_purge_test").toFile()
-        try {
-            val legacyMeta = com.aurastream.app.data.DubMeta(
-                videoId = 901,
-                epNum = 1,
-                durationMs = 60_000L,
-                lineCount = 4,
-                speakerCount = 2,
-                voiceEngine = "Offline AI Pack Multi-Voice",
-                createdAtMs = 1_000L
-            )
-            assertTrue(com.aurastream.app.data.OfflineVoiceDubber.isLegacyBrokenOfflineDub(legacyMeta))
-            val epDir = com.aurastream.app.data.OfflineVoiceDubber.resolveEpisodeDir(tmpDir, 901, 1).apply { mkdirs() }
-            val wavFile = com.aurastream.app.data.OfflineVoiceDubber.dubAudioFile(tmpDir, 901, 1)
-            wavFile.writeBytes(ByteArray(128) { 1 })
-            val metaFile = com.aurastream.app.data.OfflineVoiceDubber.dubMetaFile(tmpDir, 901, 1)
-            metaFile.writeText(
-                """{"videoId":901,"epNum":1,"durationMs":60000,"lineCount":4,"speakerCount":2,"voiceEngine":"Offline AI Pack Multi-Voice","createdAtMs":1000}"""
-            )
-            assertNull(
-                "Legacy Offline AI dub must be auto-purged instead of played",
-                com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tmpDir, 901, 1)
-            )
-            assertFalse("Legacy broken dub WAV must be deleted", wavFile.exists())
-
-            // Valid Gemini AI Multi-Voice dub must remain playable
-            val validWav = com.aurastream.app.data.OfflineVoiceDubber.dubAudioFile(tmpDir, 902, 1)
-            validWav.parentFile?.mkdirs()
-            validWav.writeBytes(ByteArray(128) { 2 })
-            com.aurastream.app.data.OfflineVoiceDubber.dubMetaFile(tmpDir, 902, 1).writeText(
-                """{"videoId":902,"epNum":1,"durationMs":60000,"lineCount":4,"speakerCount":2,"voiceEngine":"Gemini AI Multi-Voice","createdAtMs":2000,"speechWindows":[1000,3200,10000,12500]}"""
-            )
-            assertEquals(
-                validWav.absolutePath,
-                com.aurastream.app.data.OfflineVoiceDubber.findSavedDubPath(tmpDir, 902, 1)
-            )
-        } finally {
-            tmpDir.deleteRecursively()
-        }
-
-        // 4. Smart background audio ducking tracks active English speech windows and restores full volume in silent gaps
-        val speechLines = listOf(
-            com.aurastream.app.data.DubLine(1_000L, 2_500L, "Wait right there!", "F1", "angry"),
-            com.aurastream.app.data.DubLine(2_700L, 4_000L, "I am not done yet.", "M1", "neutral"),
-            com.aurastream.app.data.DubLine(12_000L, 14_000L, "Let us go.", "F1", "neutral")
-        )
-        val clips = listOf(ShortArray(24_000) { 100 }, ShortArray(24_000) { 100 }, ShortArray(24_000) { 100 })
-        val mergedWindows = com.aurastream.app.data.OfflineVoiceDubber.buildMergedSpeechWindows(speechLines, clips)
-        assertEquals(4, mergedWindows.size)
-        assertTrue(com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(2_600L, mergedWindows))
-        assertFalse(com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(8_000L, mergedWindows))
-        assertTrue(com.aurastream.app.data.OfflineVoiceDubber.isPositionInsideSpeechWindow(13_000L, mergedWindows))
     }
 }
 

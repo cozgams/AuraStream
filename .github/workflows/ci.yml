@@ -54,18 +54,6 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Prepare Firebase config from GitHub Secret (optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          set -euo pipefail
-          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > app/google-services.json
-          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-          fi
-
       - name: Prepare signing keystore
         run: |
           set -euo pipefail
@@ -92,4 +80,4 @@ jobs:
 
       - name: Clean up temporary credentials
         if: always()
-        run: rm -f app/google-services.json debug.keystore
+        run: rm -f debug.keystore

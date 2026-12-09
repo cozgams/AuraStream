@@ -91,8 +91,8 @@ object EpisodePrebufferManager {
     }
 
     /**
-     * Adaptive battery & network checks so background pre-buffering and background AI dub synthesis
-     * automatically conserve battery and cellular data when Android Battery Saver or metered cellular is active.
+     * Adaptive battery & network checks so background pre-buffering automatically conserves
+     * battery and cellular data when Android Battery Saver or metered cellular is active.
      */
     fun isBatterySaverActive(context: Context?): Boolean {
         if (context == null) return false
@@ -124,29 +124,6 @@ object EpisodePrebufferManager {
         if (isBatterySaverActive(context)) return true
         if (isMeteredCellular(context) && !AuraApiClient.wifiTurboMode) return true
         return false
-    }
-
-    fun recommendedTtsConcurrency(
-        context: Context?,
-        isLowRam: Boolean = context?.let { DeviceMemoryProfile.detect(it.applicationContext).isLowRamDevice } ?: false,
-        batterySaverOverride: Boolean? = null,
-        meteredCellularOverride: Boolean? = null
-    ): Int {
-        val batterySaver = batterySaverOverride ?: isBatterySaverActive(context)
-        val metered = meteredCellularOverride ?: isMeteredCellular(context)
-        return when {
-            isLowRam || batterySaver -> 1
-            AuraApiClient.wifiTurboMode && !metered -> 3
-            else -> 2
-        }
-    }
-
-    fun allowBackgroundNextEpDub(
-        context: Context?,
-        batterySaverOverride: Boolean? = null
-    ): Boolean {
-        val batterySaver = batterySaverOverride ?: isBatterySaverActive(context)
-        return !batterySaver
     }
 
     fun getOrCreateCache(context: Context): SimpleCache? {

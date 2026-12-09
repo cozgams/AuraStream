@@ -1156,6 +1156,12 @@ fun ChannelDetailScreen(
             thickness = 0.6.dp,
             color = auraColors.borderSubtle.copy(alpha = 0.65f)
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "channel",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
 
         Box(modifier = Modifier.fillMaxSize()) {
             PullToRefreshBox(
@@ -1383,6 +1389,12 @@ fun TopicDetailScreen(
             subtitle = topic.intro,
             onBack = onBack
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "topics",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
         val loadedTopicList = uiState.topicVideos[topic.slug]
         val isLoadingTopic = loadedTopicList == null
         val topicList = loadedTopicList.orEmpty()
@@ -1587,6 +1599,12 @@ fun TagDetailScreen(
             subtitle = if (isLoading && matches.isEmpty()) "Loading dramas..." else "${matches.size} dramas tagged with ${tag.name}",
             onBack = onBack
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "tags",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,
             onRefresh = { viewModel.loadTagVideos(tag.slug, pullRefresh = true) },
@@ -2264,6 +2282,12 @@ fun CreatorProfileScreen(
             subtitle = "Creator Studio · ${creatorDramas.size} series · ${creatorPosts.size} threads",
             onBack = onBack
         )
+        if (AuraAdsManager.isAdsEnabled) {
+            AuraBannerAd(
+                placementKey = "profile",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+        }
 
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,

@@ -114,7 +114,7 @@ class LocalAccountStoreRobolectricTest {
     }
 
     @Test
-    fun scopedVaults_isolateGuestAndEmailMigrateLegacyOnceAndMergeOnGoogleUpgrade() {
+    fun scopedVaults_isolateGuestAndEmailAndMergeOnEmailUpgrade() {
         val tmpDir = Files.createTempDirectory("aurastream_vault_test").toFile()
         try {
             val guestRepo = AuraRepository(
@@ -151,17 +151,17 @@ class LocalAccountStoreRobolectricTest {
             )
             assertTrue("Email account starts with isolated favorites", emailRepo.loadVaultState().favs.isEmpty())
 
-            val googleKey = LocalAccountStore.computeGoogleAccountKey("uid_google_123")
-            val googleRepo = AuraRepository(
+            val upgradedKey = LocalAccountStore.computeEmailAccountKey("upgraded@example.com")
+            val upgradedRepo = AuraRepository(
                 context = null,
                 prefs = vaultPrefs,
                 mediaDirOverride = tmpDir,
-                accountKey = googleKey
+                accountKey = upgradedKey
             )
-            googleRepo.saveVaultState(PersistedVaultState(favs = setOf(999)))
-            googleRepo.mergeFromAccount(LocalAccountStore.GUEST_ACCOUNT_KEY)
+            upgradedRepo.saveVaultState(PersistedVaultState(favs = setOf(999)))
+            upgradedRepo.mergeFromAccount(LocalAccountStore.GUEST_ACCOUNT_KEY)
 
-            val merged = googleRepo.loadVaultState()
+            val merged = upgradedRepo.loadVaultState()
             assertEquals(setOf(999, 101, 202), merged.favs)
             assertEquals(setOf(303), merged.watchLater)
             assertEquals(1, merged.history.size)
@@ -173,26 +173,14 @@ class LocalAccountStoreRobolectricTest {
     }
 
     @Test
-    fun googleFallbackSession_persistsAcrossRestartsAndSupportsRename() {
-        val session = store.startGoogleFallbackSession(
-            email = "Creator@Example.com",
-            displayName = "Creator User",
-            googleUid = "sub_998877"
-        )
-        assertEquals(AuthMode.GOOGLE, session.mode)
-        assertEquals("creator@example.com", session.email)
-        assertEquals("Creator User", session.displayName)
-        assertEquals(LocalAccountStore.computeGoogleAccountKey("sub_998877"), session.accountKey)
+    fun legacyGoogleSessionJson_safelyClearsAndReturnsNullInsteadOfCrashing() {
+        accountPrefs.edit().putString(
+            "active_session_json",
+            """{"mode":"GOOGLE","accountKey":"google_sub_998877","displayName":"Creator User","email":"creator@example.com"}"""
+        ).commit()
 
-        val reloaded = LocalAccountStore(accountPrefs).loadActiveSession()
-        assertNotNull("Google fallback session must persist across app restarts", reloaded)
-        assertEquals(AuthMode.GOOGLE, reloaded?.mode)
-        assertEquals("creator@example.com", reloaded?.email)
-        assertEquals("Creator User", reloaded?.displayName)
-
-        val renamed = store.updateDisplayName(reloaded!!, "Updated Creator")
-        assertEquals("Updated Creator", renamed.displayName)
-        assertEquals("Updated Creator", LocalAccountStore(accountPrefs).loadActiveSession()?.displayName)
+        val loaded = LocalAccountStore(accountPrefs).loadActiveSession()
+        assertNull("Legacy removed GOOGLE auth mode must return null cleanly", loaded)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

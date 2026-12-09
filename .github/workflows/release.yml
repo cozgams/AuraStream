@@ -86,50 +86,6 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Prepare Firebase config from GitHub Secret
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          set -euo pipefail
-          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > app/google-services.json
-          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-          else
-            echo "ERROR: Missing GOOGLE_SERVICES_JSON_BASE64 (or GOOGLE_SERVICES_JSON) GitHub Actions secret." >&2
-            echo "Run 'base64 -w0 app/google-services.json' locally and save it to Settings -> Secrets -> Actions -> GOOGLE_SERVICES_JSON_BASE64." >&2
-            exit 1
-          fi
-          python3 - <<'PY'
-          import json, sys
-          with open("app/google-services.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-          project_id = data.get("project_info", {}).get("project_id", "").strip()
-          clients = data.get("client", [])
-          by_pkg = {}
-          for c in clients:
-              pkg = c.get("client_info", {}).get("android_client_info", {}).get("package_name", "").strip()
-              if pkg:
-                  by_pkg[pkg] = c
-          required_pkgs = ["com.aurastream.app", "com.aurastream.publicapp"]
-          missing = [p for p in required_pkgs if p not in by_pkg]
-          if not project_id or missing:
-              print(f"ERROR: app/google-services.json invalid (project_id={project_id!r}, missing clients={missing})", file=sys.stderr)
-              sys.exit(1)
-          for pkg in required_pkgs:
-              c = by_pkg[pkg]
-              keys = [k.get("current_key", "").strip() for k in c.get("api_key", []) if k.get("current_key", "").strip()]
-              if not keys:
-                  print(f"ERROR: app/google-services.json client {pkg} has no non-empty current_key", file=sys.stderr)
-                  sys.exit(1)
-              web_clients = [o for o in c.get("oauth_client", []) if o.get("client_type") == 3]
-              if not web_clients:
-                  print(f"ERROR: app/google-services.json client {pkg} has no OAuth Web Client (client_type == 3)", file=sys.stderr)
-                  sys.exit(1)
-          print(f"Firebase google-services.json validated for project={project_id}, clients={sorted(by_pkg.keys())}")
-          PY
-
       - name: Prepare signing keystore
         id: signing
         env:
@@ -185,7 +141,7 @@ jobs:
               chmod 600 debug.keystore
             fi
             if [ ! -f "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1; then
-              echo "ERROR: Missing AURASTREAM_KEYSTORE_BASE64 secret and no valid debug.keystore(.base64) in workspace; refusing to generate ephemeral untrusted keystore that causes Firebase SHA-1 / API key rejection." >&2
+              echo "ERROR: Missing AURASTREAM_KEYSTORE_BASE64 secret and no valid debug.keystore(.base64) in workspace; refusing to generate ephemeral untrusted keystore." >&2
               exit 1
             fi
             echo "Using project signing keystore:"
@@ -194,39 +150,6 @@ jobs:
             DEF_SHA1="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA1:|SHA-1:' '/SHA-?1:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
             echo "cert_sha1=${DEF_SHA1}" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Verify signing certificate SHA-1 matches Firebase config
-        env:
-          ACTIVE_SHA1: ${{ steps.signing.outputs.cert_sha1 }}
-        run: |
-          set -euo pipefail
-          python3 - "$ACTIVE_SHA1" <<'PY'
-          import json, sys
-          active_sha1 = sys.argv[1].replace(":", "").strip().lower()
-          if len(active_sha1) != 40:
-              print(f"ERROR: Could not extract valid 40-hex signing SHA-1 (got {active_sha1!r})", file=sys.stderr)
-              sys.exit(1)
-          with open("app/google-services.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-          for pkg in ("com.aurastream.app", "com.aurastream.publicapp"):
-              client = next((c for c in data.get("client", []) if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == pkg), None)
-              if client is None:
-                  print(f"ERROR: Missing Firebase client for {pkg}", file=sys.stderr)
-                  sys.exit(1)
-              android_hashes = [
-                  (o.get("android_info", {}).get("certificate_hash", "") or "").replace(":", "").strip().lower()
-                  for o in client.get("oauth_client", [])
-                  if o.get("client_type") == 1 and o.get("android_info", {}).get("package_name") == pkg
-              ]
-              if android_hashes and active_sha1 not in android_hashes:
-                  print(
-                      f"ERROR: Signing keystore SHA-1 {active_sha1} is NOT registered in app/google-services.json for {pkg}. "
-                      f"Registered SHA-1s={android_hashes}. Update Firebase Console / GOOGLE_SERVICES_JSON_BASE64 or AURASTREAM_KEYSTORE_BASE64.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-          print(f"Verified signing keystore SHA-1 ({active_sha1}) matches Firebase OAuth configuration.")
-          PY
 
       - name: Build normal personal release APK
         env:
@@ -420,4 +343,4 @@ jobs:
 
       - name: Clean up temporary credentials
         if: always()
-        run: rm -f app/google-services.json debug.keystore "${RUNNER_TEMP}/release.keystore" "${RUNNER_TEMP}/candidate.keystore"
+        run: rm -f debug.keystore "${RUNNER_TEMP}/release.keystore" "${RUNNER_TEMP}/candidate.keystore"
