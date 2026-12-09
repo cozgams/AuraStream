@@ -5,10 +5,10 @@ import android.content.ClipData
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import com.aurastream.app.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -347,7 +347,7 @@ object AppUpdater {
         return runCatching {
             val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
             val launchContext: Context = hostActivity ?: context
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, safeUrl.toUri()).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -731,7 +731,7 @@ object AppUpdater {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !launchContext.packageManager.canRequestPackageInstalls()) {
                 val settingsIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${launchContext.packageName}")
+                    "package:${launchContext.packageName}".toUri()
                 ).apply {
                     if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -741,7 +741,7 @@ object AppUpdater {
                 }.getOrElse {
                     val detailsIntent = Intent(
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:${launchContext.packageName}")
+                        "package:${launchContext.packageName}".toUri()
                     ).apply {
                         if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }

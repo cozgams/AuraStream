@@ -2,6 +2,7 @@ package com.aurastream.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -55,11 +56,11 @@ class LocalAccountStore internal constructor(
     }
 
     fun saveActiveSession(session: LocalSession) = synchronized(accountLock) {
-        prefs.edit().putString(KEY_ACTIVE_SESSION, json.encodeToString(session)).apply()
+        prefs.edit { putString(KEY_ACTIVE_SESSION, json.encodeToString(session)) }
     }
 
     fun clearActiveSession() = synchronized(accountLock) {
-        prefs.edit().remove(KEY_ACTIVE_SESSION).apply()
+        prefs.edit { remove(KEY_ACTIVE_SESSION) }
     }
 
     fun startGuestSession(customName: String = "Guest Viewer"): LocalSession = synchronized(accountLock) {
@@ -164,7 +165,7 @@ class LocalAccountStore internal constructor(
         val updated = session.copy(displayName = clean)
         when (session.mode) {
             AuthMode.GUEST -> {
-                prefs.edit().putString(KEY_GUEST_NAME, clean).apply()
+                prefs.edit { putString(KEY_GUEST_NAME, clean) }
                 saveActiveSession(updated)
             }
             AuthMode.EMAIL -> {
@@ -272,17 +273,17 @@ class LocalAccountStore internal constructor(
         val backup = prefs.getString(KEY_EMAIL_ACCOUNTS_BACKUP, null) ?: return emptyMap()
         return runCatching {
             val parsed = json.decodeFromString<Map<String, StoredEmailAccount>>(backup)
-            prefs.edit().putString(KEY_EMAIL_ACCOUNTS, backup).apply()
+            prefs.edit { putString(KEY_EMAIL_ACCOUNTS, backup) }
             parsed
         }.getOrDefault(emptyMap())
     }
 
     private fun persistEmailAccounts(accounts: Map<String, StoredEmailAccount>) {
         val encoded = json.encodeToString(accounts)
-        prefs.edit()
-            .putString(KEY_EMAIL_ACCOUNTS, encoded)
-            .putString(KEY_EMAIL_ACCOUNTS_BACKUP, encoded)
-            .apply()
+        prefs.edit {
+            putString(KEY_EMAIL_ACCOUNTS, encoded)
+            putString(KEY_EMAIL_ACCOUNTS_BACKUP, encoded)
+        }
     }
 
     companion object {

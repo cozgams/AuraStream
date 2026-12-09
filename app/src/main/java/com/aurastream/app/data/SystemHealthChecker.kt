@@ -75,19 +75,29 @@ object SystemHealthChecker {
                     resp.code in 200..499 -> HealthCheckStatus.WARN
                     else -> HealthCheckStatus.FAIL
                 }
+                val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                    AuraSecurityGuard.publicSafeNodeName(targetUrl)
+                } else {
+                    targetUrl
+                }
                 HealthCheckItem(
                     title = "Streaming CDN",
                     status = status,
-                    detail = "HTTP ${resp.code} in ${elapsed}ms ($targetUrl)",
+                    detail = "HTTP ${resp.code} in ${elapsed}ms ($nodeDisplay)",
                     latencyMs = elapsed
                 )
             }
         } catch (t: Throwable) {
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                AuraSecurityGuard.publicSafeNodeName(targetUrl)
+            } else {
+                targetUrl
+            }
             HealthCheckItem(
                 title = "Streaming CDN",
                 status = HealthCheckStatus.FAIL,
-                detail = "Unreachable (${t.message?.take(60) ?: "network error"})",
+                detail = "Unreachable (${t.message?.take(60) ?: "network error"}) · $nodeDisplay",
                 latencyMs = elapsed
             )
         }
@@ -112,13 +122,11 @@ object SystemHealthChecker {
 
     private fun probeOfflineMediaVault(context: Context): HealthCheckItem {
         return runCatching {
-            val downloadsDir = java.io.File(context.filesDir, "offline_videos").apply { mkdirs() }
+            val downloadsDir = java.io.File(context.filesDir, "offline_media").apply { mkdirs() }
             val writable = downloadsDir.exists() && downloadsDir.canWrite()
-            val freeBytes = runCatching {
-                android.os.StatFs(downloadsDir.absolutePath).availableBytes
-            }.getOrDefault(-1L)
+            val freeBytes = AuraRepository.queryAllocatableFreeBytes(context, downloadsDir)
             val freeGb = if (freeBytes > 0L) {
-                "%.1f GB".format(freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
+                String.format(java.util.Locale.US, "%.1f GB", freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
             } else {
                 "Available"
             }

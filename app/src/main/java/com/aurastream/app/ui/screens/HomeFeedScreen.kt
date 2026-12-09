@@ -1351,6 +1351,9 @@ fun HomeFeedScreen(
                         .map { it.epNum }
                         .toSet()
                 }
+                val isCurrentReminded = remember(uiState.episodeReminders, currentVideo.id) {
+                    uiState.episodeReminders.any { it.videoId == currentVideo.id }
+                }
                 EpisodesBottomSheet(
                     video = currentVideo,
                     currentEp = currentEp,
@@ -1361,6 +1364,10 @@ fun HomeFeedScreen(
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
                     activeDownloadEpisodeSet = currentActiveDownloadEpSet,
+                    isReminded = isCurrentReminded,
+                    onToggleReminder = {
+                        viewModel.toggleEpisodeReminder(currentVideo, uiState.detailCache[currentVideo.id])
+                    },
                     onSelectEpisode = { ep ->
                         val offlineIdx = contextEpisodeNumbers?.indexOf(ep) ?: -1
                         if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
@@ -3729,10 +3736,10 @@ private fun PlayerTimelineOverlay(
     timelineState: PlaybackTimelineState,
     isPaused: Boolean,
     isBuffering: Boolean,
-    interactive: Boolean = true,
     accentColor: Color,
     onSeekTo: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    interactive: Boolean = true
 ) {
     val durationSec = timelineState.durationSec
     val isScrubbing = interactive && timelineState.isScrubbing
@@ -3857,12 +3864,12 @@ private fun CinemaVideoScrubber(
     durationSec: Int,
     isScrubbing: Boolean,
     isExpanded: Boolean,
-    interactive: Boolean = true,
     accentColor: Color,
     onScrubStart: (Int) -> Unit,
     onScrubChange: (Int) -> Unit,
     onScrubEnd: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    interactive: Boolean = true
 ) {
     val enabled = durationSec > 0
     val canScrub = enabled && interactive
@@ -4082,6 +4089,8 @@ private fun EpisodesBottomSheet(
     relatedVideos: List<VideoCard> = emptyList(),
     isLoadingRelated: Boolean = false,
     activeDownloadEpisodeSet: Set<Int> = emptySet(),
+    isReminded: Boolean = false,
+    onToggleReminder: () -> Unit = {},
     onSelectEpisode: (Int) -> Unit,
     onOpenRelatedVideo: (VideoCard, List<VideoCard>) -> Unit = { _, _ -> },
     onRetryRelated: () -> Unit = {},
@@ -4171,9 +4180,10 @@ private fun EpisodesBottomSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val isDramaFinished = video.isFinished || (detail?.isFinished == true)
                     Text(
                         text = buildString {
-                            append(if (video.isFinished) "Completed · All $total Episodes" else "Updating · $total Episodes")
+                            append(if (isDramaFinished) "Completed · All $total Episodes" else "Updating · $total Episodes")
                             if (downloadedEpSet.isNotEmpty()) {
                                 append(" · ${downloadedEpSet.size} offline")
                             }
@@ -4201,18 +4211,43 @@ private fun EpisodesBottomSheet(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                FilledTonalButton(
-                    onClick = onOpenBatchDownload,
-                    modifier = Modifier.testTag("episodes_sheet_batch_download")
+                Spacer(modifier = Modifier.width(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Download")
+                    IconButton(
+                        onClick = onToggleReminder,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (isReminded) auraColors.accentSoft else auraColors.surface2)
+                            .border(
+                                width = 0.9.dp,
+                                color = if (isReminded) auraColors.accent else auraColors.borderSubtle,
+                                shape = CircleShape
+                            )
+                            .testTag("episodes_sheet_reminder_toggle")
+                    ) {
+                        Icon(
+                            imageVector = if (isReminded) Icons.Default.NotificationsActive else Icons.Default.NotificationsNone,
+                            contentDescription = if (isReminded) "Disable episode release reminder" else "Remind me of new episodes",
+                            tint = if (isReminded) auraColors.accent else auraColors.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenBatchDownload,
+                        modifier = Modifier.testTag("episodes_sheet_batch_download")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Download")
+                    }
                 }
             }
 
@@ -4965,10 +5000,7 @@ fun DownloadAndBatchSheet(
     var freeBytes by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(context, offlineEpisodes.size, activeDownloads.size) {
         freeBytes = withContext(Dispatchers.IO) {
-            runCatching {
-                val usable = context.filesDir.usableSpace
-                if (usable > 0L) usable else StatFs(Environment.getDataDirectory().path).availableBytes
-            }.getOrDefault(-1L)
+            AuraRepository.queryDeviceStorageInfo(context)?.freeBytes ?: -1L
         }
     }
     val measuredFreeBytes = freeBytes?.takeIf { it >= 0L }
@@ -5233,6 +5265,7 @@ private fun MoreControlsSheet(
 ) {
     val auraColors = LocalAuraColors.current
     val isWatchLater = uiState.watchLater.contains(video.id)
+    val isReminded = uiState.episodeReminders.any { it.videoId == video.id }
     val activeSleepMin = (uiState.sleepTimerRemainingSec + 59) / 60
     var showAdvancedOptions by remember {
         mutableStateOf(
@@ -5288,7 +5321,7 @@ private fun MoreControlsSheet(
                 }
             }
 
-            // Primary Quick Actions Row (Clean View, Watch Later, Share)
+            // Primary Quick Actions Row (Clean View, Watch Later, Remind, Share)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -5308,6 +5341,17 @@ private fun MoreControlsSheet(
                     testTag = "more_watch_later_button",
                     onClick = {
                         viewModel.toggleWatchLater(video)
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                MoreQuickActionTile(
+                    icon = if (isReminded) Icons.Default.NotificationsActive else Icons.Default.NotificationsNone,
+                    label = if (isReminded) "Reminding" else "Remind",
+                    highlighted = isReminded,
+                    testTag = "more_episode_reminder_button",
+                    onClick = {
+                        viewModel.toggleEpisodeReminder(video, uiState.detailCache[video.id])
                         onDismiss()
                     },
                     modifier = Modifier.weight(1f)

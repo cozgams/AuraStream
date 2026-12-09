@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -355,10 +356,13 @@ internal fun SettingsStorageOverviewBar(
     episodeCount: Int
 ) {
     val auraColors = LocalAuraColors.current
-    val totalUsed = (downloadsBytes + tempCacheBytes).coerceAtLeast(0L)
-    val scaleDenom = (totalUsed + freeBytes.coerceAtLeast(0L)).coerceAtLeast(1L)
-    val downloadsFraction = (downloadsBytes.toFloat() / scaleDenom.toFloat()).coerceIn(0f, 1f)
-    val cacheFraction = (tempCacheBytes.toFloat() / scaleDenom.toFloat()).coerceIn(0f, 1f - downloadsFraction)
+    val safeDownloads = downloadsBytes.coerceAtLeast(0L)
+    val safeCache = tempCacheBytes.coerceAtLeast(0L)
+    val safeFree = freeBytes.coerceAtLeast(0L)
+    val totalUsed = (safeDownloads + safeCache).coerceAtLeast(0L)
+    val scaleDenom = (totalUsed + safeFree).coerceAtLeast(1L).toFloat()
+    val downloadsFraction = (safeDownloads.toFloat() / scaleDenom).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    val cacheFraction = (safeCache.toFloat() / scaleDenom).takeIf { it.isFinite() }?.coerceIn(0f, (1f - downloadsFraction).coerceAtLeast(0f)) ?: 0f
 
     Column(
         modifier = Modifier
@@ -495,7 +499,7 @@ internal fun SettingsAboutDialog(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column {
                     Text(
-                        text = "AuraStream",
+                        text = stringResource(R.string.app_name),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -531,7 +535,7 @@ internal fun SettingsAboutDialog(
                     )
                 }
                 Text(
-                    text = "This App Created by AAA. All rights reserved.",
+                    text = stringResource(R.string.brand_attribution),
                     style = MaterialTheme.typography.bodySmall,
                     color = auraColors.textPrimary
                 )

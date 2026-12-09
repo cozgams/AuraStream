@@ -7,6 +7,10 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
+import android.os.StatFs
+import android.os.storage.StorageManager
+import androidx.core.content.edit
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -47,7 +51,9 @@ data class PersistedVaultState(
     val userProfile: UserProfile? = null,
     val customBaseLineUrl: String = AuraApiClient.DEFAULT_BASE_URL,
     val pendingDownloads: List<PendingDownloadTask> = emptyList(),
-    val videoScaleMode: String = VideoScaleMode.SHORTS.name
+    val videoScaleMode: String = VideoScaleMode.SHORTS.name,
+    val episodeReminders: List<EpisodeReminder> = emptyList(),
+    val episodeReleaseNotificationsEnabled: Boolean = true
 )
 
 class AuraRepository internal constructor(
@@ -108,15 +114,15 @@ class AuraRepository internal constructor(
     fun availableStorageBytes(): Long {
         return runCatching {
             val dir = offlineMediaDir()
-            val usable = dir.usableSpace
-            if (usable > 0L) usable else 4L * 1024L * 1024L * 1024L
+            val free = queryAllocatableFreeBytes(context, dir)
+            if (free > 0L) free else 4L * 1024L * 1024L * 1024L
         }.getOrDefault(4L * 1024L * 1024L * 1024L)
     }
 
     fun totalStorageBytes(): Long {
         return runCatching {
             val dir = offlineMediaDir()
-            val total = dir.totalSpace
+            val total = StatFs(dir.path).totalBytes
             if (total > 0L) total else 32L * 1024L * 1024L * 1024L
         }.getOrDefault(32L * 1024L * 1024L * 1024L)
     }
@@ -382,7 +388,7 @@ class AuraRepository internal constructor(
                 )
                 val offlinePruned = validOffline.size != parsed.offlineEpisodes.size
                 if (shouldMigrateLight) {
-                    prefs.edit().putBoolean(lightMigratedKey, true).apply()
+                    prefs.edit { putBoolean(lightMigratedKey, true) }
                 }
                 val needsPersist = shouldMigrateLight ||
                     recoveredFromBackup ||
@@ -393,7 +399,7 @@ class AuraRepository internal constructor(
                     saveVaultState(cleaned)
                 }
                 if (migratingLegacy) {
-                    prefs.edit().remove("vault_json_v3").apply()
+                    prefs.edit { remove("vault_json_v3") }
                 }
                 return cleaned
             } catch (_: Exception) {
@@ -401,7 +407,7 @@ class AuraRepository internal constructor(
             }
         }
         val clean = PersistedVaultState()
-        prefs.edit().putBoolean("light_theme_migrated_v4_$scopedKey", true).apply()
+        prefs.edit { putBoolean("light_theme_migrated_v4_$scopedKey", true) }
         saveVaultState(clean)
         return clean
     }
@@ -446,6 +452,32 @@ class AuraRepository internal constructor(
         val mergedOffline = (target.offlineEpisodes + source.offlineEpisodes)
             .filter { isOfflineMediaPlayable(it.videoUrl) }
             .distinctBy { "${it.videoId}:${it.epNum}" }
+        val mergedReminders = (target.episodeReminders + source.episodeReminders)
+            .groupBy { it.videoId }
+            .values
+            .map { entries ->
+                val primary = entries.first()
+                entries.drop(1).fold(primary) { acc, item ->
+                    val maxKnown = maxOf(acc.lastKnownEpisodeCount, item.lastKnownEpisodeCount, 1)
+                    val maxSeen = maxOf(acc.latestSeenEpisodeCount, item.latestSeenEpisodeCount, 1).coerceAtMost(maxKnown)
+                    acc.copy(
+                        title = acc.title.ifBlank { item.title },
+                        cover = acc.cover.ifBlank { item.cover },
+                        lastKnownEpisodeCount = maxKnown,
+                        latestSeenEpisodeCount = maxSeen,
+                        isFinished = acc.isFinished || item.isFinished,
+                        addedAt = minOf(acc.addedAt, item.addedAt),
+                        lastCheckedAt = maxOf(acc.lastCheckedAt, item.lastCheckedAt),
+                        lastNewEpisodeAt = maxOf(acc.lastNewEpisodeAt, item.lastNewEpisodeAt)
+                    )
+                }
+            }
+            .sortedWith(
+                compareByDescending<EpisodeReminder> { it.hasNewEpisodes }
+                    .thenByDescending { it.lastNewEpisodeAt }
+                    .thenByDescending { it.addedAt }
+            )
+            .take(80)
         val merged = target.copy(
             likes = target.likes + source.likes,
             favs = target.favs + source.favs,
@@ -457,7 +489,8 @@ class AuraRepository internal constructor(
                 .filter { it.isNotEmpty() }
                 .distinctBy { it.lowercase() }
                 .take(20),
-            offlineEpisodes = mergedOffline
+            offlineEpisodes = mergedOffline,
+            episodeReminders = mergedReminders
         )
         saveVaultState(merged)
         return merged
@@ -484,6 +517,53 @@ class AuraRepository internal constructor(
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve
         const val DEFAULT_HEVC_EPISODE_BYTES: Long = 14L * 1024L * 1024L // ~14 MB per short drama episode (H.265)
         const val DEFAULT_STANDARD_EPISODE_BYTES: Long = 24L * 1024L * 1024L // ~24 MB per short drama episode (H.264)
+
+        data class DeviceStorageInfo(
+            val totalBytes: Long,
+            val freeBytes: Long,
+            val usedBytes: Long
+        )
+
+        fun queryAllocatableFreeBytes(context: Context?, targetDir: File): Long {
+            val existingDir = targetDir.takeIf { it.exists() }
+                ?: targetDir.parentFile?.takeIf { it.exists() }
+                ?: context?.filesDir
+                ?: Environment.getDataDirectory()
+            val statAvailable = runCatching {
+                StatFs(existingDir.path).availableBytes
+            }.getOrDefault(0L)
+            val allocatable = if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+                    if (sm != null) {
+                        val uuid = sm.getUuidForPath(existingDir)
+                        sm.getAllocatableBytes(uuid)
+                    } else {
+                        0L
+                    }
+                }.getOrDefault(0L)
+            } else {
+                0L
+            }
+            return maxOf(allocatable, statAvailable).coerceAtLeast(0L)
+        }
+
+        fun queryDeviceStorageInfo(context: Context, targetDir: File? = null): DeviceStorageInfo? {
+            return runCatching {
+                val resolvedDir = targetDir ?: context.filesDir ?: Environment.getDataDirectory()
+                val existingDir = resolvedDir.takeIf { it.exists() }
+                    ?: context.filesDir
+                    ?: Environment.getDataDirectory()
+                val stat = StatFs(existingDir.path)
+                val total = stat.totalBytes.coerceAtLeast(1L)
+                val free = queryAllocatableFreeBytes(context, existingDir).coerceIn(0L, total)
+                DeviceStorageInfo(
+                    totalBytes = total,
+                    freeBytes = free,
+                    usedBytes = (total - free).coerceAtLeast(0L)
+                )
+            }.getOrNull()
+        }
 
         fun estimateAverageEpisodeBytes(
             quality: DownloadQuality,

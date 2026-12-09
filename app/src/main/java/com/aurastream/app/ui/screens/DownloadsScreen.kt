@@ -1,8 +1,5 @@
 package com.aurastream.app.ui.screens
 
-import android.content.Context
-import android.os.Environment
-import android.os.StatFs
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -57,21 +54,6 @@ import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private data class DeviceStorageStats(
-    val totalBytes: Long,
-    val freeBytes: Long,
-    val usedBytes: Long
-)
-
-private fun readRealDeviceStorage(context: Context): DeviceStorageStats? {
-    return runCatching {
-        val targetPath = context.filesDir?.path ?: Environment.getDataDirectory().path
-        val stat = StatFs(targetPath)
-        val total = stat.totalBytes.coerceAtLeast(1L)
-        val free = stat.availableBytes.coerceIn(0L, total)
-        DeviceStorageStats(totalBytes = total, freeBytes = free, usedBytes = (total - free).coerceAtLeast(0L))
-    }.getOrNull()
-}
 
 private fun isGenericFolderTitle(title: String): Boolean {
     val trimmed = title.trim()
@@ -138,9 +120,9 @@ fun DownloadsStudioScreen(
         searchQuery = ""
     }
 
-    var storageStats by remember { mutableStateOf<DeviceStorageStats?>(null) }
+    var storageStats by remember { mutableStateOf<AuraRepository.Companion.DeviceStorageInfo?>(null) }
     LaunchedEffect(storageContext, uiState.offlineEpisodes.size) {
-        storageStats = withContext(Dispatchers.IO) { readRealDeviceStorage(storageContext) }
+        storageStats = withContext(Dispatchers.IO) { AuraRepository.queryDeviceStorageInfo(storageContext) }
     }
     val appBytes = remember(uiState.offlineEpisodes) {
         uiState.offlineEpisodes.sumOf { it.sizeBytes.coerceAtLeast(0L) }
@@ -307,6 +289,7 @@ fun DownloadsStudioScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 640.dp)
+                .imePadding()
         ) {
             // 1. Clean Phone-First Studio Top Bar
             Row(
@@ -531,11 +514,16 @@ fun DownloadsStudioScreen(
 
                     // Compact Device Storage Vault Card
                     item(key = "device_storage_card") {
-                        val totalBytes = storageStats?.totalBytes ?: 0L
-                        val freeBytes = storageStats?.freeBytes ?: 0L
-                        val appFraction = if (totalBytes > 0L && appBytes > 0L) (appBytes.toFloat() / totalBytes.toFloat()).coerceIn(0.02f, 0.70f) else 0f
-                        val freeFraction = if (totalBytes > 0L) (freeBytes.toFloat() / totalBytes.toFloat()).coerceIn(0.05f, 0.90f) else 0.50f
-                        val systemFraction = (1f - appFraction - freeFraction).coerceAtLeast(0.05f)
+                        val totalBytes = (storageStats?.totalBytes ?: 0L).coerceAtLeast(0L)
+                        val freeBytes = (storageStats?.freeBytes ?: 0L).coerceAtLeast(0L)
+                        val safeTotal = totalBytes.coerceAtLeast(1L).toFloat()
+                        val appFraction = if (totalBytes > 0L && appBytes > 0L) {
+                            (appBytes.coerceAtLeast(0L).toFloat() / safeTotal).takeIf { it.isFinite() }?.coerceIn(0.02f, 0.70f) ?: 0.02f
+                        } else 0f
+                        val freeFraction = if (totalBytes > 0L) {
+                            (freeBytes.toFloat() / safeTotal).takeIf { it.isFinite() }?.coerceIn(0.05f, 0.90f) ?: 0.50f
+                        } else 0.50f
+                        val systemFraction = (1f - appFraction - freeFraction).takeIf { it.isFinite() }?.coerceAtLeast(0.05f) ?: 0.20f
                         val isLowPhoneSpace = storageStats != null && freeBytes < AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES * 2L
 
                         Surface(

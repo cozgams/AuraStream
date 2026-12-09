@@ -333,3 +333,23 @@ data class WifiLinkMetrics(
     val turboLockHeld: Boolean = false
 )
 
+@Serializable
+data class EpisodeReminder(
+    val videoId: Int,
+    val title: String,
+    val cover: String = "",
+    val lastKnownEpisodeCount: Int = 1,
+    val latestSeenEpisodeCount: Int = 1,
+    val isFinished: Boolean = false,
+    val addedAt: Long = System.currentTimeMillis(),
+    val lastCheckedAt: Long = 0L,
+    val lastNewEpisodeAt: Long = 0L
+) {
+    val newEpisodeCount: Int
+        get() = (lastKnownEpisodeCount - latestSeenEpisodeCount).coerceAtLeast(0)
+
+    val hasNewEpisodes: Boolean
+        get() = newEpisodeCount > 0
+}
+
+

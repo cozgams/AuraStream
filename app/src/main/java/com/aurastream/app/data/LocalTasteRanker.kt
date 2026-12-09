@@ -12,7 +12,8 @@ object LocalTasteRanker {
         likeIds: Set<Int>,
         history: List<WatchProgress>,
         knownVideos: Map<Int, VideoCard>,
-        watchLaterIds: Set<Int> = emptySet()
+        watchLaterIds: Set<Int> = emptySet(),
+        remindedVideoIds: Set<Int> = emptySet()
     ): Map<String, Double> {
         val weights = mutableMapOf<String, Double>()
 
@@ -22,6 +23,9 @@ object LocalTasteRanker {
             weights[normalized] = (weights[normalized] ?: 0.0) + delta
         }
 
+        remindedVideoIds.forEach { id ->
+            knownVideos[id]?.tags?.forEach { addTagWeight(it, 3.6) }
+        }
         favIds.forEach { id ->
             knownVideos[id]?.tags?.forEach { addTagWeight(it, 3.2) }
         }
@@ -49,7 +53,8 @@ object LocalTasteRanker {
         favIds: Set<Int>,
         likeIds: Set<Int>,
         history: List<WatchProgress>,
-        knownVideos: Map<Int, VideoCard>
+        knownVideos: Map<Int, VideoCard>,
+        remindedVideoIds: Set<Int> = emptySet()
     ): Map<String, Double> {
         val weights = mutableMapOf<String, Double>()
         fun addAuthor(author: Author?, delta: Double) {
@@ -58,6 +63,7 @@ object LocalTasteRanker {
                 weights[norm] = (weights[norm] ?: 0.0) + delta
             }
         }
+        remindedVideoIds.forEach { id -> addAuthor(knownVideos[id]?.author, 2.2) }
         favIds.forEach { id -> addAuthor(knownVideos[id]?.author, 2.0) }
         likeIds.forEach { id -> addAuthor(knownVideos[id]?.author, 1.4) }
         history.take(25).forEachIndexed { idx, progress ->
@@ -73,30 +79,44 @@ object LocalTasteRanker {
         likeIds: Set<Int>,
         history: List<WatchProgress>,
         knownVideos: Map<Int, VideoCard>,
-        watchLaterIds: Set<Int> = emptySet()
+        watchLaterIds: Set<Int> = emptySet(),
+        remindedVideoIds: Set<Int> = emptySet()
     ): List<VideoCard> {
         val deduped = catalog.distinctBy { it.id }
         if (deduped.size <= 2) return deduped
 
-        val affinities = computeTagAffinities(favIds, likeIds, history, knownVideos, watchLaterIds)
+        val affinities = computeTagAffinities(favIds, likeIds, history, knownVideos, watchLaterIds, remindedVideoIds)
         if (affinities.isEmpty()) return deduped
 
-        val authorAffinities = computeAuthorAffinities(favIds, likeIds, history, knownVideos)
+        val authorAffinities = computeAuthorAffinities(favIds, likeIds, history, knownVideos, remindedVideoIds)
         val maxAuthorAffinity = authorAffinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
         val recentlyWatchedIds = history.take(12).map { it.id }.toSet()
         val maxAffinity = affinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
 
         val scored = deduped.mapIndexed { index, card ->
-            val tagScore = card.tags.sumOf { tag ->
+            val rawTagScore = card.tags.sumOf { tag ->
                 (affinities[tag.trim().lowercase()] ?: 0.0) / maxAffinity
+            }
+            // Normalize by sqrt(tagCount) so tag-stuffed dramas cannot crowd out focused matches
+            val tagScore = if (rawTagScore > 0.0) {
+                rawTagScore / kotlin.math.sqrt(card.tags.size.coerceAtLeast(1).toDouble())
+            } else {
+                0.0
             }
             val authorKey = card.author?.name?.trim()?.lowercase().orEmpty()
             val authorScore = if (authorKey.isNotEmpty()) (authorAffinities[authorKey] ?: 0.0) / maxAuthorAffinity else 0.0
             val savedUnwatchedBonus = if (card.id in watchLaterIds && card.id !in recentlyWatchedIds) 0.45 else 0.0
+            val remindedOngoingBonus = if (card.id in remindedVideoIds && !card.isFinished) 0.50 else 0.0
             val freshnessBonus = if (card.id !in recentlyWatchedIds) 0.55 else -0.35
             val originalOrderWeight = (deduped.size - index).toDouble() / deduped.size.toDouble() * 0.65
             val qualityBonus = if (card.score > 0.0) (card.score / 10.0) * 0.35 else 0.0
-            val totalScore = tagScore * 1.45 + authorScore * 0.40 + savedUnwatchedBonus + freshnessBonus + originalOrderWeight + qualityBonus
+            val totalScore = tagScore * 1.45 +
+                authorScore * 0.40 +
+                savedUnwatchedBonus +
+                remindedOngoingBonus +
+                freshnessBonus +
+                originalOrderWeight +
+                qualityBonus
             card to totalScore
         }.sortedByDescending { it.second }
 

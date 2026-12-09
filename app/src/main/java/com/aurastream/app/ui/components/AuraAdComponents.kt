@@ -1,7 +1,10 @@
 package com.aurastream.app.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -477,13 +480,7 @@ private fun AdsterraWebBannerCard(
         delay(650L)
         val warmOk = kotlinx.coroutines.withTimeoutOrNull(1_600L) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                runCatching {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        android.webkit.WebView.getCurrentWebViewPackage() != null
-                    } else {
-                        context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WEBVIEW)
-                    }
-                }.getOrDefault(false)
+                isWebViewRuntimeAvailable(context)
             }
         } ?: false
         if (!warmOk) {
@@ -817,4 +814,15 @@ internal fun DirectLinkNativeBannerCard(
             }
         }
     }
+}
+
+@SuppressLint("WebViewApiAvailability")
+private fun isWebViewRuntimeAvailable(context: Context): Boolean {
+    return runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WebView.getCurrentWebViewPackage() != null
+        } else {
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_WEBVIEW)
+        }
+    }.getOrDefault(false)
 }

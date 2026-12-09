@@ -95,6 +95,7 @@ fun SearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .widthIn(max = 640.dp)
+            .imePadding()
     ) {
         // Large editorial header ("Search")
         Text(

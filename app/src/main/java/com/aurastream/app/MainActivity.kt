@@ -27,6 +27,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -86,10 +88,13 @@ import com.aurastream.app.data.AccentColor
 import com.aurastream.app.ui.*
 import com.aurastream.app.ui.components.ToastOverlay
 import com.aurastream.app.ui.screens.*
+import android.content.Intent
+import com.aurastream.app.data.EpisodeReleaseNotifier
 import com.aurastream.app.ui.theme.AuraStreamTheme
 import com.aurastream.app.ui.theme.LocalAuraColors
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 internal enum class TrimMemoryAction {
@@ -118,9 +123,19 @@ class MainActivity : ComponentActivity() {
 
     internal var onMediaKeyAction: ((Int) -> Unit)? = null
     internal var isVideoOrAdEligibleForPip: Boolean = false
+    internal val pendingReminderVideoIdFlow = MutableStateFlow<Int?>(null)
+
+    private fun handleReminderLaunchIntent(intent: Intent?) {
+        val vid = intent?.getIntExtra(EpisodeReleaseNotifier.EXTRA_OPEN_REMINDER_VIDEO_ID, 0) ?: 0
+        if (vid > 0) {
+            pendingReminderVideoIdFlow.value = vid
+            intent?.removeExtra(EpisodeReleaseNotifier.EXTRA_OPEN_REMINDER_VIDEO_ID)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleReminderLaunchIntent(intent)
         val appCtx = applicationContext
         runCatching {
             AuraAdsManager.attachActivity(this)
@@ -139,6 +154,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             AuraStreamRoot()
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleReminderLaunchIntent(intent)
     }
 
     internal fun syncPipParams(eligible: Boolean) {
@@ -331,13 +352,24 @@ fun AuraStreamApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    // Ask for POST_NOTIFICATIONS at most once when the user initiates a download
-    val hasBackgroundTaskForNotif = uiState.manualDownloadRequestCount > 0
+    val hostActivity = context as? MainActivity
+    val pendingReminderVideoId by remember(hostActivity) {
+        hostActivity?.pendingReminderVideoIdFlow ?: MutableStateFlow(null)
+    }.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pendingReminderVideoId) {
+        val targetId = pendingReminderVideoId ?: return@LaunchedEffect
+        hostActivity?.pendingReminderVideoIdFlow?.value = null
+        viewModel.openRemindedDramaById(targetId)
+    }
+
+    // Ask for POST_NOTIFICATIONS at most once when the user initiates a download or enables an episode reminder
+    val hasBackgroundTaskForNotif = uiState.manualDownloadRequestCount > 0 || uiState.reminderOptInRequestCount > 0
     LaunchedEffect(hasBackgroundTaskForNotif) {
         if (hasBackgroundTaskForNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val alreadyAsked = permPrefs.getBoolean("asked_post_notifications", false)
             if (!alreadyAsked) {
-                permPrefs.edit().putBoolean("asked_post_notifications", true).apply()
+                permPrefs.edit { putBoolean("asked_post_notifications", true) }
                 val granted = ContextCompat.checkSelfPermission(
                     context,
                     Manifest.permission.POST_NOTIFICATIONS
@@ -443,11 +475,13 @@ fun AuraStreamApp(
                     !it.paused &&
                     it.waitingReason == null
             }
+            val hasUnseenEpisodeReleases = uiState.episodeReminders.any { it.hasNewEpisodes }
             val profileBadgeColor: Color? = when {
-                activeDownloads.isEmpty() -> null
-                hasFailedDownloads && !hasRunningDownloads -> auraColors.danger
-                uiState.isDownloadQueuePaused -> auraColors.warning
-                else -> auraColors.accent
+                activeDownloads.isNotEmpty() && hasFailedDownloads && !hasRunningDownloads -> auraColors.danger
+                activeDownloads.isNotEmpty() && uiState.isDownloadQueuePaused -> auraColors.warning
+                activeDownloads.isNotEmpty() -> auraColors.accent
+                hasUnseenEpisodeReleases -> auraColors.accent
+                else -> null
             }
 
             Row(modifier = Modifier.fillMaxSize()) {
@@ -725,26 +759,26 @@ fun AuraStreamApp(
 
 private data class NavTabItem(
     val tab: PrimaryTab,
-    val label: String,
+    val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
     val testTag: String
 )
 
 private val BOTTOM_NAV_ITEMS = listOf(
-    NavTabItem(PrimaryTab.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
-    NavTabItem(PrimaryTab.SEARCH, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
-    NavTabItem(PrimaryTab.CATEGORIES, "Categories", Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
-    NavTabItem(PrimaryTab.PROFILE, "Profile", Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
+    NavTabItem(PrimaryTab.HOME, R.string.nav_home, Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
+    NavTabItem(PrimaryTab.SEARCH, R.string.nav_search, Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
+    NavTabItem(PrimaryTab.CATEGORIES, R.string.nav_categories, Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
+    NavTabItem(PrimaryTab.PROFILE, R.string.nav_profile, Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
 )
 
 @Composable
 private fun AuraBottomNavBar(
     activeTab: PrimaryTab,
     isVideoOverlay: Boolean,
-    profileBadgeColor: Color? = null,
     onSelectTab: (PrimaryTab) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    profileBadgeColor: Color? = null
 ) {
     val auraColors = LocalAuraColors.current
     val haptic = LocalHapticFeedback.current
@@ -790,10 +824,11 @@ private fun AuraBottomNavBar(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
+                        val itemLabel = stringResource(item.labelRes)
                         Box(contentAlignment = Alignment.TopEnd) {
                             Icon(
                                 imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                contentDescription = item.label,
+                                contentDescription = itemLabel,
                                 tint = contentTint,
                                 modifier = Modifier.size(22.dp)
                             )
@@ -810,7 +845,7 @@ private fun AuraBottomNavBar(
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = item.label,
+                            text = itemLabel,
                             style = MaterialTheme.typography.labelSmall,
                             fontSize = 10.5.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
@@ -879,10 +914,11 @@ private fun AuraBottomNavBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
+                    val itemLabel = stringResource(item.labelRes)
                     Box(contentAlignment = Alignment.TopEnd) {
                         Icon(
                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                            contentDescription = item.label,
+                            contentDescription = itemLabel,
                             tint = contentTint,
                             modifier = Modifier.size(21.dp)
                         )
@@ -899,7 +935,7 @@ private fun AuraBottomNavBar(
                     }
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = item.label,
+                        text = itemLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,

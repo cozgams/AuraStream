@@ -183,6 +183,11 @@ data class AuraUiState(
     val cacheBreakdown: CacheBreakdown = CacheBreakdown(),
     val isDownloadQueuePaused: Boolean = false,
     val manualDownloadRequestCount: Int = 0,
+    val episodeReminders: List<EpisodeReminder> = emptyList(),
+    val episodeReleaseNotificationsEnabled: Boolean = true,
+    val isCheckingEpisodeReminders: Boolean = false,
+    val lastEpisodeReminderCheckAt: Long = 0L,
+    val reminderOptInRequestCount: Int = 0,
     val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
 )
@@ -244,6 +249,8 @@ class AuraViewModel(
     private var appUpdateDownloadJob: Job? = null
     private var prebufferJob: Job? = null
     private var networkObserverJob: Job? = null
+    private var episodeReminderCheckJob: Job? = null
+    private var lastAutoReminderCheckMs: Long = 0L
     private var userExplicitlyChangedThemeInSession: Boolean = false
     private val recentlyShownHomeIds = LinkedHashSet<Int>()
     private var homeConsecutiveEmptyPages = 0
@@ -380,7 +387,9 @@ class AuraViewModel(
                 userProfile = initialProfile,
                 authMode = authMode,
                 accountEmail = accountEmail,
-                baseLineUrl = api.currentBase
+                baseLineUrl = api.currentBase,
+                episodeReminders = sortEpisodeReminders(vault.episodeReminders),
+                episodeReleaseNotificationsEnabled = vault.episodeReleaseNotificationsEnabled
             )
         }
 
@@ -512,6 +521,9 @@ class AuraViewModel(
                         if ((snap.homeCatalog.isEmpty() || snap.feedError != null) && !snap.isLoadingFeed) {
                             refreshHomeFeed()
                         }
+                        if (snap.episodeReminders.isNotEmpty()) {
+                            checkEpisodeReminders(manual = false)
+                        }
                     }
                 }
             }
@@ -556,7 +568,10 @@ class AuraViewModel(
                 launch { api.discoverMirrors() }
                 delay(2000)
                 if (repository.isNetworkAvailable()) {
-                    checkForAppUpdate(manual = false)
+                    launch { checkForAppUpdate(manual = false) }
+                    if (_uiState.value.episodeReminders.isNotEmpty()) {
+                        launch { checkEpisodeReminders(manual = false) }
+                    }
                 }
             }
         }
@@ -594,6 +609,7 @@ class AuraViewModel(
         appUpdateDownloadJob?.cancel()
         prebufferJob?.cancel()
         networkObserverJob?.cancel()
+        episodeReminderCheckJob?.cancel()
     }
 
     private fun buildPersistedState(): PersistedVaultState {
@@ -646,7 +662,9 @@ class AuraViewModel(
             userProfile = s.userProfile,
             customBaseLineUrl = s.baseLineUrl,
             pendingDownloads = pendingList,
-            videoScaleMode = s.videoScaleMode.name
+            videoScaleMode = s.videoScaleMode.name,
+            episodeReminders = s.episodeReminders,
+            episodeReleaseNotificationsEnabled = s.episodeReleaseNotificationsEnabled
         )
     }
 
@@ -693,7 +711,8 @@ class AuraViewModel(
                             tags = card.tags.ifEmpty { existing.tags },
                             score = if (card.score > 0.0) card.score else existing.score,
                             episodeCount = maxOf(card.episodeCount, existing.episodeCount),
-                            totalEpisodes = maxOf(card.totalEpisodes, existing.totalEpisodes)
+                            totalEpisodes = maxOf(card.totalEpisodes, existing.totalEpisodes),
+                            isFinished = card.isFinished || existing.isFinished
                         )
                     } else {
                         card
@@ -708,11 +727,19 @@ class AuraViewModel(
             if (!changed) return@update state
             val maxKnown = 300
             if (merged.size > maxKnown) {
-                val pinned = HashSet<Int>(state.favs.size + state.watchLater.size + state.history.size + state.offlineEpisodes.size + 32)
+                val pinned = HashSet<Int>(
+                    state.favs.size +
+                        state.watchLater.size +
+                        state.history.size +
+                        state.offlineEpisodes.size +
+                        state.episodeReminders.size +
+                        32
+                )
                 pinned.addAll(state.favs)
                 pinned.addAll(state.watchLater)
                 state.history.forEach { pinned.add(it.id) }
                 state.offlineEpisodes.forEach { pinned.add(it.videoId) }
+                state.episodeReminders.forEach { pinned.add(it.videoId) }
                 state.homeCatalog.forEach { pinned.add(it.id) }
                 val iter = merged.entries.iterator()
                 while (merged.size > maxKnown && iter.hasNext()) {
@@ -723,6 +750,22 @@ class AuraViewModel(
                 }
             }
             state.copy(knownVideos = merged)
+        }
+        val currentReminders = _uiState.value.episodeReminders
+        if (currentReminders.isNotEmpty()) {
+            val remindedIds = currentReminders.map { it.videoId }.toSet()
+            val matching = videos.filter { it.id in remindedIds }.map { card ->
+                ReminderMetaUpdate(
+                    videoId = card.id,
+                    title = card.title,
+                    cover = card.cover,
+                    episodeCount = maxOf(card.episodeCount, card.totalEpisodes, 1),
+                    isFinished = card.isFinished
+                )
+            }
+            if (matching.isNotEmpty()) {
+                reconcileRemindersWithUpdates(matching, notifyIfNew = true)
+            }
         }
     }
 
@@ -908,14 +951,21 @@ class AuraViewModel(
     ): List<VideoCard> {
         val unique = candidates.distinctBy { it.id }
         if (unique.isEmpty()) return emptyList()
-        val hasPersonalHistory = snap.favs.isNotEmpty() || snap.likes.isNotEmpty() || snap.history.isNotEmpty()
+        val remindedIds = snap.episodeReminders.map { it.videoId }.toSet()
+        val hasPersonalHistory = snap.favs.isNotEmpty() ||
+            snap.likes.isNotEmpty() ||
+            snap.history.isNotEmpty() ||
+            snap.watchLater.isNotEmpty() ||
+            remindedIds.isNotEmpty()
         val ranked = if (filter == HomeFeedFilter.RECOMMEND && hasPersonalHistory) {
             LocalTasteRanker.rankForYou(
                 catalog = unique,
                 favIds = snap.favs,
                 likeIds = snap.likes,
                 history = snap.history,
-                knownVideos = snap.knownVideos
+                knownVideos = snap.knownVideos,
+                watchLaterIds = snap.watchLater,
+                remindedVideoIds = remindedIds
             )
         } else {
             unique
@@ -1184,7 +1234,9 @@ class AuraViewModel(
                         favIds = snap.favs,
                         likeIds = snap.likes,
                         history = snap.history,
-                        knownVideos = snap.knownVideos
+                        knownVideos = snap.knownVideos,
+                        watchLaterIds = snap.watchLater,
+                        remindedVideoIds = snap.episodeReminders.map { it.videoId }.toSet()
                     )
                 } else {
                     unseenRaw.distinctBy { it.id }
@@ -1935,6 +1987,7 @@ class AuraViewModel(
                             score = if (detail.score > 0.0) detail.score else existing.score,
                             episodeCount = resolvedEps,
                             totalEpisodes = resolvedTotal,
+                            isFinished = existing.isFinished || detail.isFinished,
                             tags = detail.tags.ifEmpty { existing.tags },
                             likeCount = maxOf(existing.likeCount, detail.likeCount),
                             collectCount = maxOf(existing.collectCount, detail.collectCount),
@@ -2004,6 +2057,20 @@ class AuraViewModel(
                 }
                 if (offlineMetadataUpdated) {
                     saveLocalOnly()
+                }
+                if (_uiState.value.episodeReminders.any { it.videoId == videoId }) {
+                    reconcileRemindersWithUpdates(
+                        updates = listOf(
+                            ReminderMetaUpdate(
+                                videoId = videoId,
+                                title = detail.title,
+                                cover = detail.cover,
+                                episodeCount = maxOf(detail.episodeCount, detail.totalEpisodes, detail.episodes.size, 1),
+                                isFinished = detail.isFinished
+                            )
+                        ),
+                        notifyIfNew = true
+                    )
                 }
             }
         }
@@ -2089,7 +2156,17 @@ class AuraViewModel(
                     val updatedKnown = state.knownVideos[videoId]?.let { existing ->
                         val nextTitle = if (isGenericDramaTitle(existing.title) && !isGenericDramaTitle(detailTitle)) detailTitle else existing.title
                         val nextCover = existing.cover.ifBlank { detailCover }
-                        state.knownVideos + (videoId to existing.copy(title = nextTitle, cover = nextCover))
+                        val resolvedEps = maxOf(existing.episodeCount, detail.episodeCount, detail.episodes.size, 1)
+                        val resolvedTotal = maxOf(existing.totalEpisodes, detail.totalEpisodes, resolvedEps)
+                        state.knownVideos + (
+                            videoId to existing.copy(
+                                title = nextTitle,
+                                cover = nextCover,
+                                episodeCount = resolvedEps,
+                                totalEpisodes = resolvedTotal,
+                                isFinished = existing.isFinished || detail.isFinished
+                            )
+                            )
                     } ?: state.knownVideos
                     state.copy(
                         knownVideos = updatedKnown,
@@ -2100,6 +2177,20 @@ class AuraViewModel(
                 }
                 if (updatedAnyPersisted) {
                     saveLocalOnly()
+                }
+                if (_uiState.value.episodeReminders.any { it.videoId == videoId }) {
+                    reconcileRemindersWithUpdates(
+                        updates = listOf(
+                            ReminderMetaUpdate(
+                                videoId = videoId,
+                                title = detail.title,
+                                cover = detail.cover,
+                                episodeCount = maxOf(detail.episodeCount, detail.totalEpisodes, detail.episodes.size, 1),
+                                isFinished = detail.isFinished
+                            )
+                        ),
+                        notifyIfNew = true
+                    )
                 }
             } finally {
                 fetchingCoverMetaIds.remove(videoId)
@@ -2172,6 +2263,9 @@ class AuraViewModel(
             state.copy(
                 activeEpisodeByVideo = state.activeEpisodeByVideo + (video.id to clamped)
             )
+        }
+        if (_uiState.value.episodeReminders.any { it.videoId == video.id && clamped > it.latestSeenEpisodeCount }) {
+            markReminderEpisodesSeen(video.id, upToEpisode = clamped, silent = true)
         }
         val isTargetOffline = _uiState.value.verifiedOfflineKeys.contains(video.id to clamped)
         if (!isTargetOffline && repository.isNetworkAvailable()) {
@@ -2297,21 +2391,81 @@ class AuraViewModel(
         positionSec: Int,
         durationSec: Int
     ) {
-        val entry = WatchProgress(
-            id = video.id,
-            ep = epNum.coerceAtLeast(1),
-            t = positionSec.coerceAtLeast(0),
-            dur = durationSec.coerceAtLeast(1),
-            at = System.currentTimeMillis(),
-            title = video.title,
-            cover = video.cover,
-            tags = video.tags,
-            episodeCount = video.episodeCount.coerceAtLeast(1),
-            isFinished = video.isFinished
-        )
+        val safeEp = epNum.coerceAtLeast(1)
         _uiState.update { state ->
+            val prevHist = state.history.firstOrNull { it.id == video.id }
+            val known = state.knownVideos[video.id]
+            val detail = state.detailCache[video.id]
+            val bestTitle = sequenceOf(
+                video.title,
+                detail?.title,
+                known?.title,
+                prevHist?.title
+            ).filterNotNull().firstOrNull { it.isNotBlank() && !isGenericDramaTitle(it) }
+                ?: video.title.ifBlank { prevHist?.title.orEmpty() }
+            val bestCover = sequenceOf(
+                video.cover,
+                detail?.cover,
+                known?.cover,
+                prevHist?.cover
+            ).filterNotNull().firstOrNull { it.isNotBlank() }.orEmpty()
+            val bestTags = video.tags.ifEmpty {
+                detail?.tags?.takeIf { it.isNotEmpty() }
+                    ?: known?.tags?.takeIf { it.isNotEmpty() }
+                    ?: prevHist?.tags.orEmpty()
+            }
+            val bestEpCount = maxOf(
+                video.episodeCount,
+                video.totalEpisodes,
+                detail?.episodeCount ?: 0,
+                detail?.episodes?.size ?: 0,
+                known?.episodeCount ?: 0,
+                prevHist?.episodeCount ?: 0,
+                safeEp,
+                1
+            )
+            val bestFinished = video.isFinished ||
+                (detail?.isFinished == true) ||
+                (known?.isFinished == true) ||
+                (prevHist?.isFinished == true)
+            val entry = WatchProgress(
+                id = video.id,
+                ep = safeEp,
+                t = positionSec.coerceAtLeast(0),
+                dur = durationSec.coerceAtLeast(1),
+                at = System.currentTimeMillis(),
+                title = bestTitle,
+                cover = bestCover,
+                tags = bestTags,
+                episodeCount = bestEpCount,
+                isFinished = bestFinished
+            )
+            val updatedReminders = if (state.episodeReminders.any { it.videoId == video.id && safeEp > it.latestSeenEpisodeCount }) {
+                sortEpisodeReminders(
+                    state.episodeReminders.map { rem ->
+                        if (rem.videoId == video.id) {
+                            val nextKnown = maxOf(rem.lastKnownEpisodeCount, bestEpCount, safeEp)
+                            val nextSeen = maxOf(rem.latestSeenEpisodeCount, safeEp).coerceAtMost(nextKnown)
+                            rem.copy(
+                                title = bestTitle.ifBlank { rem.title },
+                                cover = bestCover.ifBlank { rem.cover },
+                                lastKnownEpisodeCount = nextKnown,
+                                latestSeenEpisodeCount = nextSeen,
+                                isFinished = rem.isFinished || bestFinished
+                            )
+                        } else {
+                            rem
+                        }
+                    }
+                )
+            } else {
+                state.episodeReminders
+            }
             val updated = listOf(entry) + state.history.filterNot { it.id == video.id }
-            state.copy(history = updated.take(40))
+            state.copy(
+                history = updated.take(40),
+                episodeReminders = updatedReminders
+            )
         }
         saveLocalOnly()
     }
@@ -2379,6 +2533,403 @@ class AuraViewModel(
         _uiState.update { it.copy(watchLater = emptySet()) }
         persistVault()
         showToast("Watch Later cleared")
+    }
+
+    private data class ReminderMetaUpdate(
+        val videoId: Int,
+        val title: String = "",
+        val cover: String = "",
+        val episodeCount: Int = 1,
+        val isFinished: Boolean = false
+    )
+
+    private fun sortEpisodeReminders(items: List<EpisodeReminder>): List<EpisodeReminder> {
+        return items
+            .distinctBy { it.videoId }
+            .sortedWith(
+                compareByDescending<EpisodeReminder> { it.hasNewEpisodes }
+                    .thenByDescending { it.lastNewEpisodeAt }
+                    .thenByDescending { it.addedAt }
+            )
+            .take(80)
+    }
+
+    fun isEpisodeReminderEnabled(videoId: Int): Boolean {
+        return _uiState.value.episodeReminders.any { it.videoId == videoId }
+    }
+
+    fun toggleEpisodeReminder(video: VideoCard, detailOverride: Detail? = null) {
+        indexVideos(listOf(video))
+        val snap = _uiState.value
+        val existing = snap.episodeReminders.firstOrNull { it.videoId == video.id }
+        if (existing != null) {
+            removeEpisodeReminder(video.id)
+            return
+        }
+        val detail = detailOverride ?: snap.detailCache[video.id]
+        val known = snap.knownVideos[video.id]
+        val hist = snap.history.firstOrNull { it.id == video.id }
+        val activeEp = snap.activeEpisodeByVideo[video.id] ?: hist?.ep ?: 1
+        val latestKnown = maxOf(
+            video.episodeCount,
+            video.totalEpisodes,
+            detail?.episodeCount ?: 0,
+            detail?.totalEpisodes ?: 0,
+            detail?.episodes?.size ?: 0,
+            known?.episodeCount ?: 0,
+            known?.totalEpisodes ?: 0,
+            activeEp,
+            1
+        )
+        val isFinished = video.isFinished || (detail?.isFinished == true) || (known?.isFinished == true)
+        val bestTitle = sequenceOf(
+            video.title,
+            detail?.title,
+            known?.title,
+            hist?.title
+        ).filterNotNull().firstOrNull { it.isNotBlank() && !isGenericDramaTitle(it) }
+            ?: video.title.ifBlank { "Drama #${video.id}" }
+        val bestCover = sequenceOf(
+            video.cover,
+            detail?.cover,
+            known?.cover,
+            hist?.cover
+        ).filterNotNull().firstOrNull { it.isNotBlank() }.orEmpty()
+        val now = System.currentTimeMillis()
+        val reminder = EpisodeReminder(
+            videoId = video.id,
+            title = bestTitle,
+            cover = bestCover,
+            lastKnownEpisodeCount = latestKnown,
+            latestSeenEpisodeCount = latestKnown,
+            isFinished = isFinished,
+            addedAt = now,
+            lastCheckedAt = now,
+            lastNewEpisodeAt = 0L
+        )
+        _uiState.update { state ->
+            state.copy(
+                episodeReminders = sortEpisodeReminders(listOf(reminder) + state.episodeReminders.filterNot { it.videoId == video.id }),
+                reminderOptInRequestCount = state.reminderOptInRequestCount + 1
+            )
+        }
+        persistVault()
+        val statusMsg = if (isFinished) {
+            "Reminder saved · All $latestKnown episodes available"
+        } else {
+            "Release reminder on · Alerting after Ep $latestKnown"
+        }
+        showToast(statusMsg)
+    }
+
+    fun removeEpisodeReminder(videoId: Int) {
+        val existed = _uiState.value.episodeReminders.any { it.videoId == videoId }
+        if (!existed) return
+        _uiState.update { state ->
+            state.copy(episodeReminders = state.episodeReminders.filterNot { it.videoId == videoId })
+        }
+        persistVault()
+        if (_uiState.value.episodeReminders.none { it.hasNewEpisodes }) {
+            EpisodeReleaseNotifier.cancel(repository.appContext)
+        }
+        showToast("Release reminder removed")
+    }
+
+    fun clearEpisodeReminders() {
+        if (_uiState.value.episodeReminders.isEmpty()) return
+        _uiState.update { it.copy(episodeReminders = emptyList()) }
+        persistVault()
+        EpisodeReleaseNotifier.cancel(repository.appContext)
+        showToast("Release reminders cleared")
+    }
+
+    fun markReminderEpisodesSeen(videoId: Int, upToEpisode: Int? = null, silent: Boolean = false) {
+        var didChange = false
+        _uiState.update { state ->
+            didChange = false
+            val existing = state.episodeReminders.firstOrNull { it.videoId == videoId } ?: return@update state
+            val requestedCap = upToEpisode ?: existing.lastKnownEpisodeCount
+            val targetKnown = maxOf(existing.lastKnownEpisodeCount, requestedCap, 1)
+            val targetSeen = requestedCap.coerceIn(existing.latestSeenEpisodeCount, targetKnown)
+            if (targetSeen == existing.latestSeenEpisodeCount && targetKnown == existing.lastKnownEpisodeCount) {
+                return@update state
+            }
+            didChange = true
+            val updated = state.episodeReminders.map { rem ->
+                if (rem.videoId == videoId) {
+                    rem.copy(
+                        lastKnownEpisodeCount = targetKnown,
+                        latestSeenEpisodeCount = targetSeen
+                    )
+                } else {
+                    rem
+                }
+            }
+            state.copy(episodeReminders = sortEpisodeReminders(updated))
+        }
+        if (!didChange) return
+        persistVault()
+        if (_uiState.value.episodeReminders.none { it.hasNewEpisodes }) {
+            EpisodeReleaseNotifier.cancel(repository.appContext)
+        }
+        if (!silent) {
+            showToast("Marked episodes as seen")
+        }
+    }
+
+    fun markAllReminderEpisodesSeen() {
+        val hasAnyNew = _uiState.value.episodeReminders.any { it.hasNewEpisodes }
+        if (!hasAnyNew) return
+        _uiState.update { state ->
+            val updated = state.episodeReminders.map { rem ->
+                rem.copy(latestSeenEpisodeCount = rem.lastKnownEpisodeCount)
+            }
+            state.copy(episodeReminders = sortEpisodeReminders(updated))
+        }
+        persistVault()
+        EpisodeReleaseNotifier.cancel(repository.appContext)
+        showToast("All release alerts marked seen")
+    }
+
+    fun setEpisodeReleaseNotificationsEnabled(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                episodeReleaseNotificationsEnabled = enabled,
+                reminderOptInRequestCount = if (enabled) state.reminderOptInRequestCount + 1 else state.reminderOptInRequestCount
+            )
+        }
+        persistVault()
+        if (!enabled) {
+            EpisodeReleaseNotifier.cancel(repository.appContext)
+        }
+        showToast(if (enabled) "Episode release notifications enabled" else "Episode release notifications muted")
+    }
+
+    fun openRemindedDrama(reminder: EpisodeReminder) {
+        val snap = _uiState.value
+        val baseCard = snap.knownVideos[reminder.videoId]
+            ?: snap.homeCatalog.firstOrNull { it.id == reminder.videoId }
+            ?: VideoCard(
+                id = reminder.videoId,
+                title = reminder.title,
+                cover = reminder.cover,
+                episodeCount = reminder.lastKnownEpisodeCount.coerceAtLeast(1),
+                totalEpisodes = reminder.lastKnownEpisodeCount.coerceAtLeast(1),
+                isFinished = reminder.isFinished
+            )
+        val mergedEpisodes = maxOf(baseCard.episodeCount, reminder.lastKnownEpisodeCount, 1)
+        val mergedTotal = maxOf(baseCard.totalEpisodes, mergedEpisodes)
+        val card = baseCard.copy(
+            title = if (baseCard.title.isNotBlank() && !isGenericDramaTitle(baseCard.title)) baseCard.title else reminder.title.ifBlank { baseCard.title },
+            cover = baseCard.cover.ifBlank { reminder.cover },
+            episodeCount = mergedEpisodes,
+            totalEpisodes = mergedTotal,
+            isFinished = baseCard.isFinished || reminder.isFinished
+        )
+        val targetEp = if (reminder.hasNewEpisodes) {
+            (reminder.latestSeenEpisodeCount + 1).coerceIn(1, mergedEpisodes)
+        } else {
+            getActiveEpisode(reminder.videoId).coerceIn(1, mergedEpisodes)
+        }
+        markReminderEpisodesSeen(reminder.videoId, upToEpisode = reminder.lastKnownEpisodeCount, silent = true)
+        val feedContext = if (snap.homeCatalog.any { it.id == card.id }) {
+            snap.homeCatalog.map { if (it.id == card.id) card else it }
+        } else {
+            listOf(card) + snap.homeCatalog
+        }
+        openDramaInFeed(card, feedContext, targetEp)
+    }
+
+    fun openRemindedDramaById(videoId: Int) {
+        if (videoId <= 0) return
+        val snap = _uiState.value
+        val reminder = snap.episodeReminders.firstOrNull { it.videoId == videoId }
+        if (reminder != null) {
+            openRemindedDrama(reminder)
+            return
+        }
+        val fallback = snap.knownVideos[videoId]
+            ?: buildKnownAndOfflinePool(snap).firstOrNull { it.id == videoId }
+        if (fallback != null) {
+            openDramaInFeed(fallback, listOf(fallback) + snap.homeCatalog, getActiveEpisode(videoId))
+        }
+    }
+
+    private fun reconcileRemindersWithUpdates(
+        updates: List<ReminderMetaUpdate>,
+        notifyIfNew: Boolean
+    ): List<EpisodeReminder> {
+        if (updates.isEmpty()) return emptyList()
+        val updateById = updates.associateBy { it.videoId }
+        val now = System.currentTimeMillis()
+        var changed = false
+        val newlyReleased = mutableListOf<EpisodeReminder>()
+        _uiState.update { state ->
+            changed = false
+            newlyReleased.clear()
+            if (state.episodeReminders.isEmpty()) return@update state
+            val updatedList = state.episodeReminders.map { rem ->
+                val incoming = updateById[rem.videoId] ?: return@map rem
+                val incomingCount = incoming.episodeCount.coerceAtLeast(1)
+                val nextKnown = maxOf(rem.lastKnownEpisodeCount, incomingCount)
+                val nextTitle = if (incoming.title.isNotBlank() && !isGenericDramaTitle(incoming.title)) {
+                    incoming.title
+                } else {
+                    rem.title
+                }
+                val nextCover = incoming.cover.ifBlank { rem.cover }
+                val nextFinished = rem.isFinished || incoming.isFinished
+                val discoveredNewEps = nextKnown > rem.lastKnownEpisodeCount
+                val nextLastNewAt = if (discoveredNewEps) now else rem.lastNewEpisodeAt
+                val nextRem = rem.copy(
+                    title = nextTitle,
+                    cover = nextCover,
+                    lastKnownEpisodeCount = nextKnown,
+                    isFinished = nextFinished,
+                    lastCheckedAt = now,
+                    lastNewEpisodeAt = nextLastNewAt
+                )
+                if (nextRem != rem) {
+                    changed = true
+                }
+                if (discoveredNewEps && nextRem.hasNewEpisodes) {
+                    newlyReleased.add(nextRem)
+                }
+                nextRem
+            }
+            if (!changed) state else state.copy(episodeReminders = sortEpisodeReminders(updatedList))
+        }
+        if (changed) {
+            persistVault()
+        }
+        if (notifyIfNew && newlyReleased.isNotEmpty() && _uiState.value.episodeReleaseNotificationsEnabled) {
+            val allWithNew = _uiState.value.episodeReminders.filter { it.hasNewEpisodes }
+            EpisodeReleaseNotifier.notifyNewEpisodes(repository.appContext, allWithNew)
+        }
+        return newlyReleased
+    }
+
+    fun checkEpisodeReminders(manual: Boolean = false) {
+        val snap = _uiState.value
+        val currentReminders = snap.episodeReminders
+        if (currentReminders.isEmpty()) {
+            if (manual) showToast("No episode reminders set yet")
+            return
+        }
+        if (!repository.isNetworkAvailable()) {
+            if (manual) showToast("Offline · Connect to check new episodes")
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (!manual && now - lastAutoReminderCheckMs < 10L * 60_000L) {
+            return
+        }
+        if (episodeReminderCheckJob?.isActive == true) {
+            return
+        }
+        lastAutoReminderCheckMs = now
+        val candidates = currentReminders.filter { !it.isFinished || manual }.take(20)
+        if (candidates.isEmpty()) {
+            if (manual) showToast("All reminded dramas are already completed")
+            return
+        }
+        episodeReminderCheckJob = viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingEpisodeReminders = true) }
+            try {
+                val semaphore = Semaphore(3)
+                val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
+                val fetchedDetails = coroutineScope {
+                    candidates.map { rem ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                val detail = runCatching {
+                                    api.fetchDetail(rem.videoId, forceRefresh = manual)
+                                }.getOrNull()
+                                rem.videoId to detail
+                            }
+                        }
+                    }.mapNotNull { deferred ->
+                        val (vid, detail) = deferred.await()
+                        if (detail != null) vid to detail else null
+                    }
+                }
+                val checkedAt = System.currentTimeMillis()
+                if (fetchedDetails.isNotEmpty()) {
+                    _uiState.update { state ->
+                        var nextDetails = state.detailCache
+                        var nextKnown = state.knownVideos
+                        fetchedDetails.forEach { (vid, detail) ->
+                            nextDetails = boundedMapPut(nextDetails, vid, detail, maxEntries)
+                            val existing = nextKnown[vid]
+                            val resolvedEps = maxOf(existing?.episodeCount ?: 0, detail.episodeCount, detail.episodes.size, 1)
+                            val resolvedTotal = maxOf(existing?.totalEpisodes ?: 0, detail.totalEpisodes, resolvedEps)
+                            val cleanDetailTitle = detail.title.takeIf { it.isNotBlank() && !isGenericDramaTitle(it) }
+                            val updatedCard = if (existing != null) {
+                                existing.copy(
+                                    title = cleanDetailTitle ?: existing.title,
+                                    cover = detail.cover.ifBlank { existing.cover },
+                                    episodeCount = resolvedEps,
+                                    totalEpisodes = resolvedTotal,
+                                    isFinished = existing.isFinished || detail.isFinished
+                                )
+                            } else {
+                                VideoCard(
+                                    id = vid,
+                                    title = cleanDetailTitle ?: detail.title.ifBlank { "Drama #$vid" },
+                                    cover = detail.cover,
+                                    episodeCount = resolvedEps,
+                                    totalEpisodes = resolvedTotal,
+                                    isFinished = detail.isFinished
+                                )
+                            }
+                            nextKnown = boundedMapPut(nextKnown, vid, updatedCard, maxEntries)
+                        }
+                        state.copy(
+                            detailCache = nextDetails,
+                            knownVideos = nextKnown,
+                            lastEpisodeReminderCheckAt = checkedAt
+                        )
+                    }
+                    val updates = fetchedDetails.map { (vid, detail) ->
+                        ReminderMetaUpdate(
+                            videoId = vid,
+                            title = detail.title,
+                            cover = detail.cover,
+                            episodeCount = maxOf(detail.episodeCount, detail.totalEpisodes, detail.episodes.size, 1),
+                            isFinished = detail.isFinished
+                        )
+                    }
+                    val newlyReleased = reconcileRemindersWithUpdates(updates, notifyIfNew = true)
+                    if (manual) {
+                        val totalNewEps = newlyReleased.sumOf { it.newEpisodeCount }
+                        if (totalNewEps > 0) {
+                            showToast(
+                                if (totalNewEps == 1) "1 new episode released"
+                                else "$totalNewEps new episodes released"
+                            )
+                        } else {
+                            val existingUnseen = _uiState.value.episodeReminders.sumOf { it.newEpisodeCount }
+                            if (existingUnseen > 0) {
+                                showToast("$existingUnseen unseen ${if (existingUnseen == 1) "episode" else "episodes"} waiting")
+                            } else {
+                                showToast("All reminded dramas are up to date")
+                            }
+                        }
+                    }
+                } else {
+                    if (!manual) {
+                        // Allow automatic retry once mirrors/network recover
+                        lastAutoReminderCheckMs = 0L
+                    }
+                    _uiState.update { it.copy(lastEpisodeReminderCheckAt = checkedAt) }
+                    if (manual) {
+                        showToast("Could not reach server · Try again shortly")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isCheckingEpisodeReminders = false) }
+            }
+        }
     }
 
     private fun buildKnownAndOfflinePool(state: AuraUiState): List<VideoCard> {
@@ -3333,6 +3884,7 @@ class AuraViewModel(
             return
         }
         val totalSec = minutes * 60
+        val deadlineNano = System.nanoTime() + totalSec * 1_000_000_000L
         _uiState.update { it.copy(sleepTimerRemainingSec = totalSec) }
         showToast("Sleep timer set for $minutes min")
         sleepTimerJob = viewModelScope.launch {
@@ -3341,7 +3893,8 @@ class AuraViewModel(
                 currentCoroutineContext().ensureActive()
                 delay(1000)
                 currentCoroutineContext().ensureActive()
-                remaining = (remaining - 1).coerceAtLeast(0)
+                val leftNano = (deadlineNano - System.nanoTime()).coerceAtLeast(0L)
+                remaining = ((leftNano + 999_999_999L) / 1_000_000_000L).toInt().coerceAtMost(remaining - 1).coerceAtLeast(0)
                 _uiState.update { it.copy(sleepTimerRemainingSec = remaining) }
             }
             currentCoroutineContext().ensureActive()
@@ -4114,6 +4667,7 @@ class AuraViewModel(
                         streamUrl = url,
                         headers = headers,
                         targetDir = targetDir,
+                        appContext = repository.appContext,
                         isPaused = { _uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key) },
                         shouldYieldSlot = {
                             _uiState.value.isDownloadQueuePaused || pausedDownloadKeys.contains(key)

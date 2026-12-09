@@ -22,6 +22,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
@@ -694,6 +695,22 @@ class AuraComposeUiCujTests {
         composeRule.onNodeWithTag("vault_tab_favorites").assertIsDisplayed()
         composeRule.onNodeWithTag("vault_tab_watch_later").assertIsDisplayed()
         composeRule.onNodeWithTag("vault_tab_downloads").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_downloads_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_history_view_all").assertIsDisplayed()
+
+        // Verify Download Folder card is positioned above the History section
+        val downloadsBottom = composeRule.onNodeWithTag("profile_downloads_card").fetchSemanticsNode().boundsInRoot.bottom
+        val historyTop = composeRule.onNodeWithTag("profile_history_view_all").fetchSemanticsNode().boundsInRoot.top
+        assertTrue(
+            "Expected Download Folder card ($downloadsBottom) to appear above History ($historyTop)",
+            downloadsBottom <= historyTop + 1f
+        )
+
+        composeRule.onNodeWithTag("profile_lazy_column").performScrollToKey("profile_library_hub")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("profile_reminders_see_all").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_favorites_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_watch_later_row").assertIsDisplayed()
     }
 
     @Test

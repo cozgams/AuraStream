@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.edit
+import androidx.core.graphics.toColorInt
+import androidx.core.net.toUri
 import com.aurastream.app.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -710,7 +712,7 @@ object AuraAdsManager {
             rollbackDebounceIfStillCurrent()
             return false
         }
-        val uri = Uri.parse(resolved)
+        val uri = resolved.toUri()
         val browserPackage = resolveExternalBrowserPackage(launchContext, uri)
         if (browserPackage.isNullOrBlank()) {
             // Never launch an unresolved VIEW intent that pops up an empty Android "Open with" chooser
@@ -719,8 +721,8 @@ object AuraAdsManager {
         }
         val launchedCustomTab = runCatching {
             val darkParams = CustomTabColorSchemeParams.Builder()
-                .setToolbarColor(Color.parseColor("#0B0F17"))
-                .setNavigationBarColor(Color.parseColor("#0B0F17"))
+                .setToolbarColor("#0B0F17".toColorInt())
+                .setNavigationBarColor("#0B0F17".toColorInt())
                 .build()
             val customTabsIntent = CustomTabsIntent.Builder()
                 .setDefaultColorSchemeParams(darkParams)
@@ -907,7 +909,7 @@ object AuraAdsManager {
         }
         val nextCount = episodeTransitionsSinceLastAd + 1
         episodeTransitionsSinceLastAd = nextCount
-        pacingPrefs?.edit()?.putInt(KEY_EPISODE_COUNTER, nextCount)?.apply()
+        pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, nextCount) }
 
         if (_isInPipModeFlow.value) return@synchronized false
         if (nextCount < EPISODES_PER_AD_BREAK) return@synchronized false
@@ -922,7 +924,7 @@ object AuraAdsManager {
         )
         if (launched) {
             episodeTransitionsSinceLastAd = 0
-            pacingPrefs?.edit()?.putInt(KEY_EPISODE_COUNTER, 0)?.apply()
+            pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
             lastShownAtMs = nowMs
         }
         launched
@@ -1043,7 +1045,7 @@ object AuraAdsManager {
         providerFailureTimestamps.clear()
         smartlinkRotationCursor.set(0)
         currentActivityRef = null
-        pacingPrefs?.edit()?.putInt(KEY_EPISODE_COUNTER, 0)?.apply()
+        pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
         _isInPipModeFlow.value = false
         initialized.set(false)
         lastShownAtMs = 0L

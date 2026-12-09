@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -121,7 +122,7 @@ fun SettingsScreen(
             .testTag("settings_screen_root")
     ) {
         SubScreenTopBar(
-            title = "Settings",
+            title = stringResource(R.string.settings_title),
             subtitle = "Customize appearance, playback & storage",
             onBack = onBack
         )
@@ -328,6 +329,15 @@ fun SettingsScreen(
                             subtitle = "Begin video playback muted when opening the app",
                             checked = uiState.muteOnStartup,
                             onCheckedChange = { viewModel.setMuteOnStartup(it) }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.NotificationsActive,
+                            title = "Episode Release Alerts",
+                            subtitle = "Notify when reminded dramas drop new episodes",
+                            checked = uiState.episodeReleaseNotificationsEnabled,
+                            testTag = "settings_release_alerts_switch",
+                            onCheckedChange = { viewModel.setEpisodeReleaseNotificationsEnabled(it) }
                         )
                         SettingsDivider()
                         SettingsNavigationRow(
@@ -737,7 +747,7 @@ fun SettingsScreen(
 
                 item(key = "settings_footer") {
                     Text(
-                        text = "This App Created by AAA. All rights reserved.",
+                        text = stringResource(R.string.brand_attribution),
                         style = MaterialTheme.typography.bodySmall,
                         color = auraColors.textMuted,
                         textAlign = TextAlign.Center,
@@ -908,7 +918,7 @@ private fun SettingsHeroOverviewCard(
                     )
                     Column {
                         Text(
-                            text = "AuraStream",
+                            text = stringResource(R.string.app_name),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold,
                             color = auraColors.textPrimary

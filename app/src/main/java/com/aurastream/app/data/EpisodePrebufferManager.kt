@@ -1,9 +1,9 @@
 package com.aurastream.app.data
 
 import android.content.Context
-import android.net.Uri
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -404,7 +404,7 @@ object EpisodePrebufferManager {
         playlistUrl: String
     ): String? {
         val dataSpec = DataSpec.Builder()
-            .setUri(Uri.parse(playlistUrl))
+            .setUri(playlistUrl.toUri())
             .build()
         val out = ByteArrayOutputStream(8192)
         val buf = ByteArray(8192)
@@ -442,7 +442,7 @@ object EpisodePrebufferManager {
     ): Boolean {
         val ctx = currentCoroutineContext()
         val dataSpec = DataSpec.Builder()
-            .setUri(Uri.parse(url))
+            .setUri(url.toUri())
             .setPosition(0L)
             .setLength(C.LENGTH_UNSET.toLong())
             .build()
@@ -476,7 +476,7 @@ object EpisodePrebufferManager {
     ): Boolean {
         val ctx = currentCoroutineContext()
         val dataSpec = DataSpec.Builder()
-            .setUri(Uri.parse(url))
+            .setUri(url.toUri())
             .setPosition(0L)
             .setLength(maxBytes)
             .build()

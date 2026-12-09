@@ -3,6 +3,7 @@ package com.aurastream.app.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -261,7 +262,7 @@ object HybridDramaTranslator {
         inFlightFallbacks.clear()
         testBatchTranslatorOverride = null
         testSearchExpanderOverride = null
-        prefs?.edit()?.clear()?.apply()
+        prefs?.edit { clear() }
     }
 
     private fun buildCacheKey(kind: TranslationFieldKind, rawText: String): String {
@@ -432,7 +433,7 @@ object HybridDramaTranslator {
                 entryObj.put("a", v.updatedAt)
                 root.put(k, entryObj)
             }
-            p.edit().putString(KEY_CACHE_JSON, root.toString()).apply()
+            p.edit { putString(KEY_CACHE_JSON, root.toString()) }
         }.onFailure { e ->
             Log.w(TAG, "Failed to persist translation cache: ${e.message}")
         }

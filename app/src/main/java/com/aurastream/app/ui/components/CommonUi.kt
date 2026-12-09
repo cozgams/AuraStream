@@ -194,8 +194,8 @@ fun DecryptingCoverImage(
 
 @Composable
 fun ShimmerPosterSkeletonRow(
-    count: Int = 3,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    count: Int = 3
 ) {
     val auraColors = LocalAuraColors.current
     val transition = rememberInfiniteTransition(label = "skeleton_pulse")
@@ -244,8 +244,8 @@ fun ShimmerPosterSkeletonRow(
 
 @Composable
 fun ShimmerRankSkeletonList(
-    count: Int = 5,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    count: Int = 5
 ) {
     val auraColors = LocalAuraColors.current
     val transition = rememberInfiniteTransition(label = "rank_skeleton_pulse")
@@ -310,8 +310,8 @@ fun ShimmerRankSkeletonList(
 
 @Composable
 fun ShimmerPosterGridSkeleton(
-    rows: Int = 3,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    rows: Int = 3
 ) {
     val auraColors = LocalAuraColors.current
     val transition = rememberInfiniteTransition(label = "poster_grid_shimmer")
@@ -484,8 +484,8 @@ fun DramaPosterCard(
     video: VideoCard,
     isSaved: Boolean,
     onClick: () -> Unit,
-    onToggleSave: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onToggleSave: (() -> Unit)? = null
 ) {
     val auraColors = LocalAuraColors.current
     Column(
@@ -872,9 +872,9 @@ fun EmptyStateBox(
     icon: ImageVector,
     title: String,
     subtitle: String,
+    modifier: Modifier = Modifier,
     ctaLabel: String? = null,
-    onCtaClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    onCtaClick: (() -> Unit)? = null
 ) {
     val auraColors = LocalAuraColors.current
     Column(

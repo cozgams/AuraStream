@@ -1,5 +1,6 @@
 package com.aurastream.app.data
 
+import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -167,23 +168,40 @@ object AuraApiClient {
         if (forceRefresh) {
             return block()
         }
-        val existing = inFlightRequests[key]
-        if (existing != null && existing.isActive) {
-            return existing.await() as T
-        }
-        val candidate = inFlightScope.async(start = CoroutineStart.LAZY) {
-            block() as Any?
-        }
-        val active = inFlightRequests.putIfAbsent(key, candidate) ?: candidate
-        if (active === candidate) {
-            candidate.invokeOnCompletion {
-                inFlightRequests.remove(key, candidate)
+        while (true) {
+            val existing = inFlightRequests[key]
+            if (existing != null) {
+                if (!existing.isCompleted && !existing.isCancelled) {
+                    existing.start()
+                    return existing.await() as T
+                }
+                // Evict stale completed/failed/cancelled deferred before starting a fresh request
+                inFlightRequests.remove(key, existing)
             }
-            candidate.start()
-        } else {
-            candidate.cancel()
+            lateinit var candidate: Deferred<Any?>
+            candidate = inFlightScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    block() as Any?
+                } finally {
+                    inFlightRequests.remove(key, candidate)
+                }
+            }
+            val raced = inFlightRequests.putIfAbsent(key, candidate)
+            if (raced == null) {
+                candidate.invokeOnCompletion {
+                    inFlightRequests.remove(key, candidate)
+                }
+                candidate.start()
+                return candidate.await() as T
+            } else {
+                candidate.cancel()
+                if (!raced.isCompleted && !raced.isCancelled) {
+                    raced.start()
+                    return raced.await() as T
+                }
+                inFlightRequests.remove(key, raced)
+            }
         }
-        return active.await() as T
     }
 
     private val playbackJsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -2167,6 +2185,7 @@ object AuraApiClient {
         streamUrl: String,
         headers: Map<String, String>,
         targetDir: File,
+        appContext: Context? = null,
         isPaused: () -> Boolean = { false },
         shouldYieldSlot: () -> Boolean = { false },
         canUseNetwork: () -> Boolean = { true },
@@ -2176,7 +2195,7 @@ object AuraApiClient {
         onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
     ): Pair<File, Long> = withContext(Dispatchers.IO) {
         if (!targetDir.exists()) targetDir.mkdirs()
-        val usable = targetDir.usableSpace
+        val usable = AuraRepository.queryAllocatableFreeBytes(appContext, targetDir)
         if (usable in 1L until (25L * 1024L * 1024L)) {
             error("Low phone storage (<25 MB free) — free up space to continue downloading")
         }
