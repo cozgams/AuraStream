@@ -720,12 +720,13 @@ object AuraAdsManager {
             return false
         }
         val launchedCustomTab = runCatching {
-            val darkParams = CustomTabColorSchemeParams.Builder()
-                .setToolbarColor("#0B0F17".toColorInt())
-                .setNavigationBarColor("#0B0F17".toColorInt())
+            val lightParams = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor("#FFFFFF".toColorInt())
+                .setNavigationBarColor("#FFFFFF".toColorInt())
                 .build()
             val customTabsIntent = CustomTabsIntent.Builder()
-                .setDefaultColorSchemeParams(darkParams)
+                .setColorScheme(CustomTabsIntent.COLOR_SCHEME_LIGHT)
+                .setDefaultColorSchemeParams(lightParams)
                 .setShowTitle(true)
                 .setUrlBarHidingEnabled(true)
                 .setShareState(CustomTabsIntent.SHARE_STATE_ON)

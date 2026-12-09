@@ -20,6 +20,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToKey
@@ -825,5 +826,22 @@ class AuraComposeUiCujTests {
         composeRule.onNodeWithTag("close_system_health_button").performClick()
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("system_health_dialog").assertCountEquals(0)
+    }
+
+    @Test
+    fun startupPreloader_rendersBrightLightPaletteAndCyclesTipsOnTap() {
+        composeRule.setContent {
+            AuraStreamTheme(themePreference = com.aurastream.app.data.ThemePreference.LIGHT) {
+                com.aurastream.app.ui.components.AuraCinemaStartupPreloader()
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("aura_cinema_startup_preloader").assertIsDisplayed()
+        composeRule.onNodeWithTag("startup_guidance_tip_card").assertIsDisplayed()
+        composeRule.onNodeWithText("Keep Watching in Picture-in-Picture", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("startup_guidance_tip_card").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("2x Speed Hold & Instant 10s Seek", substring = true).assertIsDisplayed()
     }
 }

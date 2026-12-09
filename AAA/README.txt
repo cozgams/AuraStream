@@ -1,24 +1,24 @@
-AuraStream v0.1.174 (versionCode 274) Release Bundle
+AuraStream v0.1.176 (versionCode 276) Release Bundle
 This App Created by AAA. All rights reserved.
 
 Included Release APKs (Strictly Two Editions):
-1. AuraStream_v0.1.174_personal_release.apk
+1. AuraStream_v0.1.176_personal_release.apk
    - Edition: Personal Edition (Ad-Free)
    - Application ID: com.aurastream.app
-   - Size: 5,428,963 bytes
-   - SHA-256: 764af68aa9d15da1988c83700a0850fa9a2e85f1446141a0193cb001fd955a3d
+   - Size: 5,431,835 bytes
+   - SHA-256: 12b4145101844a034890af7ce1515a7be1e75d1adf26c09a38338b20349f8dea
 
-2. AuraStream_v0.1.174_public_ads_release.apk
+2. AuraStream_v0.1.176_public_ads_release.apk
    - Edition: Public Edition (Adsterra)
    - Application ID: com.aurastream.publicapp
-   - Size: 5,429,003 bytes
-   - SHA-256: d7c19586cda3a49d84409a53a160953d847779a3541c3ddd9bea697031f33ce8
+   - Size: 5,431,839 bytes
+   - SHA-256: 38c096b7acdb9fd36ea90cfcdf74ffb4ae4c374d2a2a7c8184c89e4e7c56c5a1
 
-Highlights in v0.1.174:
-- Added a persisted Picture-in-Picture switch in Settings (and synced inside the player More menu) so users can turn floating Picture-in-Picture on or off at any time.
-- Upgraded Light Mode surfaces, Settings hero header and color-coded menu badges, Download Folder hero card, welcome brand badge, avatars, and thumbnail overlays with bright royal-blue, sky, indigo, and emerald palettes instead of dark cards.
-- Hardened app stability against Compose duplicate-key crashes across Profile, Downloads, Auth, and Related Dramas, popup WebView initialization failures, HLS duration and download ETA integer overflows, and finishing-activity Picture-in-Picture lifecycle crashes.
+Highlights in v0.1.176:
+- Fixed potential IndexOutOfBoundsException and duplicate-key crashes in the Home VerticalPager and Categories Hero Carousel when feeds shrink or duplicate IDs arrive.
+- Guarded window brightness restoration on player exit against finishing or destroyed Activity crashes, and hardened auto-advance scrolling against mid-scroll feed changes.
+- Switched Chrome Custom Tabs external links from a dark toolbar to a crisp white Light Mode toolbar.
 
 Verification:
 - Verify APK checksums with: sha256sum -c SHA256SUMS.txt
-- Release page: https://github.com/cozgams/AuraStream/releases/tag/v0.1.174
+- Release page: https://github.com/cozgams/AuraStream/releases/tag/v0.1.176

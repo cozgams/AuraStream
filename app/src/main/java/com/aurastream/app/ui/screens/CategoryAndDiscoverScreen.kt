@@ -527,7 +527,7 @@ private fun FeaturedHeroCarousel(
     ) {
         HorizontalPager(
             state = pagerState,
-            key = { idx -> items.getOrNull(idx)?.id ?: "hero_$idx" },
+            key = { idx -> "${items.getOrNull(idx)?.id ?: "hero"}_$idx" },
             pageSpacing = 12.dp,
             modifier = Modifier.fillMaxWidth()
         ) { idx ->

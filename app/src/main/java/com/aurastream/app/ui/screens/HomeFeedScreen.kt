@@ -399,32 +399,54 @@ fun HomeFeedScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(auraColors.background)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+                    )
+                )
                 .statusBarsPadding()
-                .padding(horizontal = 24.dp),
+                .navigationBarsPadding()
+                .padding(start = 24.dp, end = 24.dp, bottom = 84.dp),
             contentAlignment = Alignment.Center
         ) {
-            Column(
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = auraColors.surface1,
+                shadowElevation = if (auraColors.isDark) 2.dp else 8.dp,
+                border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.22f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 380.dp)
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 380.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(auraColors.surface1)
-                        .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(24.dp))
-                        .padding(22.dp),
+                        .padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.WifiOff,
-                        contentDescription = "Upstream unreachable",
-                        tint = auraColors.accent,
-                        modifier = Modifier.size(38.dp)
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(auraColors.accent.copy(alpha = 0.16f), Color(0xFF0EA5E9).copy(alpha = 0.20f))
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WifiOff,
+                            contentDescription = "Upstream unreachable",
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
                     Text(
                         text = "Unable to Load Feed",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.ExtraBold,
                         color = auraColors.textPrimary,
                         textAlign = TextAlign.Center
                     )
@@ -437,15 +459,18 @@ fun HomeFeedScreen(
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = auraColors.textSecondary,
-                        textAlign = TextAlign.Center
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp
                     )
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(18.dp))
                     if (uiState.offlineEpisodes.isNotEmpty()) {
                         Button(
                             onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) },
                             colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .testTag("offline_open_downloads_button")
                         ) {
                             Icon(
@@ -454,16 +479,18 @@ fun HomeFeedScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Download Folder (${uiState.offlineEpisodes.size} EP)")
+                            Text("Download Folder (${uiState.offlineEpisodes.size} EP)", fontWeight = FontWeight.Bold)
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(
+                        Button(
                             onClick = { viewModel.refreshHomeFeed() },
+                            colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.testTag("retry_feed_button")
                         ) {
-                            Text("Retry")
+                            Text("Retry", fontWeight = FontWeight.Bold)
                         }
                         if (contextItems == null && uiState.homeFilter != HomeFeedFilter.RECOMMEND) {
                             OutlinedButton(
@@ -483,6 +510,7 @@ fun HomeFeedScreen(
                     }
                 }
             }
+        }
         return
     }
 
@@ -500,13 +528,18 @@ fun HomeFeedScreen(
     val activityForBrightness = remember(context) { context.findActivity() }
     DisposableEffect(activityForBrightness) {
         val win = activityForBrightness?.window
-        val originalBrightness = win?.attributes?.screenBrightness ?: -1f
+        val originalBrightness = runCatching { win?.attributes?.screenBrightness ?: -1f }.getOrDefault(-1f)
         onDispose {
-            if (win != null) {
-                val lp = win.attributes
-                if (lp.screenBrightness != originalBrightness) {
-                    lp.screenBrightness = originalBrightness
-                    win.attributes = lp
+            if (win != null &&
+                activityForBrightness?.isFinishing != true &&
+                activityForBrightness?.isDestroyed != true
+            ) {
+                runCatching {
+                    val lp = win.attributes
+                    if (lp.screenBrightness != originalBrightness) {
+                        lp.screenBrightness = originalBrightness
+                        win.attributes = lp
+                    }
                 }
             }
         }
@@ -874,14 +907,14 @@ fun HomeFeedScreen(
     ) {
         VerticalPager(
             state = pagerState,
-            key = { idx -> "${feedItems[idx].id}:${contextEpisodeNumbers?.getOrNull(idx) ?: idx}" },
+            key = { idx -> "${feedItems.getOrNull(idx)?.id ?: -1}:${contextEpisodeNumbers?.getOrNull(idx) ?: -1}:$idx" },
             beyondViewportPageCount = 0,
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(0f)
                 .nestedScroll(pullGuardConnection)
         ) { pageIndex ->
-            val video = feedItems[pageIndex]
+            val video = feedItems.getOrNull(pageIndex) ?: return@VerticalPager
             val isCurrentPage = pagerState.currentPage == pageIndex
             val epNum = contextEpisodeNumbers?.getOrNull(pageIndex) ?: viewModel.getActiveEpisode(video.id)
             val playKey = "${video.id}:$epNum"
@@ -959,9 +992,17 @@ fun HomeFeedScreen(
                         }
                         if (nextPage < feedItems.size) {
                             coroutineScope.launch {
-                                pagerState.animateScrollToPage(nextPage)
-                                if (isOfflineOnlyFeed) {
-                                    viewModel.onOfflineEpisodeCompletedAndAdvanced(video.id, epNum)
+                                if (nextPage < pagerState.pageCount) {
+                                    try {
+                                        pagerState.animateScrollToPage(nextPage)
+                                        if (isOfflineOnlyFeed) {
+                                            viewModel.onOfflineEpisodeCompletedAndAdvanced(video.id, epNum)
+                                        }
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                        // Guard against pager detach or feed shrink mid-scroll
+                                    }
                                 }
                             }
                         }

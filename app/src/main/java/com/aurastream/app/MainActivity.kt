@@ -415,7 +415,7 @@ fun AuraStreamApp(
         val auraColors = LocalAuraColors.current
         val activeSubScreen = uiState.subScreenStack.lastOrNull()
         val isOverVideo = activeSubScreen is SubScreen.ContextFeed ||
-            (activeSubScreen == null && uiState.activeTab == PrimaryTab.HOME)
+            (activeSubScreen == null && uiState.activeTab == PrimaryTab.HOME && uiState.homeCatalog.isNotEmpty())
 
         LaunchedEffect(isOverVideo) {
             if (!isOverVideo) {

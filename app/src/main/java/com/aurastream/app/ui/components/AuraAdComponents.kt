@@ -20,6 +20,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -50,9 +51,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.DownloadForOffline
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -71,10 +76,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -100,49 +107,61 @@ import kotlinx.coroutines.delay
 private data class StartupGuidanceTip(
     val badge: String,
     val title: String,
-    val detail: String
+    val detail: String,
+    val icon: ImageVector,
+    val accentColor: Color
 )
 
 private val STARTUP_GUIDANCE_TIPS = listOf(
     StartupGuidanceTip(
         badge = "FLOATING PIP MULTI-TASKING",
-        title = "Press Home to Keep Watching in Picture-in-Picture",
-        detail = "Minimize AuraStream anytime and your active drama continues playing smoothly in a floating mini-window."
+        title = "Keep Watching in Picture-in-Picture",
+        detail = "Minimize AuraStream anytime to float your drama in a mini-window, or toggle PiP off anytime in Settings.",
+        icon = Icons.Default.PictureInPictureAlt,
+        accentColor = Color(0xFF0EA5E9)
     ),
     StartupGuidanceTip(
         badge = "PRO PLAYBACK GESTURES",
-        title = "2x Speed Hold & Instant 10s Double-Tap Seek",
-        detail = "Press and hold anywhere on the video for 2x speed, or double-tap left and right edges to jump 10 seconds."
+        title = "2x Speed Hold & Instant 10s Seek",
+        detail = "Press and hold anywhere on the video for 2x speed, or double-tap the left and right edges to jump 10 seconds.",
+        icon = Icons.Default.TouchApp,
+        accentColor = Color(0xFF7C3AED)
     ),
     StartupGuidanceTip(
         badge = "OFFLINE EPISODE STUDIO",
-        title = "Save Full Series for Zero-Buffer Offline Viewing",
-        detail = "Tap Save on any drama to queue episodes in the background and watch offline even without internet."
+        title = "Save Series for Zero-Buffer Viewing",
+        detail = "Tap Save on any drama to download episodes in the background and watch offline even without internet.",
+        icon = Icons.Default.DownloadForOffline,
+        accentColor = Color(0xFF059669)
     ),
     StartupGuidanceTip(
         badge = "CLEAN VIEW & SCREEN LOCK",
         title = "Distraction-Free Fullscreen Drama Mode",
-        detail = "Tap the Clean View icon at the top-right of the player to hide overlays while keeping all playback gestures active."
+        detail = "Tap the Clean View icon at the top-right of the player to hide overlays while keeping all playback gestures active.",
+        icon = Icons.Default.VisibilityOff,
+        accentColor = Color(0xFFF59E0B)
     )
 )
 
 /**
- * Animated Cinema Startup & Background Video Pre-Loader with Rotating User Guidance.
+ * Animated Startup & Background Video Pre-Loader with Bright Adaptive Palette and Interactive Feature Tips.
  *
- * Replaces raw upstream URL loading strings with an obsidian cinema orbital animation,
- * live pre-buffer progress stage, and rotating viewer guidance cards while the drama
- * catalog and first video stream pre-buffer in the background.
+ * Uses a bright, vibrant pastel sky-lavender gradient canvas in Light Mode (and adaptive themed surfaces
+ * in Dark Mode) with a multi-color orbital brand halo, smooth live loading stage text, and interactive
+ * color-coded tip cards while the catalog and first episode pre-buffer in the background.
  */
 @Composable
 fun AuraCinemaStartupPreloader(
     modifier: Modifier = Modifier
 ) {
+    val auraColors = LocalAuraColors.current
+    val isDark = auraColors.isDark
     val infiniteTransition = rememberInfiniteTransition(label = "cinema_startup_preloader")
     val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.08f,
+        initialValue = 0.96f,
+        targetValue = 1.05f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "emblem_pulse"
@@ -151,7 +170,7 @@ fun AuraCinemaStartupPreloader(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            animation = tween(durationMillis = 2000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orbital_sweep"
@@ -161,9 +180,9 @@ fun AuraCinemaStartupPreloader(
     var stageIndex by remember { mutableIntStateOf(0) }
     val stages = remember {
         listOf(
-            "Connecting to Aura Cloud Node Alpha...",
-            "Decrypting HD drama catalog & cover art...",
-            "Pre-buffering first episode stream in background..."
+            "Loading trending dramas for you...",
+            "Preparing HD artwork & episode guide...",
+            "Warming up instant playback..."
         )
     }
 
@@ -178,160 +197,282 @@ fun AuraCinemaStartupPreloader(
     val currentTip = STARTUP_GUIDANCE_TIPS[tipIndex]
     val currentStage = stages[stageIndex]
 
+    val backdropBrush = remember(isDark, auraColors.topGlow, auraColors.background, auraColors.canvas) {
+        if (isDark) {
+            Brush.verticalGradient(
+                colors = listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+            )
+        } else {
+            Brush.verticalGradient(
+                colors = listOf(
+                    Color(0xFFEAF3FF),
+                    Color(0xFFF3F0FF),
+                    Color(0xFFFBFCFF)
+                )
+            )
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFF07090E),
-                        Color(0xFF0E1320),
-                        Color(0xFF07090E)
-                    )
-                )
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 20.dp)
-            .testTag("aura_cinema_startup_preloader"),
-        contentAlignment = Alignment.Center
+            .background(backdropBrush)
+            .testTag("aura_cinema_startup_preloader")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 420.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Box(
-                modifier = Modifier.size(116.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokeWidth = 3.5.dp.toPx()
-                    drawCircle(
-                        color = Color(0xFF38BDF8).copy(alpha = 0.16f),
-                        style = Stroke(width = strokeWidth)
-                    )
-                    drawArc(
-                        brush = Brush.sweepGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color(0xFF38BDF8),
-                                Color(0xFFF59E0B),
-                                Color.Transparent
-                            )
-                        ),
-                        startAngle = sweepAngle,
-                        sweepAngle = 220f,
-                        useCenter = false,
-                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-                    )
-                }
+        // Soft ambient pastel glow blobs for depth without dark tones
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val topOrbColor = if (isDark) auraColors.accent.copy(alpha = 0.14f) else Color(0x4038BDF8)
+            val bottomOrbColor = if (isDark) Color(0xFF6366F1).copy(alpha = 0.14f) else Color(0x368B5CF6)
+            val midOrbColor = if (isDark) Color(0xFF10B981).copy(alpha = 0.08f) else Color(0x2810B981)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(topOrbColor, Color.Transparent),
+                    center = Offset(size.width * 0.16f, size.height * 0.16f),
+                    radius = size.minDimension * 0.62f
+                ),
+                radius = size.minDimension * 0.62f,
+                center = Offset(size.width * 0.16f, size.height * 0.16f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(bottomOrbColor, Color.Transparent),
+                    center = Offset(size.width * 0.86f, size.height * 0.72f),
+                    radius = size.minDimension * 0.68f
+                ),
+                radius = size.minDimension * 0.68f,
+                center = Offset(size.width * 0.86f, size.height * 0.72f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(midOrbColor, Color.Transparent),
+                    center = Offset(size.width * 0.82f, size.height * 0.24f),
+                    radius = size.minDimension * 0.42f
+                ),
+                radius = size.minDimension * 0.42f,
+                center = Offset(size.width * 0.82f, size.height * 0.24f)
+            )
+        }
 
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 92.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Box(
-                    modifier = Modifier
-                        .size(76.dp)
-                        .scale(pulseScale)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(Color(0xFF151C2C))
-                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(22.dp)),
+                    modifier = Modifier.size(124.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.aura_logo),
-                        contentDescription = "AuraStream",
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokeWidth = 4.dp.toPx()
+                        drawCircle(
+                            color = auraColors.accent.copy(alpha = if (isDark) 0.18f else 0.14f),
+                            style = Stroke(width = strokeWidth)
+                        )
+                        drawArc(
+                            brush = Brush.sweepGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    auraColors.accent,
+                                    Color(0xFF0EA5E9),
+                                    Color(0xFF8B5CF6),
+                                    Color(0xFF10B981),
+                                    Color.Transparent
+                                )
+                            ),
+                            startAngle = sweepAngle,
+                            sweepAngle = 240f,
+                            useCenter = false,
+                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = if (isDark) auraColors.surface2 else Color.White,
+                        shadowElevation = if (isDark) 4.dp else 12.dp,
+                        border = BorderStroke(
+                            width = 1.2.dp,
+                            color = if (isDark) auraColors.accent.copy(alpha = 0.30f) else auraColors.accent.copy(alpha = 0.22f)
+                        ),
                         modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Text(
-                text = "AURA STREAM",
-                fontFamily = JetBrainsMono,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 3.sp,
-                color = Color.White
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = currentStage,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.Medium,
-                color = Color(0xFF94A3B8),
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .width(200.dp)
-                    .height(3.dp)
-                    .clip(RoundedCornerShape(999.dp)),
-                color = Color(0xFF38BDF8),
-                trackColor = Color.White.copy(alpha = 0.12f)
-            )
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            AnimatedContent(
-                targetState = currentTip,
-                transitionSpec = {
-                    fadeIn(tween(260)) togetherWith fadeOut(tween(200))
-                },
-                label = "startup_guidance_card"
-            ) { tip ->
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = Color(0xFF111726),
-                    border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.28f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("startup_guidance_tip_card")
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 16.dp)
+                            .size(82.dp)
+                            .scale(pulseScale)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Lightbulb,
-                                contentDescription = null,
-                                tint = Color(0xFFF59E0B),
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = tip.badge,
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFFF59E0B)
+                            Image(
+                                painter = painterResource(id = R.drawable.aura_logo),
+                                contentDescription = "AuraStream",
+                                modifier = Modifier
+                                    .size(58.dp)
+                                    .clip(RoundedCornerShape(16.dp))
                             )
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = tip.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    text = "AuraStream",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.4.sp,
+                    color = auraColors.textPrimary
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = auraColors.accent.copy(alpha = if (isDark) 0.20f else 0.11f),
+                    border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.22f))
+                ) {
+                    Text(
+                        text = "HD SHORT DRAMAS",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp,
+                        color = auraColors.accent,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                AnimatedContent(
+                    targetState = currentStage,
+                    transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
+                    label = "startup_stage_text"
+                ) { stageText ->
+                    Text(
+                        text = stageText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = auraColors.textSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .width(210.dp)
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = auraColors.accent,
+                    trackColor = auraColors.accent.copy(alpha = if (isDark) 0.20f else 0.14f)
+                )
+
+                Spacer(modifier = Modifier.height(28.dp))
+
+                AnimatedContent(
+                    targetState = currentTip,
+                    transitionSpec = {
+                        fadeIn(tween(260)) togetherWith fadeOut(tween(180))
+                    },
+                    label = "startup_guidance_card"
+                ) { tip ->
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = if (isDark) auraColors.surface1 else Color.White,
+                        shadowElevation = if (isDark) 2.dp else 8.dp,
+                        border = BorderStroke(1.dp, tip.accentColor.copy(alpha = if (isDark) 0.32f else 0.26f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .clickable { tipIndex = (tipIndex + 1) % STARTUP_GUIDANCE_TIPS.size }
+                            .testTag("startup_guidance_tip_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 16.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(tip.accentColor.copy(alpha = if (isDark) 0.20f else 0.13f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = tip.icon,
+                                        contentDescription = null,
+                                        tint = tip.accentColor,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tip.badge,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.6.sp,
+                                        color = tip.accentColor
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = tip.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = tip.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary,
+                                lineHeight = 18.sp
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Interactive tip pagination dots
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    STARTUP_GUIDANCE_TIPS.forEachIndexed { idx, tip ->
+                        val active = idx == tipIndex
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (active) 22.dp else 7.dp,
+                            animationSpec = tween(220),
+                            label = "startup_tip_dot_$idx"
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = tip.detail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1),
-                            lineHeight = 17.sp
+                        Box(
+                            modifier = Modifier
+                                .height(7.dp)
+                                .width(dotWidth)
+                                .clip(CircleShape)
+                                .background(
+                                    if (active) tip.accentColor
+                                    else auraColors.accent.copy(alpha = 0.22f)
+                                )
+                                .clickable { tipIndex = idx }
                         )
                     }
                 }
