@@ -477,14 +477,17 @@ class DownloadForegroundService : Service() {
             }
         }
 
+        private val fractionStatusRegex = Regex("""\((\d+)\s*/\s*(\d+)\)""")
+        private val percentStatusRegex = Regex("""(\d{1,3})%""")
+
         internal fun parsePercentFromStatus(statusText: String): Int {
             if (statusText.isBlank()) return 0
-            Regex("""\((\d+)\s*/\s*(\d+)\)""").find(statusText)?.let { m ->
+            fractionStatusRegex.find(statusText)?.let { m ->
                 val done = m.groupValues[1].toIntOrNull() ?: 0
                 val total = m.groupValues[2].toIntOrNull() ?: 0
                 if (total > 0) return ((done * 100) / total).coerceIn(1, 99)
             }
-            Regex("""(\d{1,3})%""").find(statusText)?.let { m ->
+            percentStatusRegex.find(statusText)?.let { m ->
                 val pct = m.groupValues[1].toIntOrNull() ?: 0
                 if (pct in 1..99) return pct
             }

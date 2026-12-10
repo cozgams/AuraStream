@@ -1926,7 +1926,7 @@ fun PostDetailScreen(
                                     Brush.verticalGradient(
                                         colors = listOf(
                                             Color.Transparent,
-                                            Color(0x66090D16)
+                                            if (auraColors.isDark) Color(0x66090D16) else Color(0x1E1E293B)
                                         )
                                     )
                                 )

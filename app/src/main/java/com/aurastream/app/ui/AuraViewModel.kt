@@ -263,7 +263,8 @@ class AuraViewModel(
     private val sessionRng = kotlin.random.Random(System.currentTimeMillis())
 
     init {
-        val vault = repository.loadVaultState(verifyOfflineFiles = false)
+        val vault = runCatching { repository.loadVaultState(verifyOfflineFiles = false) }
+            .getOrElse { com.aurastream.app.data.PersistedVaultState() }
         val defaultLabel = when (authMode) {
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
             AuthMode.GUEST -> "Guest Viewer"
@@ -281,14 +282,19 @@ class AuraViewModel(
         } else {
             ""
         }
+        val savedAvatar = vault.userProfile?.avatar?.trim().orEmpty()
+        val savedAvatarColor = vault.userProfile?.avatarColor?.trim().orEmpty()
+            .takeIf { it.startsWith("#") && !it.equals("#4E5568", ignoreCase = true) }
+            ?: when (authMode) {
+                AuthMode.EMAIL -> "#059669"
+                AuthMode.GUEST -> "#2563EB"
+            }
         val initialProfile = UserProfile(
             id = ((accountEmail ?: authMode.name).hashCode() and 0x7FFFFFFF),
             username = accountEmail?.substringBefore("@") ?: vault.userProfile?.username ?: authMode.name.lowercase(),
             nickname = resolvedName,
-            avatarColor = when (authMode) {
-                AuthMode.EMAIL -> "#2E7D32"
-                AuthMode.GUEST -> "#4E5568"
-            },
+            avatar = savedAvatar,
+            avatarColor = savedAvatarColor,
             sign = resolvedSign,
             desc = initialBio,
             userType = authMode.name.lowercase()
@@ -5719,16 +5725,25 @@ class AuraViewModel(
         updateUserProfile(nickname = nickname, bio = _uiState.value.userProfile?.desc.orEmpty())
     }
 
-    fun updateUserProfile(nickname: String, bio: String) {
+    fun updateUserProfile(
+        nickname: String,
+        bio: String,
+        avatar: String? = null,
+        avatarColor: String? = null
+    ) {
         val cleanName = nickname.trim().take(60)
         val cleanBio = bio.trim().take(80)
+        val cleanAvatar = avatar?.trim()
+        val cleanAvatarColor = avatarColor?.trim()?.takeIf { it.startsWith("#") }
         _uiState.update { state ->
             val current = state.userProfile ?: UserProfile(0, "viewer", cleanName.ifBlank { "AuraStream Viewer" })
             val finalName = cleanName.ifBlank { current.nickname }
             state.copy(
                 userProfile = current.copy(
                     nickname = finalName,
-                    desc = cleanBio
+                    desc = cleanBio,
+                    avatar = cleanAvatar ?: current.avatar,
+                    avatarColor = cleanAvatarColor ?: current.avatarColor
                 )
             )
         }

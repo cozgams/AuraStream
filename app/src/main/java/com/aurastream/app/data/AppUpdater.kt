@@ -94,6 +94,10 @@ object AppUpdater {
         isLenient = true
     }
 
+    private val X86_ABI_REGEX = Regex("""(^|[^a-z0-9])x86([^_0-9]|$)""")
+    private val MULTI_WHITESPACE_REGEX = Regex("\\s+")
+    private val SAFE_ASSET_NAME_REGEX = Regex("[^A-Za-z0-9._-]")
+
     private fun client(timeoutSeconds: Long = 35L): OkHttpClient = AuraApiClient.buildHttpClient(timeoutSeconds)
 
     internal data class SelectedApkAsset(
@@ -143,7 +147,7 @@ object AppUpdater {
             lowerName.contains("arm64-v8a") || lowerName.contains("arm64") || lowerName.contains("aarch64") -> "arm64-v8a"
             lowerName.contains("armeabi-v7a") || lowerName.contains("armeabi") || lowerName.contains("armv7") -> "armeabi-v7a"
             lowerName.contains("x86_64") || lowerName.contains("amd64") -> "x86_64"
-            Regex("""(^|[^a-z0-9])x86([^_0-9]|$)""").containsMatchIn(lowerName) -> "x86"
+            X86_ABI_REGEX.containsMatchIn(lowerName) -> "x86"
             else -> null
         }
     }
@@ -318,7 +322,7 @@ object AppUpdater {
 
         val normalizedVersion = normalizeVersion(tagName)
         val title = stripEmojis(root["name"]?.jsonPrimitive?.contentOrNull.orEmpty())
-            .replace(Regex("\\s+"), " ")
+            .replace(MULTI_WHITESPACE_REGEX, " ")
             .trim()
             .takeIf { it.isNotBlank() } ?: "AuraStream v$normalizedVersion"
         val body = (root["body"]?.jsonPrimitive?.contentOrNull
@@ -441,7 +445,7 @@ object AppUpdater {
         else -> null
     }
 
-    private fun fetchStoreManifestFallback(
+    private suspend fun fetchStoreManifestFallback(
         currentVersion: String,
         isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
     ): AppUpdateInfo? {
@@ -450,15 +454,21 @@ object AppUpdater {
         } else {
             listOf(OFFICIAL_STORE_VERSION_JSON_URL)
         }
+        val callerJob = currentCoroutineContext()[Job]
         for (manifestUrl in fallbackUrls) {
-            val parsed = runCatching {
-                val req = Request.Builder()
-                    .url(manifestUrl)
-                    .header("Accept", "application/json")
-                    .header("User-Agent", "AuraStream-Android/$currentVersion")
-                    .get()
-                    .build()
-                client(15L).newCall(req).execute().use { resp ->
+            currentCoroutineContext().ensureActive()
+            val req = Request.Builder()
+                .url(manifestUrl)
+                .header("Accept", "application/json")
+                .header("User-Agent", "AuraStream-Android/$currentVersion")
+                .get()
+                .build()
+            val call = client(15L).newCall(req)
+            val cancelHandle = callerJob?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            val parsed = try {
+                call.execute().use { resp ->
                     if (resp.isSuccessful) {
                         parseLatestReleaseJson(
                             jsonText = resp.body?.string().orEmpty(),
@@ -469,7 +479,15 @@ object AppUpdater {
                         null
                     }
                 }
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (_: Throwable) {
+                currentCoroutineContext().ensureActive()
+                null
+            } finally {
+                cancelHandle?.dispose()
+            }
             if (parsed != null) return parsed
         }
         return null
@@ -478,31 +496,43 @@ object AppUpdater {
     suspend fun checkForUpdate(
         currentVersion: String = BuildConfig.VERSION_NAME
     ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder()
-                .url(GITHUB_LATEST_RELEASE_API)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "AuraStream-Android/$currentVersion")
-                .get()
-                .build()
-
-            client().newCall(request).execute().use { response ->
-                when (response.code) {
-                    200 -> {
-                        val body = response.body?.string().orEmpty()
-                        parseLatestReleaseJson(body, currentVersion)
+        currentCoroutineContext().ensureActive()
+        val request = Request.Builder()
+            .url(GITHUB_LATEST_RELEASE_API)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "AuraStream-Android/$currentVersion")
+            .get()
+            .build()
+        val call = client().newCall(request)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            val primaryResult = try {
+                call.execute().use { response ->
+                    when (response.code) {
+                        200 -> {
+                            val body = response.body?.string().orEmpty()
+                            Result.success(parseLatestReleaseJson(body, currentVersion))
+                        }
+                        404 -> Result.success(fetchStoreManifestFallback(currentVersion))
+                        403 -> fetchStoreManifestFallback(currentVersion)?.let { Result.success(it) }
+                            ?: Result.failure(IllegalStateException("GitHub API rate limit reached. Try again in a moment."))
+                        else -> fetchStoreManifestFallback(currentVersion)?.let { Result.success(it) }
+                            ?: Result.failure(IllegalStateException("Update server returned HTTP ${response.code}"))
                     }
-                    404 -> fetchStoreManifestFallback(currentVersion)
-                    403 -> fetchStoreManifestFallback(currentVersion)
-                        ?: error("GitHub API rate limit reached. Try again in a moment.")
-                    else -> fetchStoreManifestFallback(currentVersion)
-                        ?: error("Update server returned HTTP ${response.code}")
                 }
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (err: Throwable) {
+                currentCoroutineContext().ensureActive()
+                val fallback = fetchStoreManifestFallback(currentVersion)
+                if (fallback != null) Result.success(fallback) else Result.failure(err)
             }
-        }.recoverCatching { err ->
-            if (err is CancellationException) throw err
-            currentCoroutineContext().ensureActive()
-            fetchStoreManifestFallback(currentVersion) ?: throw err
+            primaryResult
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -514,7 +544,7 @@ object AppUpdater {
 
     fun targetApkFile(context: Context, update: AppUpdateInfo): File {
         val safeName = update.assetName
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .replace(SAFE_ASSET_NAME_REGEX, "_")
             .ifBlank { "AuraStream_v${update.versionName}.apk" }
         return File(updateCacheDir(context), safeName)
     }

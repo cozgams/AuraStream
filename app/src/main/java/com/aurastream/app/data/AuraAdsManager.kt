@@ -68,6 +68,8 @@ object AuraAdsManager {
     private val adsterraKeyRegex = Regex("^[a-fA-F0-9]{32}$")
     private val numericIdRegex = Regex("^\\d{5,12}$")
     private val hostRegex = Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$")
+    private val webViewVersionRegex = Regex("Version/\\d+\\.\\d+\\s+")
+    private val packageNameRegex = Regex("^[a-zA-Z0-9._]+$")
 
     const val MOBILE_CHROME_USER_AGENT: String =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
@@ -285,7 +287,7 @@ object AuraAdsManager {
             .replace("; wv)", ")")
             .replace("; wv;", ";")
             .replace(" wv ", " ")
-            .replace(Regex("Version/\\d+\\.\\d+\\s+"), "")
+            .replace(webViewVersionRegex, "")
             .trim()
     }
 
@@ -333,7 +335,7 @@ object AuraAdsManager {
                 val start = pkgIdx + pkgMarker.length
                 val end = trimmed.indexOf(';', startIndex = start).let { if (it < 0) trimmed.length else it }
                 val pkg = trimmed.substring(start, end).trim()
-                if (pkg.isNotEmpty() && pkg.matches(Regex("^[a-zA-Z0-9._]+$"))) {
+                if (pkg.isNotEmpty() && packageNameRegex.matches(pkg)) {
                     return "https://play.google.com/store/apps/details?id=$pkg"
                 }
             }
@@ -511,7 +513,7 @@ object AuraAdsManager {
         scriptHost: String = adsterraScriptHost,
         placementId: String = adsterraPlacementId,
         smartlinkUrl: String = nextAdsterraSmartlinkUrl(),
-        isDarkTheme: Boolean = true
+        isDarkTheme: Boolean = false
     ): String {
         val safeHost = sanitizeAdsterraHost(scriptHost)
         val safePlacementId = placementId.trim().takeIf { isValidAdsterraPlacementId(it) }.orEmpty()
@@ -519,11 +521,12 @@ object AuraAdsManager {
         val textColor = if (isDarkTheme) "#E2E8F0" else "#0F172A"
         val subTextColor = if (isDarkTheme) "#94A3B8" else "#64748B"
         val cardBg = if (isDarkTheme) "#111827" else "#F8FAFC"
+        val cardBorder = if (isDarkTheme) "#1F2937" else "#E2E8F0"
         val accentBg = "#2563EB"
         val fallbackCardHtml = if (safeFallbackUrl.isNotEmpty()) {
             """
             <a id="aura-fallback-link" href="$safeFallbackUrl" rel="noopener noreferrer"
-               style="display:flex;align-items:center;justify-content:space-between;width:100%;max-width:340px;height:50px;padding:0 12px;box-sizing:border-box;border-radius:10px;background:$cardBg;text-decoration:none;color:$textColor;">
+               style="display:flex;align-items:center;justify-content:space-between;width:100%;max-width:340px;height:50px;padding:0 12px;box-sizing:border-box;border-radius:10px;background:$cardBg;border:1px solid $cardBorder;text-decoration:none;color:$textColor;">
               <div style="display:flex;flex-direction:column;overflow:hidden;padding-right:8px;">
                 <span style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Featured Partner Offer</span>
                 <span style="font-size:10px;color:$subTextColor;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Tap to open in your browser</span>

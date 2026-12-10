@@ -86,9 +86,16 @@ object LocalTasteRanker {
         if (deduped.size <= 2) return deduped
 
         val affinities = computeTagAffinities(favIds, likeIds, history, knownVideos, watchLaterIds, remindedVideoIds)
-        if (affinities.isEmpty()) return deduped
-
         val authorAffinities = computeAuthorAffinities(favIds, likeIds, history, knownVideos, remindedVideoIds)
+        if (affinities.isEmpty() &&
+            authorAffinities.isEmpty() &&
+            watchLaterIds.isEmpty() &&
+            remindedVideoIds.isEmpty() &&
+            history.isEmpty()
+        ) {
+            return deduped
+        }
+
         val maxAuthorAffinity = authorAffinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
         val recentlyWatchedIds = history.take(12).map { it.id }.toSet()
         val maxAffinity = affinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0

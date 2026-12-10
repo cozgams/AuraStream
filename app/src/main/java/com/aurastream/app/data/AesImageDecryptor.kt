@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -54,7 +55,9 @@ object AesImageDecryptor {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val fetchDispatcher = Dispatchers.IO.limitedParallelism(8)
-    private val fetchScope = CoroutineScope(SupervisorJob() + fetchDispatcher)
+    private val fetchScope = CoroutineScope(
+        SupervisorJob() + fetchDispatcher + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    )
     private val networkFetchSemaphore = Semaphore(permits = 8)
     private val decodeSemaphore = Semaphore(permits = 4)
     private val sha256Local = ThreadLocal<MessageDigest>()
@@ -65,6 +68,8 @@ object AesImageDecryptor {
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val failedUrlUntilMs = ConcurrentHashMap<String, Long>()
     private val diskWriteCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    private const val MAX_FAILED_COOLDOWN_ENTRIES = 512
+    internal const val STALE_TEMP_FILE_AGE_MS = 5L * 60L * 1000L
 
     private val _retrySignal = MutableStateFlow(0)
     val retrySignal: StateFlow<Int> = _retrySignal.asStateFlow()
@@ -407,7 +412,7 @@ object AesImageDecryptor {
                         downloadWithFallback(resolved, refererBase)
                     }
                     if (rawBytes == null) {
-                        failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+                        recordFailedUrlCooldown(resolved)
                         return@async null
                     }
 
@@ -424,7 +429,7 @@ object AesImageDecryptor {
                         val bytesToStore = if (isStandardImageHeader(plain)) plain else rawBytes
                         writeDiskCache(resolved, bytesToStore)
                     } else {
-                        failedUrlUntilMs[resolved] = System.currentTimeMillis() + 12_000L
+                        recordFailedUrlCooldown(resolved)
                     }
                     bitmap
                 } catch (ce: CancellationException) {
@@ -524,19 +529,45 @@ object AesImageDecryptor {
         return out.toList()
     }
 
-    private fun downloadBytes(url: String, refererBase: String?): ByteArray? {
-        return try {
-            val client = getSharedCoverClient()
-            val builder = Request.Builder()
-                .url(url)
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-            if (!refererBase.isNullOrBlank()) {
-                val cleanRef = refererBase.trimEnd('/')
-                builder.header("Referer", "$cleanRef/")
-                builder.header("Origin", cleanRef)
+    internal fun recordFailedUrlCooldown(
+        url: String,
+        nowMs: Long = System.currentTimeMillis(),
+        cooldownMs: Long = 12_000L
+    ) {
+        failedUrlUntilMs[url] = nowMs + cooldownMs
+        if (failedUrlUntilMs.size > MAX_FAILED_COOLDOWN_ENTRIES) {
+            failedUrlUntilMs.entries.removeIf { it.value <= nowMs }
+            if (failedUrlUntilMs.size > MAX_FAILED_COOLDOWN_ENTRIES) {
+                val overflow = failedUrlUntilMs.size - MAX_FAILED_COOLDOWN_ENTRIES
+                failedUrlUntilMs.entries
+                    .sortedBy { it.value }
+                    .take(overflow)
+                    .forEach { failedUrlUntilMs.remove(it.key, it.value) }
             }
-            client.newCall(builder.build()).execute().use { resp ->
+        }
+    }
+
+    internal fun failedUrlCooldownCountForTesting(): Int = failedUrlUntilMs.size
+
+    private suspend fun downloadBytes(url: String, refererBase: String?): ByteArray? {
+        val client = getSharedCoverClient()
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        if (!refererBase.isNullOrBlank()) {
+            val cleanRef = refererBase.trimEnd('/')
+            builder.header("Referer", "$cleanRef/")
+            builder.header("Origin", cleanRef)
+        }
+        val call = client.newCall(builder.build())
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        return try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body ?: return null
                 val maxCoverBytes = 8 * 1024 * 1024
@@ -563,8 +594,13 @@ object AesImageDecryptor {
                 }
                 bytes
             }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
         } catch (_: Exception) {
             null
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -620,8 +656,15 @@ object AesImageDecryptor {
         }
     }
 
-    private fun pruneDiskCacheIfNeeded(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") } ?: return
+    internal fun pruneDiskCacheIfNeeded(dir: File, nowMs: Long = System.currentTimeMillis()) {
+        val entries = dir.listFiles() ?: return
+        // Clean up orphaned temporary write files left behind if the process exited mid-write
+        entries.forEach { f ->
+            if (f.isFile && f.name.endsWith(".tmp") && (nowMs - f.lastModified()) >= STALE_TEMP_FILE_AGE_MS) {
+                runCatching { f.delete() }
+            }
+        }
+        val files = entries.filter { it.isFile && it.name.endsWith(".img") }
         var total = files.sumOf { it.length() }
         if (total <= maxDiskCacheBytes) return
         val target = (maxDiskCacheBytes * 0.75).toLong()
@@ -653,15 +696,17 @@ object AesImageDecryptor {
                 inSampleSize = sampleSize
                 inPreferredConfig = if (isOpaqueJpeg) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
             }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, rgbOpts)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, rgbOpts)?.takeUnless { it.isRecycled }
                 ?: BitmapFactory.decodeByteArray(
                     bytes,
                     0,
                     bytes.size,
                     BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                )
+                )?.takeUnless { it.isRecycled }
         } catch (_: OutOfMemoryError) {
             trimCache(0.25f)
+            null
+        } catch (_: Throwable) {
             null
         }
     }

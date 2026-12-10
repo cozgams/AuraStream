@@ -413,23 +413,17 @@ class AuraRepository internal constructor(
         return clean
     }
 
-    @Synchronized
     fun saveVaultState(state: PersistedVaultState) {
         runCatching {
             val storageSafeState = state.copy(
                 customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl)
             )
             val encoded = json.encodeToString(storageSafeState)
-            val editor = prefs.edit()
-                .putString(scopedKey, encoded)
-                .putString(backupKey, encoded)
-            val onMainThread = runCatching {
-                android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
-            }.getOrDefault(false)
-            if (onMainThread) {
-                editor.apply()
-            } else {
-                editor.commit()
+            synchronized(this) {
+                prefs.edit()
+                    .putString(scopedKey, encoded)
+                    .putString(backupKey, encoded)
+                    .apply()
             }
         }
     }

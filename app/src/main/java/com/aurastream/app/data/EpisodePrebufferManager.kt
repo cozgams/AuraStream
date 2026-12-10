@@ -17,6 +17,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -60,6 +61,9 @@ object EpisodePrebufferManager {
     private const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+    private val HLS_BANDWIDTH_REGEX = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+    private val HLS_URI_ATTR_REGEX = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
+
     private val cacheLock = Any()
     @Volatile
     private var simpleCache: SimpleCache? = null
@@ -68,7 +72,9 @@ object EpisodePrebufferManager {
     private val prebufferedUrls: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
     private val prebufferedCacheKeys: MutableMap<String, List<String>> = HashMap()
 
-    private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val warmupScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    )
 
     fun cacheDir(context: Context): File =
         File(context.applicationContext.cacheDir, CACHE_DIR_NAME)
@@ -403,15 +409,22 @@ object EpisodePrebufferManager {
         cacheDataSource: CacheDataSource,
         playlistUrl: String
     ): String? {
+        val ctx = currentCoroutineContext()
         val dataSpec = DataSpec.Builder()
             .setUri(playlistUrl.toUri())
             .build()
         val out = ByteArrayOutputStream(8192)
         val buf = ByteArray(8192)
+        val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { cacheDataSource.close() }
+            }
+        }
         return try {
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             cacheDataSource.open(dataSpec)
             var total = 0
-            while (currentCoroutineContext().isActive) {
+            while (ctx.isActive) {
                 val read = cacheDataSource.read(buf, 0, buf.size)
                 if (read == C.RESULT_END_OF_INPUT || read < 0) break
                 if (read > 0) {
@@ -420,13 +433,16 @@ object EpisodePrebufferManager {
                     out.write(buf, 0, read)
                 }
             }
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             val text = out.toString(Charsets.UTF_8.name())
             if (text.contains("#EXTM3U")) text else null
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
+            if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             null
         } finally {
+            cancelHandle?.dispose()
             runCatching { cacheDataSource.close() }
         }
     }
@@ -456,6 +472,12 @@ object EpisodePrebufferManager {
         }
         val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
         writerRef = writer
+        val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                writer.cancel()
+                runCatching { cacheDataSource.close() }
+            }
+        }
         return try {
             if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             writer.cache()
@@ -466,6 +488,8 @@ object EpisodePrebufferManager {
         } catch (_: Exception) {
             if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             hitCap
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -488,6 +512,12 @@ object EpisodePrebufferManager {
         }
         val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
         writerRef = writer
+        val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                writer.cancel()
+                runCatching { cacheDataSource.close() }
+            }
+        }
         return try {
             if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             writer.cache()
@@ -498,6 +528,8 @@ object EpisodePrebufferManager {
         } catch (_: Exception) {
             if (!ctx.isActive) throw CancellationException("Prebuffer cancelled")
             false
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -534,10 +566,9 @@ object EpisodePrebufferManager {
         // 1. Detect master playlist (#EXT-X-STREAM-INF)
         val variants = mutableListOf<Pair<Long, String>>()
         var pendingBandwidth: Long? = null
-        val bwRegex = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
         for (line in lines) {
             if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                pendingBandwidth = bwRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                pendingBandwidth = HLS_BANDWIDTH_REGEX.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
             } else if (!line.startsWith("#") && pendingBandwidth != null) {
                 val resolved = resolveUrl(playlistUrl, line)
                 if (resolved.isNotBlank()) {
@@ -559,9 +590,8 @@ object EpisodePrebufferManager {
 
         // 2. Media playlist: collect key URI, init map URI, and opening N segments
         val assets = LinkedHashSet<String>()
-        val uriAttrRegex = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
         fun extractUriAttr(line: String): String? {
-            val match = uriAttrRegex.find(line) ?: return null
+            val match = HLS_URI_ATTR_REGEX.find(line) ?: return null
             return match.groupValues.drop(1).firstOrNull { it.isNotBlank() }
         }
         var segmentsAdded = 0

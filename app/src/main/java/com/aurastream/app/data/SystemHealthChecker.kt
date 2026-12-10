@@ -1,13 +1,14 @@
 package com.aurastream.app.data
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.util.concurrent.TimeUnit
 
 enum class HealthCheckStatus {
     PASS,
@@ -37,12 +38,8 @@ data class SystemHealthReport(
  */
 object SystemHealthChecker {
 
-    private val probeClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(7, TimeUnit.SECONDS)
-            .build()
-    }
+    private const val PROBE_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     suspend fun runDiagnostics(context: Context): SystemHealthReport = withContext(Dispatchers.IO) {
         coroutineScope {
@@ -63,37 +60,47 @@ object SystemHealthChecker {
         }
     }
 
-    private fun probeCdnSpeed(): HealthCheckItem {
+    private suspend fun probeCdnSpeed(): HealthCheckItem {
         val targetUrl = AuraApiClient.currentBase.ifBlank { AuraApiClient.DEFAULT_BASE }
         val start = System.currentTimeMillis()
+        val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
+            AuraSecurityGuard.publicSafeNodeName(targetUrl)
+        } else {
+            targetUrl
+        }
         return try {
-            val req = Request.Builder().url(targetUrl).head().build()
-            probeClient.newCall(req).execute().use { resp ->
-                val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                val status = when {
-                    resp.code in 200..499 && elapsed < 1200L -> HealthCheckStatus.PASS
-                    resp.code in 200..499 -> HealthCheckStatus.WARN
-                    else -> HealthCheckStatus.FAIL
-                }
-                val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
-                    AuraSecurityGuard.publicSafeNodeName(targetUrl)
-                } else {
-                    targetUrl
-                }
-                HealthCheckItem(
-                    title = "Streaming CDN",
-                    status = status,
-                    detail = "HTTP ${resp.code} in ${elapsed}ms ($nodeDisplay)",
-                    latencyMs = elapsed
-                )
+            val client = AuraApiClient.buildHttpClient(7L)
+            val req = Request.Builder()
+                .url(targetUrl)
+                .header("User-Agent", PROBE_USER_AGENT)
+                .head()
+                .build()
+            val call = client.newCall(req)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
             }
+            try {
+                call.execute().use { resp ->
+                    val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                    val status = when {
+                        resp.code in 200..499 && elapsed < 1200L -> HealthCheckStatus.PASS
+                        resp.code in 200..499 -> HealthCheckStatus.WARN
+                        else -> HealthCheckStatus.FAIL
+                    }
+                    HealthCheckItem(
+                        title = "Streaming CDN",
+                        status = status,
+                        detail = "HTTP ${resp.code} in ${elapsed}ms ($nodeDisplay)",
+                        latencyMs = elapsed
+                    )
+                }
+            } finally {
+                cancelHandle?.dispose()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-            val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
-                AuraSecurityGuard.publicSafeNodeName(targetUrl)
-            } else {
-                targetUrl
-            }
             HealthCheckItem(
                 title = "Streaming CDN",
                 status = HealthCheckStatus.FAIL,

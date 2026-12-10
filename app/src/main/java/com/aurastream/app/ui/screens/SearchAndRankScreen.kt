@@ -172,29 +172,45 @@ fun SearchScreen(
                 )
             }
 
+            val hasQuery = uiState.searchQuery.isNotBlank()
+            val actionBtnBg = when {
+                hasQuery -> auraColors.accent
+                auraColors.isDark -> auraColors.surface1
+                else -> Color(0xFFFFFBEB)
+            }
+            val actionBtnBorder = when {
+                hasQuery -> auraColors.accent
+                auraColors.isDark -> auraColors.borderSubtle
+                else -> Color(0xFFFDE68A)
+            }
+            val actionBtnTint = when {
+                hasQuery -> Color.White
+                auraColors.isDark -> Color(0xFFFBBF24)
+                else -> Color(0xFFD97706)
+            }
             Surface(
                 onClick = {
                     focusManager.clearFocus()
                     keyboardController?.hide()
-                    if (uiState.searchQuery.isNotBlank()) {
+                    if (hasQuery) {
                         viewModel.submitSearch()
                     } else {
                         viewModel.pushSubScreen(SubScreen.Rankings("hot"))
                     }
                 },
                 shape = CircleShape,
-                color = auraColors.surface1,
-                shadowElevation = 2.dp,
+                color = actionBtnBg,
+                shadowElevation = if (hasQuery) 4.dp else 2.dp,
                 modifier = Modifier
                     .size(50.dp)
-                    .border(0.8.dp, auraColors.borderSubtle, CircleShape)
+                    .border(0.9.dp, actionBtnBorder, CircleShape)
                     .testTag("open_rankings_button")
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = if (uiState.searchQuery.isNotBlank()) Icons.Default.Search else Icons.Default.EmojiEvents,
-                        contentDescription = if (uiState.searchQuery.isNotBlank()) "Search" else "Rankings",
-                        tint = auraColors.textPrimary,
+                        imageVector = if (hasQuery) Icons.Default.Search else Icons.Default.EmojiEvents,
+                        contentDescription = if (hasQuery) "Search" else "Rankings",
+                        tint = actionBtnTint,
                         modifier = Modifier.size(22.dp)
                     )
                 }

@@ -52,3 +52,10 @@
 
 # org.json
 -dontwarn org.json.**
+
+# ViewModel & Profile Avatar enums kept safely under R8 release minification
+-keep class com.aurastream.app.ui.AuraViewModel { *; }
+-keep enum com.aurastream.app.ui.components.ProfileAvatarPreset { *; }
+-keep enum com.aurastream.app.ui.components.ProfileAvatarColorPreset { *; }
+-dontwarn android.webkit.**
+

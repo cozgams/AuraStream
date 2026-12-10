@@ -50,6 +50,7 @@ object HybridDramaTranslator {
     private const val PREFS_NAME = "aurastream_translation_cache_v1"
     private const val KEY_CACHE_JSON = "entries_json_v1"
     private const val MAX_CACHE_ENTRIES = 2500
+    private const val MAX_SEARCH_EXPANSION_ENTRIES = 128
     private const val MAX_BATCH_SIZE = 24
     private const val BATCH_DEBOUNCE_MS = 120L
 
@@ -68,7 +69,9 @@ object HybridDramaTranslator {
         val fallbackTexts: MutableSet<String> = mutableSetOf()
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    )
     private val initialized = AtomicBoolean(false)
     private val cache = ConcurrentHashMap<String, CachedTranslation>()
     private val pendingQueue = ConcurrentHashMap<String, PendingEntry>()
@@ -198,7 +201,7 @@ object HybridDramaTranslator {
         testSearchExpanderOverride?.let { override ->
             return try {
                 val res = override(cleaned).filter { it.isNotBlank() }.distinct().take(limit)
-                if (res.isNotEmpty()) searchExpansionCache[normKey] = res
+                if (res.isNotEmpty()) putSearchExpansion(normKey, res)
                 res
             } catch (ce: CancellationException) {
                 throw ce
@@ -209,9 +212,22 @@ object HybridDramaTranslator {
 
         val localKeywords = expandEnglishSearchLocally(normKey, limit)
         if (localKeywords.isNotEmpty()) {
-            searchExpansionCache[normKey] = localKeywords
+            putSearchExpansion(normKey, localKeywords)
         }
         return localKeywords
+    }
+
+    private fun putSearchExpansion(key: String, values: List<String>) {
+        if (searchExpansionCache.size >= MAX_SEARCH_EXPANSION_ENTRIES && !searchExpansionCache.containsKey(key)) {
+            val iterator = searchExpansionCache.keys.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < MAX_SEARCH_EXPANSION_ENTRIES / 4) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+        searchExpansionCache[key] = values
     }
 
     private val LOCAL_DRAMA_SEARCH_TROPE_MAP: List<Pair<List<String>, List<String>>> = listOf(
@@ -306,9 +322,13 @@ object HybridDramaTranslator {
             }
             if (batch.isEmpty()) break
             try {
-                val results = runCatching {
+                val results = try {
                     override(batch.map { it.cacheKey to it.rawText })
-                }.getOrDefault(emptyMap())
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    emptyMap()
+                }
                 if (results.isNotEmpty()) {
                     val fallbackDelta = linkedMapOf<String, String>()
                     val rawDelta = linkedMapOf<String, String>()
@@ -357,18 +377,21 @@ object HybridDramaTranslator {
         }.joinToString(" ")
     }
 
+    private val SANITIZE_NON_LATIN_REGEX =
+        Regex("[\\u0E00-\\u0E7F\\u1100-\\u11FF\\u3000-\\u30FF\\u3130-\\u318F\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFF00-\\uFFEF]+")
+    private val SANITIZE_BRACKETS_REGEX = Regex("[《》【】\\[\\]]")
+    private val SANITIZE_WHITESPACE_REGEX = Regex("\\s+")
+    private val SANITIZE_AUTHOR_REGEX = Regex("[^A-Za-z0-9._-]")
+
     internal fun sanitizeOutput(kind: TranslationFieldKind, rawOutput: String): String {
         val cleaned = DramaTranslator.stripEmojis(rawOutput)
-            .replace(
-                Regex("[\\u0E00-\\u0E7F\\u1100-\\u11FF\\u3000-\\u30FF\\u3130-\\u318F\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFF00-\\uFFEF]+"),
-                " "
-            )
-            .replace(Regex("[《》【】\\[\\]]"), "")
-            .replace(Regex("\\s+"), " ")
+            .replace(SANITIZE_NON_LATIN_REGEX, " ")
+            .replace(SANITIZE_BRACKETS_REGEX, "")
+            .replace(SANITIZE_WHITESPACE_REGEX, " ")
             .trim(' ', '"', '\'', ':', '.', ',', ';', '-', '#', '(', ')')
         if (cleaned.isEmpty()) return ""
         return when (kind) {
-            TranslationFieldKind.AUTHOR -> cleaned.replace(Regex("[^A-Za-z0-9._-]"), "").take(28)
+            TranslationFieldKind.AUTHOR -> cleaned.replace(SANITIZE_AUTHOR_REGEX, "").take(28)
             TranslationFieldKind.TAG -> toDramaTitleCase(cleaned).take(36)
             TranslationFieldKind.TITLE -> toDramaTitleCase(cleaned).take(120)
             TranslationFieldKind.DESC -> cleaned.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }.take(400)
@@ -421,7 +444,9 @@ object HybridDramaTranslator {
         runCatching {
             val snapshot = cache.entries.toList()
             val trimmed = if (snapshot.size > MAX_CACHE_ENTRIES) {
-                snapshot.sortedByDescending { it.value.updatedAt }.take(MAX_CACHE_ENTRIES)
+                val sorted = snapshot.sortedByDescending { it.value.updatedAt }
+                sorted.drop(MAX_CACHE_ENTRIES).forEach { cache.remove(it.key) }
+                sorted.take(MAX_CACHE_ENTRIES)
             } else {
                 snapshot
             }

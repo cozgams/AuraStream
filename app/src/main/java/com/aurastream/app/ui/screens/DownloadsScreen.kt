@@ -930,7 +930,8 @@ fun DownloadsStudioScreen(
                                             }
                                             DropdownMenu(
                                                 expanded = showFolderMenu,
-                                                onDismissRequest = { showFolderMenu = false }
+                                                onDismissRequest = { showFolderMenu = false },
+                                                containerColor = auraColors.surface1
                                             ) {
                                                 DropdownMenuItem(
                                                     text = { Text("Download More Episodes") },
@@ -1712,6 +1713,9 @@ fun DownloadsStudioScreen(
     if (showClearAllConfirm) {
         AlertDialog(
             onDismissRequest = { showClearAllConfirm = false },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
             title = { Text("Clear Download Folder?") },
             text = {
                 Text(

@@ -78,9 +78,9 @@ private val POSTER_GRADIENTS_DARK = listOf(
 )
 
 private val POSTER_TOP_SCRIM_DARK = Brush.verticalGradient(listOf(Color(0x75000000), Color.Transparent))
-private val POSTER_TOP_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color(0x33000000), Color.Transparent))
+private val POSTER_TOP_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color(0x18000000), Color.Transparent))
 private val POSTER_BOTTOM_SCRIM_DARK = Brush.verticalGradient(listOf(Color.Transparent, Color(0xA3000000)))
-private val POSTER_BOTTOM_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color.Transparent, Color(0x47000000)))
+private val POSTER_BOTTOM_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color.Transparent, Color(0x28000000)))
 
 @Composable
 fun DecryptingCoverImage(
@@ -126,7 +126,7 @@ fun DecryptingCoverImage(
         }
     }
 
-    val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
+    val imageBitmap = remember(bitmap) { bitmap?.takeUnless { it.isRecycled }?.asImageBitmap() }
     val imageAlpha by animateFloatAsState(
         targetValue = if (imageBitmap != null) 1f else 0f,
         animationSpec = tween(durationMillis = if (cachedInitial != null) 0 else 180),

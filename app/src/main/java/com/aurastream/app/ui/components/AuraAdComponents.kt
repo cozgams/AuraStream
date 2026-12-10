@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -103,6 +104,7 @@ import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicBoolean
 
 private data class StartupGuidanceTip(
     val badge: String,
@@ -221,6 +223,7 @@ fun AuraCinemaStartupPreloader(
     ) {
         // Soft ambient pastel glow blobs for depth without dark tones
         Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.minDimension <= 0f) return@Canvas
             val topOrbColor = if (isDark) auraColors.accent.copy(alpha = 0.14f) else Color(0x4038BDF8)
             val bottomOrbColor = if (isDark) Color(0xFF6366F1).copy(alpha = 0.14f) else Color(0x368B5CF6)
             val midOrbColor = if (isDark) Color(0xFF10B981).copy(alpha = 0.08f) else Color(0x2810B981)
@@ -272,6 +275,7 @@ fun AuraCinemaStartupPreloader(
                     contentAlignment = Alignment.Center
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
+                        if (size.minDimension <= 0f) return@Canvas
                         val strokeWidth = 4.dp.toPx()
                         drawCircle(
                             color = auraColors.accent.copy(alpha = if (isDark) 0.18f else 0.14f),
@@ -451,9 +455,9 @@ fun AuraCinemaStartupPreloader(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Interactive tip pagination dots
+                // Interactive tip pagination dots with comfortable touch targets
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     STARTUP_GUIDANCE_TIPS.forEachIndexed { idx, tip ->
@@ -465,15 +469,24 @@ fun AuraCinemaStartupPreloader(
                         )
                         Box(
                             modifier = Modifier
-                                .height(7.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(
-                                    if (active) tip.accentColor
-                                    else auraColors.accent.copy(alpha = 0.22f)
-                                )
+                                .height(48.dp)
+                                .widthIn(min = 24.dp)
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable { tipIndex = idx }
-                        )
+                                .padding(horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .height(7.dp)
+                                    .width(dotWidth)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (active) tip.accentColor
+                                        else auraColors.accent.copy(alpha = 0.24f)
+                                    )
+                            )
+                        }
                     }
                 }
             }
@@ -592,6 +605,7 @@ private fun AdsterraWebBannerCard(
     var webRuntimeReady by remember(placementKey, provider) { mutableStateOf(false) }
     var adReady by remember(placementKey, provider) { mutableStateOf(false) }
     var adFailed by remember(placementKey, provider) { mutableStateOf(false) }
+    val webViewDisposed = remember(placementKey, provider, htmlPayload) { AtomicBoolean(false) }
     val baseUrl = remember { com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL }
 
     LaunchedEffect(placementKey, provider) {
@@ -679,7 +693,19 @@ private fun AdsterraWebBannerCard(
                         isUserGesture: Boolean,
                         resultMsg: Message?
                     ): Boolean {
+                        if (webViewDisposed.get()) return false
                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                        val popupDestroyed = AtomicBoolean(false)
+                        fun destroyPopupOnce(popup: WebView?) {
+                            if (popup != null && popupDestroyed.compareAndSet(false, true)) {
+                                runCatching {
+                                    popup.stopLoading()
+                                    (popup.parent as? ViewGroup)?.removeView(popup)
+                                    popup.destroy()
+                                }
+                            }
+                        }
+                        val appCtx = context.applicationContext
                         val popupWebView = runCatching {
                             WebView(context).apply {
                                 webViewClient = object : WebViewClient() {
@@ -692,9 +718,9 @@ private fun AdsterraWebBannerCard(
                                         if (resolved.startsWith("https://", ignoreCase = true) ||
                                             resolved.startsWith("http://", ignoreCase = true)
                                         ) {
-                                            AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
+                                            AuraAdsManager.openExternalAdUrl(context = appCtx, rawUrl = resolved)
                                         }
-                                        runCatching { popup?.destroy() }
+                                        destroyPopupOnce(popup)
                                         return true
                                     }
 
@@ -703,24 +729,37 @@ private fun AdsterraWebBannerCard(
                                         request: WebResourceRequest?,
                                         error: WebResourceError?
                                     ) {
-                                        runCatching { popup?.destroy() }
+                                        destroyPopupOnce(popup)
                                     }
 
                                     override fun onPageFinished(popup: WebView?, url: String?) {
-                                        popup?.postDelayed({ runCatching { popup.destroy() } }, 1_500L)
+                                        popup?.postDelayed({ destroyPopupOnce(popup) }, 1_500L)
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        popup: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        destroyPopupOnce(popup)
+                                        return true
                                     }
                                 }
                             }
                         }.getOrNull() ?: return false
-                        view?.postDelayed({ runCatching { popupWebView.destroy() } }, 5_000L)
-                        transport.webView = popupWebView
-                        resultMsg.sendToTarget()
-                        return true
+                        view?.postDelayed({ destroyPopupOnce(popupWebView) }, 5_000L)
+                        return runCatching {
+                            transport.webView = popupWebView
+                            resultMsg.sendToTarget()
+                            true
+                        }.getOrElse {
+                            destroyPopupOnce(popupWebView)
+                            false
+                        }
                     }
                 }
                 webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        if (!adFailed) {
+                        if (!adFailed && !webViewDisposed.get()) {
                             AuraAdsManager.recordProviderSuccess(provider)
                             adReady = true
                         }
@@ -738,7 +777,7 @@ private fun AdsterraWebBannerCard(
                             targetUrl.startsWith("http://", ignoreCase = true)
                         val resolved = AuraAdsManager.resolveNonHttpOfferUrl(targetUrl) ?: targetUrl
                         if (request?.isForMainFrame == true || !isHttpScheme) {
-                            AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
+                            AuraAdsManager.openExternalAdUrl(context = context.applicationContext, rawUrl = resolved)
                             return true
                         }
                         return false
@@ -750,7 +789,7 @@ private fun AdsterraWebBannerCard(
                         error: WebResourceError?
                     ) {
                         val reqUrl = request?.url?.toString().orEmpty()
-                        if (!adFailed && (request?.isForMainFrame == true || reqUrl.contains("invoke.js", ignoreCase = true))) {
+                        if (!adFailed && !webViewDisposed.get() && (request?.isForMainFrame == true || reqUrl.contains("invoke.js", ignoreCase = true))) {
                             adFailed = true
                             onAdFailed()
                         }
@@ -763,10 +802,26 @@ private fun AdsterraWebBannerCard(
                     ) {
                         val status = errorResponse?.statusCode ?: 0
                         val reqUrl = request?.url?.toString().orEmpty()
-                        if (!adFailed && status >= 400 && (request?.isForMainFrame == true || reqUrl.contains("invoke.js", ignoreCase = true))) {
+                        if (!adFailed && !webViewDisposed.get() && status >= 400 && (request?.isForMainFrame == true || reqUrl.contains("invoke.js", ignoreCase = true))) {
                             adFailed = true
                             onAdFailed()
                         }
+                    }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?
+                    ): Boolean {
+                        webViewDisposed.set(true)
+                        runCatching {
+                            (view?.parent as? ViewGroup)?.removeView(view)
+                            view?.destroy()
+                        }
+                        if (!adFailed) {
+                            adFailed = true
+                            onAdFailed()
+                        }
+                        return true
                     }
                 }
             }
@@ -793,15 +848,15 @@ private fun AdsterraWebBannerCard(
     }
 
     LaunchedEffect(webView, adReady, adFailed) {
-        if (!adReady || adFailed) return@LaunchedEffect
+        if (!adReady || adFailed || webViewDisposed.get()) return@LaunchedEffect
         delay(2_000L)
-        if (adFailed) return@LaunchedEffect
+        if (adFailed || webViewDisposed.get()) return@LaunchedEffect
         runCatching {
             webView.evaluateJavascript(
                 "(function(){try{if(window.__auraScriptError)return 'ERR';var wrap=document.getElementById('ad-wrap');if(!wrap)return 'NO_CREATIVE';var els=wrap.querySelectorAll('iframe, ins, img');for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect?el.getBoundingClientRect():null;var w=Math.max(el.offsetWidth||0,r?r.width:0);var h=Math.max(el.offsetHeight||0,r?r.height:0);if(w>=50&&h>=20)return 'OK';}return 'NO_CREATIVE';}catch(e){return 'OK';}})();"
             ) { result ->
                 val cleaned = result?.trim()?.trim('"')
-                if (!adFailed && (cleaned == "ERR" || cleaned == "NO_CREATIVE")) {
+                if (!adFailed && !webViewDisposed.get() && (cleaned == "ERR" || cleaned == "NO_CREATIVE")) {
                     adFailed = true
                     onAdFailed()
                 }
@@ -811,6 +866,7 @@ private fun AdsterraWebBannerCard(
 
     DisposableEffect(lifecycleOwner, webView) {
         val observer = LifecycleEventObserver { _, event ->
+            if (webViewDisposed.get()) return@LifecycleEventObserver
             when (event) {
                 Lifecycle.Event.ON_RESUME -> runCatching { webView.onResume() }
                 Lifecycle.Event.ON_PAUSE -> runCatching { webView.onPause() }
@@ -819,6 +875,7 @@ private fun AdsterraWebBannerCard(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            webViewDisposed.set(true)
             lifecycleOwner.lifecycle.removeObserver(observer)
             runCatching {
                 webView.stopLoading()
@@ -864,10 +921,13 @@ private fun AdsterraWebBannerCard(
                         factory = {
                             (webView.parent as? ViewGroup)?.removeView(webView)
                             webView.doOnLayout { v ->
+                                if (webViewDisposed.get()) return@doOnLayout
                                 val wv = v as? WebView ?: return@doOnLayout
                                 if (wv.tag != htmlPayload) {
                                     wv.tag = htmlPayload
-                                    wv.loadDataWithBaseURL(baseUrl, htmlPayload, "text/html", "UTF-8", null)
+                                    runCatching {
+                                        wv.loadDataWithBaseURL(baseUrl, htmlPayload, "text/html", "UTF-8", null)
+                                    }
                                 }
                             }
                             webView

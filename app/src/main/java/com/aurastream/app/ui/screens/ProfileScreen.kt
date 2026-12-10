@@ -1,5 +1,8 @@
 package com.aurastream.app.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -31,6 +34,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,11 +54,15 @@ import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.PrimaryTab
 import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.AuraBannerAd
+import com.aurastream.app.ui.components.AuraProfileAvatar
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.ProfileAvatarColorPreset
+import com.aurastream.app.ui.components.ProfileAvatarPreset
 import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
+import com.aurastream.app.ui.components.savePickedAvatarToLocalFile
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
@@ -150,6 +159,14 @@ fun ProfileScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showAccountSheet by remember { mutableStateOf(false) }
+    var onAvatarUriPicked by remember { mutableStateOf<((android.net.Uri) -> Unit)?>(null) }
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { pickedUri ->
+        if (pickedUri != null) {
+            onAvatarUriPicked?.invoke(pickedUri)
+        }
+    }
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(showAccountSheet) {
@@ -395,9 +412,10 @@ fun ProfileScreen(
                         AuthMode.EMAIL -> "Email Member"
                         AuthMode.GUEST -> "Guest Viewer"
                     }
-                    val avatarGradient = when (uiState.authMode) {
-                        AuthMode.EMAIL -> listOf(Color(0xFF10B981), Color(0xFF059669))
-                        AuthMode.GUEST -> listOf(Color(0xFF38BDF8), Color(0xFF6366F1))
+                    val avatarSpec = profile?.avatar.orEmpty()
+                    val avatarColorHex = profile?.avatarColor?.ifBlank { null } ?: when (uiState.authMode) {
+                        AuthMode.EMAIL -> ProfileAvatarColorPreset.EMERALD.hex
+                        AuthMode.GUEST -> ProfileAvatarColorPreset.OCEAN.hex
                     }
                     val rawBio = profile?.desc?.trim().orEmpty()
                     val customBio = rawBio.takeIf {
@@ -405,69 +423,27 @@ fun ProfileScreen(
                     }
                     val subtitleText = customBio ?: when (uiState.authMode) {
                         AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
-                        AuthMode.GUEST -> "Local session · ${uiState.authMode.label.uppercase()}"
+                        AuthMode.GUEST -> "Tap avatar to customize · ${uiState.authMode.label}"
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
+                                .clip(RoundedCornerShape(18.dp))
                                 .clickable { showAccountSheet = true }
-                                .padding(vertical = 2.dp)
+                                .padding(vertical = 4.dp)
                                 .testTag("open_login_button"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(modifier = Modifier.size(64.dp)) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(62.dp)
-                                        .clip(CircleShape)
-                                        .background(Brush.linearGradient(avatarGradient))
-                                        .border(1.2.dp, auraColors.borderSubtle, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (uiState.authMode == AuthMode.GUEST) {
-                                        Icon(
-                                            imageVector = Icons.Default.Person,
-                                            contentDescription = "Guest avatar",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(30.dp)
-                                        )
-                                    } else {
-                                        Text(
-                                            text = displayName.take(1).uppercase(),
-                                            style = MaterialTheme.typography.headlineSmall,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = Color.White
-                                        )
-                                    }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .background(auraColors.background)
-                                        .padding(2.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(CircleShape)
-                                            .background(auraColors.accent),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Edit,
-                                            contentDescription = "Edit profile",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(11.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            AuraProfileAvatar(
+                                displayName = displayName,
+                                avatarSpec = avatarSpec,
+                                avatarColorHex = avatarColorHex,
+                                size = 76.dp,
+                                showEditBadge = true,
+                                modifier = Modifier.testTag("profile_user_avatar")
+                            )
 
                             Spacer(modifier = Modifier.width(14.dp))
 
@@ -758,15 +734,18 @@ fun ProfileScreen(
                                 .fillMaxWidth()
                                 .background(Brush.linearGradient(vaultGradientColors))
                                 .drawBehind {
-                                    drawCircle(
-                                        brush = Brush.radialGradient(
-                                            colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
-                                            center = Offset(size.width * 0.88f, size.height * 0.15f),
-                                            radius = size.width * 0.55f
-                                        ),
-                                        radius = size.width * 0.55f,
-                                        center = Offset(size.width * 0.88f, size.height * 0.15f)
-                                    )
+                                    val glowRadius = size.width * 0.55f
+                                    if (glowRadius > 0f) {
+                                        drawCircle(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                                                center = Offset(size.width * 0.88f, size.height * 0.15f),
+                                                radius = glowRadius
+                                            ),
+                                            radius = glowRadius,
+                                            center = Offset(size.width * 0.88f, size.height * 0.15f)
+                                        )
+                                    }
                                 }
                                 .padding(horizontal = 16.dp, vertical = 15.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1413,16 +1392,41 @@ fun ProfileScreen(
         val initialBioText = uiState.userProfile?.desc?.trim()
             ?.takeIf { !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true) }
             .orEmpty()
+        val initialAvatarSpec = uiState.userProfile?.avatar?.trim().orEmpty()
+            .ifBlank { ProfileAvatarPreset.STUDIO.id }
+        val initialAvatarColor = ProfileAvatarColorPreset.fromHex(uiState.userProfile?.avatarColor).hex
+
         var nickname by remember(showAccountSheet) { mutableStateOf(currentName) }
         var bioText by remember(showAccountSheet) { mutableStateOf(initialBioText) }
+        var selectedAvatar by remember(showAccountSheet) { mutableStateOf(initialAvatarSpec) }
+        var selectedAvatarColor by remember(showAccountSheet) { mutableStateOf(initialAvatarColor) }
+        var isPickingPhoto by remember(showAccountSheet) { mutableStateOf(false) }
         var isSigningOut by remember { mutableStateOf(false) }
+
+        DisposableEffect(showAccountSheet, uiState.accountEmail, uiState.authMode) {
+            onAvatarUriPicked = { pickedUri ->
+                isPickingPhoto = true
+                scope.launch {
+                    val savedPath = savePickedAvatarToLocalFile(
+                        context = context,
+                        sourceUri = pickedUri,
+                        accountKey = uiState.accountEmail ?: uiState.authMode.name
+                    )
+                    if (savedPath != null) {
+                        selectedAvatar = savedPath
+                    } else {
+                        viewModel.showToast("Could not load selected photo")
+                    }
+                    isPickingPhoto = false
+                }
+            }
+            onDispose {
+                onAvatarUriPicked = null
+            }
+        }
 
         val dialogDisplayName = nickname.trim().ifBlank {
             currentName.ifBlank { uiState.authMode.label }
-        }
-        val dialogAvatarGradient = when (uiState.authMode) {
-            AuthMode.EMAIL -> listOf(Color(0xFF10B981), Color(0xFF059669))
-            AuthMode.GUEST -> listOf(Color(0xFF38BDF8), Color(0xFF6366F1))
         }
 
         ModalBottomSheet(
@@ -1443,30 +1447,29 @@ fun ProfileScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(Brush.linearGradient(dialogAvatarGradient)),
+                            .clickable(enabled = !isPickingPhoto) {
+                                runCatching {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                            }
+                            .testTag("avatar_sheet_preview"),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (uiState.authMode == AuthMode.GUEST) {
-                            Icon(
-                                imageVector = Icons.Default.PersonOutline,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        } else {
-                            Text(
-                                text = dialogDisplayName.take(1).uppercase(),
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color.White
-                            )
-                        }
+                        AuraProfileAvatar(
+                            displayName = dialogDisplayName,
+                            avatarSpec = selectedAvatar,
+                            avatarColorHex = selectedAvatarColor,
+                            size = 68.dp,
+                            showEditBadge = true,
+                            useCameraBadgeIcon = true
+                        )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1481,13 +1484,149 @@ fun ProfileScreen(
                         Text(
                             text = when (uiState.authMode) {
                                 AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email Account"
-                                AuthMode.GUEST -> "Guest Mode"
+                                AuthMode.GUEST -> "Tap avatar or choose a style below"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = auraColors.accent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }
+                        },
+                        enabled = !isPickingPhoto,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = auraColors.accentSoft,
+                            contentColor = auraColors.accent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("pick_avatar_photo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoLibrary,
+                            contentDescription = "Choose photo",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isPickingPhoto) "Loading..." else "Photo",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                // Avatar Style & Ring Color Customizer
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(auraColors.surface2)
+                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Avatar Style",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textSecondary
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(ProfileAvatarPreset.entries, key = { it.id }) { preset ->
+                            val isSelected = selectedAvatar.equals(preset.id, ignoreCase = true)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (isSelected) auraColors.accentSoft else Color.Transparent)
+                                    .border(
+                                        width = if (isSelected) 1.2.dp else 0.7.dp,
+                                        color = if (isSelected) auraColors.accent else auraColors.borderSubtle,
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { selectedAvatar = preset.id }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("avatar_style_${preset.name.lowercase()}")
+                            ) {
+                                AuraProfileAvatar(
+                                    displayName = dialogDisplayName,
+                                    avatarSpec = preset.id,
+                                    avatarColorHex = selectedAvatarColor,
+                                    size = 44.dp
+                                )
+                                Text(
+                                    text = preset.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) auraColors.accent else auraColors.textSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Halo Ring Color",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ProfileAvatarColorPreset.entries.forEach { preset ->
+                            val isSelected = selectedAvatarColor.equals(preset.hex, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(CircleShape)
+                                    .semantics {
+                                        contentDescription = "${preset.label} avatar ring color${if (isSelected) ", selected" else ""}"
+                                    }
+                                    .clickable { selectedAvatarColor = preset.hex }
+                                    .testTag("avatar_color_${preset.name.lowercase()}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (isSelected) 36.dp else 30.dp)
+                                        .clip(CircleShape)
+                                        .background(Brush.linearGradient(preset.fillColors))
+                                        .border(
+                                            width = if (isSelected) 2.5.dp else 1.dp,
+                                            color = if (isSelected) auraColors.textPrimary else auraColors.borderSubtle,
+                                            shape = CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1571,9 +1710,14 @@ fun ProfileScreen(
                     }
 
                     Button(
-                        enabled = !isSigningOut,
+                        enabled = !isSigningOut && !isPickingPhoto,
                         onClick = {
-                            viewModel.updateUserProfile(nickname, bioText)
+                            viewModel.updateUserProfile(
+                                nickname = nickname,
+                                bio = bioText,
+                                avatar = selectedAvatar,
+                                avatarColor = selectedAvatarColor
+                            )
                             showAccountSheet = false
                         },
                         shape = RoundedCornerShape(14.dp),

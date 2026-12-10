@@ -149,7 +149,9 @@ object AuraApiClient {
 
     private val memoryCache = ConcurrentHashMap<String, Pair<Long, Any>>()
     private val inFlightRequests = ConcurrentHashMap<String, Deferred<Any?>>()
-    private val inFlightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    )
     private val dxSessions = ConcurrentHashMap<String, Dx150Session>()
     private val dxHandshakeLocks = ConcurrentHashMap<String, Any>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
@@ -1066,6 +1068,8 @@ object AuraApiClient {
                             "$nodeLabel returned an empty catalog response"
                         }
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     if (totalCandidates > 1) {
                         hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
@@ -3549,22 +3553,32 @@ object AuraApiClient {
                     .header("User-Agent", USER_AGENT)
                     .post(envelope.toString().toRequestBody("application/json".toMediaType()))
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-                    val code = resp.code
-                    val body = resp.body?.string().orEmpty()
-                    val validJson = parseEnvelopeData(body) != null
-                    val ok = resp.isSuccessful && validJson
-                    LineProbeResult(
-                        url = line.url,
-                        name = line.name,
-                        host = line.host,
-                        ok = ok,
-                        ms = elapsed,
-                        status = code,
-                        error = if (ok) null else if (!resp.isSuccessful) "HTTP $code" else "Non-JSON response"
-                    )
+                val call = client.newCall(req)
+                val cancelHandle = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) call.cancel()
                 }
+                try {
+                    call.execute().use { resp ->
+                        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                        val code = resp.code
+                        val body = resp.body?.string().orEmpty()
+                        val validJson = parseEnvelopeData(body) != null
+                        val ok = resp.isSuccessful && validJson
+                        LineProbeResult(
+                            url = line.url,
+                            name = line.name,
+                            host = line.host,
+                            ok = ok,
+                            ms = elapsed,
+                            status = code,
+                            error = if (ok) null else if (!resp.isSuccessful) "HTTP $code" else "Non-JSON response"
+                        )
+                    }
+                } finally {
+                    cancelHandle?.dispose()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
                 LineProbeResult(
@@ -3601,6 +3615,8 @@ object AuraApiClient {
             val dnsStart = System.currentTimeMillis()
             val dnsOk = try {
                 InetAddress.getByName(host) != null
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 false
             }
@@ -3612,6 +3628,8 @@ object AuraApiClient {
                     s.connect(InetSocketAddress(host, port), 3000)
                     true
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 false
             }

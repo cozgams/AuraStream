@@ -433,4 +433,57 @@ class EpisodeReleaseRemindersAndHardeningTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun probeLineRespectsCancellation() = runBlocking {
+        val job = kotlinx.coroutines.Job().apply { cancel() }
+        val thrown = runCatching {
+            kotlinx.coroutines.withContext(job) {
+                AuraApiClient.probeLine(
+                    com.aurastream.app.data.LineItem("Loopback", "http://127.0.0.1:9", "127.0.0.1")
+                )
+            }
+        }.exceptionOrNull()
+        assertTrue(
+            "Expected CancellationException when probeLine coroutine is cancelled, got: $thrown",
+            thrown is kotlinx.coroutines.CancellationException
+        )
+    }
+
+    @Test
+    fun systemHealthCheckerRespectsCancellation() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val job = kotlinx.coroutines.Job().apply { cancel() }
+        val thrown = runCatching {
+            kotlinx.coroutines.withContext(job) {
+                SystemHealthChecker.runDiagnostics(ctx)
+            }
+        }.exceptionOrNull()
+        assertTrue(
+            "Expected CancellationException when SystemHealthChecker coroutine is cancelled, got: $thrown",
+            thrown is kotlinx.coroutines.CancellationException
+        )
+    }
+
+    @Test
+    fun precompiledTranslatorRegexesFormatRelativeTimeAndSanitizeOutput() {
+        assertEquals("Just now", com.aurastream.app.data.DramaTranslator.formatRelativeTime("刚刚"))
+        assertEquals("5m ago", com.aurastream.app.data.DramaTranslator.formatRelativeTime("5分钟前"))
+        assertEquals("3h ago", com.aurastream.app.data.DramaTranslator.formatRelativeTime("3 小时前"))
+        assertEquals("2mo ago", com.aurastream.app.data.DramaTranslator.formatRelativeTime("2个月前"))
+        assertEquals(
+            "StarlightVow",
+            com.aurastream.app.data.HybridDramaTranslator.sanitizeOutput(
+                com.aurastream.app.data.TranslationFieldKind.AUTHOR,
+                "《Starlight Vow》 中文!"
+            )
+        )
+        assertEquals(
+            "Hidden Heir Returns",
+            com.aurastream.app.data.HybridDramaTranslator.sanitizeOutput(
+                com.aurastream.app.data.TranslationFieldKind.TITLE,
+                "【hidden   heir returns】 测试"
+            )
+        )
+    }
 }

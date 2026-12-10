@@ -33,6 +33,7 @@ class AuraOkHttpDataSource private constructor(
 ) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
 
     private val requestProperties = HttpDataSource.RequestProperties()
+    @Volatile
     private var dataSpec: DataSpec? = null
     @Volatile
     private var activeCall: Call? = null
@@ -224,7 +225,8 @@ class AuraOkHttpDataSource private constructor(
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        val currentDataSpec = checkNotNull(dataSpec)
+        if (closed) return C.RESULT_END_OF_INPUT
+        val currentDataSpec = dataSpec ?: return C.RESULT_END_OF_INPUT
         return try {
             readInternal(buffer, offset, length)
         } catch (e: IOException) {

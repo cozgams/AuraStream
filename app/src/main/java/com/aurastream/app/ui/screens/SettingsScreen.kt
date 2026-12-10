@@ -13,8 +13,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.*
@@ -30,6 +32,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -267,6 +271,9 @@ fun SettingsScreen(
                                         modifier = Modifier
                                             .size(48.dp)
                                             .clip(CircleShape)
+                                            .semantics {
+                                                contentDescription = "${accent.label} accent color${if (isSelected) ", selected" else ""}"
+                                            }
                                             .clickable { viewModel.setAccentColor(accent) }
                                             .testTag("accent_swatch_${accent.id}"),
                                         contentAlignment = Alignment.Center
@@ -807,6 +814,7 @@ fun SettingsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .testTag("system_health_dialog"),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -829,39 +837,48 @@ fun SettingsScreen(
                         }
                     } else {
                         val items = uiState.systemHealthReport?.items.orEmpty()
-                        items.forEach { item ->
-                            val dotColor = when (item.status) {
-                                HealthCheckStatus.PASS -> auraColors.success
-                                HealthCheckStatus.WARN -> auraColors.warning
-                                HealthCheckStatus.FAIL -> auraColors.danger
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(auraColors.surface2)
-                                    .padding(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
+                        if (items.isEmpty()) {
+                            Text(
+                                text = "No diagnostic results yet. Tap Re-test to probe mirrors and storage.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        } else {
+                            items.forEach { item ->
+                                val dotColor = when (item.status) {
+                                    HealthCheckStatus.PASS -> auraColors.success
+                                    HealthCheckStatus.WARN -> auraColors.warning
+                                    HealthCheckStatus.FAIL -> auraColors.danger
+                                }
+                                Row(
                                     modifier = Modifier
-                                        .size(9.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = auraColors.textPrimary
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(auraColors.surface2)
+                                        .padding(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor)
                                     )
-                                    Text(
-                                        text = item.detail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = auraColors.textSecondary
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.textPrimary
+                                        )
+                                        Text(
+                                            text = item.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = auraColors.textSecondary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -964,15 +981,20 @@ private fun SettingsHeroOverviewCard(
                         Surface(
                             onClick = onCheckUpdates,
                             shape = RoundedCornerShape(50),
-                            color = Color.White
+                            color = Color.White,
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
-                            Text(
-                                text = "Update",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = auraColors.accent,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
+                            Box(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Update",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = auraColors.accent
+                                )
+                            }
                         }
                     }
                 }

@@ -105,7 +105,13 @@ fun AuthScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
-    var savedAccounts by remember { mutableStateOf(accountStore.listSavedEmailAccounts()) }
+    var savedAccounts by remember { mutableStateOf<List<LocalSession>>(emptyList()) }
+
+    LaunchedEffect(accountStore) {
+        savedAccounts = withContext(Dispatchers.IO) {
+            accountStore.listSavedEmailAccounts()
+        }
+    }
 
     fun submitEmailAuth() {
         if (isEmailLoading) return
@@ -119,26 +125,13 @@ fun AuthScreen(
         val submittedPassword = password
         scope.launch {
             try {
-                val result = withContext(Dispatchers.Default) {
-                    when (activeTab) {
+                val (result, updatedAccounts) = withContext(Dispatchers.Default) {
+                    val authResult = when (activeTab) {
                         EmailAuthTab.SIGN_IN -> {
-                            val signInRes = accountStore.signInEmailAccount(
+                            accountStore.signInEmailAccount(
                                 email = submittedEmail,
                                 password = submittedPassword
                             )
-                            val errMsg = signInRes.exceptionOrNull()?.message.orEmpty()
-                            if (signInRes.isFailure &&
-                                errMsg.contains("No local email account found", ignoreCase = true) &&
-                                submittedPassword.length >= LocalAccountStore.MIN_PASSWORD_LENGTH
-                            ) {
-                                accountStore.registerEmailAccount(
-                                    displayName = submittedDisplayName,
-                                    email = submittedEmail,
-                                    password = submittedPassword
-                                )
-                            } else {
-                                signInRes
-                            }
                         }
                         EmailAuthTab.CREATE -> {
                             accountStore.registerEmailAccount(
@@ -155,8 +148,9 @@ fun AuthScreen(
                             )
                         }
                     }
+                    authResult to accountStore.listSavedEmailAccounts()
                 }
-                savedAccounts = accountStore.listSavedEmailAccounts()
+                savedAccounts = updatedAccounts
                 result.onSuccess { session ->
                     onLocalSessionStarted(session)
                 }.onFailure { err ->
@@ -346,11 +340,16 @@ fun AuthScreen(
                                             }
                                             IconButton(
                                                 onClick = {
-                                                    accountStore.removeSavedEmailAccount(acct.email)
-                                                    savedAccounts = accountStore.listSavedEmailAccounts()
-                                                    if (email.equals(acct.email, ignoreCase = true)) {
+                                                    val targetEmail = acct.email
+                                                    if (email.equals(targetEmail, ignoreCase = true)) {
                                                         email = ""
                                                         password = ""
+                                                    }
+                                                    scope.launch {
+                                                        savedAccounts = withContext(Dispatchers.IO) {
+                                                            accountStore.removeSavedEmailAccount(targetEmail)
+                                                            accountStore.listSavedEmailAccounts()
+                                                        }
                                                     }
                                                 },
                                                 modifier = Modifier.size(48.dp)

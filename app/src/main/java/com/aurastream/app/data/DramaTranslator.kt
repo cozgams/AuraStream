@@ -624,6 +624,22 @@ object DramaTranslator {
         return fallback
     }
 
+    private val REL_SEC_REGEX = Regex("""(\d+)\s*秒前""")
+    private val REL_MIN_REGEX = Regex("""(\d+)\s*分钟前""")
+    private val REL_HOUR_REGEX = Regex("""(\d+)\s*小时前""")
+    private val REL_DAY_REGEX = Regex("""(\d+)\s*天前""")
+    private val REL_WEEK_REGEX = Regex("""(\d+)\s*周前""")
+    private val REL_MONTH_REGEX = Regex("""(\d+)\s*个?月前""")
+    private val REL_YEAR_REGEX = Regex("""(\d+)\s*年前""")
+    private val NON_ALNUM_REGEX = Regex("[^A-Za-z0-9]")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val BRACKET_PUNCT_REGEX = Regex("[《》【】\\[\\]]")
+    private val DOUBLE_QUOTE_REGEX = Regex("[“”]")
+    private val SINGLE_QUOTE_REGEX = Regex("[‘’]")
+    private val COMMA_PUNCT_REGEX = Regex("\\s*[、，,]+\\s*")
+    private val PERIOD_PUNCT_REGEX = Regex("\\s*[。]+\\s*")
+    private val COLON_PUNCT_REGEX = Regex("\\s*[:：]+\\s*")
+
     fun formatRelativeTime(rawTime: String?): String {
         if (rawTime.isNullOrBlank()) return "Recently"
         val clean = stripEmojis(rawTime).trim()
@@ -633,13 +649,13 @@ object DramaTranslator {
             .replace("刚刚", "Just now")
             .replace("昨天", "Yesterday")
             .replace("前天", "2d ago")
-            .replace(Regex("""(\d+)\s*秒前"""), "$1s ago")
-            .replace(Regex("""(\d+)\s*分钟前"""), "$1m ago")
-            .replace(Regex("""(\d+)\s*小时前"""), "$1h ago")
-            .replace(Regex("""(\d+)\s*天前"""), "$1d ago")
-            .replace(Regex("""(\d+)\s*周前"""), "$1w ago")
-            .replace(Regex("""(\d+)\s*个?月前"""), "$1mo ago")
-            .replace(Regex("""(\d+)\s*年前"""), "$1y ago")
+            .replace(REL_SEC_REGEX, "$1s ago")
+            .replace(REL_MIN_REGEX, "$1m ago")
+            .replace(REL_HOUR_REGEX, "$1h ago")
+            .replace(REL_DAY_REGEX, "$1d ago")
+            .replace(REL_WEEK_REGEX, "$1w ago")
+            .replace(REL_MONTH_REGEX, "$1mo ago")
+            .replace(REL_YEAR_REGEX, "$1y ago")
             .let { result ->
                 if (CJK_REGEX.containsMatchIn(result)) {
                     cleanPunctuation(CJK_REGEX.replace(result, " ")).ifBlank { "Recently" }
@@ -744,13 +760,13 @@ object DramaTranslator {
 
     private fun buildInstantAuthorFallback(author: String): String {
         val pinyin = transliterateHanToLatin(author)
-            .replace(Regex("[^A-Za-z0-9]"), "")
+            .replace(NON_ALNUM_REGEX, "")
             .take(24)
         if (pinyin.isNotBlank() && !CJK_REGEX.containsMatchIn(pinyin)) {
             return pinyin
         }
         val titleFallback = buildInstantTitleFallback(author)
-            .replace(Regex("[^A-Za-z0-9]"), "")
+            .replace(NON_ALNUM_REGEX, "")
             .take(24)
         if (titleFallback.isNotBlank() && !titleFallback.equals("ShortDrama", ignoreCase = true)) {
             return titleFallback
@@ -765,7 +781,7 @@ object DramaTranslator {
             val transliterator = android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII")
             val raw = transliterator.transliterate(text).orEmpty()
             val cleaned = cleanPunctuation(CJK_REGEX.replace(raw, " "))
-            cleaned.split(Regex("\\s+"))
+            cleaned.split(WHITESPACE_REGEX)
                 .filter { it.isNotBlank() }
                 .joinToString(" ") { token ->
                     token.replaceFirstChar { ch ->
@@ -814,7 +830,7 @@ object DramaTranslator {
                 matches.add(cn)
             }
         }
-        val words = q.split(Regex("\\s+")).filter { it.length >= 3 }
+        val words = q.split(WHITESPACE_REGEX).filter { it.length >= 3 }
         for (word in words) {
             KNOWN_TAGS.forEach { (cn, en) ->
                 if (en.lowercase().contains(word)) {
@@ -844,7 +860,7 @@ object DramaTranslator {
     }
 
     private fun collapseDuplicateWords(text: String): String {
-        val tokens = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val tokens = text.split(WHITESPACE_REGEX).filter { it.isNotBlank() }
         if (tokens.size <= 1) return text
         val result = ArrayList<String>(tokens.size)
         for (token in tokens) {
@@ -874,13 +890,13 @@ object DramaTranslator {
 
     private fun cleanPunctuation(text: String): String {
         return text
-            .replace(Regex("[《》【】\\[\\]]"), "")
-            .replace(Regex("[“”]"), "\"")
-            .replace(Regex("[‘’]"), "'")
-            .replace(Regex("\\s*[、，,]+\\s*"), ", ")
-            .replace(Regex("\\s*[。]+\\s*"), ". ")
-            .replace(Regex("\\s*[:：]+\\s*"), ": ")
-            .replace(Regex("\\s+"), " ")
+            .replace(BRACKET_PUNCT_REGEX, "")
+            .replace(DOUBLE_QUOTE_REGEX, "\"")
+            .replace(SINGLE_QUOTE_REGEX, "'")
+            .replace(COMMA_PUNCT_REGEX, ", ")
+            .replace(PERIOD_PUNCT_REGEX, ". ")
+            .replace(COLON_PUNCT_REGEX, ": ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim(' ', ':', '.', ',', ';', '-', '#', '(', ')', '（', '）')
     }
 }

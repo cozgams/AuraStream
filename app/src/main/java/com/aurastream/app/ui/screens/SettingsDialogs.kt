@@ -413,7 +413,7 @@ internal fun SettingsStorageOverviewBar(
                 .clip(RoundedCornerShape(50))
                 .background(auraColors.surface3)
         ) {
-            if (downloadsBytes > 0L) {
+            if (safeDownloads > 0L) {
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
@@ -421,7 +421,7 @@ internal fun SettingsStorageOverviewBar(
                         .background(auraColors.accent)
                 )
             }
-            if (tempCacheBytes > 0L) {
+            if (safeCache > 0L) {
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
@@ -429,8 +429,8 @@ internal fun SettingsStorageOverviewBar(
                         .background(auraColors.warning)
                 )
             }
-            val remainingWeight = (1f - (if (downloadsBytes > 0L) downloadsFraction.coerceAtLeast(0.03f) else 0f) -
-                (if (tempCacheBytes > 0L) cacheFraction.coerceAtLeast(0.03f) else 0f)).coerceAtLeast(0.01f)
+            val remainingWeight = (1f - (if (safeDownloads > 0L) downloadsFraction.coerceAtLeast(0.03f) else 0f) -
+                (if (safeCache > 0L) cacheFraction.coerceAtLeast(0.03f) else 0f)).coerceAtLeast(0.01f)
             Spacer(modifier = Modifier.weight(remainingWeight))
         }
 
@@ -443,12 +443,12 @@ internal fun SettingsStorageOverviewBar(
             StorageLegendItem(
                 dotColor = auraColors.accent,
                 label = "Downloads",
-                value = formatBytes(downloadsBytes)
+                value = formatBytes(safeDownloads)
             )
             StorageLegendItem(
                 dotColor = auraColors.warning,
                 label = "Temp Cache",
-                value = formatBytes(tempCacheBytes)
+                value = formatBytes(safeCache)
             )
         }
     }
@@ -487,6 +487,9 @@ internal fun SettingsAboutDialog(
     val auraColors = LocalAuraColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = auraColors.surface1,
+        titleContentColor = auraColors.textPrimary,
+        textContentColor = auraColors.textSecondary,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Image(
@@ -544,9 +547,13 @@ internal fun SettingsAboutDialog(
         confirmButton = {
             Button(
                 onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = auraColors.accent,
+                    contentColor = auraColors.onAccent
+                ),
                 modifier = Modifier.heightIn(min = 48.dp)
             ) {
-                Text("Done")
+                Text("Done", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -555,11 +562,12 @@ internal fun SettingsAboutDialog(
                     onDismiss()
                     AppUpdater.openOfficialDownloadPage(context)
                 },
+                colors = ButtonDefaults.textButtonColors(contentColor = auraColors.accent),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("about_visit_store_button")
             ) {
-                Text("Visit Store")
+                Text("Visit Store", fontWeight = FontWeight.SemiBold)
             }
         }
     )
@@ -579,6 +587,9 @@ internal fun SettingsUpdateDialog(
 
     AlertDialog(
         onDismissRequest = { if (!updateState.isDownloading) onDismiss() },
+        containerColor = auraColors.surface1,
+        titleContentColor = auraColors.textPrimary,
+        textContentColor = auraColors.textSecondary,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -644,11 +655,13 @@ internal fun SettingsUpdateDialog(
             if (updateState.isDownloading) {
                 OutlinedButton(
                     onClick = { viewModel.cancelAppUpdateDownload() },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = auraColors.accent),
+                    border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.5f)),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("settings_update_cancel_button")
                 ) {
-                    Text("Cancel")
+                    Text("Cancel", fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 Button(
@@ -659,11 +672,18 @@ internal fun SettingsUpdateDialog(
                             viewModel.downloadAndInstallAppUpdate(context)
                         }
                     },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = auraColors.accent,
+                        contentColor = auraColors.onAccent
+                    ),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("settings_update_install_button")
                 ) {
-                    Text(if (isReadyToInstall) "Install Update" else "Download & Install")
+                    Text(
+                        text = if (isReadyToInstall) "Install Update" else "Download & Install",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         },
@@ -672,14 +692,16 @@ internal fun SettingsUpdateDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = { AppUpdater.openOfficialDownloadPage(context) },
+                        colors = ButtonDefaults.textButtonColors(contentColor = auraColors.accent),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("settings_update_store_button")
                     ) {
-                        Text("Store Page")
+                        Text("Store Page", fontWeight = FontWeight.SemiBold)
                     }
                     TextButton(
                         onClick = onDismiss,
+                        colors = ButtonDefaults.textButtonColors(contentColor = auraColors.textSecondary),
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text("Later")

@@ -323,6 +323,14 @@ fun AuraStreamRoot() {
             }
         }
         else -> {
+            LaunchedEffect(Unit) {
+                val window = (context as? Activity)?.window
+                if (window != null) {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = true
+                    controller.isAppearanceLightNavigationBars = true
+                }
+            }
             AuraStreamTheme(
                 themePreference = ThemePreference.LIGHT,
                 accentColor = AccentColor.BLUE
@@ -430,15 +438,7 @@ fun AuraStreamApp(
             isOverlaySheetOpen = false
         }
 
-        LaunchedEffect(auraColors.isDark, isOverVideo) {
-            val window = (context as? Activity)?.window
-            if (window != null) {
-                val controller = WindowCompat.getInsetsController(window, window.decorView)
-                val lightIcons = !auraColors.isDark && !isOverVideo
-                controller.isAppearanceLightStatusBars = lightIcons
-                controller.isAppearanceLightNavigationBars = lightIcons
-            }
-        }
+        // System bar icon contrast is synced below once responsive dock visibility is known
 
         // Graceful Back navigation & double-tap exit on Home tab (v0.1.9)
         BackHandler(enabled = true) {
@@ -469,6 +469,14 @@ fun AuraStreamApp(
             val isVideoSceneHidden = isInPipMode || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+            LaunchedEffect(auraColors.isDark, isOverVideo, showMobileBottomBar) {
+                val window = (context as? Activity)?.window
+                if (window != null) {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = !auraColors.isDark && !isOverVideo
+                    controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!isOverVideo || showMobileBottomBar)
+                }
+            }
             val activeDownloads = uiState.activeDownloads.values
             val hasFailedDownloads = activeDownloads.any { it.failedReason != null }
             val hasRunningDownloads = activeDownloads.any {
@@ -788,17 +796,20 @@ private fun AuraBottomNavBar(
     val navItems = BOTTOM_NAV_ITEMS
 
     if (isVideoOverlay) {
+        val useLightDock = !auraColors.isDark
+        val dockBg = if (useLightDock) Color(0xF5FFFFFF) else Color(0xEB05070B)
+        val dividerColor = if (useLightDock) auraColors.accent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.10f)
         Column(
             modifier = modifier
                 .fillMaxWidth()
-                .background(Color(0xEB05070B))
+                .background(dockBg)
                 .navigationBarsPadding()
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(0.6.dp)
-                    .background(Color.White.copy(alpha = 0.10f))
+                    .height(0.8.dp)
+                    .background(dividerColor)
             )
             Row(
                 modifier = Modifier
@@ -811,7 +822,12 @@ private fun AuraBottomNavBar(
                 navItems.forEach { item ->
                     val selected = activeTab == item.tab
                     val contentTint by animateColorAsState(
-                        targetValue = if (selected) Color.White else Color.White.copy(alpha = 0.56f),
+                        targetValue = when {
+                            useLightDock && selected -> auraColors.accent
+                            useLightDock -> auraColors.textSecondary
+                            selected -> Color.White
+                            else -> Color.White.copy(alpha = 0.56f)
+                        },
                         animationSpec = tween(160),
                         label = "video_nav_tint"
                     )
@@ -842,7 +858,7 @@ private fun AuraBottomNavBar(
                                         .size(7.dp)
                                         .clip(CircleShape)
                                         .background(profileBadgeColor)
-                                        .border(1.dp, Color(0xEB05070B), CircleShape)
+                                        .border(1.dp, dockBg, CircleShape)
                                 )
                             }
                         }

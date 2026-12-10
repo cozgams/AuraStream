@@ -244,7 +244,7 @@ private class VideoTextureHolder(
     var bakedLetterboxZoom: Float = 1f
 )
 
-private fun applyVideoTextureTransform(
+internal fun applyVideoTextureTransform(
     textureView: TextureView,
     viewWidth: Int,
     viewHeight: Int,
@@ -291,23 +291,28 @@ private fun applyVideoTextureTransform(
 
     val finalScaleX = fitScaleX * zoomMultiplier
     val finalScaleY = fitScaleY * zoomMultiplier
+    if (!finalScaleX.isFinite() || !finalScaleY.isFinite() || finalScaleX <= 0f || finalScaleY <= 0f) return
     val pivotX = viewWidth / 2f
     val pivotY = viewHeight / 2f
 
-    val matrix = android.graphics.Matrix()
-    matrix.setScale(finalScaleX, finalScaleY, pivotX, pivotY)
-    textureView.setTransform(matrix)
-    textureView.invalidate()
+    runCatching {
+        val matrix = android.graphics.Matrix()
+        matrix.setScale(finalScaleX, finalScaleY, pivotX, pivotY)
+        textureView.setTransform(matrix)
+        textureView.invalidate()
+    }
 }
 
 internal fun detectBakedLetterboxZoom(bitmap: android.graphics.Bitmap): Float {
+    if (bitmap.isRecycled) return 1f
     val w = bitmap.width
     val h = bitmap.height
     if (w < 16 || h < 32) return 1f
 
     // Single batch JNI copy into IntArray instead of hundreds of per-pixel bitmap.getPixel(x, y) calls
-    val pixels = IntArray(w * h)
-    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+    val pixels = runCatching {
+        IntArray(w * h).also { bitmap.getPixels(it, 0, w, 0, 0, w, h) }
+    }.getOrNull() ?: return 1f
 
     fun isRowBlack(y: Int): Boolean {
         var darkPixels = 0
@@ -548,7 +553,11 @@ fun HomeFeedScreen(
     DisposableEffect(sharedExoPlayer, context) {
         val appContext = context.applicationContext
         onDispose {
-            CoroutineScope(Dispatchers.IO).launch {
+            CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() +
+                    Dispatchers.IO +
+                    kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+            ).launch {
                 runCatching { WifiTurboController.setPlaybackTurboActive(appContext, false) }
             }
             runCatching {
@@ -619,7 +628,7 @@ fun HomeFeedScreen(
     }
 
     val safeCurrentPage by remember(feedItems.size) {
-        derivedStateOf { pagerState.currentPage.coerceIn(0, feedItems.size - 1) }
+        derivedStateOf { pagerState.currentPage.coerceIn(0, (feedItems.size - 1).coerceAtLeast(0)) }
     }
 
     LaunchedEffect(safeCurrentPage, feedItems.size, contextItems, uiState.hasMoreHome) {
@@ -1058,7 +1067,16 @@ fun HomeFeedScreen(
                 if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
                     val targetIdx = contextEpisodeNumbers.indexOf(targetEp)
                     if (targetIdx in feedItems.indices) {
-                        coroutineScope.launch { pagerState.animateScrollToPage(targetIdx) }
+                        coroutineScope.launch {
+                            try {
+                                if (targetIdx in 0 until pagerState.pageCount) {
+                                    pagerState.animateScrollToPage(targetIdx)
+                                }
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                            }
+                        }
                     } else {
                         viewModel.selectEpisode(currentVideo, targetEp)
                     }
@@ -1425,8 +1443,17 @@ fun HomeFeedScreen(
                     onSelectEpisode = { ep ->
                         val offlineIdx = contextEpisodeNumbers?.indexOf(ep) ?: -1
                         if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
-                            if (offlineIdx >= 0) {
-                                coroutineScope.launch { pagerState.animateScrollToPage(offlineIdx) }
+                            if (offlineIdx in feedItems.indices) {
+                                coroutineScope.launch {
+                                    try {
+                                        if (offlineIdx in 0 until pagerState.pageCount) {
+                                            pagerState.animateScrollToPage(offlineIdx)
+                                        }
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                    }
+                                }
                             } else {
                                 viewModel.showToast("Episode $ep is not downloaded for offline viewing")
                             }
@@ -1796,17 +1823,19 @@ private fun DramaPlayerPage(
                     if (ratio.isFinite() && ratio > 0.1f) {
                         videoAspectRatio = ratio
                     }
-                    if (exoPlayer.playbackState == Player.STATE_READY) {
+                    if (runCatching { exoPlayer.playbackState }.getOrDefault(Player.STATE_IDLE) == Player.STATE_READY) {
                         firstFrameRendered = true
                         isBuffering = false
                     }
                 }
             }
             if (isPreparedForActiveStream()) {
-                syncReadyFrameAndAspect(exoPlayer.videoSize)
-                if (exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying) {
-                    firstFrameRendered = true
-                    isBuffering = false
+                runCatching {
+                    syncReadyFrameAndAspect(exoPlayer.videoSize)
+                    if (exoPlayer.playbackState == Player.STATE_READY && exoPlayer.isPlaying) {
+                        firstFrameRendered = true
+                        isBuffering = false
+                    }
                 }
             }
 
@@ -1817,10 +1846,12 @@ private fun DramaPlayerPage(
 
                 override fun onIsPlayingChanged(playingNow: Boolean) {
                     if (!isPreparedForActiveStream()) return
-                    val readyPlaying = playingNow && exoPlayer.playbackState == Player.STATE_READY
+                    val readyPlaying = playingNow &&
+                        runCatching { exoPlayer.playbackState == Player.STATE_READY }.getOrDefault(false)
                     if (readyPlaying) {
                         isBuffering = false
-                        if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) {
+                        val vSize = runCatching { exoPlayer.videoSize }.getOrNull()
+                        if (vSize != null && vSize.width > 0 && vSize.height > 0) {
                             firstFrameRendered = true
                         }
                     }
@@ -1842,16 +1873,17 @@ private fun DramaPlayerPage(
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
                         isBuffering = false
-                        syncReadyFrameAndAspect(exoPlayer.videoSize)
+                        runCatching { syncReadyFrameAndAspect(exoPlayer.videoSize) }
                         val dur = runCatching { (exoPlayer.duration.coerceAtLeast(0L) / 1000L).toInt() }.getOrDefault(0)
                         if (dur > 0) {
                             timelineState.durationSec = dur
                             val skipSec = latestAutoSkipIntroSec
+                            val currentPosMs = runCatching { exoPlayer.currentPosition }.getOrDefault(Long.MAX_VALUE)
                             if (!appliedIntroSkip &&
                                 skipSec > 0 &&
                                 viewModel.getResumePositionSec(video.id, epNum) == 0 &&
                                 dur > skipSec + 6 &&
-                                exoPlayer.currentPosition < 2_500L
+                                currentPosMs < 2_500L
                             ) {
                                 appliedIntroSkip = true
                                 runCatching {
@@ -1951,9 +1983,9 @@ private fun DramaPlayerPage(
                     }
                 }
             }
-            exoPlayer.addListener(listener)
+            runCatching { exoPlayer.addListener(listener) }
             onDispose {
-                exoPlayer.removeListener(listener)
+                runCatching { exoPlayer.removeListener(listener) }
             }
         }
     }
@@ -2081,14 +2113,14 @@ private fun DramaPlayerPage(
             val loadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
             }.getOrNull()
-            val effectiveSpeedNow = if (isHolding2x) 2.0f else pageState.playbackSpeed
+            val effectiveSpeedNow = (if (isHolding2x) 2.0f else pageState.playbackSpeed).coerceIn(0.25f, 4.0f)
 
             val shouldPlayNow = isPlaying
             val videoAlreadyPrepared = lastPreparedUrl == activeStreamUrl &&
                 loadedUri == expectedMediaUri &&
-                exoPlayer.playbackState != Player.STATE_IDLE
+                runCatching { exoPlayer.playbackState != Player.STATE_IDLE }.getOrDefault(false)
             val resolvedStartPosMs = if (videoAlreadyPrepared) {
-                exoPlayer.currentPosition.coerceAtLeast(0L)
+                runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
             } else {
                 val savedResumeSec = maxOf(
                     viewModel.getResumePositionSec(video.id, epNum),
@@ -2107,9 +2139,11 @@ private fun DramaPlayerPage(
 
             val videoVolume = if (pageState.isMuted) 0f else 1f
             if (videoAlreadyPrepared) {
-                exoPlayer.volume = videoVolume
-                exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeedNow)
-                exoPlayer.playWhenReady = shouldPlayNow
+                runCatching {
+                    exoPlayer.volume = videoVolume
+                    exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeedNow)
+                    exoPlayer.playWhenReady = shouldPlayNow
+                }
                 return@LaunchedEffect
             }
 
@@ -2784,7 +2818,7 @@ private fun DramaPlayerPage(
                     }
                     container.addView(textureView)
                     container.tag = holder
-                    exoPlayer.setVideoTextureView(textureView)
+                    runCatching { exoPlayer.setVideoTextureView(textureView) }
                     activeTextureViewRef = textureView
                     container
                 },
@@ -2793,7 +2827,7 @@ private fun DramaPlayerPage(
                     val textureView = holder.textureView
                     if (holder.attachedPlayer !== exoPlayer) {
                         holder.attachedPlayer = exoPlayer
-                        exoPlayer.setVideoTextureView(textureView)
+                        runCatching { exoPlayer.setVideoTextureView(textureView) }
                     }
                     activeTextureViewRef = textureView
                     holder.videoAspectRatio = videoAspectRatio
@@ -2875,6 +2909,19 @@ private fun DramaPlayerPage(
                     }.getOrDefault(0.5f)
                 }
             }
+            val applyWindowBrightness: (Float) -> Boolean = { updated ->
+                if (activity.isFinishing || activity.isDestroyed) {
+                    false
+                } else {
+                    runCatching {
+                        val win = activity.window ?: return@runCatching false
+                        val lp = win.attributes ?: return@runCatching false
+                        lp.screenBrightness = updated
+                        win.attributes = lp
+                        true
+                    }.getOrDefault(false)
+                }
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
@@ -2885,15 +2932,13 @@ private fun DramaPlayerPage(
                             val down = awaitFirstDown(requireUnconsumed = true)
                             val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
                                 change.consume()
-                                val win = activity.window ?: return@awaitVerticalTouchSlopOrCancellation
-                                val lp = win.attributes
                                 val current = readEffectiveBrightness()
                                 val updated = (current - overSlop / 480f).coerceIn(0.05f, 1.0f)
-                                lp.screenBrightness = updated
-                                win.attributes = lp
-                                brightnessHudValue = updated
-                                brightnessHudTick++
-                                userInteractionTick++
+                                if (applyWindowBrightness(updated)) {
+                                    brightnessHudValue = updated
+                                    brightnessHudTick++
+                                    userInteractionTick++
+                                }
                             }
                             if (drag != null) {
                                 var pointerId = drag.id
@@ -2904,12 +2949,9 @@ private fun DramaPlayerPage(
                                     val dy = change.positionChange().y
                                     if (dy != 0f) {
                                         change.consume()
-                                        val win = activity.window ?: break
-                                        val lp = win.attributes
                                         val current = readEffectiveBrightness()
                                         val updated = (current - dy / 480f).coerceIn(0.05f, 1.0f)
-                                        lp.screenBrightness = updated
-                                        win.attributes = lp
+                                        if (!applyWindowBrightness(updated)) break
                                         brightnessHudValue = updated
                                         brightnessHudTick++
                                         userInteractionTick++
@@ -3204,6 +3246,7 @@ private fun ActivePlayerOverlayLayer(
                     val centerX = if (isLeftSeek) -size.width * 0.24f else size.width * 1.24f
                     val baseRadius = size.height * 0.40f
                     val expandedRadius = baseRadius * (0.94f + 0.12f * waveProgress)
+                    if (expandedRadius <= 0f) return@Canvas
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(
