@@ -1,5 +1,6 @@
 package com.aurastream.app.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -507,6 +508,7 @@ private fun FeaturedHeroCarousel(
 ) {
     val auraColors = LocalAuraColors.current
     val pagerState = rememberPagerState(pageCount = { items.size })
+    val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(pagerState, items.size) {
         if (items.size <= 1) return@LaunchedEffect
@@ -596,51 +598,54 @@ private fun FeaturedHeroCarousel(
                     )
                 }
             } else {
-                // Split Editorial Hero Card for Light Mode: full clarity artwork above crisp white info footer
-                Column(
+                // Split Editorial Hero Card for Light Mode: elevated surface with full clarity artwork above crisp info footer
+                Surface(
+                    onClick = { onWatch(card) },
+                    shape = RoundedCornerShape(22.dp),
+                    color = auraColors.surface1,
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, heroBorder),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(auraColors.surface1)
-                        .border(1.dp, heroBorder, RoundedCornerShape(22.dp))
-                        .clickable { onWatch(card) }
                         .testTag("hero_card_${card.id}")
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1.92f)
-                    ) {
-                        DecryptingCoverImage(
-                            coverUrl = card.cover,
-                            title = card.title,
-                            seedId = card.id,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        HeroBadgesRow(
-                            card = card,
-                            pillBg = pillBg,
-                            pillBorder = pillBorder,
-                            pillFg = pillFg,
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Box(
                             modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(12.dp)
+                                .fillMaxWidth()
+                                .aspectRatio(1.92f)
+                        ) {
+                            DecryptingCoverImage(
+                                coverUrl = card.cover,
+                                title = card.title,
+                                seedId = card.id,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            HeroBadgesRow(
+                                card = card,
+                                pillBg = pillBg,
+                                pillBorder = pillBorder,
+                                pillFg = pillFg,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(12.dp)
+                            )
+                        }
+                        HeroInfoBlock(
+                            card = card,
+                            isSaved = isSaved,
+                            titleFg = auraColors.textPrimary,
+                            subFg = auraColors.textSecondary,
+                            pillBg = auraColors.surface2,
+                            pillBorder = auraColors.borderSubtle,
+                            pillFg = auraColors.textPrimary,
+                            onWatch = { onWatch(card) },
+                            onToggleSave = { onToggleSave(card) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp)
                         )
                     }
-                    HeroInfoBlock(
-                        card = card,
-                        isSaved = isSaved,
-                        titleFg = auraColors.textPrimary,
-                        subFg = auraColors.textSecondary,
-                        pillBg = auraColors.surface2,
-                        pillBorder = auraColors.borderSubtle,
-                        pillFg = auraColors.textPrimary,
-                        onWatch = { onWatch(card) },
-                        onToggleSave = { onToggleSave(card) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp)
-                    )
                 }
             }
         }
@@ -654,18 +659,35 @@ private fun FeaturedHeroCarousel(
                 items.indices.forEach { dotIdx ->
                     val selected = pagerState.currentPage == dotIdx
                     val dotWidth by animateDpAsState(
-                        targetValue = if (selected) 20.dp else 6.dp,
+                        targetValue = if (selected) 22.dp else 7.dp,
                         animationSpec = tween(durationMillis = 220),
                         label = "heroDotWidth"
                     )
                     Box(
                         modifier = Modifier
-                            .padding(horizontal = 3.dp)
-                            .width(dotWidth)
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(if (selected) auraColors.accent else auraColors.textMuted.copy(alpha = 0.35f))
-                    )
+                            .height(48.dp)
+                            .widthIn(min = 24.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                coroutineScope.launch {
+                                    runCatching { pagerState.animateScrollToPage(dotIdx) }
+                                }
+                            }
+                            .padding(horizontal = 4.dp)
+                            .testTag("hero_dot_$dotIdx"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(dotWidth)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (selected) auraColors.accent
+                                    else auraColors.textMuted.copy(alpha = 0.35f)
+                                )
+                        )
+                    }
                 }
             }
         }

@@ -84,6 +84,7 @@ object HybridDramaTranslator {
     private val batchSchedulerLock = Any()
     private var scheduledBatchJob: Job? = null
     private var scheduledPersistJob: Job? = null
+    private val dirtyPersistRequested = AtomicBoolean(false)
 
     private val versionCounter = AtomicLong(0L)
     private val _translationVersion = MutableStateFlow(0L)
@@ -270,6 +271,7 @@ object HybridDramaTranslator {
             scheduledBatchJob = null
             scheduledPersistJob?.cancel()
             scheduledPersistJob = null
+            dirtyPersistRequested.set(false)
         }
         cache.clear()
         searchExpansionCache.clear()
@@ -289,13 +291,15 @@ object HybridDramaTranslator {
         synchronized(batchSchedulerLock) {
             if (scheduledBatchJob?.isActive == true) return
             scheduledBatchJob = scope.launch {
+                var completedNormally = false
                 try {
                     delay(BATCH_DEBOUNCE_MS)
                     processPendingBatches()
+                    completedNormally = true
                 } finally {
                     synchronized(batchSchedulerLock) {
                         scheduledBatchJob = null
-                        if (pendingQueue.isNotEmpty()) {
+                        if (completedNormally && pendingQueue.isNotEmpty() && testBatchTranslatorOverride != null) {
                             scheduleBatchFlush()
                         }
                     }
@@ -430,11 +434,24 @@ object HybridDramaTranslator {
 
     private fun schedulePersistToDisk() {
         if (prefs == null) return
+        dirtyPersistRequested.set(true)
         synchronized(batchSchedulerLock) {
             if (scheduledPersistJob?.isActive == true) return
             scheduledPersistJob = scope.launch {
-                delay(1_200L)
-                persistCacheNow()
+                var completedNormally = false
+                try {
+                    delay(1_200L)
+                    dirtyPersistRequested.set(false)
+                    persistCacheNow()
+                    completedNormally = true
+                } finally {
+                    synchronized(batchSchedulerLock) {
+                        scheduledPersistJob = null
+                        if (completedNormally && dirtyPersistRequested.get()) {
+                            schedulePersistToDisk()
+                        }
+                    }
+                }
             }
         }
     }

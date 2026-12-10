@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -606,6 +608,8 @@ private fun AdsterraWebBannerCard(
     var adReady by remember(placementKey, provider) { mutableStateOf(false) }
     var adFailed by remember(placementKey, provider) { mutableStateOf(false) }
     val webViewDisposed = remember(placementKey, provider, htmlPayload) { AtomicBoolean(false) }
+    val trackedPopups = remember(placementKey, provider, htmlPayload) { mutableListOf<WebView>() }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val baseUrl = remember { com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL }
 
     LaunchedEffect(placementKey, provider) {
@@ -698,6 +702,7 @@ private fun AdsterraWebBannerCard(
                         val popupDestroyed = AtomicBoolean(false)
                         fun destroyPopupOnce(popup: WebView?) {
                             if (popup != null && popupDestroyed.compareAndSet(false, true)) {
+                                synchronized(trackedPopups) { trackedPopups.remove(popup) }
                                 runCatching {
                                     popup.stopLoading()
                                     (popup.parent as? ViewGroup)?.removeView(popup)
@@ -705,7 +710,6 @@ private fun AdsterraWebBannerCard(
                                 }
                             }
                         }
-                        val appCtx = context.applicationContext
                         val popupWebView = runCatching {
                             WebView(context).apply {
                                 webViewClient = object : WebViewClient() {
@@ -718,7 +722,7 @@ private fun AdsterraWebBannerCard(
                                         if (resolved.startsWith("https://", ignoreCase = true) ||
                                             resolved.startsWith("http://", ignoreCase = true)
                                         ) {
-                                            AuraAdsManager.openExternalAdUrl(context = appCtx, rawUrl = resolved)
+                                            AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
                                         }
                                         destroyPopupOnce(popup)
                                         return true
@@ -733,7 +737,7 @@ private fun AdsterraWebBannerCard(
                                     }
 
                                     override fun onPageFinished(popup: WebView?, url: String?) {
-                                        popup?.postDelayed({ destroyPopupOnce(popup) }, 1_500L)
+                                        mainHandler.postDelayed({ destroyPopupOnce(popup) }, 1_500L)
                                     }
 
                                     override fun onRenderProcessGone(
@@ -746,7 +750,8 @@ private fun AdsterraWebBannerCard(
                                 }
                             }
                         }.getOrNull() ?: return false
-                        view?.postDelayed({ destroyPopupOnce(popupWebView) }, 5_000L)
+                        synchronized(trackedPopups) { trackedPopups.add(popupWebView) }
+                        mainHandler.postDelayed({ destroyPopupOnce(popupWebView) }, 5_000L)
                         return runCatching {
                             transport.webView = popupWebView
                             resultMsg.sendToTarget()
@@ -777,7 +782,7 @@ private fun AdsterraWebBannerCard(
                             targetUrl.startsWith("http://", ignoreCase = true)
                         val resolved = AuraAdsManager.resolveNonHttpOfferUrl(targetUrl) ?: targetUrl
                         if (request?.isForMainFrame == true || !isHttpScheme) {
-                            AuraAdsManager.openExternalAdUrl(context = context.applicationContext, rawUrl = resolved)
+                            AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
                             return true
                         }
                         return false
@@ -877,6 +882,16 @@ private fun AdsterraWebBannerCard(
         onDispose {
             webViewDisposed.set(true)
             lifecycleOwner.lifecycle.removeObserver(observer)
+            val popupsToClean = synchronized(trackedPopups) {
+                trackedPopups.toList().also { trackedPopups.clear() }
+            }
+            popupsToClean.forEach { popup ->
+                runCatching {
+                    popup.stopLoading()
+                    (popup.parent as? ViewGroup)?.removeView(popup)
+                    popup.destroy()
+                }
+            }
             runCatching {
                 webView.stopLoading()
                 webView.loadUrl("about:blank")
@@ -1012,7 +1027,7 @@ internal fun DirectLinkNativeBannerCard(
                     text = copy.cta,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
-                    color = Color.White
+                    color = auraColors.onAccent
                 )
             }
         }

@@ -36,17 +36,19 @@ object EpisodeReleaseNotifier {
         if (withUpdates.isEmpty()) return null
         if (withUpdates.size == 1) {
             val item = withUpdates.first()
-            val delta = item.newEpisodeCount
-            val nextEp = (item.latestSeenEpisodeCount + 1).coerceAtMost(item.lastKnownEpisodeCount)
+            val delta = item.newEpisodeCount.coerceAtLeast(1)
+            val latestEp = item.lastKnownEpisodeCount.coerceAtLeast(1)
+            val nextEp = (item.latestSeenEpisodeCount.coerceAtLeast(0) + 1).coerceIn(1, latestEp)
+            val dramaTitle = item.title.trim().ifBlank { "Reminded Drama" }
             val title = if (delta == 1) {
                 "New Episode Released"
             } else {
                 "$delta New Episodes Released"
             }
-            val body = if (delta == 1) {
-                "${item.title} · Episode $nextEp is ready to watch"
+            val body = if (delta == 1 || nextEp >= latestEp) {
+                "$dramaTitle · Episode $nextEp is ready to watch"
             } else {
-                "${item.title} · Episodes $nextEp-${item.lastKnownEpisodeCount} are ready to watch"
+                "$dramaTitle · Episodes $nextEp-$latestEp are ready to watch"
             }
             return ReleaseNotificationCopy(
                 title = title,
@@ -54,11 +56,12 @@ object EpisodeReleaseNotifier {
                 targetVideoId = item.videoId
             )
         }
-        val totalNew = withUpdates.sumOf { it.newEpisodeCount }
+        val totalNew = withUpdates.sumOf { it.newEpisodeCount.coerceAtLeast(1) }
         val lead = withUpdates.first()
+        val leadTitle = lead.title.trim().ifBlank { "Reminded Drama" }
         val others = withUpdates.size - 1
         val title = "$totalNew New Episodes Available"
-        val body = "${lead.title} and $others more reminded ${if (others == 1) "drama" else "dramas"} updated"
+        val body = "$leadTitle and $others more reminded ${if (others == 1) "drama" else "dramas"} updated"
         return ReleaseNotificationCopy(
             title = title,
             body = body,

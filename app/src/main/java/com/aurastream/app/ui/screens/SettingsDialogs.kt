@@ -14,8 +14,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -358,11 +361,34 @@ internal fun SettingsStorageOverviewBar(
     val auraColors = LocalAuraColors.current
     val safeDownloads = downloadsBytes.coerceAtLeast(0L)
     val safeCache = tempCacheBytes.coerceAtLeast(0L)
-    val safeFree = freeBytes.coerceAtLeast(0L)
+    val hasMeasuredFree = freeBytes >= 0L
+    val safeFree = if (hasMeasuredFree) freeBytes else 0L
     val totalUsed = (safeDownloads + safeCache).coerceAtLeast(0L)
-    val scaleDenom = (totalUsed + safeFree).coerceAtLeast(1L).toFloat()
-    val downloadsFraction = (safeDownloads.toFloat() / scaleDenom).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-    val cacheFraction = (safeCache.toFloat() / scaleDenom).takeIf { it.isFinite() }?.coerceIn(0f, (1f - downloadsFraction).coerceAtLeast(0f)) ?: 0f
+    val scaleDenom = if (hasMeasuredFree) {
+        (totalUsed + safeFree).coerceAtLeast(1L).toFloat()
+    } else {
+        // While device free storage is still being measured, show app usage as a subtle bar instead of 100% full
+        (totalUsed.coerceAtLeast(1L) * 4L).toFloat()
+    }
+    val rawDownloadsFraction = (safeDownloads.toFloat() / scaleDenom).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    val rawCacheFraction = (safeCache.toFloat() / scaleDenom).takeIf { it.isFinite() }
+        ?.coerceIn(0f, (1f - rawDownloadsFraction).coerceAtLeast(0f)) ?: 0f
+
+    val targetDownloadsWeight = if (safeDownloads > 0L) rawDownloadsFraction.coerceAtLeast(0.03f) else 0f
+    val targetCacheWeight = if (safeCache > 0L) rawCacheFraction.coerceAtLeast(0.03f) else 0f
+    val animatedDownloadsWeight by animateFloatAsState(
+        targetValue = targetDownloadsWeight,
+        animationSpec = tween(durationMillis = 360),
+        label = "storageDownloadsBarWeight"
+    )
+    val animatedCacheWeight by animateFloatAsState(
+        targetValue = targetCacheWeight,
+        animationSpec = tween(durationMillis = 360),
+        label = "storageCacheBarWeight"
+    )
+    val remainingWeight = (1f - animatedDownloadsWeight - animatedCacheWeight).coerceAtLeast(0f)
+    val safeEpCount = episodeCount.coerceAtLeast(0)
+    val episodeCountLabel = if (safeEpCount == 1) "1 saved ep" else "$safeEpCount saved eps"
 
     Column(
         modifier = Modifier
@@ -375,7 +401,7 @@ internal fun SettingsStorageOverviewBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = formatBytes(totalUsed),
                     style = MaterialTheme.typography.headlineSmall,
@@ -383,25 +409,26 @@ internal fun SettingsStorageOverviewBar(
                     color = auraColors.textPrimary
                 )
                 Text(
-                    text = "Used by AuraStream ($episodeCount saved eps)",
+                    text = "Used by AuraStream ($episodeCountLabel)",
                     style = MaterialTheme.typography.bodySmall,
-                    color = auraColors.textMuted
+                    color = auraColors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            if (freeBytes >= 0L) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = auraColors.surface2
-                ) {
-                    Text(
-                        text = "${formatBytes(freeBytes)} free",
-                        fontFamily = JetBrainsMono,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = auraColors.textSecondary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = auraColors.surface2
+            ) {
+                Text(
+                    text = if (hasMeasuredFree) "${formatBytes(safeFree)} free" else "Measuring...",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = auraColors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
             }
         }
 
@@ -413,25 +440,25 @@ internal fun SettingsStorageOverviewBar(
                 .clip(RoundedCornerShape(50))
                 .background(auraColors.surface3)
         ) {
-            if (safeDownloads > 0L) {
+            if (animatedDownloadsWeight > 0.001f) {
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .weight(downloadsFraction.coerceAtLeast(0.03f))
+                        .weight(animatedDownloadsWeight)
                         .background(auraColors.accent)
                 )
             }
-            if (safeCache > 0L) {
+            if (animatedCacheWeight > 0.001f) {
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .weight(cacheFraction.coerceAtLeast(0.03f))
+                        .weight(animatedCacheWeight)
                         .background(auraColors.warning)
                 )
             }
-            val remainingWeight = (1f - (if (safeDownloads > 0L) downloadsFraction.coerceAtLeast(0.03f) else 0f) -
-                (if (safeCache > 0L) cacheFraction.coerceAtLeast(0.03f) else 0f)).coerceAtLeast(0.01f)
-            Spacer(modifier = Modifier.weight(remainingWeight))
+            if (remainingWeight > 0.001f) {
+                Spacer(modifier = Modifier.weight(remainingWeight))
+            }
         }
 
         // Legend row

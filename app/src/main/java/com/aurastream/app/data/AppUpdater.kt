@@ -759,7 +759,7 @@ object AppUpdater {
         if (!verifyApkPackageMatches(context, apkFile)) return InstallLaunchResult.FILE_INVALID
         return runCatching {
             val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
-            val launchContext: Context = hostActivity ?: context
+            val launchContext: Context = hostActivity ?: context.applicationContext
             val needsNewTask = hostActivity == null
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !launchContext.packageManager.canRequestPackageInstalls()) {

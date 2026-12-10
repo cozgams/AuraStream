@@ -210,17 +210,32 @@ suspend fun savePickedAvatarToLocalFile(
             }
 
             val dir = File(context.applicationContext.filesDir, "avatars").apply {
+                if (exists() && !isDirectory) runCatching { delete() }
                 if (!exists()) mkdirs()
             }
             val safeKey = accountKey.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "user" }
             val prefix = "avatar_${safeKey}_"
             val targetFile = File(dir, "${prefix}${System.currentTimeMillis()}.jpg")
-            FileOutputStream(targetFile).use { fos ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 90, fos)
+            val tempFile = File(dir, "${targetFile.name}.tmp")
+            val compressedOk = FileOutputStream(tempFile).use { fos ->
+                val ok = scaled.compress(Bitmap.CompressFormat.JPEG, 90, fos)
                 fos.flush()
+                ok
+            }
+            if (!compressedOk || !tempFile.isFile || tempFile.length() <= 32L) {
+                runCatching { tempFile.delete() }
+                return@runCatching null
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                runCatching { tempFile.delete() }
+            }
+            if (!targetFile.isFile || targetFile.length() <= 32L) {
+                runCatching { targetFile.delete() }
+                return@runCatching null
             }
 
-            // Remove older avatar images for this account to keep local storage clean
+            // Remove older avatar images for this account only after the new file is safely committed
             dir.listFiles()?.forEach { existing ->
                 if (existing.isFile && existing.name.startsWith(prefix) && existing.name != targetFile.name) {
                     runCatching { existing.delete() }

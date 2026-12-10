@@ -62,7 +62,7 @@ object SystemHealthChecker {
 
     private suspend fun probeCdnSpeed(): HealthCheckItem {
         val targetUrl = AuraApiClient.currentBase.ifBlank { AuraApiClient.DEFAULT_BASE }
-        val start = System.currentTimeMillis()
+        val startNs = System.nanoTime()
         val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
             AuraSecurityGuard.publicSafeNodeName(targetUrl)
         } else {
@@ -81,7 +81,7 @@ object SystemHealthChecker {
             }
             try {
                 call.execute().use { resp ->
-                    val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                    val elapsed = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                     val status = when {
                         resp.code in 200..499 && elapsed < 1200L -> HealthCheckStatus.PASS
                         resp.code in 200..499 -> HealthCheckStatus.WARN
@@ -100,7 +100,7 @@ object SystemHealthChecker {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val elapsed = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             HealthCheckItem(
                 title = "Streaming CDN",
                 status = HealthCheckStatus.FAIL,
@@ -129,8 +129,14 @@ object SystemHealthChecker {
 
     private fun probeOfflineMediaVault(context: Context): HealthCheckItem {
         return runCatching {
-            val downloadsDir = java.io.File(context.filesDir, "offline_media").apply { mkdirs() }
-            val writable = downloadsDir.exists() && downloadsDir.canWrite()
+            val downloadsDir = java.io.File(context.filesDir, "offline_media")
+            if (downloadsDir.exists() && !downloadsDir.isDirectory) {
+                runCatching { downloadsDir.delete() }
+            }
+            if (!downloadsDir.exists()) {
+                downloadsDir.mkdirs()
+            }
+            val writable = downloadsDir.isDirectory && downloadsDir.canWrite()
             val freeBytes = AuraRepository.queryAllocatableFreeBytes(context, downloadsDir)
             val freeGb = if (freeBytes > 0L) {
                 String.format(java.util.Locale.US, "%.1f GB", freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
@@ -154,11 +160,11 @@ object SystemHealthChecker {
                     detail = "Protected local media directory ready ($freeGb free)"
                 )
             }
-        }.getOrElse {
+        }.getOrElse { err ->
             HealthCheckItem(
                 title = "Offline Media Vault",
-                status = HealthCheckStatus.PASS,
-                detail = "Local storage directory ready"
+                status = HealthCheckStatus.WARN,
+                detail = "Could not verify local storage (${err.message?.take(48) ?: "access error"})"
             )
         }
     }
@@ -182,11 +188,11 @@ object SystemHealthChecker {
                 status = HealthCheckStatus.PASS,
                 detail = detail
             )
-        }.getOrElse {
+        }.getOrElse { err ->
             HealthCheckItem(
                 title = "Local Account Vault",
-                status = HealthCheckStatus.PASS,
-                detail = "Local session persistence active"
+                status = HealthCheckStatus.WARN,
+                detail = "Could not verify account vault (${err.message?.take(48) ?: "storage error"})"
             )
         }
     }

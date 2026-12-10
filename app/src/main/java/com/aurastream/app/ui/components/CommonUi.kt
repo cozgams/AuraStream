@@ -2,6 +2,7 @@ package com.aurastream.app.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -559,14 +560,24 @@ fun DramaPosterCard(
                     .testTag("save_poster_${video.id}"),
                 contentAlignment = Alignment.TopEnd
             ) {
+                val savePillBg by animateColorAsState(
+                    targetValue = if (isSaved) auraColors.accent else badgeBg,
+                    animationSpec = tween(180),
+                    label = "poster_save_pill_bg"
+                )
+                val savePillBorder by animateColorAsState(
+                    targetValue = if (isSaved) auraColors.accent else badgeBorder,
+                    animationSpec = tween(180),
+                    label = "poster_save_pill_border"
+                )
                 Row(
                     modifier = Modifier
                         .padding(7.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(if (isSaved) auraColors.accent else badgeBg)
+                        .background(savePillBg)
                         .border(
                             0.6.dp,
-                            if (isSaved) auraColors.accent else badgeBorder,
+                            savePillBorder,
                             RoundedCornerShape(50)
                         )
                         .padding(horizontal = 7.dp, vertical = 3.dp),

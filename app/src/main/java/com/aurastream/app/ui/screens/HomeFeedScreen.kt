@@ -1550,10 +1550,13 @@ fun HomeFeedScreen(
                             putExtra(Intent.EXTRA_SUBJECT, currentVideo.title)
                             putExtra(Intent.EXTRA_TEXT, shareSummary)
                         }
+                        val liveActivity = com.aurastream.app.data.AppUpdater.findActivity(context)
+                            ?.takeUnless { it.isFinishing || it.isDestroyed }
+                        val launchCtx = liveActivity ?: context.applicationContext
                         val chooser = Intent.createChooser(sendIntent, "Share Drama").apply {
-                            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (liveActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
-                        runCatching { context.startActivity(chooser) }
+                        runCatching { launchCtx.startActivity(chooser) }
                             .onFailure { viewModel.showToast("No share app available") }
                     },
                     uiState = uiState,

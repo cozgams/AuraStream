@@ -20,6 +20,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -64,6 +65,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -73,6 +75,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import android.content.ComponentCallbacks2
 import com.aurastream.app.data.AesImageDecryptor
+import com.aurastream.app.data.AppUpdater
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.AuraRepository
@@ -82,10 +85,12 @@ import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.data.ThemePreference
+import com.aurastream.app.data.WifiTurboController
 import com.aurastream.app.ui.components.AuraScrollStateStore
 import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.data.AccentColor
 import com.aurastream.app.ui.*
+import com.aurastream.app.ui.components.AuraProfileAvatar
 import com.aurastream.app.ui.components.ToastOverlay
 import com.aurastream.app.ui.screens.*
 import android.content.Intent
@@ -220,6 +225,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         onMediaKeyAction = null
+        WifiTurboController.release()
         AuraAdsManager.detachActivity(this)
         AuraAdsManager.setPipModeState(false)
         super.onDestroy()
@@ -324,11 +330,15 @@ fun AuraStreamRoot() {
         }
         else -> {
             LaunchedEffect(Unit) {
-                val window = (context as? Activity)?.window
-                if (window != null) {
-                    val controller = WindowCompat.getInsetsController(window, window.decorView)
-                    controller.isAppearanceLightStatusBars = true
-                    controller.isAppearanceLightNavigationBars = true
+                runCatching {
+                    val activity = AppUpdater.findActivity(context)
+                    (activity as? MainActivity)?.syncPipParams(false)
+                    val window = activity?.window
+                    if (window != null) {
+                        val controller = WindowCompat.getInsetsController(window, window.decorView)
+                        controller.isAppearanceLightStatusBars = true
+                        controller.isAppearanceLightNavigationBars = true
+                    }
                 }
             }
             AuraStreamTheme(
@@ -363,7 +373,7 @@ fun AuraStreamApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    val hostActivity = context as? MainActivity
+    val hostActivity = remember(context) { AppUpdater.findActivity(context) as? MainActivity }
     val pendingReminderVideoId by remember(hostActivity) {
         hostActivity?.pendingReminderVideoIdFlow ?: MutableStateFlow(null)
     }.collectAsStateWithLifecycle()
@@ -449,7 +459,7 @@ fun AuraStreamApp(
                 else -> {
                     val now = System.currentTimeMillis()
                     if (now - lastBackPressMs < 2000L) {
-                        (context as? Activity)?.finish()
+                        AppUpdater.findActivity(context)?.finish()
                     } else {
                         lastBackPressMs = now
                         viewModel.showToast("Press back again to exit")
@@ -460,8 +470,13 @@ fun AuraStreamApp(
 
         val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
 
-        LaunchedEffect(isOverVideo, uiState.pictureInPictureEnabled) {
-            (context as? MainActivity)?.syncPipParams(isOverVideo && uiState.pictureInPictureEnabled)
+        LaunchedEffect(hostActivity, isOverVideo, uiState.pictureInPictureEnabled) {
+            hostActivity?.syncPipParams(isOverVideo && uiState.pictureInPictureEnabled)
+        }
+        DisposableEffect(hostActivity) {
+            onDispose {
+                hostActivity?.syncPipParams(false)
+            }
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -470,11 +485,13 @@ fun AuraStreamApp(
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             LaunchedEffect(auraColors.isDark, isOverVideo, showMobileBottomBar) {
-                val window = (context as? Activity)?.window
-                if (window != null) {
-                    val controller = WindowCompat.getInsetsController(window, window.decorView)
-                    controller.isAppearanceLightStatusBars = !auraColors.isDark && !isOverVideo
-                    controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!isOverVideo || showMobileBottomBar)
+                runCatching {
+                    val window = AppUpdater.findActivity(context)?.window
+                    if (window != null) {
+                        val controller = WindowCompat.getInsetsController(window, window.decorView)
+                        controller.isAppearanceLightStatusBars = !auraColors.isDark && !isOverVideo
+                        controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!isOverVideo || showMobileBottomBar)
+                    }
                 }
             }
             val activeDownloads = uiState.activeDownloads.values
@@ -502,6 +519,8 @@ fun AuraStreamApp(
                         activeTab = if (activeSubScreen is SubScreen.Downloads) PrimaryTab.PROFILE else uiState.activeTab,
                         isRankingsActive = activeSubScreen is SubScreen.Rankings,
                         userNickname = uiState.userProfile?.nickname ?: "AuraStream",
+                        userAvatarSpec = uiState.userProfile?.avatar.orEmpty(),
+                        userAvatarColorHex = uiState.userProfile?.avatarColor.orEmpty(),
                         profileBadgeColor = profileBadgeColor,
                         onSelectTab = { tab -> viewModel.selectTab(tab) },
                         onOpenRankings = { viewModel.pushSubScreen(SubScreen.Rankings("hot")) }
@@ -831,6 +850,11 @@ private fun AuraBottomNavBar(
                         animationSpec = tween(160),
                         label = "video_nav_tint"
                     )
+                    val indicatorWidth by animateDpAsState(
+                        targetValue = if (selected) 22.dp else 0.dp,
+                        animationSpec = tween(180),
+                        label = "video_nav_indicator_width"
+                    )
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -843,6 +867,14 @@ private fun AuraBottomNavBar(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .height(2.5.dp)
+                                .width(indicatorWidth)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (useLightDock) auraColors.accent else Color.White)
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
                         val itemLabel = stringResource(item.labelRes)
                         Box(contentAlignment = Alignment.TopEnd) {
                             Icon(
@@ -972,15 +1004,18 @@ private fun AuraWideSidebar(
     activeTab: PrimaryTab,
     isRankingsActive: Boolean,
     userNickname: String,
+    userAvatarSpec: String = "",
+    userAvatarColorHex: String = "",
     profileBadgeColor: Color? = null,
     onSelectTab: (PrimaryTab) -> Unit,
     onOpenRankings: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val isSearchSelected = !isRankingsActive && activeTab == PrimaryTab.SEARCH
 
     Column(
         modifier = Modifier
-            .width(220.dp)
+            .width(224.dp)
             .fillMaxHeight()
             .background(auraColors.surface1)
             .border(0.6.dp, auraColors.borderSubtle)
@@ -988,7 +1023,7 @@ private fun AuraWideSidebar(
             .navigationBarsPadding()
             .padding(horizontal = 12.dp, vertical = 14.dp)
     ) {
-        // Brand Header (matching docs/image.png)
+        // Brand Header
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
@@ -997,43 +1032,51 @@ private fun AuraWideSidebar(
                 painter = painterResource(id = R.drawable.aura_logo),
                 contentDescription = "AuraStream",
                 modifier = Modifier
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(7.dp))
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
             )
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(9.dp))
             Text(
                 text = "AuraStream",
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.ExtraBold,
                 color = auraColors.textPrimary
             )
         }
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Sidebar Search Trigger Pill
+        // Sidebar Search Trigger Pill with active state highlight
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(auraColors.surface2)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (isSearchSelected) auraColors.accentSoft else auraColors.surface2)
+                .border(
+                    width = if (isSearchSelected) 0.9.dp else 0.6.dp,
+                    color = if (isSearchSelected) auraColors.accent.copy(alpha = 0.45f) else auraColors.borderSubtle,
+                    shape = RoundedCornerShape(12.dp)
+                )
                 .clickable { onSelectTab(PrimaryTab.SEARCH) }
-                .padding(horizontal = 10.dp, vertical = 9.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
                 .testTag("nav_tab_search"),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = Icons.Default.Search,
                 contentDescription = "Search",
-                tint = auraColors.textMuted,
-                modifier = Modifier.size(16.dp)
+                tint = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
+                modifier = Modifier.size(17.dp)
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = "Search dramas...",
                 style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textMuted
+                fontWeight = if (isSearchSelected) FontWeight.Bold else FontWeight.Medium,
+                color = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -1071,41 +1114,40 @@ private fun AuraWideSidebar(
 
         Spacer(modifier = Modifier.weight(1f))
 
-        // Bottom User Footer (matching docs/image.png)
+        // Bottom User Footer synced with Profile Avatar customization
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .heightIn(min = 52.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(auraColors.surface2.copy(alpha = 0.65f))
+                .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
                 .clickable { onSelectTab(PrimaryTab.PROFILE) }
-                .padding(8.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(auraColors.accentSoft),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = userNickname.take(1).uppercase(),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = auraColors.accent
-                )
-            }
+            AuraProfileAvatar(
+                displayName = userNickname,
+                avatarSpec = userAvatarSpec,
+                avatarColorHex = userAvatarColorHex,
+                size = 36.dp
+            )
             Spacer(modifier = Modifier.width(10.dp))
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = userNickname,
                     style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textPrimary
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "Created by AAA",
                     style = MaterialTheme.typography.labelSmall,
-                    color = auraColors.textMuted
+                    color = auraColors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

@@ -11,12 +11,18 @@ import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraOkHttpDataSource
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.Author
+import android.content.Intent
 import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.EpisodePrebufferManager
+import com.aurastream.app.data.EpisodeReleaseNotifier
+import com.aurastream.app.data.EpisodeReminder
+import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalTasteRanker
+import com.aurastream.app.data.TranslationFieldKind
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
+import com.aurastream.app.data.WifiTurboController
 import com.aurastream.app.ui.AuraViewModel
 import android.graphics.Bitmap
 import android.view.TextureView
@@ -355,5 +361,156 @@ class EngineReliabilityAndUiHardeningTest {
             bakedLetterboxZoom = Float.NaN
         )
         assertTrue(true)
+    }
+
+    @Test
+    fun episodeReleaseNotifierGuardsEdgeCaseRangesAndBlankTitles() {
+        val singleCopy = EpisodeReleaseNotifier.buildNotificationCopy(
+            listOf(
+                EpisodeReminder(
+                    videoId = 701,
+                    title = "   ",
+                    cover = "",
+                    lastKnownEpisodeCount = 1,
+                    latestSeenEpisodeCount = 0,
+                    lastNewEpisodeAt = 100L
+                )
+            )
+        )
+        assertNotNull(singleCopy)
+        assertEquals("New Episode Released", singleCopy?.title)
+        assertEquals("Reminded Drama · Episode 1 is ready to watch", singleCopy?.body)
+
+        val multiRangeCopy = EpisodeReleaseNotifier.buildNotificationCopy(
+            listOf(
+                EpisodeReminder(
+                    videoId = 702,
+                    title = "Midnight Crown",
+                    cover = "",
+                    lastKnownEpisodeCount = 12,
+                    latestSeenEpisodeCount = 9,
+                    lastNewEpisodeAt = 200L
+                )
+            )
+        )
+        assertNotNull(multiRangeCopy)
+        assertEquals("3 New Episodes Released", multiRangeCopy?.title)
+        assertEquals("Midnight Crown · Episodes 10-12 are ready to watch", multiRangeCopy?.body)
+
+        // Negative latestSeenEpisodeCount with single positive lastKnownEpisodeCount must never format "Episodes 1-1" or "Episode 0"
+        val corruptedCopy = EpisodeReleaseNotifier.buildNotificationCopy(
+            listOf(
+                EpisodeReminder(
+                    videoId = 703,
+                    title = "Golden Dawn",
+                    cover = "",
+                    lastKnownEpisodeCount = 1,
+                    latestSeenEpisodeCount = -2,
+                    lastNewEpisodeAt = 300L
+                )
+            )
+        )
+        assertNotNull(corruptedCopy)
+        assertFalse("Notification body must never contain Episode 0", corruptedCopy!!.body.contains("Episode 0"))
+        assertFalse("Notification body must never contain duplicate range 1-1", corruptedCopy.body.contains("1-1"))
+        assertEquals("Golden Dawn · Episode 1 is ready to watch", corruptedCopy.body)
+    }
+
+    @Test
+    fun auraRepositoryOfflineMediaDirRecoversFromRegularFileCollisionAndNullContext() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("repo_hardening_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val tempRoot = Files.createTempDirectory("aura_repo_collision_test").toFile()
+        try {
+            val collidingPath = File(tempRoot, "offline_media").apply {
+                writeText("not-a-directory")
+            }
+            assertTrue(collidingPath.isFile)
+
+            val repoWithCollision = AuraRepository(
+                context = null,
+                prefs = prefs,
+                mediaDirOverride = collidingPath,
+                accountKey = "collision_test"
+            )
+            val resolvedDir = repoWithCollision.offlineMediaDir()
+            assertTrue("Colliding regular file must be replaced with a usable directory", resolvedDir.isDirectory)
+
+            val repoNullContext = AuraRepository(
+                context = null,
+                prefs = prefs,
+                mediaDirOverride = null,
+                accountKey = "null_ctx_test"
+            )
+            val fallbackDir = repoNullContext.offlineMediaDir()
+            assertTrue("Null context must fall back cleanly to a temp directory without throwing", fallbackDir.isDirectory)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun downloadForegroundServiceHandlesUpdatePauseAndResumeLifecycleCleanly() {
+        val controller = org.robolectric.Robolectric.buildService(DownloadForegroundService::class.java).create()
+        val service = controller.get()
+        val updateIntent = Intent(service, DownloadForegroundService::class.java).apply {
+            action = "com.aurastream.app.action.DOWNLOAD_UPDATE"
+            putExtra("extra_title", "Moonlight Oath")
+            putExtra("extra_progress", 42)
+            putExtra("extra_active_count", 1)
+            putExtra("extra_hold_locks", true)
+        }
+        assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(updateIntent, 0, 1))
+
+        val pauseIntent = Intent(service, DownloadForegroundService::class.java).apply {
+            action = "com.aurastream.app.action.DOWNLOAD_CMD_PAUSE"
+        }
+        assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(pauseIntent, 0, 2))
+
+        val resumeIntent = Intent(service, DownloadForegroundService::class.java).apply {
+            action = "com.aurastream.app.action.DOWNLOAD_CMD_RESUME"
+        }
+        assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(resumeIntent, 0, 3))
+
+        val cancelIntent = Intent(service, DownloadForegroundService::class.java).apply {
+            action = "com.aurastream.app.action.DOWNLOAD_CMD_CANCEL"
+        }
+        assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(cancelIntent, 0, 4))
+        controller.destroy()
+        assertFalse("Active downloads flag must be false after cancel and destroy", DownloadForegroundService.hasActiveDownloads())
+    }
+
+    @Test
+    fun wifiTurboControllerReleasesLockSafelyOnTeardown() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        WifiTurboController.setPlaybackTurboActive(context, true)
+        WifiTurboController.release()
+        assertFalse("WifiTurboController lock must be released on teardown", WifiTurboController.isPlaybackTurboHeld())
+    }
+
+    @Test
+    fun hybridDramaTranslatorResetDoesNotRespawnCancelledBatch() {
+        HybridDramaTranslator.resetForTesting()
+        var batchCalls = 0
+        HybridDramaTranslator.testBatchTranslatorOverride = { items ->
+            batchCalls++
+            items.associate { (k, _) -> k to "Translated Title" }
+        }
+        HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, "霸道总裁", "Fallback Title")
+        HybridDramaTranslator.resetForTesting()
+        Thread.sleep(220L)
+        assertEquals("Cancelled batch after resetForTesting must not execute or respawn", 0, batchCalls)
+    }
+
+    @Test
+    fun auraAdsManagerIgnoresFinishingActivityWhenResolvingLaunchContext() {
+        AuraAdsManager.resetForTesting()
+        val activityController = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        val activity = activityController.get()
+        assertEquals(activity, AuraAdsManager.resolveActiveActivity(activity))
+        activity.finish()
+        assertNull("Finishing Activity must not be returned as an active launch host", AuraAdsManager.resolveActiveActivity(activity))
+        activityController.destroy()
+        AuraAdsManager.resetForTesting()
     }
 }

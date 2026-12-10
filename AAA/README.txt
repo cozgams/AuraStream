@@ -1,26 +1,23 @@
-AuraStream v0.1.180 Release Bundle
-========================================
-
+AuraStream v0.1.183 (versionCode 283) Release Bundle
 This App Created by AAA. All rights reserved.
 
-Included APKs (Strictly Two Signed Release Editions):
-1. AuraStream_v0.1.180_personal_release.apk
-   - Package ID : com.aurastream.app
-   - Edition    : Personal Release (Ad-Free)
-   - Size       : 5,478,051 bytes
-   - SHA-256    : ab0e11c550bf16dbb1ad10c30c1bcc787c8f66837ee8d0a94952254fe2e02cbe
+Included APKs (strictly two signed release APKs):
+1. AuraStream_v0.1.183_personal_release.apk
+   - Edition: Personal (Ad-Free, com.aurastream.app)
+   - Size: 5,487,783 bytes
+   - SHA-256: 1c8c515187f5bfec0a2934bb9e27636bdd3b276095875263b8ab427821e99be3
 
-2. AuraStream_v0.1.180_public_ads_release.apk
-   - Package ID : com.aurastream.publicapp
-   - Edition    : Public Ads Release (Adsterra / Monetag)
-   - Size       : 5,478,043 bytes
-   - SHA-256    : ef3b5cff8d9f3f969df006b931f1f838762ed7accd052df2c5bc319af0adeb1a
+2. AuraStream_v0.1.183_public_ads_release.apk
+   - Edition: Public Ads (Adsterra, com.aurastream.publicapp)
+   - Size: 5,487,599 bytes
+   - SHA-256: bcabaf3f21d924a329f96d4082026342d82a3b5c1c3d989cb2553fe6880e58b1
 
-Highlights in v0.1.180:
-- Fixed zero-radius RadialGradient crashes on startup preloader, Profile tab, and double-tap video seek.
-- Added Android WebView onRenderProcessGone recovery and destroyed-WebView layout guards to prevent Chromium renderer process crashes.
-- Hardened ExoPlayer post-release listener, surface, and TextureView matrix guards plus recycled bitmap checks across covers and profile avatars.
-- Lifted Android Photo Picker registration unconditionally to ProfileScreen and added CoroutineExceptionHandler protection to background engines.
+Highlights in v0.1.183:
+- Fixed Picture-in-Picture auto-enter remaining active after sign-out, released WifiTurboController on MainActivity teardown, and unwrapped Activity contexts safely across MainActivity, AppUpdater, and drama sharing.
+- Tracked and destroyed popup Adsterra WebViews on dispose with a main-looper cleanup handler and switched native ad CTA text to theme onAccent contrast.
+- Fixed SystemHealthChecker to measure CDN latency monotonically and report WARN instead of false-positive PASS on diagnostic exceptions.
+- Prevented cancelled HybridDramaTranslator batch jobs from respawning and ensured concurrent disk persistence requests are never dropped.
+- Made picked profile avatar JPEG writes atomic so failed compression never deletes the previous working avatar.
 
-Release Page:
-https://github.com/cozgams/AuraStream/releases/tag/v0.1.180
+GitHub Release:
+https://github.com/cozgams/AuraStream/releases/tag/v0.1.183

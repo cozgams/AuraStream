@@ -95,21 +95,26 @@ class AuraRepository internal constructor(
     private var cachedNetworkStatus: NetworkStatus? = null
 
     @Volatile
-    private var cachedNetworkStatusAtMs: Long = 0L
+    private var cachedNetworkStatusAtNs: Long = 0L
 
     fun offlineMediaDir(): File {
         val cached = cachedVerifiedMediaDir
         if (cached != null && cached.isDirectory) {
             return cached
         }
-        val dir = mediaDirOverride ?: File(requireNotNull(context).filesDir, "offline_media")
-        if (!dir.exists()) {
-            dir.mkdirs()
+        val baseDir = mediaDirOverride
+            ?: context?.filesDir?.let { File(it, "offline_media") }
+            ?: File(System.getProperty("java.io.tmpdir").orEmpty().ifBlank { "." }, "aurastream_offline_media")
+        if (baseDir.exists() && !baseDir.isDirectory) {
+            runCatching { baseDir.delete() }
         }
-        if (dir.isDirectory) {
-            cachedVerifiedMediaDir = dir
+        if (!baseDir.exists()) {
+            baseDir.mkdirs()
         }
-        return dir
+        if (baseDir.isDirectory) {
+            cachedVerifiedMediaDir = baseDir
+        }
+        return baseDir
     }
 
     fun availableStorageBytes(): Long {
@@ -155,7 +160,7 @@ class AuraRepository internal constructor(
                 isWifi = queryOnWifi()
             )
             cachedNetworkStatus = status
-            cachedNetworkStatusAtMs = System.currentTimeMillis()
+            cachedNetworkStatusAtNs = System.nanoTime()
             return status
         }
         trySend(snapshot())
@@ -195,8 +200,9 @@ class AuraRepository internal constructor(
 
     private fun getCachedOrQueryNetworkStatus(): NetworkStatus {
         val cached = cachedNetworkStatus
-        val now = System.currentTimeMillis()
-        if (cached != null && (now - cachedNetworkStatusAtMs) in 0L..2_500L) {
+        val nowNs = System.nanoTime()
+        val elapsedNs = nowNs - cachedNetworkStatusAtNs
+        if (cached != null && elapsedNs in 0L..2_500_000_000L) {
             return cached
         }
         val fresh = NetworkStatus(
@@ -204,7 +210,7 @@ class AuraRepository internal constructor(
             isWifi = queryOnWifi()
         )
         cachedNetworkStatus = fresh
-        cachedNetworkStatusAtMs = now
+        cachedNetworkStatusAtNs = nowNs
         return fresh
     }
 

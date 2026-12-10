@@ -1,6 +1,7 @@
 package com.aurastream.app.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,11 +31,14 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurastream.app.data.AuraAdsManager
+import com.aurastream.app.data.RankItem
 import com.aurastream.app.data.VideoCard
+import java.util.Locale
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
@@ -972,13 +976,25 @@ fun RankingsScreen(
         }
     }
 
+    val bgBrush = remember(auraColors) {
+        Brush.verticalGradient(
+            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgBrush)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .testTag("rankings_screen_root"),
+        contentAlignment = Alignment.TopCenter
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(auraColors.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .testTag("rankings_screen_root")
+            .widthIn(max = 640.dp)
     ) {
         // Header
         Row(
@@ -1105,14 +1121,36 @@ fun RankingsScreen(
                 val uniqueRankItems = remember(uiState.rankingItems) {
                     uiState.rankingItems.distinctBy { it.videoId }
                 }
+                val hasPodium = uniqueRankItems.size >= 3
+                val podiumItems = remember(uniqueRankItems, hasPodium) {
+                    if (hasPodium) uniqueRankItems.take(3) else emptyList()
+                }
+                val remainingRankItems = remember(uniqueRankItems, hasPodium) {
+                    if (hasPodium) uniqueRankItems.drop(3) else uniqueRankItems
+                }
                 val rankListState = rememberPreservedLazyListState("sub:rankings:${uiState.rankingType}")
                 LazyColumn(
                     state = rankListState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(uniqueRankItems, key = { it.videoId }) { rankItem ->
+                    if (podiumItems.size == 3) {
+                        item(key = "rank_podium_${uiState.rankingType}") {
+                            RankPodiumShowcase(
+                                first = podiumItems[0],
+                                second = podiumItems[1],
+                                third = podiumItems[2],
+                                onSelect = { rankItem ->
+                                    val card = rankingCards.firstOrNull { it.id == rankItem.videoId }
+                                    if (card != null) {
+                                        viewModel.openDramaInFeed(card, rankingCards)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    items(remainingRankItems, key = { it.videoId }) { rankItem ->
                         RankRowItem(
                             item = rankItem,
                             onClick = {
@@ -1126,5 +1164,173 @@ fun RankingsScreen(
                 }
             }
         }
+    }
+    }
+}
+
+@Composable
+private fun RankPodiumShowcase(
+    first: RankItem,
+    second: RankItem,
+    third: RankItem,
+    onSelect: (RankItem) -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = auraColors.surface1,
+        shadowElevation = if (auraColors.isDark) 0.dp else 4.dp,
+        border = BorderStroke(0.9.dp, auraColors.borderSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp)
+            .testTag("rankings_podium_showcase")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.EmojiEvents,
+                    contentDescription = null,
+                    tint = Color(0xFFD97706),
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "TOP 3 PODIUM",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                    color = auraColors.textSecondary
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                RankPodiumCard(
+                    item = second,
+                    medalLabel = "#2",
+                    medalColor = Color(0xFF64748B),
+                    isCenterLeader = false,
+                    onClick = { onSelect(second) },
+                    modifier = Modifier.weight(1f)
+                )
+                RankPodiumCard(
+                    item = first,
+                    medalLabel = "#1",
+                    medalColor = Color(0xFFD97706),
+                    isCenterLeader = true,
+                    onClick = { onSelect(first) },
+                    modifier = Modifier.weight(1.12f)
+                )
+                RankPodiumCard(
+                    item = third,
+                    medalLabel = "#3",
+                    medalColor = Color(0xFFB45309),
+                    isCenterLeader = false,
+                    onClick = { onSelect(third) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RankPodiumCard(
+    item: RankItem,
+    medalLabel: String,
+    medalColor: Color,
+    isCenterLeader: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (isCenterLeader) medalColor.copy(alpha = if (auraColors.isDark) 0.14f else 0.09f)
+                else auraColors.surface2.copy(alpha = 0.55f)
+            )
+            .border(
+                width = if (isCenterLeader) 1.2.dp else 0.7.dp,
+                color = if (isCenterLeader) medalColor.copy(alpha = 0.55f) else auraColors.borderSubtle,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(8.dp)
+            .testTag("rank_podium_${item.videoId}"),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(if (isCenterLeader) 0.72f else 0.78f)
+                .clip(RoundedCornerShape(12.dp))
+        ) {
+            DecryptingCoverImage(
+                coverUrl = item.cover,
+                title = item.title,
+                seedId = item.videoId,
+                maxDecodeDimensionPx = 320,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(medalColor)
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = medalLabel,
+                    fontFamily = JetBrainsMono,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White
+                )
+            }
+            if (item.score > 0.0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xCC090C12))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.1f", item.score),
+                        fontFamily = JetBrainsMono,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFFBBF24)
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(7.dp))
+        Text(
+            text = item.title,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (isCenterLeader) FontWeight.ExtraBold else FontWeight.Bold,
+            color = auraColors.textPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            lineHeight = 14.sp,
+            modifier = Modifier.heightIn(min = 28.dp)
+        )
     }
 }

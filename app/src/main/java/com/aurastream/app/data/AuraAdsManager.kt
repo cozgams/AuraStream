@@ -710,11 +710,12 @@ object AuraAdsManager {
             return ok
         }
 
-        val launchContext = context ?: appContext
-        if (launchContext == null) {
+        val liveActivity = resolveActiveActivity(context)
+        val launchContext: Context = liveActivity ?: (context ?: appContext)?.applicationContext ?: run {
             rollbackDebounceIfStillCurrent()
             return false
         }
+        val needsNewTaskFlag = liveActivity == null
         val uri = resolved.toUri()
         val browserPackage = resolveExternalBrowserPackage(launchContext, uri)
         if (browserPackage.isNullOrBlank()) {
@@ -735,7 +736,7 @@ object AuraAdsManager {
                 .setShareState(CustomTabsIntent.SHARE_STATE_ON)
                 .build()
             customTabsIntent.intent.setPackage(browserPackage)
-            if (launchContext !is Activity) {
+            if (needsNewTaskFlag) {
                 customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             customTabsIntent.launchUrl(launchContext, uri)
@@ -746,7 +747,7 @@ object AuraAdsManager {
         val launchedFallback = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 setPackage(browserPackage)
-                if (launchContext !is Activity) {
+                if (needsNewTaskFlag) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }

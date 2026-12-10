@@ -1117,18 +1117,21 @@ private fun isNotificationsPermissionGranted(context: android.content.Context): 
 }
 
 private fun openNotificationSettings(context: android.content.Context) {
+    val liveActivity = AppUpdater.findActivity(context)?.takeIf { !it.isFinishing && !it.isDestroyed }
+    val launchCtx = liveActivity ?: context.applicationContext
+    val needsNewTask = liveActivity == null
     val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-        data = Uri.fromParts("package", context.packageName, null)
-        if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        data = Uri.fromParts("package", launchCtx.packageName, null)
+        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     val primaryIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-            if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(Settings.EXTRA_APP_PACKAGE, launchCtx.packageName)
+            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     } else {
         detailsIntent
     }
-    runCatching { context.startActivity(primaryIntent) }
-        .onFailure { runCatching { context.startActivity(detailsIntent) } }
+    runCatching { launchCtx.startActivity(primaryIntent) }
+        .onFailure { runCatching { launchCtx.startActivity(detailsIntent) } }
 }
