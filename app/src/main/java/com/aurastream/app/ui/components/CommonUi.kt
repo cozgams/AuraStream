@@ -98,14 +98,20 @@ fun DecryptingCoverImage(
     }
     val retryEpoch by AesImageDecryptor.retrySignal.collectAsStateWithLifecycle()
     val isLoadableUrl = resolvedUrl.startsWith("http") || resolvedUrl.startsWith("data:image/", ignoreCase = true)
-    val cachedInitial = remember(resolvedUrl) { AesImageDecryptor.getCachedBitmap(resolvedUrl) }
+    val cachedInitial = remember(resolvedUrl) {
+        AesImageDecryptor.getCachedBitmap(resolvedUrl)?.takeUnless { it.isRecycled }
+    }
     var bitmap by remember(resolvedUrl) { mutableStateOf(cachedInitial) }
     var isLoading by remember(resolvedUrl) {
         mutableStateOf(cachedInitial == null && isLoadableUrl)
     }
 
     LaunchedEffect(resolvedUrl, maxDecodeDimensionPx, retryEpoch, allowNetwork) {
-        if (bitmap == null && isLoadableUrl) {
+        val currentBmp = bitmap
+        if ((currentBmp == null || currentBmp.isRecycled) && isLoadableUrl) {
+            if (currentBmp?.isRecycled == true) {
+                bitmap = null
+            }
             isLoading = true
             var loaded = if (allowNetwork) {
                 AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
@@ -120,7 +126,7 @@ fun DecryptingCoverImage(
                     bypassCooldown = true
                 )
             }
-            bitmap = loaded
+            bitmap = loaded?.takeUnless { it.isRecycled }
             isLoading = false
         } else {
             isLoading = false

@@ -67,13 +67,24 @@ class AuraOkHttpDataSource private constructor(
             return this
         }
 
-        override fun createDataSource(): HttpDataSource {
+        override fun createDataSource(): AuraOkHttpDataSource {
             return AuraOkHttpDataSource(
                 callFactory = callFactoryProvider(),
                 userAgent = userAgent,
                 defaultRequestProperties = defaultRequestProperties
             )
         }
+    }
+
+    /**
+     * Thread-safe non-blocking abort that cancels any in-flight OkHttp call or response stream
+     * from any thread without racing Media3's non-thread-safe CacheDataSource.close().
+     */
+    fun cancelActiveCall() {
+        closed = true
+        runCatching { activeCall?.cancel() }
+        runCatching { responseByteStream?.close() }
+        runCatching { response?.close() }
     }
 
     override fun getUri(): Uri? {
@@ -217,6 +228,14 @@ class AuraOkHttpDataSource private constructor(
             }
         }
 
+        if (closed) {
+            closeConnectionQuietly()
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                InterruptedIOException("Stream open cancelled"),
+                dataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
         opened = true
         transferStarted(dataSpec)
         return bytesToRead
@@ -225,7 +244,8 @@ class AuraOkHttpDataSource private constructor(
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        if (closed) return C.RESULT_END_OF_INPUT
+        if (offset < 0 || length < 0 || offset > buffer.size - length) return 0
+        if (!opened || closed) return C.RESULT_END_OF_INPUT
         val currentDataSpec = dataSpec ?: return C.RESULT_END_OF_INPUT
         return try {
             readInternal(buffer, offset, length)

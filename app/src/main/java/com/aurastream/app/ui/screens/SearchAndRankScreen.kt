@@ -188,7 +188,7 @@ fun SearchScreen(
                 else -> Color(0xFFFDE68A)
             }
             val actionBtnTint = when {
-                hasQuery -> Color.White
+                hasQuery -> auraColors.onAccent
                 auraColors.isDark -> Color(0xFFFBBF24)
                 else -> Color(0xFFD97706)
             }

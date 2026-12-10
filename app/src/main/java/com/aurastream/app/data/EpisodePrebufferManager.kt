@@ -209,13 +209,13 @@ object EpisodePrebufferManager {
         if (isTrackedAndStillCached(cache, cleanUrl)) {
             return@withContext true
         }
-        val cacheDataSource = buildPrebufferCacheDataSource(cache, headers)
+        val sourceBundle = buildPrebufferCacheDataSource(cache, headers)
 
         val conserve = shouldConserveResources(context, isLowRam)
         val turboActive = AuraApiClient.wifiTurboMode && !conserve
         try {
             if (isHlsUrl(cleanUrl)) {
-                val primaryPlaylistText = fetchAndCachePlaylist(cacheDataSource, cleanUrl)
+                val primaryPlaylistText = fetchAndCachePlaylist(sourceBundle, cleanUrl)
                     ?: return@withContext false
                 val maxSegments = when {
                     conserve -> 1
@@ -226,7 +226,7 @@ object EpisodePrebufferManager {
                 val variantUrl = plan.variantPlaylistUrl
                 if (!variantUrl.isNullOrBlank()) {
                     if (!currentCoroutineContext().isActive) return@withContext false
-                    val variantText = fetchAndCachePlaylist(cacheDataSource, variantUrl)
+                    val variantText = fetchAndCachePlaylist(sourceBundle, variantUrl)
                         ?: return@withContext false
                     plan = parseHlsPrebufferPlan(variantUrl, variantText, maxSegments = maxSegments, preferLowerBandwidth = conserve)
                 }
@@ -235,7 +235,7 @@ object EpisodePrebufferManager {
                     for (assetUrl in plan.assetUrls) {
                         if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
                         val cached = cacheWholeAssetWithCap(
-                            cacheDataSource = cacheDataSource,
+                            sourceBundle = sourceBundle,
                             url = assetUrl,
                             maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
                         )
@@ -249,9 +249,9 @@ object EpisodePrebufferManager {
                             async(Dispatchers.IO) {
                                 concurrencyGate.withPermit {
                                     if (!currentCoroutineContext().isActive) throw CancellationException("Prebuffer cancelled")
-                                    val assetSource = buildPrebufferCacheDataSource(cache, headers)
+                                    val assetSourceBundle = buildPrebufferCacheDataSource(cache, headers)
                                     val cached = cacheWholeAssetWithCap(
-                                        cacheDataSource = assetSource,
+                                        sourceBundle = assetSourceBundle,
                                         url = assetUrl,
                                         maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
                                     )
@@ -280,11 +280,11 @@ object EpisodePrebufferManager {
                     else -> STANDARD_MP4_PREBUFFER_BYTES
                 }
                 val cached = cacheRangeIntoSimpleCache(
-                    cacheDataSource = cacheDataSource,
+                    sourceBundle = sourceBundle,
                     url = cleanUrl,
                     maxBytes = targetBytes
                 ) || cacheWholeAssetWithCap(
-                    cacheDataSource = cacheDataSource,
+                    sourceBundle = sourceBundle,
                     url = cleanUrl,
                     maxBytes = targetBytes
                 )
@@ -385,30 +385,45 @@ object EpisodePrebufferManager {
         }
     }
 
+    private class PrebufferDataSourceBundle(
+        val cacheDataSource: CacheDataSource,
+        private val upstreamDataSource: AuraOkHttpDataSource
+    ) {
+        fun cancelUpstream() {
+            upstreamDataSource.cancelActiveCall()
+        }
+    }
+
     private fun buildPrebufferCacheDataSource(
         cache: SimpleCache,
         headers: Map<String, String>
-    ): CacheDataSource {
+    ): PrebufferDataSourceBundle {
         val props = HashMap<String, String>(headers.size + 3).apply {
             put("Referer", "${AuraApiClient.currentBase}/")
             put("Origin", AuraApiClient.currentBase)
             put("Accept", "*/*")
             putAll(headers)
         }
-        val upstreamFactory = AuraOkHttpDataSource.Factory { AuraApiClient.mediaStreamingHttpClient() }
+        val upstreamDataSource = AuraOkHttpDataSource.Factory { AuraApiClient.mediaStreamingHttpClient() }
             .setUserAgent(DEFAULT_USER_AGENT)
             .setDefaultRequestProperties(props)
-        return CacheDataSource.Factory()
+            .createDataSource()
+        val cacheDataSource = CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(upstreamFactory)
+            .setUpstreamDataSourceFactory { upstreamDataSource }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
             .createDataSource()
+        return PrebufferDataSourceBundle(
+            cacheDataSource = cacheDataSource,
+            upstreamDataSource = upstreamDataSource
+        )
     }
 
     private suspend fun fetchAndCachePlaylist(
-        cacheDataSource: CacheDataSource,
+        sourceBundle: PrebufferDataSourceBundle,
         playlistUrl: String
     ): String? {
+        val cacheDataSource = sourceBundle.cacheDataSource
         val ctx = currentCoroutineContext()
         val dataSpec = DataSpec.Builder()
             .setUri(playlistUrl.toUri())
@@ -417,7 +432,7 @@ object EpisodePrebufferManager {
         val buf = ByteArray(8192)
         val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
-                runCatching { cacheDataSource.close() }
+                sourceBundle.cancelUpstream()
             }
         }
         return try {
@@ -452,10 +467,11 @@ object EpisodePrebufferManager {
      * so no HTTP Range header is sent on small keys/segments and cache metadata matches HlsMediaSource 1:1.
      */
     private suspend fun cacheWholeAssetWithCap(
-        cacheDataSource: CacheDataSource,
+        sourceBundle: PrebufferDataSourceBundle,
         url: String,
         maxBytes: Long
     ): Boolean {
+        val cacheDataSource = sourceBundle.cacheDataSource
         val ctx = currentCoroutineContext()
         val dataSpec = DataSpec.Builder()
             .setUri(url.toUri())
@@ -475,7 +491,7 @@ object EpisodePrebufferManager {
         val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
                 writer.cancel()
-                runCatching { cacheDataSource.close() }
+                sourceBundle.cancelUpstream()
             }
         }
         return try {
@@ -490,14 +506,16 @@ object EpisodePrebufferManager {
             hitCap
         } finally {
             cancelHandle?.dispose()
+            runCatching { cacheDataSource.close() }
         }
     }
 
     private suspend fun cacheRangeIntoSimpleCache(
-        cacheDataSource: CacheDataSource,
+        sourceBundle: PrebufferDataSourceBundle,
         url: String,
         maxBytes: Long
     ): Boolean {
+        val cacheDataSource = sourceBundle.cacheDataSource
         val ctx = currentCoroutineContext()
         val dataSpec = DataSpec.Builder()
             .setUri(url.toUri())
@@ -515,7 +533,7 @@ object EpisodePrebufferManager {
         val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
                 writer.cancel()
-                runCatching { cacheDataSource.close() }
+                sourceBundle.cancelUpstream()
             }
         }
         return try {
@@ -530,6 +548,7 @@ object EpisodePrebufferManager {
             false
         } finally {
             cancelHandle?.dispose()
+            runCatching { cacheDataSource.close() }
         }
     }
 
@@ -560,7 +579,7 @@ object EpisodePrebufferManager {
         maxSegments: Int = 2,
         preferLowerBandwidth: Boolean = false
     ): HlsPrebufferPlan {
-        if (!playlistText.contains("#EXTM3U")) return HlsPrebufferPlan()
+        if (!playlistText.contains("#EXTM3U") || maxSegments <= 0) return HlsPrebufferPlan()
         val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
 
         // 1. Detect master playlist (#EXT-X-STREAM-INF)

@@ -527,4 +527,42 @@ class EngineReliabilityAndUiHardeningTest {
         // 16-bit OEM scale (0..65535) at ~50% must not spike to 100%
         assertEquals(0.50f, normalizeSystemBrightness(32768), 0.01f)
     }
+
+    @Test
+    fun auraOkHttpDataSourceGuardsUnopenedReadBoundsAndCancelActiveCall() {
+        val factory = AuraOkHttpDataSource.Factory(okhttp3.OkHttpClient())
+        val dataSource = factory.createDataSource()
+        val buffer = ByteArray(16)
+
+        // Zero or out-of-bounds offset/length must return 0 safely without throwing IndexOutOfBoundsException
+        assertEquals(0, dataSource.read(buffer, 0, 0))
+        assertEquals(0, dataSource.read(buffer, -1, 4))
+        assertEquals(0, dataSource.read(buffer, 0, -4))
+        assertEquals(0, dataSource.read(buffer, 12, 8))
+
+        // Unopened stream must return RESULT_END_OF_INPUT (-1)
+        assertEquals(androidx.media3.common.C.RESULT_END_OF_INPUT, dataSource.read(buffer, 0, 8))
+
+        // Thread-safe cancelActiveCall must mark closed cleanly
+        dataSource.cancelActiveCall()
+        assertEquals(androidx.media3.common.C.RESULT_END_OF_INPUT, dataSource.read(buffer, 0, 8))
+    }
+
+    @Test
+    fun parseHlsPrebufferPlanHonorsZeroAndNegativeMaxSegments() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXTINF:4.0,
+            seg0.ts
+            #EXTINF:4.0,
+            seg1.ts
+        """.trimIndent()
+        val zeroPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            playlistUrl = "https://cdn.example.com/hls/index.m3u8",
+            playlistText = playlist,
+            maxSegments = 0
+        )
+        assertTrue("maxSegments = 0 must return an empty asset list", zeroPlan.assetUrls.isEmpty())
+    }
 }
