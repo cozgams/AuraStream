@@ -553,13 +553,8 @@ fun HomeFeedScreen(
     DisposableEffect(sharedExoPlayer, context) {
         val appContext = context.applicationContext
         onDispose {
-            CoroutineScope(
-                kotlinx.coroutines.SupervisorJob() +
-                    Dispatchers.IO +
-                    kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
-            ).launch {
-                runCatching { WifiTurboController.setPlaybackTurboActive(appContext, false) }
-            }
+            AuraApiClient.isLivePlaybackActive = false
+            runCatching { WifiTurboController.setPlaybackTurboActive(appContext, false) }
             runCatching {
                 sharedExoPlayer?.stop()
                 sharedExoPlayer?.clearMediaItems()
@@ -832,19 +827,35 @@ fun HomeFeedScreen(
         }
     }
 
-    // Pause video decoder after actual vertical swipe movement so micro touch jitter never stutters
+    // Pause video decoder after actual vertical swipe movement so micro touch jitter never stutters,
+    // and resume cleanly if the user cancels the swipe and snaps back to the same page.
     LaunchedEffect(pagerState, sharedExoPlayer, playerBundle) {
         if (sharedExoPlayer == null) return@LaunchedEffect
+        var pausedBySwipe = false
         snapshotFlow {
-            pagerState.isScrollInProgress &&
-                kotlin.math.abs(pagerState.currentPageOffsetFraction) > 0.05f
+            Triple(
+                pagerState.isScrollInProgress,
+                kotlin.math.abs(pagerState.currentPageOffsetFraction) > 0.05f,
+                pagerState.currentPage
+            )
         }
             .distinctUntilChanged()
-            .collect { shouldPause ->
-                if (shouldPause) {
+            .collect { (scrolling, pastThreshold, _) ->
+                if (scrolling && pastThreshold) {
                     runCatching {
-                        if (sharedExoPlayer.isPlaying) {
+                        if (sharedExoPlayer.isPlaying || sharedExoPlayer.playWhenReady) {
+                            pausedBySwipe = true
                             sharedExoPlayer.pause()
+                        }
+                    }
+                } else if (!scrolling && pausedBySwipe) {
+                    pausedBySwipe = false
+                    runCatching {
+                        if (latestActiveBridge.isPlayingState.value &&
+                            sharedExoPlayer.playbackState != Player.STATE_IDLE &&
+                            !sharedExoPlayer.playWhenReady
+                        ) {
+                            sharedExoPlayer.play()
                         }
                     }
                 }
@@ -2259,19 +2270,10 @@ private fun DramaPlayerPage(
         pageState.wifiTurboMode &&
         !isInPreviewOrRobolectric
 
-    DisposableEffect(isActivePage, isLiveStreamPlaying) {
+    // Only the active page owns global live-playback & Wi-Fi Turbo state so offscreen pager pages never clear them
+    LaunchedEffect(isActivePage, isLiveStreamPlaying, shouldHoldWifiTurbo) {
         if (isActivePage) {
             AuraApiClient.isLivePlaybackActive = isLiveStreamPlaying
-        }
-        onDispose {
-            if (isActivePage) {
-                AuraApiClient.isLivePlaybackActive = false
-            }
-        }
-    }
-
-    LaunchedEffect(shouldHoldWifiTurbo) {
-        withContext(Dispatchers.IO) {
             WifiTurboController.setPlaybackTurboActive(context.applicationContext, shouldHoldWifiTurbo)
         }
     }
@@ -2899,16 +2901,18 @@ private fun DramaPlayerPage(
             )
         }
 
-        // Narrow Left-Edge Brightness Gesture Strip
-        if (activity != null) {
+        val isInPipNow by com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
+
+        // Narrow Left-Edge Brightness Gesture Strip (disabled in PiP mode)
+        if (activity != null && !isInPipNow) {
             val readEffectiveBrightness: () -> Float = {
                 val winAttr = activity.window?.attributes?.screenBrightness ?: -1f
                 if (winAttr >= 0f) {
                     winAttr.coerceIn(0.05f, 1.0f)
                 } else {
                     runCatching {
-                        (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
-                            .coerceIn(0.05f, 1.0f)
+                        val raw = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                        normalizeSystemBrightness(raw)
                     }.getOrDefault(0.5f)
                 }
             }
@@ -2967,11 +2971,11 @@ private fun DramaPlayerPage(
             )
         }
 
-        // Narrow Right-Edge Volume Gesture Strip
+        // Narrow Right-Edge Volume Gesture Strip (disabled in PiP mode)
         val audioManager = remember(context) {
             context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         }
-        if (audioManager != null) {
+        if (audioManager != null && !isInPipNow) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -6125,4 +6129,16 @@ private fun buildLowRamExoPlayer(
         )
     }.getOrNull()
 }
+
+internal fun normalizeSystemBrightness(rawBrightness: Int): Float {
+    if (rawBrightness <= 0) return 0.05f
+    val maxScale = when {
+        rawBrightness > 4095 -> 65535f
+        rawBrightness > 1023 -> 4095f
+        rawBrightness > 255 -> 1023f
+        else -> 255f
+    }
+    return (rawBrightness.toFloat() / maxScale).coerceIn(0.05f, 1.0f)
+}
+
 

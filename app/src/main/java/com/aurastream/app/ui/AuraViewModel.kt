@@ -591,6 +591,7 @@ class AuraViewModel(
         localSaveJob = null
         runCatching { repository.saveVaultState(buildPersistedState()) }
         runCatching { repository.syncDownloadNotification(emptyMap()) }
+        AuraApiClient.isLivePlaybackActive = false
         runCatching { WifiTurboController.release() }
         val jobsToCancel = synchronized(downloadSchedulerLock) {
             downloadJobs.values.toList().also { downloadJobs.clear() }

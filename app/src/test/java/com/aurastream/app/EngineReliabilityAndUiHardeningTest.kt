@@ -33,6 +33,7 @@ import com.aurastream.app.ui.components.extractAvatarMonogram
 import com.aurastream.app.data.VideoScaleMode
 import com.aurastream.app.ui.screens.applyVideoTextureTransform
 import com.aurastream.app.ui.screens.detectBakedLetterboxZoom
+import com.aurastream.app.ui.screens.normalizeSystemBrightness
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
@@ -512,5 +513,18 @@ class EngineReliabilityAndUiHardeningTest {
         assertNull("Finishing Activity must not be returned as an active launch host", AuraAdsManager.resolveActiveActivity(activity))
         activityController.destroy()
         AuraAdsManager.resetForTesting()
+    }
+
+    @Test
+    fun normalizeSystemBrightnessSupportsStandardAndHighBitOemScales() {
+        assertEquals(0.05f, normalizeSystemBrightness(0), 0.001f)
+        assertEquals(0.502f, normalizeSystemBrightness(128), 0.01f)
+        assertEquals(1.0f, normalizeSystemBrightness(255), 0.001f)
+        // 10-bit OEM scale (0..1023) at ~50% must not spike to 100%
+        assertEquals(0.50f, normalizeSystemBrightness(512), 0.01f)
+        // 12-bit OEM scale (0..4095) at ~50% must not spike to 100%
+        assertEquals(0.50f, normalizeSystemBrightness(2048), 0.01f)
+        // 16-bit OEM scale (0..65535) at ~50% must not spike to 100%
+        assertEquals(0.50f, normalizeSystemBrightness(32768), 0.01f)
     }
 }
