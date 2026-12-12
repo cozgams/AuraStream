@@ -127,23 +127,45 @@ object AuraSecurityGuard {
 
     fun resolveCoverAesIvBytes(): ByteArray = decodeXorMask(OBF_IMG_IV)
 
-    fun resolveUpstreamNode1Url(): String = decodeXorString(OBF_NODE_1_URL)
+    private val cachedNode1Url: String by lazy { decodeXorString(OBF_NODE_1_URL) }
+    private val cachedNode2Url: String by lazy { decodeXorString(OBF_NODE_2_URL) }
+    private val cachedNode3Url: String by lazy { decodeXorString(OBF_NODE_3_URL) }
+    private val cachedPublishJsUrl: String by lazy { decodeXorString(OBF_PUBLISH_JS_URL) }
+    private val cachedPublishHtmlUrl: String by lazy { decodeXorString(OBF_PUBLISH_HTML_URL) }
+    private val cachedHost1: String by lazy { decodeXorString(OBF_HOST_1) }
+    private val cachedHost2: String by lazy { decodeXorString(OBF_HOST_2) }
+    private val cachedHost3: String by lazy { decodeXorString(OBF_HOST_3) }
+    private val cachedHostPages: String by lazy { decodeXorString(OBF_HOST_PAGES) }
 
-    fun resolveUpstreamNode2Url(): String = decodeXorString(OBF_NODE_2_URL)
+    private val cachedStemUrlRegex: Regex? by lazy {
+        val stem = cachedHost1.substringBefore('.')
+        if (stem.isEmpty()) null
+        else Regex("https?://[a-zA-Z0-9.-]*${Regex.escape(stem)}[a-zA-Z0-9.-]*(?:/[^\\s]*)?", RegexOption.IGNORE_CASE)
+    }
 
-    fun resolveUpstreamNode3Url(): String = decodeXorString(OBF_NODE_3_URL)
+    private val cachedStemHostRegex: Regex? by lazy {
+        val stem = cachedHost1.substringBefore('.')
+        if (stem.isEmpty()) null
+        else Regex("[a-zA-Z0-9.-]*${Regex.escape(stem)}[a-zA-Z0-9.-]*", RegexOption.IGNORE_CASE)
+    }
 
-    fun resolvePublishJsUrl(): String = decodeXorString(OBF_PUBLISH_JS_URL)
+    fun resolveUpstreamNode1Url(): String = cachedNode1Url
 
-    fun resolvePublishHtmlUrl(): String = decodeXorString(OBF_PUBLISH_HTML_URL)
+    fun resolveUpstreamNode2Url(): String = cachedNode2Url
 
-    fun resolveUpstreamHost1(): String = decodeXorString(OBF_HOST_1)
+    fun resolveUpstreamNode3Url(): String = cachedNode3Url
 
-    fun resolveUpstreamHost2(): String = decodeXorString(OBF_HOST_2)
+    fun resolvePublishJsUrl(): String = cachedPublishJsUrl
 
-    fun resolveUpstreamHost3(): String = decodeXorString(OBF_HOST_3)
+    fun resolvePublishHtmlUrl(): String = cachedPublishHtmlUrl
 
-    fun resolveUpstreamPagesHost(): String = decodeXorString(OBF_HOST_PAGES)
+    fun resolveUpstreamHost1(): String = cachedHost1
+
+    fun resolveUpstreamHost2(): String = cachedHost2
+
+    fun resolveUpstreamHost3(): String = cachedHost3
+
+    fun resolveUpstreamPagesHost(): String = cachedHostPages
 
     /**
      * Converts any raw upstream URL or hostname into a clean, professional Aura Cloud Node label
@@ -239,30 +261,18 @@ object AuraSecurityGuard {
     fun maskSecretDomains(rawText: String?): String {
         val input = rawText?.trim().orEmpty()
         if (input.isEmpty()) return ""
-        val n1 = resolveUpstreamNode1Url()
-        val n2 = resolveUpstreamNode2Url()
-        val n3 = resolveUpstreamNode3Url()
-        val pJs = resolvePublishJsUrl()
-        val pHtml = resolvePublishHtmlUrl()
-        val h1 = resolveUpstreamHost1()
-        val h2 = resolveUpstreamHost2()
-        val h3 = resolveUpstreamHost3()
-        val hPages = resolveUpstreamPagesHost()
-        val stem = h1.substringBefore('.')
         var out = input
-            .replace(pJs, "Aura Cloud Discovery", ignoreCase = true)
-            .replace(pHtml, "Aura Cloud Discovery", ignoreCase = true)
-            .replace(n1, "Aura Cloud Node Alpha", ignoreCase = true)
-            .replace(n2, "Aura Cloud Node Beta", ignoreCase = true)
-            .replace(n3, "Aura Cloud Node Gamma", ignoreCase = true)
-            .replace(hPages, "Aura Cloud Discovery", ignoreCase = true)
-            .replace(h1, "Aura Cloud Node Alpha", ignoreCase = true)
-            .replace(h2, "Aura Cloud Node Beta", ignoreCase = true)
-            .replace(h3, "Aura Cloud Node Gamma", ignoreCase = true)
-        if (stem.isNotEmpty()) {
-            out = out.replace(Regex("https?://[a-zA-Z0-9.-]*$stem[a-zA-Z0-9.-]*(?:/[^\\s]*)?", RegexOption.IGNORE_CASE), "Aura Cloud Node")
-            out = out.replace(Regex("[a-zA-Z0-9.-]*$stem[a-zA-Z0-9.-]*", RegexOption.IGNORE_CASE), "Aura Cloud Node")
-        }
+            .replace(cachedPublishJsUrl, "Aura Cloud Discovery", ignoreCase = true)
+            .replace(cachedPublishHtmlUrl, "Aura Cloud Discovery", ignoreCase = true)
+            .replace(cachedNode1Url, "Aura Cloud Node Alpha", ignoreCase = true)
+            .replace(cachedNode2Url, "Aura Cloud Node Beta", ignoreCase = true)
+            .replace(cachedNode3Url, "Aura Cloud Node Gamma", ignoreCase = true)
+            .replace(cachedHostPages, "Aura Cloud Discovery", ignoreCase = true)
+            .replace(cachedHost1, "Aura Cloud Node Alpha", ignoreCase = true)
+            .replace(cachedHost2, "Aura Cloud Node Beta", ignoreCase = true)
+            .replace(cachedHost3, "Aura Cloud Node Gamma", ignoreCase = true)
+        cachedStemUrlRegex?.let { out = out.replace(it, "Aura Cloud Node") }
+        cachedStemHostRegex?.let { out = out.replace(it, "Aura Cloud Node") }
         return out
     }
 

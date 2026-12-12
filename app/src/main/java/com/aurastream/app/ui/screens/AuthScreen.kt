@@ -1,5 +1,9 @@
 package com.aurastream.app.ui.screens
 
+import android.app.Activity
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -46,7 +50,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aurastream.app.R
+import com.aurastream.app.data.AppLockManager
+import com.aurastream.app.data.AppUpdater
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.ui.theme.LocalAuraColors
@@ -96,6 +106,19 @@ fun AuthScreen(
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val accountStore = remember(context) { LocalAccountStore(context) }
+    val lockManager = remember(context) { AppLockManager(context) }
+    var phoneSecurity by remember(lockManager) { mutableStateOf(lockManager.sensePhoneSecurityStatus()) }
+    val hostActivity = remember(context) { AppUpdater.findActivity(context) as? FragmentActivity }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, lockManager) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                phoneSecurity = lockManager.sensePhoneSecurityStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var isEmailLoading by remember { mutableStateOf(false) }
     var emailTab by remember { mutableStateOf(EmailAuthTab.SIGN_IN) }
@@ -106,6 +129,36 @@ fun AuthScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var savedAccounts by remember { mutableStateOf<List<LocalSession>>(emptyList()) }
+    var pendingPasskeyEmail by remember { mutableStateOf<String?>(null) }
+    var pendingRemoveAccount by remember { mutableStateOf<LocalSession?>(null) }
+    val latestOnLocalSessionStarted by rememberUpdatedState(onLocalSessionStarted)
+
+    val legacyPasskeyLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val targetEmail = pendingPasskeyEmail
+        pendingPasskeyEmail = null
+        if (result.resultCode == Activity.RESULT_OK && !targetEmail.isNullOrBlank()) {
+            isEmailLoading = true
+            scope.launch {
+                try {
+                    val signResult = withContext(Dispatchers.IO) {
+                        lockManager.verifyDevicePasskeyChallenge()
+                        accountStore.signInWithPhonePasskeyForSavedAccount(targetEmail)
+                    }
+                    signResult.onSuccess { session ->
+                        latestOnLocalSessionStarted(session)
+                    }.onFailure { err ->
+                        errorMessage = err.message ?: "Unable to verify phone passkey."
+                    }
+                } finally {
+                    isEmailLoading = false
+                }
+            }
+        } else if (result.resultCode != Activity.RESULT_OK) {
+            errorMessage = "Phone lock confirmation was canceled."
+        }
+    }
 
     LaunchedEffect(accountStore) {
         savedAccounts = withContext(Dispatchers.IO) {
@@ -113,16 +166,75 @@ fun AuthScreen(
         }
     }
 
+    fun triggerPhonePasskeySignIn() {
+        if (isEmailLoading || pendingPasskeyEmail != null) return
+        val targetAccount = savedAccounts.firstOrNull {
+            it.email.equals(email.trim(), ignoreCase = true)
+        } ?: savedAccounts.firstOrNull()
+        val act = hostActivity
+        if (targetAccount == null) {
+            errorMessage = "Save or sign in to an email account once before using Phone Passkey."
+            return
+        }
+        if (act == null) {
+            errorMessage = "Phone passkey prompt unavailable on this screen."
+            return
+        }
+        focusManager.clearFocus()
+        errorMessage = null
+        infoMessage = null
+        pendingPasskeyEmail = targetAccount.email
+        lockManager.launchPhonePasskeyPrompt(
+            activity = act,
+            title = "Sign in with Phone Passkey",
+            subtitle = "Confirm phone lock or biometric for ${targetAccount.displayName}",
+            allowAppPinFallback = false,
+            onLegacyCredentialIntent = { credIntent: Intent ->
+                runCatching { legacyPasskeyLauncher.launch(credIntent) }
+                    .onFailure {
+                        pendingPasskeyEmail = null
+                        errorMessage = "Unable to open device lock confirmation."
+                    }
+            },
+            onSuccess = {
+                pendingPasskeyEmail = null
+                isEmailLoading = true
+                scope.launch {
+                    try {
+                        val signResult = withContext(Dispatchers.IO) {
+                            accountStore.signInWithPhonePasskeyForSavedAccount(targetAccount.email)
+                        }
+                        signResult.onSuccess { session ->
+                            latestOnLocalSessionStarted(session)
+                        }.onFailure { err ->
+                            errorMessage = err.message ?: "Unable to complete Phone Passkey sign-in."
+                        }
+                    } finally {
+                        isEmailLoading = false
+                    }
+                }
+            },
+            onCanceled = {
+                pendingPasskeyEmail = null
+            },
+            onError = { msg ->
+                pendingPasskeyEmail = null
+                errorMessage = msg
+            }
+        )
+    }
+
     fun submitEmailAuth() {
         if (isEmailLoading) return
         focusManager.clearFocus()
         errorMessage = null
         infoMessage = null
-        isEmailLoading = true
         val activeTab = emailTab
         val submittedDisplayName = displayName
         val submittedEmail = email
         val submittedPassword = password
+
+        isEmailLoading = true
         scope.launch {
             try {
                 val (result, updatedAccounts) = withContext(Dispatchers.Default) {
@@ -152,7 +264,7 @@ fun AuthScreen(
                 }
                 savedAccounts = updatedAccounts
                 result.onSuccess { session ->
-                    onLocalSessionStarted(session)
+                    latestOnLocalSessionStarted(session)
                 }.onFailure { err ->
                     errorMessage = err.message ?: "Unable to complete sign-in."
                 }
@@ -162,13 +274,15 @@ fun AuthScreen(
         }
     }
 
-    val bgBrush = Brush.verticalGradient(
-        if (auraColors.isDark) {
-            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-        } else {
-            listOf(Color(0xFFEAF2FF), Color(0xFFF4F8FF), Color(0xFFFFFFFF))
-        }
-    )
+    val bgBrush = remember(auraColors.isDark, auraColors.topGlow, auraColors.background, auraColors.canvas) {
+        Brush.verticalGradient(
+            if (auraColors.isDark) {
+                listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+            } else {
+                listOf(Color(0xFFEAF2FF), Color(0xFFF4F8FF), Color(0xFFFFFFFF))
+            }
+        )
+    }
     val cardBg = if (auraColors.isDark) auraColors.surface1 else Color.White
     val cardBorder = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFCBD5E1)
     val fieldBorderUnfocused = if (auraColors.isDark) Color(0xFF475569) else Color(0xFF94A3B8)
@@ -318,7 +432,7 @@ fun AuthScreen(
                                                     text = acct.displayName.take(1).uppercase(),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.ExtraBold,
-                                                    color = Color.White
+                                                    color = auraColors.onAccent
                                                 )
                                             }
                                             Column(modifier = Modifier.widthIn(max = 150.dp)) {
@@ -339,19 +453,7 @@ fun AuthScreen(
                                                 )
                                             }
                                             IconButton(
-                                                onClick = {
-                                                    val targetEmail = acct.email
-                                                    if (email.equals(targetEmail, ignoreCase = true)) {
-                                                        email = ""
-                                                        password = ""
-                                                    }
-                                                    scope.launch {
-                                                        savedAccounts = withContext(Dispatchers.IO) {
-                                                            accountStore.removeSavedEmailAccount(targetEmail)
-                                                            accountStore.listSavedEmailAccounts()
-                                                        }
-                                                    }
-                                                },
+                                                onClick = { pendingRemoveAccount = acct },
                                                 modifier = Modifier.size(48.dp)
                                             ) {
                                                 Icon(
@@ -612,6 +714,7 @@ fun AuthScreen(
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             emailTab = EmailAuthTab.RESET
+                                            displayName = ""
                                             errorMessage = null
                                             infoMessage = null
                                         }
@@ -636,7 +739,7 @@ fun AuthScreen(
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = auraColors.accent,
-                                contentColor = Color.White
+                                contentColor = auraColors.onAccent
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -645,7 +748,7 @@ fun AuthScreen(
                         ) {
                             if (isEmailLoading) {
                                 CircularProgressIndicator(
-                                    color = Color.White,
+                                    color = auraColors.onAccent,
                                     strokeWidth = 2.2.dp,
                                     modifier = Modifier.size(17.dp)
                                 )
@@ -710,6 +813,41 @@ fun AuthScreen(
                             }
                         }
 
+                        if (savedAccounts.isNotEmpty() && phoneSecurity.isPhoneProtected && hostActivity != null) {
+                            val passkeyAccount = savedAccounts.firstOrNull {
+                                it.email.equals(email.trim(), ignoreCase = true)
+                            } ?: savedAccounts.first()
+                            OutlinedButton(
+                                onClick = { triggerPhonePasskeySignIn() },
+                                enabled = !isEmailLoading,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.1.dp, auraColors.accent.copy(alpha = 0.45f)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = auraColors.accentSoft,
+                                    contentColor = auraColors.textPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("passkey_sign_in_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Unlock ${passkeyAccount.displayName} with Phone Passkey",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
                         // Quiet Guest Mode Entry
                         OutlinedButton(
                             onClick = {
@@ -758,5 +896,62 @@ fun AuthScreen(
                 )
             }
         }
+    }
+
+    val removeTarget = pendingRemoveAccount
+    if (removeTarget != null) {
+        AlertDialog(
+            onDismissRequest = { pendingRemoveAccount = null },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
+            title = {
+                Text(
+                    text = "Remove Saved Account?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Remove ${removeTarget.displayName} (${removeTarget.email}) from this device? You can create or sign in again anytime.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val targetEmail = removeTarget.email
+                        pendingRemoveAccount = null
+                        if (email.equals(targetEmail, ignoreCase = true)) {
+                            email = ""
+                            displayName = ""
+                            password = ""
+                        }
+                        scope.launch {
+                            savedAccounts = withContext(Dispatchers.IO) {
+                                accountStore.removeSavedEmailAccount(targetEmail)
+                                accountStore.listSavedEmailAccounts()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = auraColors.danger,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Remove", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRemoveAccount = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = auraColors.textSecondary)
+                }
+            }
+        )
     }
 }

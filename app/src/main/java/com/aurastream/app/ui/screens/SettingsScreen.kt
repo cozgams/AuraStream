@@ -52,11 +52,20 @@ import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
 @Composable
 fun SettingsScreen(
     uiState: AuraUiState,
     viewModel: AuraViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onLockAppNow: () -> Unit = {}
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
@@ -65,6 +74,11 @@ fun SettingsScreen(
     var showHealthDialog by remember { mutableStateOf(false) }
     var showAdvancedSettings by remember { mutableStateOf(false) }
     var openDialogAfterManualCheck by remember { mutableStateOf(false) }
+
+    val lockManager = remember(context) { AppLockManager(context) }
+    var lockConfig by remember(lockManager) { mutableStateOf(lockManager.loadConfig()) }
+    var phoneSecurity by remember(lockManager) { mutableStateOf(lockManager.sensePhoneSecurityStatus()) }
+    var showPinDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.appUpdateState.isChecking, uiState.appUpdateState.availableUpdate) {
         if (openDialogAfterManualCheck && !uiState.appUpdateState.isChecking) {
@@ -89,6 +103,8 @@ fun SettingsScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 notificationsGranted = isNotificationsPermissionGranted(context)
+                lockConfig = lockManager.loadConfig()
+                phoneSecurity = lockManager.sensePhoneSecurityStatus()
                 viewModel.refreshInstallPermissionState(context)
                 viewModel.refreshCacheBreakdown(context)
                 viewModel.refreshWifiLinkMetrics()
@@ -98,7 +114,7 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val backgroundBrush = remember(auraColors) {
+    val backgroundBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
         Brush.verticalGradient(
             listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
         )
@@ -689,6 +705,150 @@ fun SettingsScreen(
                     }
                 }
 
+                // 5. Security & App Lock (Simple Phone Passkey & PIN Lock)
+                item(key = "settings_security_lock") {
+                    SettingsSectionContainer(
+                        title = "App Lock",
+                        subtitle = "Optional phone passkey or PIN lock"
+                    ) {
+                        SettingsToggleRow(
+                            icon = Icons.Default.Lock,
+                            title = "App Lock",
+                            subtitle = if (lockConfig.isEnabled) {
+                                "On · Locks ${lockConfig.lockTimeout.label.lowercase()}"
+                            } else {
+                                "Unlock AuraStream with phone lock or PIN"
+                            },
+                            checked = lockConfig.isEnabled,
+                            iconTint = auraColors.accent,
+                            testTag = "settings_app_lock_switch",
+                            onCheckedChange = { enable ->
+                                if (!enable) {
+                                    lockManager.setLockEnabled(false)
+                                    lockConfig = lockManager.loadConfig()
+                                    phoneSecurity = lockManager.sensePhoneSecurityStatus()
+                                    viewModel.showToast("App lock off")
+                                } else {
+                                    val canEnableDirect = lockConfig.hasPinConfigured ||
+                                        (lockConfig.syncWithPhoneLock && phoneSecurity.isPhoneProtected)
+                                    if (canEnableDirect) {
+                                        lockManager.setLockEnabled(true)
+                                        lockConfig = lockManager.loadConfig()
+                                        phoneSecurity = lockManager.sensePhoneSecurityStatus()
+                                        viewModel.showToast("App lock on")
+                                    } else {
+                                        showPinDialog = true
+                                    }
+                                }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.Fingerprint,
+                            title = "Sync with Phone Passkey",
+                            subtitle = if (phoneSecurity.isPhoneProtected) {
+                                phoneSecurity.summaryLabel()
+                            } else {
+                                "Set a phone screen lock or fingerprint in Phone Settings"
+                            },
+                            checked = lockConfig.syncWithPhoneLock && phoneSecurity.isPhoneProtected,
+                            iconTint = Color(0xFF10B981),
+                            testTag = "settings_passkey_sync_switch",
+                            onCheckedChange = { sync ->
+                                if (sync && !phoneSecurity.isPhoneProtected) {
+                                    openDeviceSecuritySettings(context)
+                                    viewModel.showToast("Set a phone lock or biometric in Phone Settings")
+                                } else {
+                                    lockManager.setSyncWithPhoneLock(sync)
+                                    lockConfig = lockManager.loadConfig()
+                                    phoneSecurity = lockManager.sensePhoneSecurityStatus()
+                                    viewModel.showToast(
+                                        if (sync) "Phone passkey sync on" else "Phone passkey sync off"
+                                    )
+                                }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Pin,
+                            title = "App PIN Lock",
+                            subtitle = if (lockConfig.hasPinConfigured) {
+                                "${lockConfig.pinLength}-digit PIN configured"
+                            } else {
+                                "Set a 4 or 6-digit backup PIN"
+                            },
+                            trailingText = if (lockConfig.hasPinConfigured) "Change" else "Set PIN",
+                            trailingColor = auraColors.accent,
+                            iconTint = Color(0xFF8B5CF6),
+                            testTag = "settings_app_pin_button",
+                            onClick = { showPinDialog = true }
+                        )
+
+                        if (lockConfig.isEnabled) {
+                            SettingsDivider()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Auto-Lock Timing",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(auraColors.surface2)
+                                        .padding(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    AppLockTimeout.entries.forEach { timeoutOpt ->
+                                        val selected = lockConfig.lockTimeout == timeoutOpt
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .background(if (selected) auraColors.accent else Color.Transparent)
+                                                .clickable {
+                                                    lockManager.setLockTimeout(timeoutOpt)
+                                                    lockConfig = lockManager.loadConfig()
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 8.dp)
+                                                .testTag("lock_timeout_${timeoutOpt.name.lowercase()}"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = timeoutOpt.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (selected) auraColors.onAccent else auraColors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            SettingsDivider()
+                            SettingsNavigationRow(
+                                icon = Icons.Default.Key,
+                                title = "Lock AuraStream Now",
+                                subtitle = "Test passkey & PIN lock screen immediately",
+                                trailingText = "Lock",
+                                trailingColor = auraColors.accent,
+                                iconTint = Color(0xFFF59E0B),
+                                testTag = "settings_lock_now_button",
+                                onClick = onLockAppNow
+                            )
+                        }
+                    }
+                }
+
                 // 6. Updates & About
                 item(key = "settings_about") {
                     val updateValueLabel = when {
@@ -780,6 +940,21 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showPinDialog) {
+        SettingsAppPinDialog(
+            lockManager = lockManager,
+            hasExistingPin = lockConfig.hasPinConfigured,
+            currentPinLength = lockConfig.pinLength,
+            onUpdated = { message ->
+                lockConfig = lockManager.loadConfig()
+                phoneSecurity = lockManager.sensePhoneSecurityStatus()
+                showPinDialog = false
+                viewModel.showToast(message)
+            },
+            onDismiss = { showPinDialog = false }
+        )
     }
 
     if (showAboutDialog) {
@@ -918,6 +1093,9 @@ private fun SettingsHeroOverviewCard(
     onCheckUpdates: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val heroBannerBrush = remember(auraColors.accent) {
+        Brush.linearGradient(colors = listOf(auraColors.accent, Color(0xFF0EA5E9)))
+    }
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = auraColors.surface1,
@@ -929,11 +1107,7 @@ private fun SettingsHeroOverviewCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(auraColors.accent, Color(0xFF0EA5E9))
-                        )
-                    )
+                    .background(heroBannerBrush)
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 Row(
@@ -1134,4 +1308,216 @@ private fun openNotificationSettings(context: android.content.Context) {
     }
     runCatching { launchCtx.startActivity(primaryIntent) }
         .onFailure { runCatching { launchCtx.startActivity(detailsIntent) } }
+}
+
+private fun openDeviceSecuritySettings(context: android.content.Context) {
+    val liveActivity = AppUpdater.findActivity(context)?.takeIf { !it.isFinishing && !it.isDestroyed }
+    val launchCtx = liveActivity ?: context.applicationContext
+    val needsNewTask = liveActivity == null
+    val secIntent = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val fallbackIntent = Intent(Settings.ACTION_SETTINGS).apply {
+        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { launchCtx.startActivity(secIntent) }
+        .onFailure { runCatching { launchCtx.startActivity(fallbackIntent) } }
+}
+
+@Composable
+private fun SettingsAppPinDialog(
+    lockManager: AppLockManager,
+    hasExistingPin: Boolean,
+    currentPinLength: Int = 4,
+    onUpdated: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val scope = rememberCoroutineScope()
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var pinVisible by remember { mutableStateOf(false) }
+    var targetLen by remember(currentPinLength) {
+        mutableIntStateOf(if (currentPinLength == 6) 6 else 4)
+    }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var isBusy by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        containerColor = auraColors.surface1,
+        titleContentColor = auraColors.textPrimary,
+        textContentColor = auraColors.textSecondary,
+        title = {
+            Text(
+                text = if (hasExistingPin) "Change App PIN" else "Set App PIN",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Choose a 4 or 6-digit PIN as a quick unlock option alongside your phone lock.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textSecondary
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(auraColors.surface2)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(4, 6).forEach { len ->
+                        val selected = targetLen == len
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) auraColors.accent else Color.Transparent)
+                                .clickable {
+                                    targetLen = len
+                                    newPin = newPin.take(len)
+                                    confirmPin = confirmPin.take(len)
+                                    errorText = null
+                                }
+                                .testTag("pin_length_$len"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "$len-Digit PIN",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (selected) auraColors.onAccent else auraColors.textSecondary
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { raw ->
+                        newPin = raw.filter { it.isDigit() }.take(targetLen)
+                        errorText = null
+                    },
+                    label = { Text("New $targetLen-digit PIN") },
+                    singleLine = true,
+                    visualTransformation = if (pinVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    trailingIcon = {
+                        IconButton(onClick = { pinVisible = !pinVisible }) {
+                            Icon(
+                                imageVector = if (pinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (pinVisible) "Hide PIN" else "Show PIN"
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pin_dialog_new_input")
+                )
+
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { raw ->
+                        confirmPin = raw.filter { it.isDigit() }.take(targetLen)
+                        errorText = null
+                    },
+                    label = { Text("Confirm PIN") },
+                    singleLine = true,
+                    visualTransformation = if (pinVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pin_dialog_confirm_input")
+                )
+
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = auraColors.danger
+                    )
+                }
+
+                if (hasExistingPin) {
+                    TextButton(
+                        enabled = !isBusy,
+                        onClick = {
+                            if (isBusy) return@TextButton
+                            isBusy = true
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { lockManager.clearCustomPin() }
+                                    onUpdated("App PIN removed")
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("pin_dialog_remove_button")
+                    ) {
+                        Text(
+                            text = "Remove App PIN",
+                            color = auraColors.danger,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !isBusy,
+                onClick = {
+                    if (isBusy) return@TextButton
+                    if (newPin.length != targetLen) {
+                        errorText = "Enter a $targetLen-digit PIN"
+                        return@TextButton
+                    }
+                    if (newPin != confirmPin) {
+                        errorText = "PIN entries do not match"
+                        return@TextButton
+                    }
+                    isBusy = true
+                    val nextInput = newPin
+                    val expectedLen = targetLen
+                    scope.launch {
+                        try {
+                            val saved = withContext(Dispatchers.Default) {
+                                lockManager.setCustomPin(nextInput)
+                            }
+                            if (saved) {
+                                onUpdated(if (hasExistingPin) "App PIN updated" else "App PIN saved")
+                            } else {
+                                errorText = "PIN must be $expectedLen digits"
+                            }
+                        } finally {
+                            isBusy = false
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("pin_dialog_save_button")
+            ) {
+                Text(
+                    text = if (isBusy) "Saving..." else "Save PIN",
+                    color = auraColors.accent,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isBusy, onClick = onDismiss) {
+                Text("Cancel", color = auraColors.textSecondary)
+            }
+        }
+    )
 }

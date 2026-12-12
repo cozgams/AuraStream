@@ -57,5 +57,7 @@
 -keep class com.aurastream.app.ui.AuraViewModel { *; }
 -keep enum com.aurastream.app.ui.components.ProfileAvatarPreset { *; }
 -keep enum com.aurastream.app.ui.components.ProfileAvatarColorPreset { *; }
+-keep class androidx.biometric.** { *; }
+-dontwarn androidx.biometric.**
 -dontwarn android.webkit.**
 

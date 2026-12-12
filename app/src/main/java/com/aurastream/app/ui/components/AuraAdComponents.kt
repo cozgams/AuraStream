@@ -54,8 +54,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -74,15 +76,17 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -155,11 +159,11 @@ private val STARTUP_GUIDANCE_TIPS = listOf(
  * color-coded tip cards while the catalog and first episode pre-buffer in the background.
  */
 @Composable
-fun AuraCinemaStartupPreloader(
-    modifier: Modifier = Modifier
+private fun AnimatedCinemaStartupEmblem(
+    accentColor: Color,
+    surface2: Color,
+    isDark: Boolean
 ) {
-    val auraColors = LocalAuraColors.current
-    val isDark = auraColors.isDark
     val infiniteTransition = rememberInfiniteTransition(label = "cinema_startup_preloader")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 0.96f,
@@ -179,6 +183,76 @@ fun AuraCinemaStartupPreloader(
         ),
         label = "orbital_sweep"
     )
+    val orbitalBrush = remember(accentColor) {
+        Brush.sweepGradient(
+            colors = listOf(
+                Color.Transparent,
+                accentColor,
+                Color(0xFF0EA5E9),
+                Color(0xFF8B5CF6),
+                Color(0xFF10B981),
+                Color.Transparent
+            )
+        )
+    }
+
+    Box(
+        modifier = Modifier.size(124.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.minDimension <= 0f) return@Canvas
+            val strokeWidth = 4.dp.toPx()
+            drawCircle(
+                color = accentColor.copy(alpha = if (isDark) 0.18f else 0.14f),
+                style = Stroke(width = strokeWidth)
+            )
+            drawArc(
+                brush = orbitalBrush,
+                startAngle = sweepAngle,
+                sweepAngle = 240f,
+                useCenter = false,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = if (isDark) surface2 else Color.White,
+            shadowElevation = if (isDark) 4.dp else 12.dp,
+            border = BorderStroke(
+                width = 1.2.dp,
+                color = if (isDark) accentColor.copy(alpha = 0.30f) else accentColor.copy(alpha = 0.22f)
+            ),
+            modifier = Modifier
+                .size(82.dp)
+                .graphicsLayer {
+                    scaleX = pulseScale
+                    scaleY = pulseScale
+                }
+        ) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.aura_logo),
+                    contentDescription = "AuraStream",
+                    modifier = Modifier
+                        .size(58.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun AuraCinemaStartupPreloader(
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    val isDark = auraColors.isDark
 
     var tipIndex by remember { mutableIntStateOf(0) }
     var stageIndex by remember { mutableIntStateOf(0) }
@@ -223,46 +297,53 @@ fun AuraCinemaStartupPreloader(
             .background(backdropBrush)
             .testTag("aura_cinema_startup_preloader")
     ) {
-        // Soft ambient pastel glow blobs for depth without dark tones
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            if (size.minDimension <= 0f) return@Canvas
-            val topOrbColor = if (isDark) auraColors.accent.copy(alpha = 0.14f) else Color(0x4038BDF8)
-            val bottomOrbColor = if (isDark) Color(0xFF6366F1).copy(alpha = 0.14f) else Color(0x368B5CF6)
-            val midOrbColor = if (isDark) Color(0xFF10B981).copy(alpha = 0.08f) else Color(0x2810B981)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(topOrbColor, Color.Transparent),
-                    center = Offset(size.width * 0.16f, size.height * 0.16f),
-                    radius = size.minDimension * 0.62f
-                ),
-                radius = size.minDimension * 0.62f,
-                center = Offset(size.width * 0.16f, size.height * 0.16f)
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(bottomOrbColor, Color.Transparent),
-                    center = Offset(size.width * 0.86f, size.height * 0.72f),
-                    radius = size.minDimension * 0.68f
-                ),
-                radius = size.minDimension * 0.68f,
-                center = Offset(size.width * 0.86f, size.height * 0.72f)
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(midOrbColor, Color.Transparent),
-                    center = Offset(size.width * 0.82f, size.height * 0.24f),
-                    radius = size.minDimension * 0.42f
-                ),
-                radius = size.minDimension * 0.42f,
-                center = Offset(size.width * 0.82f, size.height * 0.24f)
-            )
-        }
+        // Soft ambient pastel glow blobs cached per canvas size & theme (zero per-frame shader allocations)
+        val topOrbColor = if (isDark) auraColors.accent.copy(alpha = 0.14f) else Color(0x4038BDF8)
+        val bottomOrbColor = if (isDark) Color(0xFF6366F1).copy(alpha = 0.14f) else Color(0x368B5CF6)
+        val midOrbColor = if (isDark) Color(0xFF10B981).copy(alpha = 0.08f) else Color(0x2810B981)
+        Spacer(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    if (size.minDimension <= 0f) {
+                        onDrawBehind { }
+                    } else {
+                        val topCenter = Offset(size.width * 0.16f, size.height * 0.16f)
+                        val topRadius = size.minDimension * 0.62f
+                        val topBrush = Brush.radialGradient(
+                            colors = listOf(topOrbColor, Color.Transparent),
+                            center = topCenter,
+                            radius = topRadius
+                        )
+                        val bottomCenter = Offset(size.width * 0.86f, size.height * 0.72f)
+                        val bottomRadius = size.minDimension * 0.68f
+                        val bottomBrush = Brush.radialGradient(
+                            colors = listOf(bottomOrbColor, Color.Transparent),
+                            center = bottomCenter,
+                            radius = bottomRadius
+                        )
+                        val midCenter = Offset(size.width * 0.82f, size.height * 0.24f)
+                        val midRadius = size.minDimension * 0.42f
+                        val midBrush = Brush.radialGradient(
+                            colors = listOf(midOrbColor, Color.Transparent),
+                            center = midCenter,
+                            radius = midRadius
+                        )
+                        onDrawBehind {
+                            drawCircle(brush = topBrush, radius = topRadius, center = topCenter)
+                            drawCircle(brush = bottomBrush, radius = bottomRadius, center = bottomCenter)
+                            drawCircle(brush = midBrush, radius = midRadius, center = midCenter)
+                        }
+                    }
+                }
+        )
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 92.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -272,61 +353,11 @@ fun AuraCinemaStartupPreloader(
                     .widthIn(max = 420.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Box(
-                    modifier = Modifier.size(124.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        if (size.minDimension <= 0f) return@Canvas
-                        val strokeWidth = 4.dp.toPx()
-                        drawCircle(
-                            color = auraColors.accent.copy(alpha = if (isDark) 0.18f else 0.14f),
-                            style = Stroke(width = strokeWidth)
-                        )
-                        drawArc(
-                            brush = Brush.sweepGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    auraColors.accent,
-                                    Color(0xFF0EA5E9),
-                                    Color(0xFF8B5CF6),
-                                    Color(0xFF10B981),
-                                    Color.Transparent
-                                )
-                            ),
-                            startAngle = sweepAngle,
-                            sweepAngle = 240f,
-                            useCenter = false,
-                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-                        )
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = if (isDark) auraColors.surface2 else Color.White,
-                        shadowElevation = if (isDark) 4.dp else 12.dp,
-                        border = BorderStroke(
-                            width = 1.2.dp,
-                            color = if (isDark) auraColors.accent.copy(alpha = 0.30f) else auraColors.accent.copy(alpha = 0.22f)
-                        ),
-                        modifier = Modifier
-                            .size(82.dp)
-                            .scale(pulseScale)
-                    ) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.aura_logo),
-                                contentDescription = "AuraStream",
-                                modifier = Modifier
-                                    .size(58.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                            )
-                        }
-                    }
-                }
+                AnimatedCinemaStartupEmblem(
+                    accentColor = auraColors.accent,
+                    surface2 = auraColors.surface2,
+                    isDark = isDark
+                )
 
                 Spacer(modifier = Modifier.height(18.dp))
 
@@ -472,7 +503,7 @@ fun AuraCinemaStartupPreloader(
                         Box(
                             modifier = Modifier
                                 .height(48.dp)
-                                .widthIn(min = 24.dp)
+                                .widthIn(min = 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable { tipIndex = idx }
                                 .padding(horizontal = 4.dp),
@@ -590,6 +621,7 @@ private fun AdsterraWebBannerCard(
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnAdFailed by rememberUpdatedState(onAdFailed)
 
     val htmlPayload = remember(placementKey, provider, auraColors.isDark) {
         AuraAdsManager.buildAdsterraHtml(
@@ -599,7 +631,7 @@ private fun AdsterraWebBannerCard(
     }
     if (htmlPayload.isBlank()) {
         LaunchedEffect(placementKey, provider) {
-            onAdFailed()
+            latestOnAdFailed()
         }
         return
     }
@@ -631,7 +663,7 @@ private fun AdsterraWebBannerCard(
             // Avoid heavy Chromium renderer cold-start ANR on emulators/Cuttlefish; fail over immediately to native card.
             if (!adFailed) {
                 adFailed = true
-                onAdFailed()
+                latestOnAdFailed()
             }
             return@LaunchedEffect
         }
@@ -645,7 +677,7 @@ private fun AdsterraWebBannerCard(
         if (!warmOk) {
             if (!adFailed) {
                 adFailed = true
-                onAdFailed()
+                latestOnAdFailed()
             }
         } else {
             webRuntimeReady = true
@@ -712,6 +744,11 @@ private fun AdsterraWebBannerCard(
                         }
                         val popupWebView = runCatching {
                             WebView(context).apply {
+                                settings.apply {
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    javaScriptEnabled = false
+                                }
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(
                                         popup: WebView?,
@@ -774,12 +811,19 @@ private fun AdsterraWebBannerCard(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        val targetUrl = request?.url?.toString().orEmpty()
-                        if (targetUrl.isBlank() || targetUrl.startsWith("about:")) {
+                        val targetUrl = request?.url?.toString().orEmpty().trim()
+                        if (targetUrl.isBlank() || targetUrl.startsWith("about:", ignoreCase = true)) {
                             return false
                         }
-                        val isHttpScheme = targetUrl.startsWith("https://", ignoreCase = true) ||
-                            targetUrl.startsWith("http://", ignoreCase = true)
+                        val lowerUrl = targetUrl.lowercase()
+                        if (lowerUrl.startsWith("javascript:") ||
+                            lowerUrl.startsWith("file:") ||
+                            lowerUrl.startsWith("data:") ||
+                            lowerUrl.startsWith("content:")
+                        ) {
+                            return true
+                        }
+                        val isHttpScheme = lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://")
                         val resolved = AuraAdsManager.resolveNonHttpOfferUrl(targetUrl) ?: targetUrl
                         if (request?.isForMainFrame == true || !isHttpScheme) {
                             AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
@@ -796,7 +840,7 @@ private fun AdsterraWebBannerCard(
                         val reqUrl = request?.url?.toString().orEmpty()
                         if (!adFailed && !webViewDisposed.get() && (request?.isForMainFrame == true || reqUrl.contains("invoke.js", ignoreCase = true))) {
                             adFailed = true
-                            onAdFailed()
+                            latestOnAdFailed()
                         }
                     }
 
@@ -809,7 +853,7 @@ private fun AdsterraWebBannerCard(
                         val reqUrl = request?.url?.toString().orEmpty()
                         if (!adFailed && !webViewDisposed.get() && status >= 400 && (request?.isForMainFrame == true || reqUrl.contains("invoke.js", ignoreCase = true))) {
                             adFailed = true
-                            onAdFailed()
+                            latestOnAdFailed()
                         }
                     }
 
@@ -824,7 +868,7 @@ private fun AdsterraWebBannerCard(
                         }
                         if (!adFailed) {
                             adFailed = true
-                            onAdFailed()
+                            latestOnAdFailed()
                         }
                         return true
                     }
@@ -837,7 +881,7 @@ private fun AdsterraWebBannerCard(
         LaunchedEffect(placementKey, provider) {
             if (!adFailed) {
                 adFailed = true
-                onAdFailed()
+                latestOnAdFailed()
             }
         }
         return
@@ -848,7 +892,7 @@ private fun AdsterraWebBannerCard(
         delay(4_000L)
         if (!adReady && !adFailed) {
             adFailed = true
-            onAdFailed()
+            latestOnAdFailed()
         }
     }
 
@@ -863,7 +907,7 @@ private fun AdsterraWebBannerCard(
                 val cleaned = result?.trim()?.trim('"')
                 if (!adFailed && !webViewDisposed.get() && (cleaned == "ERR" || cleaned == "NO_CREATIVE")) {
                     adFailed = true
-                    onAdFailed()
+                    latestOnAdFailed()
                 }
             }
         }
@@ -881,6 +925,7 @@ private fun AdsterraWebBannerCard(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             webViewDisposed.set(true)
+            mainHandler.removeCallbacksAndMessages(null)
             lifecycleOwner.lifecycle.removeObserver(observer)
             val popupsToClean = synchronized(trackedPopups) {
                 trackedPopups.toList().also { trackedPopups.clear() }

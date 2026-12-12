@@ -1,24 +1,25 @@
-AuraStream v0.1.185 (versionCode 285) Release Bundle
+AuraStream v0.1.196 (versionCode 296) Release Bundle
 This App Created by AAA. All rights reserved.
 
-Included Release Artifacts:
-1. AuraStream_v0.1.185_personal_release.apk
-   - Edition: Personal Ad-Free Release (com.aurastream.app)
-   - Size: 5,486,475 bytes
-   - SHA-256: 99e9bc3f77d02df44a00f6882b869f6e6515ea02a4da3fce4b81ad1a12613a82
+Included Signed Release APKs (Strictly Two Editions):
+1. AuraStream_v0.1.196_personal_release.apk
+   - Edition: Personal Edition (Ad-Free)
+   - Package ID: com.aurastream.app
+   - Size: 6,322,023 bytes
+   - SHA-256: 3d6bf2565c76a3a446772efec446b925727d922dcfba128532e62f971f9a60b6
 
-2. AuraStream_v0.1.185_public_ads_release.apk
-   - Edition: Public Ads Release (com.aurastream.publicapp)
-   - Size: 5,486,739 bytes
-   - SHA-256: d6e38d2dbd8b678feb118e75f1fcc5589941cd41b2419d11c0022056d24bc796
+2. AuraStream_v0.1.196_public_ads_release.apk
+   - Edition: Public Edition (Adsterra)
+   - Package ID: com.aurastream.publicapp
+   - Size: 6,322,179 bytes
+   - SHA-256: 8eba81f5aad150cea4cbd5e51ae9e6680ff21d3c6ffb8bdaecfe6237d482b7f6
 
-3. SHA256SUMS.txt
-   - Standard SHA-256 checksums for both release APKs.
+Highlights in v0.1.196:
+- Fixed App Lock background timer arming when a Picture-in-Picture window is dismissed (ON_STOP) and cleared stale PiP state cleanly.
+- Deferred Episode Release Notification deep-links until after App Lock unlock and added cold-start fallback hydration so tapped notifications always open the target drama.
+- Hardened Phone Passkey sign-in against double submission and stale Compose callbacks across Auth, Profile, Downloads, and Home player screens, and pruned orphaned avatar files if the account sheet closes mid-import.
+- Improved HLS pre-buffer URL resolution for protocol-relative and unencoded signed CDN URLs, cancelled stale scroll-restoration timers with collectLatest, and confined offline .m3u8 entries to their episode directory.
 
-What is New in v0.1.185:
-- Eliminated a cross-thread CacheDataSource.close() race during prebuffer cancellation by aborting the upstream OkHttp call safely from invokeOnCompletion and closing CacheDataSource exclusively on the IO thread.
-- Hardened AuraOkHttpDataSource.open() and read() with post-skip cancellation checks, unopened state checks, and buffer bounds validation.
-- Fixed DecryptingCoverImage so recycled bitmaps are automatically re-decoded and refreshed on retry.
-- Aligned the active search action button icon tint with the theme onAccent token and honored maxSegments <= 0 in parseHlsPrebufferPlan.
-
-GitHub Release: https://github.com/cozgams/AuraStream/releases/tag/v0.1.185
+Verification:
+- Verify APK checksums with: sha256sum -c SHA256SUMS.txt
+- Release page: https://github.com/cozgams/AuraStream/releases/tag/v0.1.196

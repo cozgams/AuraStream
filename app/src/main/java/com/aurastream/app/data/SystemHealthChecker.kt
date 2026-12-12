@@ -101,10 +101,13 @@ object SystemHealthChecker {
             throw ce
         } catch (t: Throwable) {
             val elapsed = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            val safeError = AuraSecurityGuard.maskSecretDomains(t.message)
+                .ifBlank { "network error" }
+                .take(60)
             HealthCheckItem(
                 title = "Streaming CDN",
                 status = HealthCheckStatus.FAIL,
-                detail = "Unreachable (${t.message?.take(60) ?: "network error"}) · $nodeDisplay",
+                detail = "Unreachable ($safeError) · $nodeDisplay",
                 latencyMs = elapsed
             )
         }

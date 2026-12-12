@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Never back up hardware-bound App Lock PIN hashes, passkey state, or local account credentials -->
+    <exclude domain="sharedpref" path="aurastream_security_lock_v1.xml" />
+    <exclude domain="sharedpref" path="aurastream_accounts_v1.xml" />
+    <exclude domain="sharedpref" path="aurastream_ad_pacing_prefs.xml" />
+</full-backup-content>

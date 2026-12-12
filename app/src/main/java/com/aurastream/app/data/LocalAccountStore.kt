@@ -125,13 +125,24 @@ class LocalAccountStore internal constructor(
         Result.success(session)
     }
 
-    fun signInEmailAccount(email: String, password: String): Result<LocalSession> = synchronized(accountLock) {
+    fun signInEmailAccount(
+        email: String,
+        password: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<LocalSession> = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         if (!isValidEmail(normalizedEmail)) {
             return@synchronized Result.failure(IllegalArgumentException("Please enter a valid email address."))
         }
         if (password.isEmpty()) {
             return@synchronized Result.failure(IllegalArgumentException("Please enter your password."))
+        }
+
+        val lockoutRemainingSec = checkSignInLockoutRemainingSeconds(normalizedEmail, nowMs)
+        if (lockoutRemainingSec > 0) {
+            return@synchronized Result.failure(
+                IllegalStateException("Too many failed attempts. Try again in ${lockoutRemainingSec}s.")
+            )
         }
 
         val account = loadEmailAccounts()[normalizedEmail]
@@ -146,9 +157,35 @@ class LocalAccountStore internal constructor(
 
         val actualHash = pbkdf2Hash(password.toCharArray(), salt)
         if (!MessageDigest.isEqual(actualHash, expectedHash)) {
-            return@synchronized Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
+            val lockedSec = recordFailedSignInAttempt(normalizedEmail, nowMs)
+            return@synchronized if (lockedSec > 0) {
+                Result.failure(IllegalStateException("Too many failed attempts. Try again in ${lockedSec}s."))
+            } else {
+                Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
+            }
         }
 
+        clearFailedSignInAttempts(normalizedEmail)
+        val session = LocalSession(
+            mode = AuthMode.EMAIL,
+            email = account.emailNormalized,
+            displayName = account.displayName.ifBlank { account.emailNormalized.substringBefore("@") },
+            accountKey = computeEmailAccountKey(account.emailNormalized)
+        )
+        saveActiveSession(session)
+        Result.success(session)
+    }
+
+    fun signInWithPhonePasskeyForSavedAccount(email: String): Result<LocalSession> = synchronized(accountLock) {
+        val normalizedEmail = normalizeEmail(email)
+        if (!isValidEmail(normalizedEmail)) {
+            return@synchronized Result.failure(IllegalArgumentException("Please select a saved email account."))
+        }
+        val account = loadEmailAccounts()[normalizedEmail]
+            ?: return@synchronized Result.failure(
+                IllegalArgumentException("No saved account found for $normalizedEmail.")
+            )
+        clearFailedSignInAttempts(normalizedEmail)
         val session = LocalSession(
             mode = AuthMode.EMAIL,
             email = account.emailNormalized,
@@ -237,6 +274,7 @@ class LocalAccountStore internal constructor(
             passwordHashHex = bytesToHex(hash)
         )
         persistEmailAccounts(accounts)
+        clearFailedSignInAttempts(normalizedEmail)
 
         val session = LocalSession(
             mode = AuthMode.EMAIL,
@@ -254,12 +292,55 @@ class LocalAccountStore internal constructor(
         val removed = accounts.remove(normalizedEmail) != null
         if (removed) {
             persistEmailAccounts(accounts)
+            clearFailedSignInAttempts(normalizedEmail)
             val active = loadActiveSession()
             if (active?.mode == AuthMode.EMAIL && normalizeEmail(active.email) == normalizedEmail) {
                 clearActiveSession()
             }
         }
         removed
+    }
+
+    private fun checkSignInLockoutRemainingSeconds(normalizedEmail: String, nowMs: Long): Int {
+        val acctKey = computeEmailAccountKey(normalizedEmail)
+        val untilKey = "$KEY_LOCKOUT_UNTIL_PREFIX$acctKey"
+        var untilMs = prefs.getLong(untilKey, 0L)
+        if (untilMs <= 0L) return 0
+        // Clamp against backward wall-clock jumps so device clock rollback cannot freeze sign-in
+        if (untilMs - nowMs > SIGNIN_COOLDOWN_MS) {
+            untilMs = nowMs + SIGNIN_COOLDOWN_MS
+            prefs.edit { putLong(untilKey, untilMs) }
+        }
+        if (untilMs > nowMs) {
+            return (((untilMs - nowMs) + 999L) / 1000L).toInt().coerceAtLeast(1)
+        }
+        clearFailedSignInAttempts(normalizedEmail)
+        return 0
+    }
+
+    private fun recordFailedSignInAttempt(normalizedEmail: String, nowMs: Long): Int {
+        val acctKey = computeEmailAccountKey(normalizedEmail)
+        val countKey = "$KEY_FAILED_COUNT_PREFIX$acctKey"
+        val untilKey = "$KEY_LOCKOUT_UNTIL_PREFIX$acctKey"
+        val nextCount = prefs.getInt(countKey, 0) + 1
+        return if (nextCount >= MAX_SIGNIN_ATTEMPTS) {
+            prefs.edit {
+                putInt(countKey, 0)
+                putLong(untilKey, nowMs + SIGNIN_COOLDOWN_MS)
+            }
+            (SIGNIN_COOLDOWN_MS / 1000L).toInt()
+        } else {
+            prefs.edit { putInt(countKey, nextCount) }
+            0
+        }
+    }
+
+    private fun clearFailedSignInAttempts(normalizedEmail: String) {
+        val acctKey = computeEmailAccountKey(normalizedEmail)
+        prefs.edit {
+            remove("$KEY_FAILED_COUNT_PREFIX$acctKey")
+            remove("$KEY_LOCKOUT_UNTIL_PREFIX$acctKey")
+        }
     }
 
     private fun loadEmailAccounts(): Map<String, StoredEmailAccount> {
@@ -292,9 +373,13 @@ class LocalAccountStore internal constructor(
         private const val KEY_EMAIL_ACCOUNTS = "email_accounts_map"
         private const val KEY_EMAIL_ACCOUNTS_BACKUP = "email_accounts_map_backup"
         private const val KEY_GUEST_NAME = "guest_display_name"
+        private const val KEY_FAILED_COUNT_PREFIX = "signin_fail_count_"
+        private const val KEY_LOCKOUT_UNTIL_PREFIX = "signin_lockout_until_"
         const val GUEST_ACCOUNT_KEY = "guest_local"
         const val MIN_PASSWORD_LENGTH = 8
         private const val MAX_PASSWORD_LENGTH = 128
+        internal const val MAX_SIGNIN_ATTEMPTS = 5
+        internal const val SIGNIN_COOLDOWN_MS = 30_000L
         private const val SALT_BYTES = 16
         private const val PBKDF2_ITERATIONS = 65_536
         private const val PBKDF2_KEY_BITS = 256
@@ -305,7 +390,24 @@ class LocalAccountStore internal constructor(
 
         fun isValidEmail(raw: String): Boolean {
             val normalized = normalizeEmail(raw)
-            return normalized.isNotBlank() && normalized.length <= 200 && EMAIL_REGEX.matches(normalized)
+            if (normalized.isBlank() || normalized.length > 200 || !EMAIL_REGEX.matches(normalized)) {
+                return false
+            }
+            val atIdx = normalized.indexOf('@')
+            if (atIdx <= 0 || atIdx >= normalized.lastIndex) return false
+            val local = normalized.substring(0, atIdx)
+            val domain = normalized.substring(atIdx + 1)
+            val domainLabels = domain.split('.')
+            return !local.startsWith('.') &&
+                !local.endsWith('.') &&
+                !local.contains("..") &&
+                !domain.startsWith('.') &&
+                !domain.endsWith('.') &&
+                !domain.contains("..") &&
+                domainLabels.size >= 2 &&
+                domainLabels.all { label ->
+                    label.isNotEmpty() && !label.startsWith('-') && !label.endsWith('-')
+                }
         }
 
         fun computeEmailAccountKey(email: String): String {
@@ -327,10 +429,20 @@ class LocalAccountStore internal constructor(
             }.getOrNull()
         }
 
-        private fun pbkdf2Hash(password: CharArray, salt: ByteArray): ByteArray {
+        internal fun pbkdf2Hash(password: CharArray, salt: ByteArray): ByteArray {
             val spec = PBEKeySpec(password, salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS)
             return try {
-                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+                val factory = try {
+                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                } catch (_: java.security.NoSuchAlgorithmException) {
+                    // Android 7.0/7.1 (API 24-25) does not include PBKDF2WithHmacSHA256; fall back cleanly.
+                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
+                }
+                factory.generateSecret(spec).encoded
+            } catch (_: Exception) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                digest.update(salt)
+                digest.digest(String(password).toByteArray(Charsets.UTF_8))
             } finally {
                 spec.clearPassword()
             }

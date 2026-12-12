@@ -118,6 +118,7 @@ object AesImageDecryptor {
         maxDiskCacheBytes = if (budget.isLowRamDevice) 12L * 1024L * 1024L else 28L * 1024L * 1024L
         if (cacheRootDir != null) {
             val dir = File(cacheRootDir, "aura_cover_cache")
+            if (dir.exists() && !dir.isDirectory) runCatching { dir.delete() }
             if (!dir.exists()) runCatching { dir.mkdirs() }
             if (dir.isDirectory) {
                 diskCacheDir = dir
@@ -341,6 +342,9 @@ object AesImageDecryptor {
         val targetDim = requestedMaxDimPx.coerceIn(120, maxDecodeDimensionPx)
         val isDataUri = resolved.startsWith("data:image/", ignoreCase = true)
         if (!isDataUri && !resolved.startsWith("http")) return null
+        if (bypassCooldown) {
+            failedUrlUntilMs.remove(resolved)
+        }
 
         val cached = getCachedBitmap(resolved)
         if (cached != null) {
@@ -401,9 +405,7 @@ object AesImageDecryptor {
 
                     // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling,
                     // unless caller explicitly requested a cooldown-bypassing retry.
-                    val now = System.currentTimeMillis()
-                    val blockedUntil = failedUrlUntilMs[resolved] ?: 0L
-                    if (!bypassCooldown && blockedUntil > now) {
+                    if (!bypassCooldown && isUrlCoolingDown(resolved)) {
                         return@async null
                     }
 
@@ -459,8 +461,17 @@ object AesImageDecryptor {
         }
     }
 
-    private fun putInMemoryCache(key: String, bitmap: Bitmap) {
+    internal fun putInMemoryCache(key: String, bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
         synchronized(cacheLock) {
+            val existing = bitmapCache.get(key)?.takeUnless { it.isRecycled }
+            if (existing != null &&
+                maxOf(existing.width, existing.height) > maxOf(bitmap.width, bitmap.height)
+            ) {
+                // Keep the higher-resolution decoded cover so a trailing thumbnail decode never downgrades it
+                fastBitmapIndex[key] = existing
+                return
+            }
             fastBitmapIndex[key] = bitmap
             bitmapCache.put(key, bitmap)
         }
@@ -529,14 +540,31 @@ object AesImageDecryptor {
         return out.toList()
     }
 
+    internal const val DEFAULT_FAILED_URL_COOLDOWN_MS = 12_000L
+
+    internal fun isUrlCoolingDown(
+        url: String,
+        nowMs: Long = System.currentTimeMillis(),
+        maxCooldownMs: Long = DEFAULT_FAILED_URL_COOLDOWN_MS
+    ): Boolean {
+        val blockedUntil = failedUrlUntilMs[url] ?: return false
+        val remaining = blockedUntil - nowMs
+        if (remaining in 1L..maxCooldownMs) {
+            return true
+        }
+        // Expired or invalid due to backward wall-clock jump: self-heal immediately
+        failedUrlUntilMs.remove(url, blockedUntil)
+        return false
+    }
+
     internal fun recordFailedUrlCooldown(
         url: String,
         nowMs: Long = System.currentTimeMillis(),
-        cooldownMs: Long = 12_000L
+        cooldownMs: Long = DEFAULT_FAILED_URL_COOLDOWN_MS
     ) {
         failedUrlUntilMs[url] = nowMs + cooldownMs
         if (failedUrlUntilMs.size > MAX_FAILED_COOLDOWN_ENTRIES) {
-            failedUrlUntilMs.entries.removeIf { it.value <= nowMs }
+            failedUrlUntilMs.entries.removeIf { it.value <= nowMs || (it.value - nowMs) > cooldownMs }
             if (failedUrlUntilMs.size > MAX_FAILED_COOLDOWN_ENTRIES) {
                 val overflow = failedUrlUntilMs.size - MAX_FAILED_COOLDOWN_ENTRIES
                 failedUrlUntilMs.entries
@@ -641,10 +669,12 @@ object AesImageDecryptor {
             val tmp = File(dir, "${file.name}.$writeSeq.tmp")
             try {
                 tmp.writeBytes(bytes)
-                if (file.exists()) file.delete()
                 if (!tmp.renameTo(file)) {
-                    file.writeBytes(bytes)
-                    tmp.delete()
+                    if (file.exists()) file.delete()
+                    if (!tmp.renameTo(file)) {
+                        file.writeBytes(bytes)
+                        tmp.delete()
+                    }
                 }
             } catch (t: Throwable) {
                 tmp.delete()
@@ -660,8 +690,11 @@ object AesImageDecryptor {
         val entries = dir.listFiles() ?: return
         // Clean up orphaned temporary write files left behind if the process exited mid-write
         entries.forEach { f ->
-            if (f.isFile && f.name.endsWith(".tmp") && (nowMs - f.lastModified()) >= STALE_TEMP_FILE_AGE_MS) {
-                runCatching { f.delete() }
+            if (f.isFile && f.name.endsWith(".tmp")) {
+                val ageMs = nowMs - f.lastModified()
+                if (ageMs >= STALE_TEMP_FILE_AGE_MS || ageMs < -STALE_TEMP_FILE_AGE_MS) {
+                    runCatching { f.delete() }
+                }
             }
         }
         val files = entries.filter { it.isFile && it.name.endsWith(".img") }

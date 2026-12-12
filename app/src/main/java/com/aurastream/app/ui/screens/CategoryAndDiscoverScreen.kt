@@ -98,7 +98,7 @@ fun CategoriesScreen(
             .take(5)
     }
 
-    val bgBrush = remember(auraColors) {
+    val bgBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
         Brush.verticalGradient(
             listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
         )
@@ -557,20 +557,21 @@ private fun FeaturedHeroCarousel(
                         seedId = card.id,
                         modifier = Modifier.fillMaxSize()
                     )
+                    val heroScrimBrush = remember {
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.50f),
+                                Color.Black.copy(alpha = 0.88f)
+                            )
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .fillMaxHeight(0.62f)
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        Color.Transparent,
-                                        Color.Black.copy(alpha = 0.50f),
-                                        Color.Black.copy(alpha = 0.88f)
-                                    )
-                                )
-                            )
+                            .background(heroScrimBrush)
                     )
                     HeroBadgesRow(
                         card = card,
@@ -1941,17 +1942,18 @@ fun PostDetailScreen(
                             seedId = resolvedPost.id,
                             modifier = Modifier.fillMaxSize()
                         )
+                        val previewScrimBrush = remember(auraColors.isDark) {
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    if (auraColors.isDark) Color(0x66090D16) else Color(0x1E1E293B)
+                                )
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Transparent,
-                                            if (auraColors.isDark) Color(0x66090D16) else Color(0x1E1E293B)
-                                        )
-                                    )
-                                )
+                                .background(previewScrimBrush)
                         )
                         Box(
                             modifier = Modifier

@@ -6,6 +6,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.test.core.app.ApplicationProvider
 import com.aurastream.app.data.AdProvider
 import com.aurastream.app.data.AesImageDecryptor
+import com.aurastream.app.data.AppLockManager
+import com.aurastream.app.data.AppLockTimeout
+import com.aurastream.app.data.AppUpdateInfo
 import com.aurastream.app.data.AppUpdater
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraOkHttpDataSource
@@ -13,6 +16,7 @@ import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.Author
 import android.content.Intent
 import com.aurastream.app.data.DownloadForegroundService
+import com.aurastream.app.data.PinVerifyResult
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.EpisodeReleaseNotifier
 import com.aurastream.app.data.EpisodeReminder
@@ -25,11 +29,18 @@ import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.data.WifiTurboController
 import com.aurastream.app.ui.AuraViewModel
 import android.graphics.Bitmap
+import android.media.ExifInterface
 import android.view.TextureView
+import com.aurastream.app.data.AuraApiClient
+import com.aurastream.app.data.ProxyMode
 import com.aurastream.app.ui.components.ProfileAvatarColorPreset
 import com.aurastream.app.ui.components.ProfileAvatarPreset
+import com.aurastream.app.ui.components.applyExifOrientationTransform
 import com.aurastream.app.ui.components.decodeLocalAvatarBitmap
 import com.aurastream.app.ui.components.extractAvatarMonogram
+import com.aurastream.app.ui.components.pruneUnusedAvatarFiles
+import com.aurastream.app.ui.components.resolveLocalAvatarFile
+import com.aurastream.app.ui.components.safeSeedIndex
 import com.aurastream.app.data.VideoScaleMode
 import com.aurastream.app.ui.screens.applyVideoTextureTransform
 import com.aurastream.app.ui.screens.detectBakedLetterboxZoom
@@ -564,5 +575,633 @@ class EngineReliabilityAndUiHardeningTest {
             maxSegments = 0
         )
         assertTrue("maxSegments = 0 must return an empty asset list", zeroPlan.assetUrls.isEmpty())
+    }
+
+    @Test
+    fun avatarMonogramExifRotationAndSafePruningWorkCleanly() {
+        assertEquals("AL", extractAvatarMonogram("@alex"))
+        assertEquals("1D", extractAvatarMonogram("#1 Drama!"))
+        assertEquals("AR", extractAvatarMonogram("@alex _rivera"))
+
+        val src = Bitmap.createBitmap(40, 20, Bitmap.Config.ARGB_8888)
+        val rotated = applyExifOrientationTransform(src, ExifInterface.ORIENTATION_ROTATE_90)
+        assertEquals(20, rotated.width)
+        assertEquals(40, rotated.height)
+        if (rotated !== src && !rotated.isRecycled) rotated.recycle()
+        if (!src.isRecycled) src.recycle()
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val avatarsDir = File(context.filesDir, "avatars").apply { mkdirs() }
+        val accountKey = "prune_${System.nanoTime()}"
+        val safeKey = accountKey.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val stale = File(avatarsDir, "avatar_${safeKey}_1000.jpg").apply { writeBytes(ByteArray(64) { 1 }) }
+        val keep = File(avatarsDir, "avatar_${safeKey}_2000.jpg").apply { writeBytes(ByteArray(64) { 2 }) }
+        val otherAccount = File(avatarsDir, "avatar_other_user_999.jpg").apply { writeBytes(ByteArray(64) { 3 }) }
+        try {
+            pruneUnusedAvatarFiles(context, accountKey, "file://${keep.absolutePath}")
+            assertFalse("Stale avatar for same account must be deleted", stale.exists())
+            assertTrue("Committed avatar must be preserved", keep.exists())
+            assertTrue("Other account avatars must never be deleted", otherAccount.exists())
+        } finally {
+            stale.delete()
+            keep.delete()
+            otherAccount.delete()
+        }
+    }
+
+    @Test
+    fun auraApiClientMonotonicCacheTrimAndClientReconfigurationWorkSafely() {
+        AuraApiClient.resetLine()
+        AuraApiClient.clearApiCache(preserveActiveSessions = false)
+
+        AuraApiClient.putMemoryCache("feed:expired", -100L, "old", maxEntries = 10)
+        AuraApiClient.putMemoryCache("feed:fresh_1", 60_000L, "v1", maxEntries = 10)
+        AuraApiClient.putMemoryCache("feed:fresh_2", 120_000L, "v2", maxEntries = 10)
+        AuraApiClient.trimMemoryCache(maxEntries = 1)
+        assertEquals(1, AuraApiClient.apiCacheEntryCount())
+
+        AuraApiClient.setWifiTurboEnabled(false)
+        AuraApiClient.setWifiTurboEnabled(true)
+        AuraApiClient.setProxyConfig(ProxyMode.SYSTEM, "")
+        assertEquals(0, AuraApiClient.apiCacheEntryCount())
+        AuraApiClient.resetLine()
+    }
+
+    @Test
+    fun viewModelSetMutedAndAdsPipSuppressionBehaveDeterministically() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, accountKey = "mute_test_${System.nanoTime()}")
+        val vm = AuraViewModel(repository = repo, accountDisplayName = "Tester")
+
+        vm.setMuted(true)
+        assertTrue(vm.uiState.value.isMuted)
+        vm.setMuted(false)
+        assertFalse(vm.uiState.value.isMuted)
+
+        AuraAdsManager.resetForTesting()
+        AuraAdsManager.setPipModeState(true)
+        val activityController = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        try {
+            val suppressed = AuraAdsManager.onMeaningfulNavigation(
+                activity = activityController.get(),
+                isVideoScreen = false,
+                isCleanViewOrLocked = false
+            )
+            assertFalse("Navigation ad trigger must be suppressed while PiP is active", suppressed)
+        } finally {
+            AuraAdsManager.setPipModeState(false)
+            activityController.destroy()
+            AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun appLockManagerPinPasskeyCooldownAndTimeoutBehaveDeterministically() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("app_lock_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val lockManager = AppLockManager(context = null, prefs = prefs)
+
+        // Default disabled
+        assertFalse(lockManager.loadConfig().isEnabled)
+        assertEquals(PinVerifyResult.NotConfigured, lockManager.verifyPin("1234"))
+
+        // Invalid PIN lengths/chars rejected
+        assertFalse(lockManager.setCustomPin("12"))
+        assertFalse(lockManager.setCustomPin("12ab"))
+        assertFalse(lockManager.setCustomPin("1234567"))
+
+        // 4-digit & 6-digit PIN setup + verification
+        assertTrue(lockManager.setCustomPin("2580"))
+        assertTrue(lockManager.loadConfig().hasPinConfigured)
+        assertTrue(lockManager.loadConfig().isEnabled)
+        assertEquals(4, lockManager.loadConfig().pinLength)
+
+        val now = 1_700_000_000_000L
+        assertEquals(PinVerifyResult.Success, lockManager.verifyPin("2580", nowMs = now))
+
+        // 5 consecutive wrong guesses trigger 30s lockout
+        for (attempt in 1..4) {
+            val res = lockManager.verifyPin("0000", nowMs = now + attempt)
+            assertEquals(PinVerifyResult.WrongPin(5 - attempt), res)
+        }
+        val fifth = lockManager.verifyPin("0000", nowMs = now + 5)
+        assertEquals(PinVerifyResult.LockedOut(10), fifth)
+        // Even correct PIN is paused briefly during cooldown
+        assertTrue(lockManager.verifyPin("2580", nowMs = now + 4_000L) is PinVerifyResult.LockedOut)
+        // After cooldown expires, correct PIN succeeds and resets failure count
+        assertEquals(PinVerifyResult.Success, lockManager.verifyPin("2580", nowMs = now + 11_000L))
+        assertEquals(0, lockManager.loadConfig().failedAttempts)
+        assertEquals(AppLockTimeout.ONE_MINUTE, lockManager.loadConfig().lockTimeout)
+
+        // 6-digit PIN + phone passkey enrollment + auto-lock delay checks
+        assertTrue(lockManager.setCustomPin("135790"))
+        assertEquals(6, lockManager.loadConfig().pinLength)
+        val passkeyFp = lockManager.ensurePhonePasskeyEnrolled()
+        assertTrue(passkeyFp.isNotBlank())
+        assertTrue(lockManager.verifyDevicePasskeyChallenge())
+
+        lockManager.setLockTimeout(AppLockTimeout.ONE_MINUTE)
+        lockManager.onAppBackgrounded(nowMs = now)
+        assertFalse(
+            "Must not re-lock while PiP window is active",
+            lockManager.shouldLockOnForegroundResume(nowMs = now + 90_000L, isInPip = true)
+        )
+        lockManager.onAppBackgrounded(nowMs = now)
+        assertFalse(
+            "Must not re-lock before configured 1-minute delay",
+            lockManager.shouldLockOnForegroundResume(nowMs = now + 30_000L, isInPip = false)
+        )
+        lockManager.onAppBackgrounded(nowMs = now)
+        assertTrue(
+            "Must re-lock once elapsed time meets configured delay",
+            lockManager.shouldLockOnForegroundResume(nowMs = now + 65_000L, isInPip = false)
+        )
+
+        lockManager.clearCustomPin()
+        assertFalse(lockManager.loadConfig().hasPinConfigured)
+    }
+
+    @Test
+    fun downloadForegroundServiceRecoversFromStalePendingForegroundStartTimeout() {
+        val now = 1_700_000_000_000L
+        assertFalse(
+            "Recent pending foreground start within timeout window must not double-start",
+            DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = true,
+                nowMs = now,
+                lastFailureMs = 0L,
+                pendingStartedAtMs = now - 1_500L
+            )
+        )
+        assertTrue(
+            "Stale pending foreground start past PENDING_START_TIMEOUT_MS must recover and retry",
+            DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = true,
+                nowMs = now,
+                lastFailureMs = 0L,
+                pendingStartedAtMs = now - DownloadForegroundService.PENDING_START_TIMEOUT_MS - 100L
+            )
+        )
+    }
+
+    @Test
+    fun appLockManagerGuardsAgainstBackwardWallClockJumps() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("app_lock_clock_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val lockManager = AppLockManager(context = null, prefs = prefs)
+
+        assertTrue(lockManager.setCustomPin("2580"))
+        val now = 1_700_000_000_000L
+
+        // Trigger 30-second lockout via 5 consecutive failed attempts
+        for (attempt in 1..5) {
+            lockManager.verifyPin("0000", nowMs = now + attempt)
+        }
+
+        // Simulate wall clock jumping backward by 1 hour: remaining lockout must be clamped <= 10s
+        val backwardNow = now - 3_600_000L
+        val clampedResult = lockManager.verifyPin("2580", nowMs = backwardNow)
+        assertTrue("Expected LockedOut after backward clock jump", clampedResult is PinVerifyResult.LockedOut)
+        val remaining = (clampedResult as PinVerifyResult.LockedOut).remainingSeconds
+        assertTrue("Expected clamped cooldown <= 10s, got $remaining", remaining in 1..10)
+
+        // After 11s from the clamped timestamp, correct PIN must succeed
+        assertEquals(PinVerifyResult.Success, lockManager.verifyPin("2580", nowMs = backwardNow + 11_000L))
+
+        // Auto-lock delay must not be bypassed when wall clock rolls backward
+        lockManager.setLockTimeout(AppLockTimeout.FIVE_MINUTES)
+        lockManager.onAppBackgrounded(nowMs = now)
+        assertTrue(
+            "Backward wall-clock jump must trigger re-lock instead of bypassing auto-lock",
+            lockManager.shouldLockOnForegroundResume(nowMs = now - 60_000L, isInPip = false)
+        )
+    }
+
+    @Test
+    fun localAccountStoreEnforcesBruteForceCooldownAndClockJumpClamping() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("account_lockout_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val store = LocalAccountStore(prefs)
+
+        val reg = store.registerEmailAccount("Viewer One", "viewer@example.com", "StrongPass123!")
+        assertTrue(reg.isSuccess)
+        store.clearActiveSession()
+
+        val now = 1_700_000_000_000L
+        for (attempt in 1..4) {
+            val res = store.signInEmailAccount("viewer@example.com", "WrongPass$attempt", nowMs = now + attempt)
+            assertTrue(res.isFailure)
+            assertTrue(res.exceptionOrNull()?.message?.contains("Incorrect password") == true)
+        }
+        val fifth = store.signInEmailAccount("viewer@example.com", "WrongPass5", nowMs = now + 5)
+        assertTrue(fifth.isFailure)
+        assertTrue(fifth.exceptionOrNull()?.message?.contains("Too many failed attempts") == true)
+
+        // Even correct password is blocked during active cooldown
+        val duringLockout = store.signInEmailAccount("viewer@example.com", "StrongPass123!", nowMs = now + 10_000L)
+        assertTrue(duringLockout.isFailure)
+        assertTrue(duringLockout.exceptionOrNull()?.message?.contains("Too many failed attempts") == true)
+
+        // Backward wall-clock jump clamps cooldown to <= 30s so account never freezes for hours
+        val backwardNow = now - 3_600_000L
+        val afterRollback = store.signInEmailAccount("viewer@example.com", "StrongPass123!", nowMs = backwardNow)
+        assertTrue(afterRollback.isFailure)
+        assertTrue(
+            "Expected clamped cooldown after backward clock jump",
+            afterRollback.exceptionOrNull()?.message?.contains("Too many failed attempts") == true
+        )
+        val afterClampedExpiry = store.signInEmailAccount(
+            "viewer@example.com",
+            "StrongPass123!",
+            nowMs = backwardNow + LocalAccountStore.SIGNIN_COOLDOWN_MS + 1_000L
+        )
+        assertTrue("Correct password must succeed once clamped cooldown expires", afterClampedExpiry.isSuccess)
+    }
+
+    @Test
+    fun appUpdaterTargetApkFileConfinesPathsAndDownloadServiceRecoversOnClockRollback() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val updatesDir = AppUpdater.updateCacheDir(context)
+        val baseCanonical = updatesDir.canonicalPath
+
+        val traversalInfo = AppUpdateInfo(
+            versionName = "0.1.189",
+            tagName = "v0.1.189",
+            title = "Test",
+            releaseNotes = "Notes",
+            downloadUrl = "https://github.com/cozgams/AuraStream/releases/download/v0.1.189/test.apk",
+            assetName = "../../evil",
+            sizeBytes = 0L,
+            publishedAt = "",
+            htmlUrl = AppUpdater.OFFICIAL_DOWNLOAD_PAGE_URL
+        )
+        val resolved = AppUpdater.targetApkFile(context, traversalInfo)
+        assertTrue(
+            "targetApkFile must stay strictly inside updates cache dir",
+            resolved.canonicalPath.startsWith("$baseCanonical${File.separator}")
+        )
+        assertTrue("targetApkFile must end with .apk", resolved.name.endsWith(".apk"))
+        assertFalse("targetApkFile must not start with dot", resolved.name.startsWith("."))
+
+        val dotOnly = AppUpdater.targetApkFile(context, traversalInfo.copy(assetName = ".."))
+        assertTrue(dotOnly.canonicalPath.startsWith("$baseCanonical${File.separator}"))
+        assertTrue(dotOnly.name.endsWith(".apk"))
+
+        // Backward wall-clock jump must allow DownloadForegroundService recovery instead of locking out retry
+        val now = 1_700_000_000_000L
+        assertTrue(
+            "Backward wall-clock jump must recover stale pending foreground start",
+            DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = true,
+                nowMs = now - 5_000L,
+                lastFailureMs = now,
+                pendingStartedAtMs = now
+            )
+        )
+    }
+
+    @Test
+    fun appLockRemainingCooldownClampsBackwardClockAndClearsExpiredLockout() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("app_lock_rem_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val lockManager = AppLockManager(context = null, prefs = prefs)
+
+        assertTrue(lockManager.setCustomPin("4321"))
+        val now = 1_700_000_000_000L
+        for (attempt in 1..5) {
+            lockManager.verifyPin("9999", nowMs = now + attempt)
+        }
+        assertEquals(10, lockManager.remainingPinLockoutSeconds(nowMs = now + 5))
+
+        // Backward wall-clock jump by 2 hours must clamp remaining seconds to <= 10s and persist clamped value
+        val backwardNow = now - 7_200_000L
+        val clamped = lockManager.remainingPinLockoutSeconds(nowMs = backwardNow)
+        assertTrue("Expected clamped remaining seconds in 1..10, got $clamped", clamped in 1..10)
+        assertEquals(
+            "Expired clamped cooldown must clear to 0s",
+            0,
+            lockManager.remainingPinLockoutSeconds(nowMs = backwardNow + 11_000L)
+        )
+    }
+
+    @Test
+    fun aesImageDecryptorHealsCooldownOnBackwardClockJump() {
+        val testUrl = "https://cdn.example.invalid/cover_${System.nanoTime()}.jpg"
+        val now = 1_700_000_000_000L
+        AesImageDecryptor.clearFailedUrls()
+        AesImageDecryptor.recordFailedUrlCooldown(testUrl, nowMs = now)
+        assertTrue(
+            "Recently failed URL must be in cooldown",
+            AesImageDecryptor.isUrlCoolingDown(testUrl, nowMs = now + 2_000L)
+        )
+        assertFalse(
+            "Backward wall-clock jump must self-heal failed URL cooldown instead of blocking indefinitely",
+            AesImageDecryptor.isUrlCoolingDown(testUrl, nowMs = now - 60_000L)
+        )
+        assertFalse(
+            "Self-healed URL entry must remain cleared",
+            AesImageDecryptor.isUrlCoolingDown(testUrl, nowMs = now + 2_000L)
+        )
+
+        // Exercise pruneDiskCacheIfNeeded for stale old, future-dated, and active recent .tmp files
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cacheDir = File(context.cacheDir, "aura_prune_test_${System.nanoTime()}").apply { mkdirs() }
+        val staleTmp = File(cacheDir, "stale.tmp").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            setLastModified(now - 600_000L)
+        }
+        val futureTmp = File(cacheDir, "future.tmp").apply {
+            writeBytes(byteArrayOf(4, 5, 6))
+            setLastModified(now + 600_000L)
+        }
+        val recentTmp = File(cacheDir, "recent.tmp").apply {
+            writeBytes(byteArrayOf(7, 8, 9))
+            setLastModified(now - 1_000L)
+        }
+        try {
+            AesImageDecryptor.pruneDiskCacheIfNeeded(cacheDir, nowMs = now)
+            assertFalse("pruneDiskCacheIfNeeded must remove stale old temp files", staleTmp.exists())
+            assertFalse("pruneDiskCacheIfNeeded must remove future-dated temp files", futureTmp.exists())
+            assertTrue("pruneDiskCacheIfNeeded must preserve in-flight recent temp files", recentTmp.exists())
+        } finally {
+            cacheDir.deleteRecursively()
+            AesImageDecryptor.clearFailedUrls()
+        }
+    }
+
+    @Test
+    fun safeSeedIndex_handlesIntMinValueNegativesAndSingleElementPool() {
+        val poolSize = 4
+        val minIdx = safeSeedIndex(Int.MIN_VALUE, poolSize)
+        assertTrue("Int.MIN_VALUE must map to valid index in 0..3, got $minIdx", minIdx in 0 until poolSize)
+        val negIdx = safeSeedIndex(-7, poolSize)
+        assertEquals(1, negIdx)
+        assertEquals(0, safeSeedIndex(0, poolSize))
+        val maxIdx = safeSeedIndex(Int.MAX_VALUE, poolSize)
+        assertTrue("Int.MAX_VALUE must map to valid index in 0..3, got $maxIdx", maxIdx in 0 until poolSize)
+        assertEquals(0, safeSeedIndex(Int.MIN_VALUE, 1))
+        assertEquals(0, safeSeedIndex(42, 0))
+    }
+
+    @Test
+    fun aesImageDecryptor_memoryCacheDoesNotDowngradeHigherResolutionBitmap() {
+        val testUrl = "https://cdn.example.invalid/highres_guard_${System.nanoTime()}.jpg"
+        val largeBmp = Bitmap.createBitmap(480, 640, Bitmap.Config.ARGB_8888)
+        val smallBmp = Bitmap.createBitmap(240, 320, Bitmap.Config.ARGB_8888)
+        val largerBmp = Bitmap.createBitmap(640, 854, Bitmap.Config.ARGB_8888)
+        try {
+            AesImageDecryptor.putInMemoryCache(testUrl, largeBmp)
+            assertEquals(480, AesImageDecryptor.getCachedBitmap(testUrl)?.width)
+
+            // Inserting a smaller thumbnail must NOT overwrite the higher-res cached cover
+            AesImageDecryptor.putInMemoryCache(testUrl, smallBmp)
+            assertEquals(480, AesImageDecryptor.getCachedBitmap(testUrl)?.width)
+
+            // Inserting an even larger bitmap SHOULD upgrade the cache entry
+            AesImageDecryptor.putInMemoryCache(testUrl, largerBmp)
+            assertEquals(640, AesImageDecryptor.getCachedBitmap(testUrl)?.width)
+        } finally {
+            AesImageDecryptor.clearMemoryCache()
+            if (!largeBmp.isRecycled) largeBmp.recycle()
+            if (!smallBmp.isRecycled) smallBmp.recycle()
+            if (!largerBmp.isRecycled) largerBmp.recycle()
+        }
+    }
+
+    @Test
+    fun resolveLocalAvatarFile_rejectsPathTraversalAndExtractsSafeMonograms() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempAvatar = File(context.cacheDir, "avatar_valid_${System.nanoTime()}.jpg").apply {
+            writeBytes(ByteArray(128) { 0x42 })
+        }
+        try {
+            assertNotNull(
+                "Valid existing local avatar file should resolve",
+                resolveLocalAvatarFile("file://${tempAvatar.absolutePath}")
+            )
+            assertNull(
+                "Path traversal with '..' segment must be rejected",
+                resolveLocalAvatarFile("file://${tempAvatar.parentFile?.absolutePath}/../${tempAvatar.parentFile?.name}/${tempAvatar.name}")
+            )
+            assertNull("Preset spec must return null", resolveLocalAvatarFile("preset:studio"))
+            assertNull("Blank spec must return null", resolveLocalAvatarFile("   "))
+            assertEquals("A", extractAvatarMonogram("   "))
+            assertEquals("AS", extractAvatarMonogram("Aura Stream"))
+            assertEquals("AU", extractAvatarMonogram("Aura"))
+        } finally {
+            tempAvatar.delete()
+        }
+    }
+
+    @Test
+    fun dramaTranslatorLocalizeError_masksRawUpstreamSecretHosts() {
+        val secretHost = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamHost1()
+        val secretUrl = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode2Url()
+        val dnsErr = RuntimeException("Unable to resolve host \"$secretHost\": No address associated with hostname")
+        val httpErr = RuntimeException("Failed connecting to $secretUrl/api/video")
+
+        val maskedDns = com.aurastream.app.data.DramaTranslator.localizeError(dnsErr)
+        val maskedHttp = com.aurastream.app.data.DramaTranslator.localizeError(httpErr)
+
+        assertFalse("Localized DNS error must never expose secret upstream host", maskedDns.contains(secretHost, ignoreCase = true))
+        assertTrue("Localized DNS error should substitute safe cloud label", maskedDns.contains("Aura Cloud Node"))
+        assertFalse("Localized HTTP error must never expose secret upstream URL", maskedHttp.contains(secretUrl, ignoreCase = true))
+        assertTrue("Localized HTTP error should substitute safe cloud label", maskedHttp.contains("Aura Cloud Node"))
+    }
+
+    @Test
+    fun downloadForegroundServiceFormatEtaText_guardsLongOverflow() {
+        assertEquals("~1s left", DownloadForegroundService.formatEtaText(512L, 1_024L))
+        assertEquals("~1m 30s left", DownloadForegroundService.formatEtaText(90_000L, 1_000L))
+        assertEquals("~24h 0m left", DownloadForegroundService.formatEtaText(Long.MAX_VALUE, 10_000L))
+        assertEquals("", DownloadForegroundService.formatEtaText(0L, 10_000L))
+        assertEquals("", DownloadForegroundService.formatEtaText(10_000L, 0L))
+    }
+
+    @Test
+    fun localAccountStoreIsValidEmail_rejectsMalformedDotsAndAcceptsValidAddresses() {
+        assertTrue(LocalAccountStore.isValidEmail("viewer+aura@example.co.uk"))
+        assertTrue(LocalAccountStore.isValidEmail("first.last@sub.example.com"))
+        assertFalse("Leading dot in domain must be rejected", LocalAccountStore.isValidEmail("user@.com"))
+        assertFalse("Consecutive dots in domain must be rejected", LocalAccountStore.isValidEmail("user@example..com"))
+        assertFalse("Leading dot in local part must be rejected", LocalAccountStore.isValidEmail(".user@example.com"))
+        assertFalse("Trailing dot in local part must be rejected", LocalAccountStore.isValidEmail("user.@example.com"))
+        assertFalse("Consecutive dots in local part must be rejected", LocalAccountStore.isValidEmail("us..er@example.com"))
+        assertFalse("Leading hyphen in domain must be rejected", LocalAccountStore.isValidEmail("user@-example.com"))
+    }
+
+    @Test
+    fun formatDownloadEtaLabelAndDurationSec_handleHoursSubSecondAndOverflowCleanly() {
+        assertEquals("ETA 1s", com.aurastream.app.ui.screens.formatDownloadEtaLabel(512L, 1_024L))
+        assertEquals("ETA 2m", com.aurastream.app.ui.screens.formatDownloadEtaLabel(120_000L, 1_000L))
+        assertEquals("ETA 2m 5s", com.aurastream.app.ui.screens.formatDownloadEtaLabel(125_000L, 1_000L))
+        assertEquals("ETA 2h 5m", com.aurastream.app.ui.screens.formatDownloadEtaLabel(7_500_000L, 1_000L))
+        assertEquals("ETA 24h 0m", com.aurastream.app.ui.screens.formatDownloadEtaLabel(Long.MAX_VALUE, 10_000L))
+        assertEquals("", com.aurastream.app.ui.screens.formatDownloadEtaLabel(0L, 1_000L))
+        assertEquals("", com.aurastream.app.ui.screens.formatDownloadEtaLabel(1_000L, 0L))
+
+        assertEquals("00:00", com.aurastream.app.ui.components.formatDurationSec(-5))
+        assertEquals("02:05", com.aurastream.app.ui.components.formatDurationSec(125))
+        assertEquals("1:01:05", com.aurastream.app.ui.components.formatDurationSec(3665))
+    }
+
+    @Test
+    fun auraRepositoryMergeFromAccount_preservesUnseenZeroEpisodeReminderCount() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("merge_rem_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val sourceKey = "src_${System.nanoTime()}"
+        val targetKey = "dst_${System.nanoTime()}"
+        val sourceRepo = AuraRepository(context = null, prefs = prefs, accountKey = sourceKey)
+        val targetRepo = AuraRepository(context = null, prefs = prefs, accountKey = targetKey)
+
+        val unseenReminder = EpisodeReminder(
+            videoId = 808,
+            title = "First Light",
+            cover = "",
+            lastKnownEpisodeCount = 1,
+            latestSeenEpisodeCount = 0,
+            lastNewEpisodeAt = 100L
+        )
+        sourceRepo.saveVaultState(com.aurastream.app.data.PersistedVaultState(episodeReminders = listOf(unseenReminder)))
+        targetRepo.saveVaultState(com.aurastream.app.data.PersistedVaultState(episodeReminders = listOf(unseenReminder)))
+
+        val merged = targetRepo.mergeFromAccount(sourceKey)
+        assertNotNull(merged)
+        val mergedReminder = merged!!.episodeReminders.firstOrNull { it.videoId == 808 }
+        assertNotNull(mergedReminder)
+        assertEquals(0, mergedReminder!!.latestSeenEpisodeCount)
+        assertTrue("Unseen Episode 1 reminder badge must be preserved across account merge", mergedReminder.hasNewEpisodes)
+    }
+
+    @Test
+    fun appUpdaterPartialContentRangeValidation_rejectsMismatchedOffsetsAndMalformedHeaders() {
+        assertTrue(AppUpdater.isMatchingPartialContentRange("bytes 1024-2047/4096", 1024L))
+        assertTrue(AppUpdater.isMatchingPartialContentRange("BYTES 0-99/*", 0L))
+        assertFalse(
+            "Mismatched start offset must be rejected to avoid corrupting resumed file",
+            AppUpdater.isMatchingPartialContentRange("bytes 0-2047/4096", 1024L)
+        )
+        assertFalse(
+            "Missing Content-Range header must be rejected on HTTP 206 resume",
+            AppUpdater.isMatchingPartialContentRange(null, 1024L)
+        )
+        assertFalse(
+            "Inverted byte range must be rejected",
+            AppUpdater.isMatchingPartialContentRange("bytes 2048-1024/4096", 2048L)
+        )
+        assertFalse(
+            "Non-byte unit must be rejected",
+            AppUpdater.isMatchingPartialContentRange("items 1024-2047/4096", 1024L)
+        )
+    }
+
+    @Test
+    fun downloadForegroundServiceParsePercentFromStatus_avoidsIntOverflowOnLargeFractions() {
+        assertEquals(50, DownloadForegroundService.parsePercentFromStatus("Downloading (50000000 / 100000000)"))
+        assertEquals(75, DownloadForegroundService.parsePercentFromStatus("Syncing (1500000000 / 2000000000)"))
+        assertEquals(99, DownloadForegroundService.parsePercentFromStatus("Saving (2147483647 / 2147483647)"))
+        assertEquals(42, DownloadForegroundService.parsePercentFromStatus("Downloading 42%"))
+        assertEquals(0, DownloadForegroundService.parsePercentFromStatus(""))
+    }
+
+    @Test
+    fun localAccountStoreEmailPerLabelHyphensAndPbkdf2HashWorkReliably() {
+        assertTrue(LocalAccountStore.isValidEmail("user@my-sub.example-host.com"))
+        assertFalse("Trailing hyphen in domain label must be rejected", LocalAccountStore.isValidEmail("user@foo-.com"))
+        assertFalse("Leading hyphen in interior domain label must be rejected", LocalAccountStore.isValidEmail("user@sub.-example.com"))
+
+        val salt1 = ByteArray(16) { it.toByte() }
+        val salt2 = ByteArray(16) { (it + 1).toByte() }
+        val h1 = LocalAccountStore.pbkdf2Hash("StrongPass123!".toCharArray(), salt1)
+        val h2 = LocalAccountStore.pbkdf2Hash("StrongPass123!".toCharArray(), salt1)
+        val h3 = LocalAccountStore.pbkdf2Hash("StrongPass123!".toCharArray(), salt2)
+        assertEquals(32, h1.size)
+        assertTrue("PBKDF2 hash must be deterministic for same password and salt", h1.contentEquals(h2))
+        assertFalse("PBKDF2 hash must differ for different salts", h1.contentEquals(h3))
+    }
+
+    @Test
+    fun updateCacheDirAndCoverCache_recoverFromRegularFileCollision() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val updatesPath = File(context.cacheDir, "updates")
+        updatesPath.deleteRecursively()
+        updatesPath.writeText("stale file blocking dir")
+        assertTrue(updatesPath.isFile)
+        val resolvedUpdatesDir = AppUpdater.updateCacheDir(context)
+        assertTrue("updateCacheDir must recover when a regular file collides with updates dir", resolvedUpdatesDir.isDirectory)
+
+        val tempRoot = File(context.cacheDir, "cover_collision_${System.nanoTime()}").apply { mkdirs() }
+        val collidingCoverFile = File(tempRoot, "aura_cover_cache").apply { writeText("collision") }
+        try {
+            assertTrue(collidingCoverFile.isFile)
+            AesImageDecryptor.configureForMemory(
+                budget = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 4096L),
+                cacheRootDir = tempRoot
+            )
+            assertTrue("configureForMemory must replace colliding file with cover cache directory", collidingCoverFile.isDirectory)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun episodePrebufferResolveUrl_handlesProtocolRelativeAndUnencodedSignedQueryBaseUrls() {
+        assertEquals(
+            "https://cdn.example.com/seg0.ts",
+            com.aurastream.app.data.EpisodePrebufferManager.resolveUrl(
+                "https://edge.example.com/hls/master.m3u8?sig=a|b",
+                "//cdn.example.com/seg0.ts"
+            )
+        )
+        assertEquals(
+            "http://cdn.example.com/seg0.ts",
+            com.aurastream.app.data.EpisodePrebufferManager.resolveUrl(
+                "http://edge.example.com/hls/master.m3u8",
+                "//cdn.example.com/seg0.ts"
+            )
+        )
+        assertEquals(
+            "https://edge.example.com/hls/seg_001.ts",
+            com.aurastream.app.data.EpisodePrebufferManager.resolveUrl(
+                "https://edge.example.com/hls/index.m3u8?token=a|b[0]",
+                "seg_001.ts"
+            )
+        )
+        assertEquals(
+            "https://edge.example.com/keys/k1.key",
+            com.aurastream.app.data.EpisodePrebufferManager.resolveUrl(
+                "https://edge.example.com/hls/index.m3u8?token=a|b",
+                "/keys/k1.key"
+            )
+        )
+    }
+
+    @Test
+    fun auraRepositoryIsOfflineMediaPlayable_rejectsPathTraversalInLocalM3u8() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val root = File(context.cacheDir, "m3u8_traversal_${System.nanoTime()}").apply { mkdirs() }
+        val outsideSeg = File(root, "secret.ts").apply { writeBytes(ByteArray(2048) { 0x47 }) }
+        val epDir = File(root, "100_ep1").apply { mkdirs() }
+        val playlist = File(epDir, "index.m3u8").apply {
+            writeText("#EXTM3U\n#EXTINF:4.0,\n../${outsideSeg.name}\n#EXT-X-ENDLIST\n")
+        }
+        try {
+            val playlistUrl = "file://${playlist.absolutePath}"
+            assertFalse(
+                "Local .m3u8 referencing parent directory traversal must be rejected",
+                AuraRepository.isOfflineMediaPlayable(playlistUrl)
+            )
+            val validSeg = File(epDir, "seg0.ts").apply { writeBytes(ByteArray(2048) { 0x47 }) }
+            playlist.writeText("#EXTM3U\n#EXTINF:4.0,\n${validSeg.name}\n#EXT-X-ENDLIST\n")
+            assertTrue(
+                "Local .m3u8 referencing valid in-directory segment must pass",
+                AuraRepository.isOfflineMediaPlayable(playlistUrl)
+            )
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

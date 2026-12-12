@@ -53,8 +53,10 @@ import com.aurastream.app.data.AesImageDecryptor
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.RankItem
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.ui.theme.JetBrainsMono
@@ -82,6 +84,11 @@ private val POSTER_TOP_SCRIM_DARK = Brush.verticalGradient(listOf(Color(0x750000
 private val POSTER_TOP_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color(0x18000000), Color.Transparent))
 private val POSTER_BOTTOM_SCRIM_DARK = Brush.verticalGradient(listOf(Color.Transparent, Color(0xA3000000)))
 private val POSTER_BOTTOM_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color.Transparent, Color(0x28000000)))
+
+internal fun safeSeedIndex(seedId: Int, poolSize: Int): Int {
+    if (poolSize <= 1) return 0
+    return ((seedId % poolSize) + poolSize) % poolSize
+}
 
 @Composable
 fun DecryptingCoverImage(
@@ -141,7 +148,7 @@ fun DecryptingCoverImage(
     )
     val auraColors = LocalAuraColors.current
     val gradientPool = if (auraColors.isDark) POSTER_GRADIENTS_DARK else POSTER_GRADIENTS_LIGHT
-    val palette = gradientPool[abs(seedId) % gradientPool.size]
+    val palette = gradientPool[safeSeedIndex(seedId, gradientPool.size)]
     val backgroundBrush = remember(palette) { Brush.verticalGradient(palette) }
 
     Box(
@@ -389,6 +396,7 @@ fun PaginatedListFooter(
     onBackToTop: (() -> Unit)? = null
 ) {
     val auraColors = LocalAuraColors.current
+    val latestOnLoadMore by rememberUpdatedState(onLoadMore)
     var lastAutoTriggeredCount by remember(keyToken) { mutableIntStateOf(-1) }
     if (hasMore) {
         LaunchedEffect(keyToken, itemCount, isLoading) {
@@ -396,7 +404,7 @@ fun PaginatedListFooter(
                 // Short settle delay so newly appended rows push this footer off-screen before re-triggering
                 delay(280L)
                 lastAutoTriggeredCount = itemCount
-                onLoadMore()
+                latestOnLoadMore()
             }
         }
         Box(
@@ -990,9 +998,14 @@ fun formatBytes(bytes: Long): String {
 
 fun formatDurationSec(seconds: Int): String {
     val clean = seconds.coerceAtLeast(0)
-    val mins = clean / 60
+    val hrs = clean / 3600
+    val mins = (clean % 3600) / 60
     val secs = clean % 60
-    return String.format(Locale.US, "%02d:%02d", mins, secs)
+    return if (hrs > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
 }
 
 @Stable
@@ -1068,33 +1081,25 @@ fun rememberPreservedLazyListState(key: String): LazyListState {
     // Restore saved position at most ONCE when items populate (never yank user back on later pagination)
     LaunchedEffect(key, state) {
         if (restorationComplete) return@LaunchedEffect
-        try {
-            snapshotFlow {
-                if (restorationComplete) {
-                    Triple(-1, true, true)
-                } else {
-                    Triple(
-                        state.layoutInfo.totalItemsCount,
-                        state.isScrollInProgress,
-                        state.layoutInfo.totalItemsCount > initialIndex &&
-                            state.firstVisibleItemIndex == initialIndex &&
-                            state.firstVisibleItemScrollOffset == initialOffset
-                    )
-                }
-            }.collect { (total, userScrolling, alreadyAtTarget) ->
-                if (restorationComplete || userScrolling || alreadyAtTarget) {
-                    restorationComplete = true
-                    throw kotlinx.coroutines.CancellationException("Scroll position settled")
-                }
-                if (total > initialIndex) {
-                    state.scrollToItem(initialIndex, initialOffset)
-                    restorationComplete = true
-                    throw kotlinx.coroutines.CancellationException("Scroll position restored")
-                }
+        val (total, userScrolling, alreadyAtTarget) = snapshotFlow {
+            if (restorationComplete) {
+                Triple(-1, true, true)
+            } else {
+                Triple(
+                    state.layoutInfo.totalItemsCount,
+                    state.isScrollInProgress,
+                    state.layoutInfo.totalItemsCount > initialIndex &&
+                        state.firstVisibleItemIndex == initialIndex &&
+                        state.firstVisibleItemScrollOffset == initialOffset
+                )
             }
-        } catch (_: kotlinx.coroutines.CancellationException) {
-            // Expected once restoration completes or user manually scrolls
+        }.first { (total, userScrolling, alreadyAtTarget) ->
+            restorationComplete || userScrolling || alreadyAtTarget || total > initialIndex
         }
+        if (!restorationComplete && !userScrolling && !alreadyAtTarget && total > initialIndex) {
+            state.scrollToItem(initialIndex, initialOffset)
+        }
+        restorationComplete = true
     }
 
     // If the list populates with fewer items than the stale saved index (e.g. after filter or delete),
@@ -1102,7 +1107,8 @@ fun rememberPreservedLazyListState(key: String): LazyListState {
     LaunchedEffect(key, state, restorationComplete) {
         if (restorationComplete) return@LaunchedEffect
         snapshotFlow { state.layoutInfo.totalItemsCount }
-            .collect { total ->
+            .distinctUntilChanged()
+            .collectLatest { total ->
                 if (total in 1..initialIndex) {
                     kotlinx.coroutines.delay(1_200L)
                     if (!restorationComplete && state.layoutInfo.totalItemsCount <= initialIndex) {
@@ -1159,8 +1165,8 @@ fun InfiniteScrollTrigger(
             .distinctUntilChanged()
             .collect { nearEnd ->
                 if (nearEnd && latestEnabled && !latestLoading) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastTriggerMs >= 350L) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (lastTriggerMs == 0L || (now - lastTriggerMs) >= 350L) {
                         lastTriggerMs = now
                         latestOnLoadMore()
                     }

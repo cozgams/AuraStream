@@ -3,6 +3,8 @@ package com.aurastream.app.ui.components
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -129,23 +131,39 @@ enum class ProfileAvatarPreset(
 internal fun extractAvatarMonogram(displayName: String): String {
     val words = displayName.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (words.isEmpty()) return "A"
-    return if (words.size >= 2) {
-        "${words[0].first().uppercaseChar()}${words[1].first().uppercaseChar()}"
-    } else {
-        words[0].take(2).uppercase()
+    val cleanWords = words.map { word ->
+        word.dropWhile { !it.isLetterOrDigit() }.ifEmpty { word }
     }
+    return if (cleanWords.size >= 2) {
+        "${cleanWords[0].first().uppercaseChar()}${cleanWords[1].first().uppercaseChar()}"
+    } else {
+        val single = cleanWords[0].filter { it.isLetterOrDigit() }.ifEmpty { cleanWords[0] }
+        single.take(2).uppercase()
+    }
+}
+
+private val localAvatarMemoryCache = android.util.LruCache<String, Bitmap>(8)
+
+private fun localAvatarCacheKey(file: File): String = "${file.absolutePath}:${file.lastModified()}"
+
+internal fun getCachedLocalAvatarBitmap(file: File): Bitmap? {
+    val cached = localAvatarMemoryCache.get(localAvatarCacheKey(file))
+    return cached?.takeUnless { it.isRecycled }
 }
 
 internal fun resolveLocalAvatarFile(avatarSpec: String?): File? {
     val raw = avatarSpec.orEmpty().trim()
     if (raw.isEmpty() || raw.startsWith("preset:", ignoreCase = true)) return null
     val path = raw.removePrefix("file://")
+    if (path.split('/', '\\').any { it == ".." }) return null
     val file = File(path)
     return file.takeIf { it.exists() && it.isFile && it.length() > 32L }
 }
 
 internal fun decodeLocalAvatarBitmap(file: File, maxSide: Int = 384): Bitmap? {
     if (!file.exists() || !file.isFile || file.length() <= 32L) return null
+    val cacheKey = localAvatarCacheKey(file)
+    localAvatarMemoryCache.get(cacheKey)?.takeUnless { it.isRecycled }?.let { return it }
     return runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -160,21 +178,101 @@ internal fun decodeLocalAvatarBitmap(file: File, maxSide: Int = 384): Bitmap? {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        BitmapFactory.decodeFile(file.absolutePath, opts)?.takeUnless { it.isRecycled }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+            ?.takeUnless { it.isRecycled }
+            ?.also { bmp -> localAvatarMemoryCache.put(cacheKey, bmp) }
     }.getOrNull()
+}
+
+internal fun applyExifOrientationTransform(bitmap: Bitmap, orientation: Int): Bitmap {
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+            matrix.setRotate(180f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.setRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.setRotate(-90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+        else -> return bitmap
+    }
+    return runCatching {
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }.getOrDefault(bitmap)
+}
+
+internal fun pruneUnusedAvatarFiles(
+    context: Context,
+    accountKey: String,
+    keepAvatarSpec: String?
+) {
+    val dir = File(context.applicationContext.filesDir, "avatars")
+    if (!dir.exists() || !dir.isDirectory) return
+    val safeKey = accountKey.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "user" }
+    val prefix = "avatar_${safeKey}_"
+    val keepName = resolveLocalAvatarFile(keepAvatarSpec)?.name
+    dir.listFiles()?.forEach { existing ->
+        if (existing.isFile && existing.name.startsWith(prefix) && existing.name != keepName) {
+            runCatching { existing.delete() }
+        }
+    }
 }
 
 suspend fun savePickedAvatarToLocalFile(
     context: Context,
     sourceUri: Uri,
-    accountKey: String
+    accountKey: String,
+    preserveAvatarSpec: String? = null
 ): String? = withContext(Dispatchers.IO) {
+    var stagedSourceFile: File? = null
     runCatching {
         val resolver = context.applicationContext.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(sourceUri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
+        val dir = File(context.applicationContext.filesDir, "avatars").apply {
+            if (exists() && !isDirectory) runCatching { delete() }
+            if (!exists()) mkdirs()
         }
+        val safeKey = accountKey.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "user" }
+        val prefix = "avatar_${safeKey}_"
+
+        // Copy picked content once into a temporary staging file so EXIF inspection, bounds, and decode share a reliable seekable file
+        val maxPickedBytes = 24L * 1024L * 1024L
+        val tempIn = File(dir, "${prefix}src_${System.nanoTime()}.tmp")
+        stagedSourceFile = tempIn
+        val copiedOk = resolver.openInputStream(sourceUri)?.use { input ->
+            FileOutputStream(tempIn).use { output ->
+                val buf = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxPickedBytes) return@use false
+                    output.write(buf, 0, read)
+                }
+                output.flush()
+                total > 32L
+            }
+        } ?: false
+        if (!copiedOk || !tempIn.isFile) return@runCatching null
+
+        val orientation = runCatching {
+            ExifInterface(tempIn.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(tempIn.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
         val maxSide = 384
@@ -187,21 +285,22 @@ suspend fun savePickedAvatarToLocalFile(
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = resolver.openInputStream(sourceUri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: return@runCatching null
+        val decoded = BitmapFactory.decodeFile(tempIn.absolutePath, decodeOpts)
+            ?: return@runCatching null
 
+        var oriented: Bitmap = decoded
         var square: Bitmap = decoded
         var scaled: Bitmap = decoded
         try {
-            val minDim = minOf(decoded.width, decoded.height)
+            oriented = applyExifOrientationTransform(decoded, orientation)
+            val minDim = minOf(oriented.width, oriented.height)
             if (minDim <= 0) return@runCatching null
-            val startX = ((decoded.width - minDim) / 2).coerceAtLeast(0)
-            val startY = ((decoded.height - minDim) / 2).coerceAtLeast(0)
-            square = if (decoded.width != decoded.height) {
-                Bitmap.createBitmap(decoded, startX, startY, minDim, minDim)
+            val startX = ((oriented.width - minDim) / 2).coerceAtLeast(0)
+            val startY = ((oriented.height - minDim) / 2).coerceAtLeast(0)
+            square = if (oriented.width != oriented.height) {
+                Bitmap.createBitmap(oriented, startX, startY, minDim, minDim)
             } else {
-                decoded
+                oriented
             }
             scaled = if (square.width > maxSide) {
                 Bitmap.createScaledBitmap(square, maxSide, maxSide, true)
@@ -209,13 +308,7 @@ suspend fun savePickedAvatarToLocalFile(
                 square
             }
 
-            val dir = File(context.applicationContext.filesDir, "avatars").apply {
-                if (exists() && !isDirectory) runCatching { delete() }
-                if (!exists()) mkdirs()
-            }
-            val safeKey = accountKey.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "user" }
-            val prefix = "avatar_${safeKey}_"
-            val targetFile = File(dir, "${prefix}${System.currentTimeMillis()}.jpg")
+            val targetFile = File(dir, "${prefix}${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}.jpg")
             val tempFile = File(dir, "${targetFile.name}.tmp")
             val compressedOk = FileOutputStream(tempFile).use { fos ->
                 val ok = scaled.compress(Bitmap.CompressFormat.JPEG, 90, fos)
@@ -235,18 +328,27 @@ suspend fun savePickedAvatarToLocalFile(
                 return@runCatching null
             }
 
-            // Remove older avatar images for this account only after the new file is safely committed
+            // Preserve the committed avatar while the user is previewing in the sheet so Cancel never blanks out their existing photo
+            val preservedFileName = resolveLocalAvatarFile(preserveAvatarSpec)?.name
             dir.listFiles()?.forEach { existing ->
-                if (existing.isFile && existing.name.startsWith(prefix) && existing.name != targetFile.name) {
+                if (existing.isFile &&
+                    existing.name.startsWith(prefix) &&
+                    existing.name != targetFile.name &&
+                    existing.name != preservedFileName &&
+                    !existing.name.endsWith(".tmp")
+                ) {
                     runCatching { existing.delete() }
                 }
             }
             "file://${targetFile.absolutePath}"
         } finally {
             if (scaled !== square && !scaled.isRecycled) scaled.recycle()
-            if (square !== decoded && !square.isRecycled) square.recycle()
+            if (square !== oriented && !square.isRecycled) square.recycle()
+            if (oriented !== decoded && !oriented.isRecycled) oriented.recycle()
             if (!decoded.isRecycled) decoded.recycle()
         }
+    }.also {
+        stagedSourceFile?.let { file -> runCatching { file.delete() } }
     }.getOrNull()
 }
 
@@ -265,15 +367,19 @@ fun AuraProfileAvatar(
     val preset = remember(avatarSpec) { ProfileAvatarPreset.fromAvatarValue(avatarSpec) }
     val monogram = remember(displayName) { extractAvatarMonogram(displayName) }
 
-    var customBitmap by remember(avatarSpec) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(avatarSpec) {
-        val localFile = resolveLocalAvatarFile(avatarSpec)
-        customBitmap = if (localFile != null) {
-            withContext(Dispatchers.IO) {
+    val resolvedLocalFile = remember(avatarSpec) { resolveLocalAvatarFile(avatarSpec) }
+    var customBitmap by remember(avatarSpec) {
+        mutableStateOf<Bitmap?>(resolvedLocalFile?.let { getCachedLocalAvatarBitmap(it) })
+    }
+    LaunchedEffect(avatarSpec, resolvedLocalFile) {
+        val localFile = resolvedLocalFile
+        if (localFile != null) {
+            val cached = getCachedLocalAvatarBitmap(localFile)
+            customBitmap = cached ?: withContext(Dispatchers.IO) {
                 decodeLocalAvatarBitmap(localFile)
             }
         } else {
-            null
+            customBitmap = null
         }
     }
 
@@ -307,10 +413,11 @@ fun AuraProfileAvatar(
                 contentAlignment = Alignment.Center
             ) {
                 val loadedPhoto = customBitmap?.takeUnless { it.isRecycled }
+                val loadedImageBitmap = remember(loadedPhoto) { loadedPhoto?.asImageBitmap() }
                 when {
-                    loadedPhoto != null -> {
+                    loadedImageBitmap != null -> {
                         Image(
-                            bitmap = loadedPhoto.asImageBitmap(),
+                            bitmap = loadedImageBitmap,
                             contentDescription = "$displayName avatar",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

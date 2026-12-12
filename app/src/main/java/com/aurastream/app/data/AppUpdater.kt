@@ -536,17 +536,51 @@ object AppUpdater {
         }
     }
 
+    private val CONTENT_RANGE_START_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Verifies that an HTTP 206 Content-Range header starts at [expectedStartByte] so appending
+     * to an existing partial file can never silently corrupt the downloaded artifact.
+     */
+    internal fun isMatchingPartialContentRange(contentRange: String?, expectedStartByte: Long): Boolean {
+        if (expectedStartByte < 0L) return false
+        val raw = contentRange?.trim() ?: return false
+        val match = CONTENT_RANGE_START_REGEX.matchEntire(raw) ?: return false
+        val start = match.groupValues[1].toLongOrNull() ?: return false
+        val end = match.groupValues[2].toLongOrNull() ?: return false
+        if (end < start) return false
+        return start == expectedStartByte
+    }
+
     fun updateCacheDir(context: Context): File {
         val dir = File(context.cacheDir, "updates")
+        if (dir.exists() && !dir.isDirectory) {
+            runCatching { dir.delete() }
+        }
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
     fun targetApkFile(context: Context, update: AppUpdateInfo): File {
-        val safeName = update.assetName
+        val updatesDir = updateCacheDir(context)
+        val safeVersion = normalizeVersion(update.versionName)
             .replace(SAFE_ASSET_NAME_REGEX, "_")
-            .ifBlank { "AuraStream_v${update.versionName}.apk" }
-        return File(updateCacheDir(context), safeName)
+            .trimStart('.')
+            .ifBlank { "latest" }
+        val fallbackName = "AuraStream_v$safeVersion.apk"
+        val rawSafe = update.assetName
+            .replace(SAFE_ASSET_NAME_REGEX, "_")
+            .trimStart('.')
+            .takeIf { it.isNotBlank() && it != "." && it != ".." }
+            ?: fallbackName
+        val normalizedName = if (rawSafe.endsWith(".apk", ignoreCase = true)) rawSafe else "$rawSafe.apk"
+        val candidate = File(updatesDir, normalizedName)
+        val confined = runCatching {
+            val baseCanonical = updatesDir.canonicalPath
+            val targetCanonical = candidate.canonicalPath
+            targetCanonical.startsWith("$baseCanonical${File.separator}")
+        }.getOrDefault(false)
+        return if (confined) candidate else File(updatesDir, fallbackName)
     }
 
     suspend fun downloadApk(
@@ -667,6 +701,19 @@ object AppUpdater {
                         throw IllegalStateException("Download failed (HTTP ${resp.code})")
                     }
                     val body = resp.body ?: throw IllegalStateException("Empty APK response")
+                    val contentRangeHeader = resp.header("Content-Range")
+                    if (resp.code == 206 && existingBytes > 0L && !isMatchingPartialContentRange(contentRangeHeader, existingBytes)) {
+                        tempFile.delete()
+                        tempMetaFile.delete()
+                        if (!rangeResetUsed) {
+                            rangeResetUsed = true
+                            runCatching { tempMetaFile.writeText(expectedPartSig) }
+                            existingBytes = 0L
+                            retryImmediately = true
+                            return@use
+                        }
+                        throw java.io.IOException("Server returned mismatched Content-Range while resuming APK download")
+                    }
                     val isAppend = resp.code == 206 && existingBytes > 0L
                     val remainingLen = body.contentLength()
                     val expectedTotalBytes = when {
@@ -675,11 +722,11 @@ object AppUpdater {
                         else -> update.sizeBytes
                     }
                     var downloaded = if (isAppend) existingBytes else 0L
-                    var lastEmitMs = 0L
+                    var lastEmitMs = (System.nanoTime() / 1_000_000L) - 150L
                     if (isAppend && expectedTotalBytes > 0L) {
                         val resumePct = ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
                         onProgress(downloaded, expectedTotalBytes, resumePct)
-                        lastEmitMs = System.currentTimeMillis()
+                        lastEmitMs = System.nanoTime() / 1_000_000L
                     }
 
                     body.byteStream().use { input ->
@@ -692,7 +739,7 @@ object AppUpdater {
                                 if (read > 0) {
                                     output.write(buffer, 0, read)
                                     downloaded += read
-                                    val now = System.currentTimeMillis()
+                                    val now = System.nanoTime() / 1_000_000L
                                     if (now - lastEmitMs >= 150L) {
                                         lastEmitMs = now
                                         val pct = if (expectedTotalBytes > 0L) {
@@ -716,10 +763,12 @@ object AppUpdater {
                         tempMetaFile.delete()
                         throw IllegalStateException("Downloaded APK failed integrity or edition check")
                     }
-                    if (finalFile.exists()) finalFile.delete()
                     if (!tempFile.renameTo(finalFile)) {
-                        tempFile.copyTo(finalFile, overwrite = true)
-                        tempFile.delete()
+                        if (finalFile.exists()) finalFile.delete()
+                        if (!tempFile.renameTo(finalFile)) {
+                            tempFile.copyTo(finalFile, overwrite = true)
+                            tempFile.delete()
+                        }
                     }
                     tempMetaFile.delete()
                     val finalSize = finalFile.length()

@@ -251,6 +251,16 @@ class AuraRepository internal constructor(
         return getCachedOrQueryNetworkStatus().isConnected
     }
 
+    fun refreshNetworkStatusNow(): NetworkStatus {
+        val fresh = NetworkStatus(
+            isConnected = queryNetworkAvailable(),
+            isWifi = queryOnWifi()
+        )
+        cachedNetworkStatus = fresh
+        cachedNetworkStatusAtNs = System.nanoTime()
+        return fresh
+    }
+
     @Suppress("DEPRECATION")
     fun readWifiLinkMetrics(turboLockHeld: Boolean = WifiTurboController.isPlaybackTurboHeld()): WifiLinkMetrics {
         val ctx = context ?: return WifiLinkMetrics(
@@ -460,7 +470,7 @@ class AuraRepository internal constructor(
                 val primary = entries.first()
                 entries.drop(1).fold(primary) { acc, item ->
                     val maxKnown = maxOf(acc.lastKnownEpisodeCount, item.lastKnownEpisodeCount, 1)
-                    val maxSeen = maxOf(acc.latestSeenEpisodeCount, item.latestSeenEpisodeCount, 1).coerceAtMost(maxKnown)
+                    val maxSeen = maxOf(acc.latestSeenEpisodeCount, item.latestSeenEpisodeCount, 0).coerceAtMost(maxKnown)
                     acc.copy(
                         title = acc.title.ifBlank { item.title },
                         cover = acc.cover.ifBlank { item.cover },
@@ -518,6 +528,10 @@ class AuraRepository internal constructor(
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve
         const val DEFAULT_HEVC_EPISODE_BYTES: Long = 14L * 1024L * 1024L // ~14 MB per short drama episode (H.265)
         const val DEFAULT_STANDARD_EPISODE_BYTES: Long = 24L * 1024L * 1024L // ~24 MB per short drama episode (H.264)
+
+        private val FILE_SCHEME_SLASHES_REGEX = Regex("^file://", RegexOption.IGNORE_CASE)
+        private val FILE_SCHEME_REGEX = Regex("^file:", RegexOption.IGNORE_CASE)
+        private val HLS_URI_ATTR_REGEX = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
 
         data class DeviceStorageInfo(
             val totalBytes: Long,
@@ -603,8 +617,8 @@ class AuraRepository internal constructor(
                 }
             }
             val rawPath = videoUrl
-                .replaceFirst(Regex("^file://", RegexOption.IGNORE_CASE), "")
-                .replaceFirst(Regex("^file:", RegexOption.IGNORE_CASE), "")
+                .replaceFirst(FILE_SCHEME_SLASHES_REGEX, "")
+                .replaceFirst(FILE_SCHEME_REGEX, "")
             if (rawPath.isBlank()) return null
             return File(rawPath)
         }
@@ -664,20 +678,25 @@ class AuraRepository internal constructor(
                 val parent = file.parentFile ?: return false
                 val text = runCatching { file.readText() }.getOrNull().orEmpty()
                 if (!text.contains("#EXTM3U")) return false
-                val uriAttrRegex = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
                 fun extractUriAttr(line: String): String? {
-                    val m = uriAttrRegex.find(line) ?: return null
+                    val m = HLS_URI_ATTR_REGEX.find(line) ?: return null
                     return (1..3).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }
                 }
+                val parentCanonicalPrefix = runCatching { parent.canonicalPath + File.separator }.getOrNull()
                 fun resolveLocalEntry(ref: String): File? {
                     if (ref.startsWith("http://", ignoreCase = true) || ref.startsWith("https://", ignoreCase = true)) {
                         return null
                     }
-                    return if (ref.startsWith("file://")) {
+                    val resolved = if (ref.startsWith("file://")) {
                         resolveLocalFile(ref)
                     } else {
                         File(parent, ref)
+                    } ?: return null
+                    if (parentCanonicalPrefix != null) {
+                        val entryCanonical = runCatching { resolved.canonicalPath }.getOrNull() ?: return null
+                        if (!entryCanonical.startsWith(parentCanonicalPrefix)) return null
                     }
+                    return resolved
                 }
                 var segmentCount = 0
                 for (rawLine in text.lineSequence()) {

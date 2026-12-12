@@ -100,7 +100,7 @@ object AuraApiClient {
     private var discoveredLines: List<LineItem> = emptyList()
 
     @Volatile
-    private var lastMirrorDiscoveryMs: Long = 0L
+    private var lastMirrorDiscoveryMonoMs: Long? = null
 
     @Volatile
     var currentBase: String = DEFAULT_BASE
@@ -156,6 +156,19 @@ object AuraApiClient {
     private val dxHandshakeLocks = ConcurrentHashMap<String, Any>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val parallelRangeDisabledHosts = ConcurrentHashMap.newKeySet<String>()
+
+    private val monotonicOriginNs: Long = System.nanoTime()
+    private fun monotonicMs(): Long =
+        ((System.nanoTime() - monotonicOriginNs) / 1_000_000L).coerceAtLeast(0L) + 1L
+
+    private fun isCacheEntryValid(expiresAtMonoMs: Long, nowMonoMs: Long = monotonicMs()): Boolean =
+        (expiresAtMonoMs - nowMonoMs) > 0L
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> getValidMemoryCache(key: String): T? {
+        val cached = memoryCache[key] ?: return null
+        return if (isCacheEntryValid(cached.first)) cached.second as? T else null
+    }
 
     /**
      * Coalesces concurrent identical network fetches onto a single supervised coroutine so
@@ -348,6 +361,7 @@ object AuraApiClient {
             .connectTimeout(12L, TimeUnit.SECONDS)
             .readTimeout(30L, TimeUnit.SECONDS)
             .writeTimeout(20L, TimeUnit.SECONDS)
+            .pingInterval(15L, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
@@ -456,7 +470,7 @@ object AuraApiClient {
         dxSessions.clear()
         hostCooldownUntilMs.clear()
         discoveredLines = emptyList()
-        lastMirrorDiscoveryMs = 0L
+        lastMirrorDiscoveryMonoMs = null
         lastNetworkError = null
         cancelAndClearInFlightRequests()
     }
@@ -467,6 +481,10 @@ object AuraApiClient {
             inFlightRequests.remove(k)?.cancel()
         }
         runCatching { sharedBaseClient.dispatcher.cancelAll() }
+        runCatching { sharedStreamingClient?.dispatcher?.cancelAll() }
+        timeoutClients.values.forEach { client ->
+            runCatching { client.dispatcher.cancelAll() }
+        }
     }
 
     fun setStrictSecurityEnabled(enabled: Boolean) {
@@ -482,20 +500,40 @@ object AuraApiClient {
     }
 
     fun setWifiTurboEnabled(enabled: Boolean) {
+        var oldBase: OkHttpClient? = null
+        var oldStreaming: OkHttpClient? = null
+        var oldDownload: OkHttpClient? = null
+        var oldTimeouts: List<OkHttpClient> = emptyList()
         synchronized(this) {
             if (wifiTurboMode == enabled) return
             wifiTurboMode = enabled
+            oldBase = sharedBaseClient
+            oldStreaming = sharedStreamingClient
+            oldDownload = sharedDownloadClient
+            oldTimeouts = timeoutClients.values.toList()
             sharedBaseClient = createBaseHttpClient()
             sharedStreamingClient = null
             sharedDownloadClient = null
             timeoutClients.clear()
         }
+        oldTimeouts.forEach { client -> runCatching { client.connectionPool.evictAll() } }
+        runCatching { oldStreaming?.connectionPool?.evictAll() }
+        runCatching { oldDownload?.connectionPool?.evictAll() }
+        runCatching { oldBase?.connectionPool?.evictAll() }
     }
 
     fun setProxyConfig(mode: ProxyMode, url: String) {
+        var oldBase: OkHttpClient? = null
+        var oldStreaming: OkHttpClient? = null
+        var oldDownload: OkHttpClient? = null
+        var oldTimeouts: List<OkHttpClient> = emptyList()
         synchronized(this) {
             proxyMode = mode
             customProxyUrl = url.trim()
+            oldBase = sharedBaseClient
+            oldStreaming = sharedStreamingClient
+            oldDownload = sharedDownloadClient
+            oldTimeouts = timeoutClients.values.toList()
             sharedBaseClient = createBaseHttpClient()
             sharedStreamingClient = null
             sharedDownloadClient = null
@@ -504,6 +542,10 @@ object AuraApiClient {
             dxSessions.clear()
             hostCooldownUntilMs.clear()
         }
+        oldTimeouts.forEach { client -> runCatching { client.connectionPool.evictAll() } }
+        runCatching { oldStreaming?.connectionPool?.evictAll() }
+        runCatching { oldDownload?.connectionPool?.evictAll() }
+        runCatching { oldBase?.connectionPool?.evictAll() }
     }
 
     fun apiCacheEntryCount(): Int = memoryCache.size
@@ -535,11 +577,18 @@ object AuraApiClient {
     }
 
     fun trimMemoryCache(maxEntries: Int = DeviceMemoryProfile.current().maxVideoCacheEntries) {
-        val now = System.currentTimeMillis()
-        memoryCache.entries.removeIf { it.value.first <= now }
+        val now = monotonicMs()
+        memoryCache.entries.removeIf { !isCacheEntryValid(it.value.first, now) }
         if (memoryCache.size <= maxEntries) return
         val oldestKeys = memoryCache.entries
-            .sortedBy { it.value.first }
+            .sortedWith { a, b ->
+                val diff = a.value.first - b.value.first
+                when {
+                    diff < 0L -> -1
+                    diff > 0L -> 1
+                    else -> 0
+                }
+            }
             .take((memoryCache.size - maxEntries).coerceAtLeast(0))
             .map { it.key }
         oldestKeys.forEach { memoryCache.remove(it) }
@@ -551,7 +600,7 @@ object AuraApiClient {
         value: Any,
         maxEntries: Int = DeviceMemoryProfile.current().maxVideoCacheEntries
     ) {
-        memoryCache[key] = (System.currentTimeMillis() + ttlMs) to value
+        memoryCache[key] = (monotonicMs() + ttlMs) to value
         if (memoryCache.size > maxEntries + 8) {
             trimMemoryCache(maxEntries)
         }
@@ -582,8 +631,9 @@ object AuraApiClient {
      * matching src-tauri/src/lines.rs mirror discovery.
      */
     suspend fun discoverMirrors(force: Boolean = false): List<LineItem> {
-        val now = System.currentTimeMillis()
-        if (!force && now - lastMirrorDiscoveryMs < 10 * 60 * 1000L && discoveredLines.isNotEmpty()) {
+        val now = monotonicMs()
+        val prevDiscovery = lastMirrorDiscoveryMonoMs
+        if (!force && prevDiscovery != null && (now - prevDiscovery) < 10 * 60 * 1000L && discoveredLines.isNotEmpty()) {
             return availableLines()
         }
         return withContext(Dispatchers.IO) {
@@ -648,7 +698,7 @@ object AuraApiClient {
                 }
             }
             if (found.isNotEmpty()) {
-                lastMirrorDiscoveryMs = System.currentTimeMillis()
+                lastMirrorDiscoveryMonoMs = monotonicMs()
                 val fixedUrls = FIXED_LINES.map { it.url }.toSet()
                 var idx = 1
                 discoveredLines = found
@@ -1019,7 +1069,7 @@ object AuraApiClient {
             val client = buildHttpClient(7L)
             val startEpoch = lineEpoch.get()
             val startBase = currentBase
-            val now = System.currentTimeMillis()
+            val now = monotonicMs()
             val isLocalLoopback = startBase.contains("127.0.0.1") || startBase.contains("localhost")
             val allCandidates = buildList {
                 add(startBase)
@@ -1031,7 +1081,10 @@ object AuraApiClient {
             }.distinct()
 
             // Try healthy mirrors first; fall back to cooled-down mirrors only if none are healthy
-            val healthyCandidates = allCandidates.filter { (hostCooldownUntilMs[it] ?: 0L) <= now }
+            val healthyCandidates = allCandidates.filter { candidate ->
+                val until = hostCooldownUntilMs[candidate]
+                until == null || (until - now) <= 0L
+            }
             val candidates = healthyCandidates.ifEmpty { allCandidates }
 
             var lastErr: String? = null
@@ -1059,7 +1112,7 @@ object AuraApiClient {
                     } else {
                         val failedCode = lastStatus[0]
                         if (totalCandidates > 1 && (failedCode == 0 || failedCode >= 500 || failedCode == 403 || failedCode == 429)) {
-                            hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
+                            hostCooldownUntilMs[base] = monotonicMs() + 45_000L
                         }
                         val nodeLabel = AuraSecurityGuard.publicSafeNodeName(base)
                         lastErr = if (failedCode >= 400) {
@@ -1072,7 +1125,7 @@ object AuraApiClient {
                     throw ce
                 } catch (e: Exception) {
                     if (totalCandidates > 1) {
-                        hostCooldownUntilMs[base] = System.currentTimeMillis() + 45_000L
+                        hostCooldownUntilMs[base] = monotonicMs() + 45_000L
                     }
                     val nodeLabel = AuraSecurityGuard.publicSafeNodeName(base)
                     val safeMsg = AuraSecurityGuard.maskSecretDomains(e.message ?: e.javaClass.simpleName)
@@ -1289,19 +1342,11 @@ object AuraApiClient {
     ): List<VideoCard> {
         val cacheKey = "feed:$page:$size:$isOriginal:$sort"
         if (!forceRefresh) {
-            val cached = memoryCache[cacheKey]
-            if (cached != null && cached.first > System.currentTimeMillis()) {
-                @Suppress("UNCHECKED_CAST")
-                return cached.second as List<VideoCard>
-            }
+            getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return it }
         }
         return coalesceInFlight(cacheKey, forceRefresh) {
             if (!forceRefresh) {
-                val cached = memoryCache[cacheKey]
-                if (cached != null && cached.first > System.currentTimeMillis()) {
-                    @Suppress("UNCHECKED_CAST")
-                    return@coalesceInFlight cached.second as List<VideoCard>
-                }
+                getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
             }
             val queryParts = mutableListOf("page=$page", "size=$size")
             if (isOriginal != null) queryParts.add("is_original=$isOriginal")
@@ -1324,19 +1369,11 @@ object AuraApiClient {
     ): List<VideoCard> {
         val cacheKey = "cat:$cate:$sort:$page"
         if (!forceRefresh) {
-            val cached = memoryCache[cacheKey]
-            if (cached != null && cached.first > System.currentTimeMillis()) {
-                @Suppress("UNCHECKED_CAST")
-                return cached.second as List<VideoCard>
-            }
+            getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return it }
         }
         return coalesceInFlight(cacheKey, forceRefresh) {
             if (!forceRefresh) {
-                val cached = memoryCache[cacheKey]
-                if (cached != null && cached.first > System.currentTimeMillis()) {
-                    @Suppress("UNCHECKED_CAST")
-                    return@coalesceInFlight cached.second as List<VideoCard>
-                }
+                getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
             }
             val path = if (cate == "original") {
                 "/api/videos?is_original=1&page=$page&size=24&sort=$sort"
@@ -1410,19 +1447,13 @@ object AuraApiClient {
     suspend fun fetchDetail(id: Int, forceRefresh: Boolean = false): Detail? {
         val cacheKey = "detail:$id"
         if (!forceRefresh) {
-            val cached = memoryCache[cacheKey]
-            if (cached != null && cached.first > System.currentTimeMillis()) {
-                return cached.second as? Detail
-            }
+            getValidMemoryCache<Detail>(cacheKey)?.let { return it }
         } else {
             memoryCache.remove(cacheKey)
         }
         return coalesceInFlight(cacheKey, forceRefresh) {
             if (!forceRefresh) {
-                val cached = memoryCache[cacheKey]
-                if (cached != null && cached.first > System.currentTimeMillis()) {
-                    return@coalesceInFlight cached.second as? Detail
-                }
+                getValidMemoryCache<Detail>(cacheKey)?.let { return@coalesceInFlight it }
             }
             val remote = (requestUpstream("GET", "/api/videos/$id")
                 ?: requestUpstream("GET", "/api/detail/$id")) as? JSONObject ?: return@coalesceInFlight null
@@ -1489,11 +1520,7 @@ object AuraApiClient {
 
     suspend fun fetchRelatedVideos(videoId: Int, seriesTitle: String = ""): List<VideoCard> {
         val cacheKey = "related:$videoId"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<VideoCard>
-        }
+        getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return it }
         return coalesceInFlight(cacheKey, forceRefresh = false) {
             val remote = requestUpstream("GET", "/api/videos/$videoId/related")
             val relatedItems = parseVideoCards(remote).filter { it.id != videoId }
@@ -1647,20 +1674,14 @@ object AuraApiClient {
     suspend fun fetchPlayInfo(id: Int, epNum: Int, forceRefresh: Boolean = false): PlayInfo? {
         val cacheKey = "play:$id:$epNum:$preferHevc"
         if (!forceRefresh) {
-            val cached = memoryCache[cacheKey]
-            if (cached != null && cached.first > System.currentTimeMillis()) {
-                (cached.second as? PlayInfo)?.let { return it }
-            }
+            getValidMemoryCache<PlayInfo>(cacheKey)?.let { return it }
         } else {
             memoryCache.remove(cacheKey)
         }
 
         return coalesceInFlight(cacheKey, forceRefresh) {
             if (!forceRefresh) {
-                val cached = memoryCache[cacheKey]
-                if (cached != null && cached.first > System.currentTimeMillis()) {
-                    (cached.second as? PlayInfo)?.let { return@coalesceInFlight it }
-                }
+                getValidMemoryCache<PlayInfo>(cacheKey)?.let { return@coalesceInFlight it }
             }
             // 1. Modern endpoint (POST /api/videos/{id}/episodes/{ep}/playback)
             val modern = requestUpstream(
@@ -1720,17 +1741,9 @@ object AuraApiClient {
 
     suspend fun fetchRankings(kind: String): List<RankItem> {
         val cacheKey = "rank:$kind"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<RankItem>
-        }
+        getValidMemoryCache<List<RankItem>>(cacheKey)?.let { return it }
         return coalesceInFlight(cacheKey, forceRefresh = false) {
-            val recheck = memoryCache[cacheKey]
-            if (recheck != null && recheck.first > System.currentTimeMillis()) {
-                @Suppress("UNCHECKED_CAST")
-                return@coalesceInFlight recheck.second as List<RankItem>
-            }
+            getValidMemoryCache<List<RankItem>>(cacheKey)?.let { return@coalesceInFlight it }
             val remote = requestUpstream("GET", "/api/ranks/$kind?page=1&size=50")
                 ?: requestUpstream("GET", "/api/rank/$kind?page=1&size=50")
             val items = extractVideoArray(remote) ?: extractArray(remote)
@@ -1793,17 +1806,9 @@ object AuraApiClient {
 
     suspend fun fetchTopics(): List<TopicCard> {
         val cacheKey = "topics"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<TopicCard>
-        }
+        getValidMemoryCache<List<TopicCard>>(cacheKey)?.let { return it }
         return coalesceInFlight(cacheKey, forceRefresh = false) {
-            val recheck = memoryCache[cacheKey]
-            if (recheck != null && recheck.first > System.currentTimeMillis()) {
-                @Suppress("UNCHECKED_CAST")
-                return@coalesceInFlight recheck.second as List<TopicCard>
-            }
+            getValidMemoryCache<List<TopicCard>>(cacheKey)?.let { return@coalesceInFlight it }
             val remote = requestUpstream("GET", "/api/topics")
                 ?: requestUpstream("GET", "/api/topic")
             val arr = extractArray(remote) ?: return@coalesceInFlight emptyList()
@@ -1844,17 +1849,9 @@ object AuraApiClient {
 
     suspend fun fetchTagGroups(): List<TagGroup> {
         val cacheKey = "tags"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            @Suppress("UNCHECKED_CAST")
-            return cached.second as List<TagGroup>
-        }
+        getValidMemoryCache<List<TagGroup>>(cacheKey)?.let { return it }
         return coalesceInFlight(cacheKey, forceRefresh = false) {
-            val recheck = memoryCache[cacheKey]
-            if (recheck != null && recheck.first > System.currentTimeMillis()) {
-                @Suppress("UNCHECKED_CAST")
-                return@coalesceInFlight recheck.second as List<TagGroup>
-            }
+            getValidMemoryCache<List<TagGroup>>(cacheKey)?.let { return@coalesceInFlight it }
             val remote = requestUpstream("GET", "/api/tags")
                 ?: requestUpstream("GET", "/api/tag")
             val arr = extractArray(remote) ?: return@coalesceInFlight emptyList()
@@ -1964,19 +1961,11 @@ object AuraApiClient {
     suspend fun fetchCommunityPosts(page: Int = 1, forceRefresh: Boolean = false): List<PostItem> {
         val cacheKey = "posts:$page"
         if (!forceRefresh) {
-            val cached = memoryCache[cacheKey]
-            if (cached != null && cached.first > System.currentTimeMillis()) {
-                @Suppress("UNCHECKED_CAST")
-                return cached.second as List<PostItem>
-            }
+            getValidMemoryCache<List<PostItem>>(cacheKey)?.let { return it }
         }
         return coalesceInFlight(cacheKey, forceRefresh) {
             if (!forceRefresh) {
-                val recheck = memoryCache[cacheKey]
-                if (recheck != null && recheck.first > System.currentTimeMillis()) {
-                    @Suppress("UNCHECKED_CAST")
-                    return@coalesceInFlight recheck.second as List<PostItem>
-                }
+                getValidMemoryCache<List<PostItem>>(cacheKey)?.let { return@coalesceInFlight it }
             }
             val remote = requestUpstream("GET", "/api/posts?page=$page&size=20")
             val arr = extractArray(remote) ?: return@coalesceInFlight emptyList()
@@ -1996,15 +1985,9 @@ object AuraApiClient {
     suspend fun fetchPostDetail(postId: Int): PostItem? {
         if (postId <= 0) return null
         val cacheKey = "post_detail:$postId"
-        val cached = memoryCache[cacheKey]
-        if (cached != null && cached.first > System.currentTimeMillis()) {
-            return cached.second as? PostItem
-        }
+        getValidMemoryCache<PostItem>(cacheKey)?.let { return it }
         return coalesceInFlight(cacheKey, forceRefresh = false) {
-            val recheck = memoryCache[cacheKey]
-            if (recheck != null && recheck.first > System.currentTimeMillis()) {
-                return@coalesceInFlight recheck.second as? PostItem
-            }
+            getValidMemoryCache<PostItem>(cacheKey)?.let { return@coalesceInFlight it }
             val remote = requestUpstream("GET", "/api/posts/$postId") as? JSONObject ?: return@coalesceInFlight null
             val obj = remote.optJSONObject("data")
                 ?: remote.optJSONObject("post")
@@ -2602,10 +2585,12 @@ object AuraApiClient {
                                     throw java.io.IOException("Truncated $label ($written / $expectedBytes bytes)")
                                 }
                                 if (written > 0L) {
-                                    if (destFile.exists()) destFile.delete()
                                     if (!partFile.renameTo(destFile)) {
-                                        partFile.copyTo(destFile, overwrite = true)
-                                        partFile.delete()
+                                        if (destFile.exists()) destFile.delete()
+                                        if (!partFile.renameTo(destFile)) {
+                                            partFile.copyTo(destFile, overwrite = true)
+                                            partFile.delete()
+                                        }
                                     }
                                     return@executeCancellable written to true
                                 }
@@ -2674,8 +2659,8 @@ object AuraApiClient {
         }
 
         waitIfPaused()
-        val started = System.currentTimeMillis()
-        val lastProgressEmitMs = AtomicLong(0L)
+        val started = monotonicMs()
+        val lastProgressEmitMs = AtomicLong(started - 1000L)
         // Rolling EWMA speed tracker so live speed and ETA reflect current throughput accurately
         class SpeedSampler {
             private var lastSampleMs = started
@@ -2824,7 +2809,7 @@ object AuraApiClient {
                         onProgress(initialExistingPartBytes, parallelTotal, resumePct, 0L)
                     }
                     val newlyDownloadedParts = AtomicLong(0L)
-                    val partProgressEmitMs = AtomicLong(0L)
+                    val partProgressEmitMs = AtomicLong(monotonicMs() - 1000L)
                     val rejectedByCdn = AtomicBoolean(false)
 
                     suspend fun downloadMp4Part(part: Mp4PartRange, maxPartAttempts: Int) {
@@ -2879,6 +2864,11 @@ object AuraApiClient {
                                         rejectedByCdn.set(true)
                                         throw IllegalStateException("CDN rejected parallel range (HTTP ${resp.code})")
                                     }
+                                    val partContentRange = resp.header("Content-Range")
+                                    if (!AppUpdater.isMatchingPartialContentRange(partContentRange, rangeFrom)) {
+                                        rejectedByCdn.set(true)
+                                        throw IllegalStateException("CDN returned mismatched Content-Range for part ${part.index}")
+                                    }
                                     val body = resp.body ?: throw IllegalStateException("Empty body on part ${part.index}")
                                     val isAppend = partDone > 0L
                                     var bytesSinceNetCheck = 0L
@@ -2896,7 +2886,7 @@ object AuraApiClient {
                                                 bytesSinceNetCheck += r
                                                 val agg = totalDownloadedParts.addAndGet(r.toLong())
                                                 val fresh = newlyDownloadedParts.addAndGet(r.toLong())
-                                                val now = System.currentTimeMillis()
+                                                val now = monotonicMs()
                                                 val prevEmit = partProgressEmitMs.get()
                                                 if (now - prevEmit >= 200L && partProgressEmitMs.compareAndSet(prevEmit, now)) {
                                                     val speed = speedSampler.sample(fresh, now)
@@ -2990,12 +2980,14 @@ object AuraApiClient {
                             ranges.forEach { it.file.delete() }
                             partsMetaFile.delete()
                             if (tempFile.exists() && tempFile.length() == parallelTotal) {
-                                if (finalFile.exists()) finalFile.delete()
                                 if (!tempFile.renameTo(finalFile)) {
-                                    tempFile.copyTo(finalFile, overwrite = true)
-                                    tempFile.delete()
+                                    if (finalFile.exists()) finalFile.delete()
+                                    if (!tempFile.renameTo(finalFile)) {
+                                        tempFile.copyTo(finalFile, overwrite = true)
+                                        tempFile.delete()
+                                    }
                                 }
-                                val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
+                                val elapsedSec = ((monotonicMs() - started).coerceAtLeast(200L)) / 1000.0
                                 val finalSpeed = (newlyDownloadedParts.get() / elapsedSec).toLong()
                                 onProgress(parallelTotal, parallelTotal, 100, finalSpeed)
                                 return@withContext finalFile to parallelTotal
@@ -3073,6 +3065,19 @@ object AuraApiClient {
                         } else if (isRejectedTextErrorContentType(contentType)) {
                             throw IllegalStateException("Upstream returned error ($contentType) instead of video stream")
                         } else {
+                            val singleContentRange = resp.header("Content-Range")
+                            if (resp.code == 206 && existingTempBytes > 0L && !AppUpdater.isMatchingPartialContentRange(singleContentRange, existingTempBytes)) {
+                                tempFile.delete()
+                                existingTempBytes = 0L
+                                sessionStartBaselineBytes = 0L
+                                downloaded = 0L
+                                if (!rangeResetUsed) {
+                                    rangeResetUsed = true
+                                    shouldRetryImmediately = true
+                                    return@executeCancellable
+                                }
+                                throw IllegalStateException("CDN returned mismatched Content-Range while resuming stream")
+                            }
                             val isAppend = (resp.code == 206 && existingTempBytes > 0L)
                             if (!isAppend && existingTempBytes > 0L) {
                                 downloaded = 0L
@@ -3128,7 +3133,7 @@ object AuraApiClient {
                                         fos.write(buf, 0, read)
                                         downloaded += read
                                         bytesSinceNetCheck += read
-                                        val now = System.currentTimeMillis()
+                                        val now = monotonicMs()
                                         val prevEmit = lastProgressEmitMs.get()
                                         if (!emittedFirstChunk || (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now))) {
                                             emittedFirstChunk = true
@@ -3185,12 +3190,14 @@ object AuraApiClient {
                     tempFile.delete()
                     error("Downloaded video file was empty or corrupted")
                 }
-                if (finalFile.exists()) finalFile.delete()
                 if (!tempFile.renameTo(finalFile)) {
-                    tempFile.copyTo(finalFile, overwrite = true)
-                    tempFile.delete()
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!tempFile.renameTo(finalFile)) {
+                        tempFile.copyTo(finalFile, overwrite = true)
+                        tempFile.delete()
+                    }
                 }
-                val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
+                val elapsedSec = ((monotonicMs() - started).coerceAtLeast(200L)) / 1000.0
                 val finalSpeed = ((downloaded - sessionStartBaselineBytes).coerceAtLeast(0L) / elapsedSec).toLong()
                 onProgress(downloaded, downloaded, 100, finalSpeed)
                 return@withContext finalFile to downloaded
@@ -3264,14 +3271,13 @@ object AuraApiClient {
         var keyCount = 0
         var mapCount = 0
         var segCount = 0
-        val uriAttrRegex = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
         fun extractUriMatch(line: String): Pair<MatchResult, String>? {
-            val m = uriAttrRegex.find(line) ?: return null
+            val m = HLS_DOWNLOAD_URI_ATTR_REGEX.find(line) ?: return null
             val uri = (1..3).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }
                 ?: return null
             return m to uri
         }
-        val byteRangeAttrRegex = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val byteRangeAttrRegex = HLS_DOWNLOAD_BYTERANGE_ATTR_REGEX
         val lastByteRangeEndByUrl = HashMap<String, Long>()
         var pendingByteRangeRaw: String? = null
         var audioMediaCount = 0
@@ -3401,7 +3407,7 @@ object AuraApiClient {
             val done = completedSegs.get().coerceAtLeast(1)
             val bytes = totalDownloaded.get()
             val freshBytes = newlyDownloaded.get()
-            val now = System.currentTimeMillis()
+            val now = monotonicMs()
             val prev = lastProgressEmitMs.get()
             if (force || (now - prev >= 200L && lastProgressEmitMs.compareAndSet(prev, now))) {
                 val speed = if (freshBytes > 0L) speedSampler.sample(freshBytes, now) else 0L
@@ -3523,12 +3529,14 @@ object AuraApiClient {
         val tempIndex = File(targetDir, "index.m3u8.tmp")
         val localIndex = File(targetDir, "index.m3u8")
         tempIndex.writeText(rewrittenLines.joinToString("\n", postfix = "\n"))
-        if (localIndex.exists()) localIndex.delete()
         if (!tempIndex.renameTo(localIndex)) {
-            tempIndex.copyTo(localIndex, overwrite = true)
-            tempIndex.delete()
+            if (localIndex.exists()) localIndex.delete()
+            if (!tempIndex.renameTo(localIndex)) {
+                tempIndex.copyTo(localIndex, overwrite = true)
+                tempIndex.delete()
+            }
         }
-        val elapsedSec = ((System.currentTimeMillis() - started).coerceAtLeast(200L)) / 1000.0
+        val elapsedSec = ((monotonicMs() - started).coerceAtLeast(200L)) / 1000.0
         val finalSpeed = (newlyDownloaded.get() / elapsedSec).toLong()
         onProgress(finalBytes, finalBytes, 100, finalSpeed)
         localIndex to finalBytes
@@ -3536,7 +3544,7 @@ object AuraApiClient {
 
     suspend fun probeLine(line: LineItem): LineProbeResult {
         return withContext(Dispatchers.IO) {
-            val started = System.currentTimeMillis()
+            val started = monotonicMs()
             val client = buildHttpClient(5L)
             try {
                 val envelope = JSONObject().apply {
@@ -3559,7 +3567,7 @@ object AuraApiClient {
                 }
                 try {
                     call.execute().use { resp ->
-                        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                        val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
                         val code = resp.code
                         val body = resp.body?.string().orEmpty()
                         val validJson = parseEnvelopeData(body) != null
@@ -3580,7 +3588,7 @@ object AuraApiClient {
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
                 LineProbeResult(
                     url = line.url,
                     name = line.name,
@@ -3612,7 +3620,7 @@ object AuraApiClient {
             val port = parsedUri?.port?.takeIf { it > 0 }
                 ?: if (parsedUri?.scheme.equals("http", ignoreCase = true)) 80 else 443
 
-            val dnsStart = System.currentTimeMillis()
+            val dnsStart = monotonicMs()
             val dnsOk = try {
                 InetAddress.getByName(host) != null
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -3620,9 +3628,9 @@ object AuraApiClient {
             } catch (_: Exception) {
                 false
             }
-            val dnsMs = (System.currentTimeMillis() - dnsStart).coerceAtLeast(1L)
+            val dnsMs = (monotonicMs() - dnsStart).coerceAtLeast(1L)
 
-            val tcpStart = System.currentTimeMillis()
+            val tcpStart = monotonicMs()
             val tcpOk = try {
                 Socket().use { s ->
                     s.connect(InetSocketAddress(host, port), 3000)
@@ -3633,7 +3641,7 @@ object AuraApiClient {
             } catch (_: Exception) {
                 false
             }
-            val tcpMs = (System.currentTimeMillis() - tcpStart).coerceAtLeast(1L)
+            val tcpMs = (monotonicMs() - tcpStart).coerceAtLeast(1L)
 
             val probe = probeLine(LineItem("Current Line", base, host))
             val httpStatus = probe.status ?: 0
@@ -3710,6 +3718,9 @@ object AuraApiClient {
         }
     }
 }
+
+private val HLS_DOWNLOAD_URI_ATTR_REGEX = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
+private val HLS_DOWNLOAD_BYTERANGE_ATTR_REGEX = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
 private val SEASON_SUFFIX_REGEX = Regex(
     """(?i)\s*[:：\-–—·]?\s*(?:season\s*\d+|s\d+\b|part\s*\d+|vol\.?\s*\d+|第[一二三四五六七八九十百0-9]+[季部篇])\s*$"""

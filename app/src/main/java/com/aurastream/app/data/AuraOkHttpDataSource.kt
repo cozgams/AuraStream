@@ -124,8 +124,9 @@ class AuraOkHttpDataSource private constructor(
         val request = try {
             buildRequest(dataSpec)
         } catch (e: IllegalArgumentException) {
+            val maskedUri = AuraSecurityGuard.maskSecretDomains(dataSpec.uri.toString())
             throw HttpDataSource.HttpDataSourceException(
-                IOException("Invalid stream URL: ${dataSpec.uri}", e),
+                IOException("Invalid stream URL: $maskedUri", e),
                 dataSpec,
                 PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
@@ -133,6 +134,15 @@ class AuraOkHttpDataSource private constructor(
         }
         val call = callFactory.newCall(request)
         activeCall = call
+        if (closed) {
+            if (activeCall === call) activeCall = null
+            runCatching { call.cancel() }
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                InterruptedIOException("Stream open cancelled"),
+                dataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
         val executedResponse = try {
             call.execute()
         } catch (e: IOException) {
@@ -324,7 +334,7 @@ class AuraOkHttpDataSource private constructor(
         val skipBuf = ByteArray(8192)
         try {
             while (remaining > 0L) {
-                if (Thread.currentThread().isInterrupted) {
+                if (closed || Thread.currentThread().isInterrupted) {
                     throw InterruptedIOException()
                 }
                 val read = ins.read(skipBuf, 0, min(remaining, skipBuf.size.toLong()).toInt())

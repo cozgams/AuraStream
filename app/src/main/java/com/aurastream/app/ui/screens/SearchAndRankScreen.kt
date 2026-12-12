@@ -72,6 +72,7 @@ fun SearchScreen(
     BackHandler(enabled = uiState.searchQuery.isNotBlank()) {
         focusManager.clearFocus()
         keyboardController?.hide()
+        searchTab = "dramas"
         viewModel.updateSearchQuery("")
     }
 
@@ -81,7 +82,7 @@ fun SearchScreen(
         }
     }
 
-    val bgBrush = remember(auraColors) {
+    val bgBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
         Brush.verticalGradient(
             listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
         )
@@ -145,7 +146,13 @@ fun SearchScreen(
                     },
                     trailingIcon = {
                         if (uiState.searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                            IconButton(
+                                onClick = {
+                                    searchTab = "dramas"
+                                    viewModel.updateSearchQuery("")
+                                },
+                                modifier = Modifier.testTag("clear_search_button")
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Clear,
                                     contentDescription = "Clear search",
@@ -283,6 +290,7 @@ fun SearchScreen(
                                             .clickable {
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
+                                                searchTab = "dramas"
                                                 viewModel.submitSearch(term)
                                             }
                                             .padding(start = 14.dp, end = 2.dp)
@@ -488,6 +496,7 @@ fun SearchScreen(
                                                     }
                                                     viewModel.openDramaInFeed(card, feed)
                                                 } else {
+                                                    searchTab = "dramas"
                                                     viewModel.submitSearch(hot.title)
                                                 }
                                             }
@@ -650,6 +659,7 @@ fun SearchScreen(
                                             if (matchedTag != null) {
                                                 viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
                                             } else {
+                                                searchTab = "dramas"
                                                 viewModel.submitSearch(kw)
                                             }
                                         },
@@ -976,7 +986,7 @@ fun RankingsScreen(
         }
     }
 
-    val bgBrush = remember(auraColors) {
+    val bgBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
         Brush.verticalGradient(
             listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
         )

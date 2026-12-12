@@ -147,6 +147,9 @@ object EpisodePrebufferManager {
                 activeCacheDirPath = null
             }
             runCatching {
+                if (dir.exists() && !dir.isDirectory) {
+                    runCatching { dir.delete() }
+                }
                 if (!dir.exists()) dir.mkdirs()
                 val evictor = LeastRecentlyUsedCacheEvictor(maxCacheBytes(appCtx))
                 val dbProvider = StandaloneDatabaseProvider(appCtx)
@@ -296,7 +299,9 @@ object EpisodePrebufferManager {
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            Log.d(TAG, "Prebuffer skipped for $cleanUrl: ${e.message}")
+            val safeUrl = AuraSecurityGuard.maskSecretDomains(cleanUrl)
+            val safeMsg = AuraSecurityGuard.maskSecretDomains(e.message)
+            Log.d(TAG, "Prebuffer skipped for $safeUrl: $safeMsg")
             false
         }
     }
@@ -484,6 +489,7 @@ object EpisodePrebufferManager {
             if (!ctx.isActive || bytesCached >= maxBytes) {
                 hitCap = bytesCached >= maxBytes
                 writerRef?.cancel()
+                sourceBundle.cancelUpstream()
             }
         }
         val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
@@ -526,6 +532,7 @@ object EpisodePrebufferManager {
         val progressListener = CacheWriter.ProgressListener { _, _, _ ->
             if (!ctx.isActive) {
                 writerRef?.cancel()
+                sourceBundle.cancelUpstream()
             }
         }
         val writer = CacheWriter(cacheDataSource, dataSpec, null, progressListener)
@@ -563,9 +570,35 @@ object EpisodePrebufferManager {
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             return trimmed
         }
-        return runCatching {
-            URI(baseUrl).resolve(trimmed).toString()
-        }.getOrDefault(trimmed)
+        val cleanBase = baseUrl.trim()
+        if (trimmed.startsWith("//")) {
+            val scheme = if (cleanBase.startsWith("http://", ignoreCase = true)) "http:" else "https:"
+            return "$scheme$trimmed"
+        }
+        val resolvedViaUri = runCatching {
+            URI(cleanBase).resolve(trimmed).toString()
+        }.getOrNull()
+        if (!resolvedViaUri.isNullOrBlank() &&
+            (resolvedViaUri.startsWith("http://", ignoreCase = true) || resolvedViaUri.startsWith("https://", ignoreCase = true))
+        ) {
+            return resolvedViaUri
+        }
+        // Fallback for signed CDN URLs whose query string contains unencoded characters (e.g., '|', '[', ']')
+        val baseWithoutQuery = cleanBase.substringBefore('#').substringBefore('?')
+        if (trimmed.startsWith("/")) {
+            val schemeEnd = baseWithoutQuery.indexOf("://")
+            if (schemeEnd > 0) {
+                val hostEnd = baseWithoutQuery.indexOf('/', startIndex = schemeEnd + 3)
+                val origin = if (hostEnd > 0) baseWithoutQuery.substring(0, hostEnd) else baseWithoutQuery
+                return "$origin$trimmed"
+            }
+        }
+        val lastSlash = baseWithoutQuery.lastIndexOf('/')
+        return if (lastSlash > baseWithoutQuery.indexOf("://") + 2) {
+            "${baseWithoutQuery.substring(0, lastSlash + 1)}$trimmed"
+        } else {
+            trimmed
+        }
     }
 
     /**

@@ -55,6 +55,7 @@ class DownloadForegroundService : Service() {
                     if (stop) {
                         shouldStopAfterForeground = false
                         pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
                         isServiceRunning = false
                     }
                     Triple(stop, needPromotePending, fallbackNotif)
@@ -95,9 +96,10 @@ class DownloadForegroundService : Service() {
                     val promoted = promoteForegroundCompat(activeNotif)
                     synchronized(stateLock) {
                         pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
                         isServiceRunning = promoted
                         if (!promoted) {
-                            lastForegroundStartFailureMs = System.currentTimeMillis()
+                            lastForegroundStartFailureMs = monotonicNowMs()
                         }
                     }
                     if (!promoted) {
@@ -128,9 +130,10 @@ class DownloadForegroundService : Service() {
                     val promoted = promoteForegroundCompat(activeNotif)
                     synchronized(stateLock) {
                         pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
                         isServiceRunning = promoted
                         if (!promoted) {
-                            lastForegroundStartFailureMs = System.currentTimeMillis()
+                            lastForegroundStartFailureMs = monotonicNowMs()
                         }
                     }
                     if (!promoted) {
@@ -146,6 +149,7 @@ class DownloadForegroundService : Service() {
                     shouldStopAfterForeground = false
                     val needed = pendingForegroundStart && !isServiceRunning
                     pendingForegroundStart = false
+                    pendingForegroundStartAtMs = 0L
                     isServiceRunning = false
                     needed
                 }
@@ -189,11 +193,13 @@ class DownloadForegroundService : Service() {
                         val needPromote = !isServiceRunning
                         if (!needPromote) {
                             pendingForegroundStart = false
+                            pendingForegroundStartAtMs = 0L
                         }
                         Triple(true, needPromote, activeNotif)
                     } else {
                         val needDummy = pendingForegroundStart && !isServiceRunning
                         pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
                         isServiceRunning = false
                         Triple(false, needDummy, null)
                     }
@@ -205,6 +211,7 @@ class DownloadForegroundService : Service() {
                         val promoted = promoteForegroundCompat(activeNotif)
                         synchronized(stateLock) {
                             pendingForegroundStart = false
+                            pendingForegroundStartAtMs = 0L
                             isServiceRunning = promoted
                         }
                     }
@@ -235,6 +242,7 @@ class DownloadForegroundService : Service() {
                     shouldStopAfterForeground = false
                     if (stop) {
                         pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
                         isServiceRunning = false
                     }
                     stop
@@ -283,11 +291,12 @@ class DownloadForegroundService : Service() {
                 val promoted = promoteForegroundCompat(notification)
                 synchronized(stateLock) {
                     pendingForegroundStart = false
+                    pendingForegroundStartAtMs = 0L
                     isServiceRunning = promoted
                     if (promoted) {
                         lastForegroundStartFailureMs = 0L
                     } else {
-                        lastForegroundStartFailureMs = System.currentTimeMillis()
+                        lastForegroundStartFailureMs = monotonicNowMs()
                     }
                 }
                 if (promoted) {
@@ -330,6 +339,7 @@ class DownloadForegroundService : Service() {
         _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
         synchronized(stateLock) {
             pendingForegroundStart = false
+            pendingForegroundStartAtMs = 0L
             shouldStopAfterForeground = false
             isServiceRunning = false
         }
@@ -356,6 +366,7 @@ class DownloadForegroundService : Service() {
     override fun onDestroy() {
         synchronized(stateLock) {
             pendingForegroundStart = false
+            pendingForegroundStartAtMs = 0L
             shouldStopAfterForeground = false
             isServiceRunning = false
         }
@@ -365,7 +376,7 @@ class DownloadForegroundService : Service() {
     }
 
     private fun acquireLocks(needWifiLock: Boolean = true) {
-        val now = System.currentTimeMillis()
+        val now = monotonicNowMs()
         runCatching {
             val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm != null) {
@@ -375,7 +386,8 @@ class DownloadForegroundService : Service() {
                 ).apply {
                     setReferenceCounted(false)
                 }.also { wakeLock = it }
-                if (!wl.isHeld || (now - lastWakeLockAcquireMs) >= WAKELOCK_RENEWAL_INTERVAL_MS) {
+                val wakeElapsed = now - lastWakeLockAcquireMs
+                if (!wl.isHeld || wakeElapsed < 0L || wakeElapsed >= WAKELOCK_RENEWAL_INTERVAL_MS) {
                     wl.acquire(WAKELOCK_TIMEOUT_MS)
                     lastWakeLockAcquireMs = now
                 }
@@ -429,6 +441,7 @@ class DownloadForegroundService : Service() {
         private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L
         private const val WAKELOCK_RENEWAL_INTERVAL_MS = 8L * 60L * 1000L
         internal const val FOREGROUND_START_RETRY_COOLDOWN_MS = 15_000L
+        internal const val PENDING_START_TIMEOUT_MS = 4_000L
         private const val ACTION_UPDATE = "com.aurastream.app.action.DOWNLOAD_UPDATE"
         private const val ACTION_STOP = "com.aurastream.app.action.DOWNLOAD_STOP"
         private const val ACTION_CMD_PAUSE = "com.aurastream.app.action.DOWNLOAD_CMD_PAUSE"
@@ -456,6 +469,9 @@ class DownloadForegroundService : Service() {
         private var pendingForegroundStart: Boolean = false
 
         @Volatile
+        private var pendingForegroundStartAtMs: Long = 0L
+
+        @Volatile
         private var shouldStopAfterForeground: Boolean = false
 
         @Volatile
@@ -467,15 +483,43 @@ class DownloadForegroundService : Service() {
         @Volatile
         private var lastForegroundStartFailureMs: Long = 0L
 
+        private val MONOTONIC_ORIGIN_NS: Long = System.nanoTime()
+
+        private fun monotonicNowMs(): Long =
+            ((System.nanoTime() - MONOTONIC_ORIGIN_NS) / 1_000_000L).coerceAtLeast(0L) + 1L
+
+        fun clearForegroundStartCooldown() {
+            synchronized(stateLock) {
+                lastForegroundStartFailureMs = 0L
+                val now = monotonicNowMs()
+                val pendingElapsed = now - pendingForegroundStartAtMs
+                if (pendingForegroundStart &&
+                    pendingForegroundStartAtMs > 0L &&
+                    (pendingElapsed < 0L || pendingElapsed >= PENDING_START_TIMEOUT_MS)
+                ) {
+                    pendingForegroundStart = false
+                    pendingForegroundStartAtMs = 0L
+                }
+            }
+        }
+
         internal fun shouldAttemptForegroundStart(
             isServiceRunning: Boolean,
             pendingForegroundStart: Boolean,
             nowMs: Long,
-            lastFailureMs: Long
+            lastFailureMs: Long,
+            pendingStartedAtMs: Long = 0L
         ): Boolean {
-            if (isServiceRunning || pendingForegroundStart) return false
+            if (isServiceRunning) return false
+            if (pendingForegroundStart) {
+                val pendingElapsed = nowMs - pendingStartedAtMs
+                val pendingTimedOut = pendingStartedAtMs > 0L &&
+                    (pendingElapsed < 0L || pendingElapsed >= PENDING_START_TIMEOUT_MS)
+                if (!pendingTimedOut) return false
+            }
             if (lastFailureMs <= 0L) return true
-            return (nowMs - lastFailureMs) >= FOREGROUND_START_RETRY_COOLDOWN_MS
+            val failureElapsed = nowMs - lastFailureMs
+            return failureElapsed < 0L || failureElapsed >= FOREGROUND_START_RETRY_COOLDOWN_MS
         }
 
         @Volatile
@@ -518,7 +562,8 @@ class DownloadForegroundService : Service() {
 
         internal fun formatEtaText(remainingBytes: Long, speedBytesPerSec: Long): String {
             if (remainingBytes <= 0L || speedBytesPerSec <= 0L) return ""
-            val etaSec = ((remainingBytes + speedBytesPerSec - 1L) / speedBytesPerSec).coerceIn(1L, 86_400L)
+            val etaSec = (remainingBytes / speedBytesPerSec + if (remainingBytes % speedBytesPerSec > 0L) 1L else 0L)
+                .coerceIn(1L, 86_400L)
             return when {
                 etaSec < 60L -> "~${etaSec}s left"
                 etaSec < 3600L -> {
@@ -540,9 +585,17 @@ class DownloadForegroundService : Service() {
         internal fun parsePercentFromStatus(statusText: String): Int {
             if (statusText.isBlank()) return 0
             fractionStatusRegex.find(statusText)?.let { m ->
-                val done = m.groupValues[1].toIntOrNull() ?: 0
-                val total = m.groupValues[2].toIntOrNull() ?: 0
-                if (total > 0) return ((done * 100) / total).coerceIn(1, 99)
+                val done = m.groupValues[1].toLongOrNull() ?: 0L
+                val total = m.groupValues[2].toLongOrNull() ?: 0L
+                if (total > 0L) {
+                    val safeDone = done.coerceIn(0L, total)
+                    val pct = if (safeDone > Long.MAX_VALUE / 100L) {
+                        ((safeDone / 100L) * 100L / (total / 100L).coerceAtLeast(1L))
+                    } else {
+                        (safeDone * 100L) / total
+                    }
+                    return pct.toInt().coerceIn(1, 99)
+                }
             }
             percentStatusRegex.find(statusText)?.let { m ->
                 val pct = m.groupValues[1].toIntOrNull() ?: 0
@@ -729,7 +782,7 @@ class DownloadForegroundService : Service() {
                     return
                 }
 
-                val now = System.currentTimeMillis()
+                val now = monotonicNowMs()
                 val item = displayItem
                 val notifTitle = item.title
                 val notifKey = item.key
@@ -745,9 +798,12 @@ class DownloadForegroundService : Service() {
                 val holdLocksNow = hasActiveDownloadTransfer
                 val aggregateSpeed = activeWorkers.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
                     .coerceAtLeast(item.speedBytesPerSec.coerceAtLeast(0L))
+                val itemEtaSpeed = item.speedBytesPerSec.coerceAtLeast(0L).let {
+                    if (it > 0L) it else aggregateSpeed
+                }
                 val remainingBytes = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
                 val etaText = if (item.totalBytes > item.downloadedBytes && item.downloadedBytes > 0L) {
-                    formatEtaText(remainingBytes, aggregateSpeed)
+                    formatEtaText(remainingBytes, itemEtaSpeed)
                 } else ""
                 val speedText = if (!isPaused && !isFailed && waitingText.isBlank() && aggregateSpeed > 0L) {
                     buildString {
@@ -763,7 +819,17 @@ class DownloadForegroundService : Service() {
                 val syncMode: Int // 0 = skip, 1 = notify only, 2 = notify + startService, 3 = startForegroundService + notify
                 synchronized(stateLock) {
                     shouldStopAfterForeground = false
-                    val needsWakeLockRefresh = holdLocksNow && (now - lastLockRefreshSyncMs >= WAKELOCK_RENEWAL_INTERVAL_MS)
+                    val pendingElapsed = now - pendingForegroundStartAtMs
+                    val pendingTimedOut = pendingForegroundStart &&
+                        pendingForegroundStartAtMs > 0L &&
+                        (pendingElapsed < 0L || pendingElapsed >= PENDING_START_TIMEOUT_MS)
+                    if (pendingTimedOut) {
+                        pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
+                    }
+                    val lockRefreshElapsed = now - lastLockRefreshSyncMs
+                    val needsWakeLockRefresh = holdLocksNow &&
+                        (lockRefreshElapsed < 0L || lockRefreshElapsed >= WAKELOCK_RENEWAL_INTERVAL_MS)
                     val stateChanged = isPaused != lastPausedState ||
                         isFailed != lastFailedState ||
                         waitingText != lastWaitingState ||
@@ -772,10 +838,11 @@ class DownloadForegroundService : Service() {
                         notifCount != lastActiveCount ||
                         notifKey != lastItemKey ||
                         notifTitle != lastItemTitle
+                    val updateElapsed = now - lastUpdateSentMs
                     if ((isServiceRunning || pendingForegroundStart) &&
                         !stateChanged &&
                         !needsWakeLockRefresh &&
-                        now - lastUpdateSentMs < 1_100L &&
+                        updateElapsed in 0L until 1_100L &&
                         notifProgress in 1..99
                     ) {
                         syncMode = 0
@@ -802,9 +869,11 @@ class DownloadForegroundService : Service() {
                                 isServiceRunning = isServiceRunning,
                                 pendingForegroundStart = pendingForegroundStart,
                                 nowMs = now,
-                                lastFailureMs = lastForegroundStartFailureMs
+                                lastFailureMs = lastForegroundStartFailureMs,
+                                pendingStartedAtMs = pendingForegroundStartAtMs
                             ) -> {
                                 pendingForegroundStart = true
+                                pendingForegroundStartAtMs = now
                                 if (holdLocksNow) lastLockRefreshSyncMs = now
                                 3
                             }
@@ -855,6 +924,7 @@ class DownloadForegroundService : Service() {
                                     synchronized(stateLock) {
                                         isServiceRunning = false
                                         pendingForegroundStart = true
+                                        pendingForegroundStartAtMs = monotonicNowMs()
                                     }
                                     val restarted = runCatching {
                                         ContextCompat.startForegroundService(appCtx, syncLockIntent)
@@ -862,8 +932,9 @@ class DownloadForegroundService : Service() {
                                     if (restarted.isFailure) {
                                         synchronized(stateLock) {
                                             pendingForegroundStart = false
+                                            pendingForegroundStartAtMs = 0L
                                             isServiceRunning = false
-                                            lastForegroundStartFailureMs = System.currentTimeMillis()
+                                            lastForegroundStartFailureMs = monotonicNowMs()
                                         }
                                     } else {
                                         synchronized(stateLock) {
@@ -896,8 +967,9 @@ class DownloadForegroundService : Service() {
                         if (started.isFailure) {
                             synchronized(stateLock) {
                                 pendingForegroundStart = false
+                                pendingForegroundStartAtMs = 0L
                                 isServiceRunning = false
-                                lastForegroundStartFailureMs = System.currentTimeMillis()
+                                lastForegroundStartFailureMs = monotonicNowMs()
                             }
                         } else {
                             synchronized(stateLock) {

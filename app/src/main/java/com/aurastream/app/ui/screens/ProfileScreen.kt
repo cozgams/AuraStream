@@ -61,6 +61,7 @@ import com.aurastream.app.ui.components.EmptyStateBox
 import com.aurastream.app.ui.components.ProfileAvatarColorPreset
 import com.aurastream.app.ui.components.ProfileAvatarPreset
 import com.aurastream.app.ui.components.formatBytes
+import com.aurastream.app.ui.components.pruneUnusedAvatarFiles
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.components.savePickedAvatarToLocalFile
 import com.aurastream.app.ui.theme.JetBrainsMono
@@ -168,9 +169,10 @@ fun ProfileScreen(
         }
     }
 
+    val latestOnSheetVisibilityChanged by rememberUpdatedState(onSheetVisibilityChanged)
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(showAccountSheet) {
-        onSheetVisibilityChanged(showAccountSheet)
+        latestOnSheetVisibilityChanged(showAccountSheet)
     }
     DisposableEffect(lifecycleOwner, context) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
@@ -181,7 +183,7 @@ fun ProfileScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            onSheetVisibilityChanged(false)
+            latestOnSheetVisibilityChanged(false)
         }
     }
 
@@ -271,7 +273,7 @@ fun ProfileScreen(
         findFirstCoverForIds(uiState, uiState.watchLater)
     }
 
-    val backgroundBrush = remember(auraColors) {
+    val backgroundBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
         Brush.verticalGradient(
             listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
         )
@@ -649,7 +651,7 @@ fun ProfileScreen(
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = auraColors.accent,
-                                            contentColor = Color.White
+                                            contentColor = auraColors.onAccent
                                         ),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -717,8 +719,9 @@ fun ProfileScreen(
 
                     Surface(
                         onClick = {
+                            val openQueueTab = hasOnlyFailed || (activeList.isNotEmpty() && downloadsCount == 0)
                             viewModel.pushSubScreen(
-                                SubScreen.Downloads(if (activeList.isNotEmpty() && downloadsCount == 0) 1 else 0)
+                                SubScreen.Downloads(if (openQueueTab) 1 else 0)
                             )
                         },
                         shape = RoundedCornerShape(22.dp),
@@ -729,10 +732,13 @@ fun ProfileScreen(
                             .fillMaxWidth()
                             .testTag("profile_downloads_card")
                     ) {
+                        val vaultBgBrush = remember(vaultGradientColors) {
+                            Brush.linearGradient(vaultGradientColors)
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(Brush.linearGradient(vaultGradientColors))
+                                .background(vaultBgBrush)
                                 .drawBehind {
                                     val glowRadius = size.width * 0.55f
                                     if (glowRadius > 0f) {
@@ -1040,16 +1046,17 @@ fun ProfileScreen(
                                                 maxDecodeDimensionPx = 320,
                                                 modifier = Modifier.fillMaxSize()
                                             )
+                                            val historyCardScrim = remember {
+                                                Brush.verticalGradient(
+                                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                                                )
+                                            }
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomCenter)
                                                     .fillMaxWidth()
                                                     .height(38.dp)
-                                                    .background(
-                                                        Brush.verticalGradient(
-                                                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                                                        )
-                                                    )
+                                                    .background(historyCardScrim)
                                             )
                                             Box(
                                                 modifier = Modifier
@@ -1064,7 +1071,7 @@ fun ProfileScreen(
                                                     fontFamily = JetBrainsMono,
                                                     fontSize = 9.5.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = Color.White
+                                                    color = auraColors.onAccent
                                                 )
                                             }
                                             Box(
@@ -1175,7 +1182,7 @@ fun ProfileScreen(
                                                         fontFamily = JetBrainsMono,
                                                         fontSize = 9.5.sp,
                                                         fontWeight = FontWeight.Bold,
-                                                        color = Color.White
+                                                        color = auraColors.onAccent
                                                     )
                                                 }
                                             }
@@ -1396,23 +1403,33 @@ fun ProfileScreen(
             .ifBlank { ProfileAvatarPreset.STUDIO.id }
         val initialAvatarColor = ProfileAvatarColorPreset.fromHex(uiState.userProfile?.avatarColor).hex
 
+        val accountKey = uiState.accountEmail ?: uiState.authMode.name
         var nickname by remember(showAccountSheet) { mutableStateOf(currentName) }
         var bioText by remember(showAccountSheet) { mutableStateOf(initialBioText) }
         var selectedAvatar by remember(showAccountSheet) { mutableStateOf(initialAvatarSpec) }
         var selectedAvatarColor by remember(showAccountSheet) { mutableStateOf(initialAvatarColor) }
         var isPickingPhoto by remember(showAccountSheet) { mutableStateOf(false) }
         var isSigningOut by remember { mutableStateOf(false) }
+        var isAccountSheetActive by remember(showAccountSheet) { mutableStateOf(true) }
 
         DisposableEffect(showAccountSheet, uiState.accountEmail, uiState.authMode) {
+            isAccountSheetActive = true
             onAvatarUriPicked = { pickedUri ->
                 isPickingPhoto = true
                 scope.launch {
                     val savedPath = savePickedAvatarToLocalFile(
                         context = context,
                         sourceUri = pickedUri,
-                        accountKey = uiState.accountEmail ?: uiState.authMode.name
+                        accountKey = accountKey,
+                        preserveAvatarSpec = initialAvatarSpec
                     )
-                    if (savedPath != null) {
+                    if (!isAccountSheetActive) {
+                        if (savedPath != null && savedPath != initialAvatarSpec) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                pruneUnusedAvatarFiles(context, accountKey, keepAvatarSpec = initialAvatarSpec)
+                            }
+                        }
+                    } else if (savedPath != null) {
                         selectedAvatar = savedPath
                     } else {
                         viewModel.showToast("Could not load selected photo")
@@ -1421,6 +1438,7 @@ fun ProfileScreen(
                 }
             }
             onDispose {
+                isAccountSheetActive = false
                 onAvatarUriPicked = null
             }
         }
@@ -1430,7 +1448,16 @@ fun ProfileScreen(
         }
 
         ModalBottomSheet(
-            onDismissRequest = { if (!isSigningOut) showAccountSheet = false },
+            onDismissRequest = {
+                if (!isSigningOut) {
+                    if (selectedAvatar != initialAvatarSpec) {
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            pruneUnusedAvatarFiles(context, accountKey, keepAvatarSpec = initialAvatarSpec)
+                        }
+                    }
+                    showAccountSheet = false
+                }
+            },
             containerColor = auraColors.surface1,
             contentColor = auraColors.textPrimary,
             shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
@@ -1604,11 +1631,14 @@ fun ProfileScreen(
                                     .testTag("avatar_color_${preset.name.lowercase()}"),
                                 contentAlignment = Alignment.Center
                             ) {
+                                val swatchBrush = remember(preset.fillColors) {
+                                    Brush.linearGradient(preset.fillColors)
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(if (isSelected) 36.dp else 30.dp)
                                         .clip(CircleShape)
-                                        .background(Brush.linearGradient(preset.fillColors))
+                                        .background(swatchBrush)
                                         .border(
                                             width = if (isSelected) 2.5.dp else 1.dp,
                                             color = if (isSelected) auraColors.textPrimary else auraColors.borderSubtle,
@@ -1712,18 +1742,22 @@ fun ProfileScreen(
                     Button(
                         enabled = !isSigningOut && !isPickingPhoto,
                         onClick = {
+                            val committedAvatar = selectedAvatar
                             viewModel.updateUserProfile(
                                 nickname = nickname,
                                 bio = bioText,
-                                avatar = selectedAvatar,
+                                avatar = committedAvatar,
                                 avatarColor = selectedAvatarColor
                             )
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                pruneUnusedAvatarFiles(context, accountKey, keepAvatarSpec = committedAvatar)
+                            }
                             showAccountSheet = false
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = auraColors.accent,
-                            contentColor = Color.White
+                            contentColor = auraColors.onAccent
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -2227,7 +2261,7 @@ fun ProfileCollectionDetailScreen(
                                                         fontFamily = JetBrainsMono,
                                                         fontSize = 9.sp,
                                                         fontWeight = FontWeight.Bold,
-                                                        color = Color.White
+                                                        color = auraColors.onAccent
                                                     )
                                                 }
                                             }
@@ -2504,16 +2538,17 @@ private fun ProfileReminderCard(
                     maxDecodeDimensionPx = 320,
                     modifier = Modifier.fillMaxSize()
                 )
+                val reminderCardScrim = remember {
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height(44.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                            )
-                        )
+                        .background(reminderCardScrim)
                 )
                 Box(
                     modifier = Modifier

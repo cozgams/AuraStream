@@ -10,7 +10,8 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -35,8 +36,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.GridView
@@ -75,6 +78,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import android.content.ComponentCallbacks2
 import com.aurastream.app.data.AesImageDecryptor
+import com.aurastream.app.data.AppLockManager
 import com.aurastream.app.data.AppUpdater
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
@@ -86,6 +90,7 @@ import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.data.ThemePreference
 import com.aurastream.app.data.WifiTurboController
+import com.aurastream.app.ui.components.AppLockOverlay
 import com.aurastream.app.ui.components.AuraScrollStateStore
 import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.data.AccentColor
@@ -97,6 +102,9 @@ import android.content.Intent
 import com.aurastream.app.data.EpisodeReleaseNotifier
 import com.aurastream.app.ui.theme.AuraStreamTheme
 import com.aurastream.app.ui.theme.LocalAuraColors
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,7 +125,7 @@ internal fun resolveTrimMemoryAction(level: Int): TrimMemoryAction = when {
     else -> TrimMemoryAction.NONE
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     companion object {
         const val MEDIA_KEY_PLAY_PAUSE = 1
         const val MEDIA_KEY_REWIND_10 = 2
@@ -264,10 +272,12 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        val keepDownloadsAlive = DownloadForegroundService.hasActiveDownloads() ||
+            AuraViewModel.hasActiveOrQueuedDownloads.get()
         when (resolveTrimMemoryAction(level)) {
             TrimMemoryAction.FULL_CLEAR -> {
                 AesImageDecryptor.clearMemoryCache()
-                AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
+                AuraApiClient.clearApiCache(preserveActiveSessions = keepDownloadsAlive)
             }
             TrimMemoryAction.GENTLE_TRIM -> {
                 AesImageDecryptor.trimCache(0.4f)
@@ -280,8 +290,10 @@ class MainActivity : ComponentActivity() {
     @Deprecated("Deprecated in Java")
     override fun onLowMemory() {
         super.onLowMemory()
+        val keepDownloadsAlive = DownloadForegroundService.hasActiveDownloads() ||
+            AuraViewModel.hasActiveOrQueuedDownloads.get()
         AesImageDecryptor.clearMemoryCache()
-        AuraApiClient.clearApiCache(preserveActiveSessions = DownloadForegroundService.hasActiveDownloads())
+        AuraApiClient.clearApiCache(preserveActiveSessions = keepDownloadsAlive)
     }
 }
 
@@ -371,14 +383,56 @@ fun AuraStreamApp(
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { granted ->
+        viewModel.onNotificationPermissionResult(granted)
+    }
 
     val hostActivity = remember(context) { AppUpdater.findActivity(context) as? MainActivity }
+    val appLockManager = remember(context) { AppLockManager(context) }
+    var isAppLocked by remember(appLockManager) { mutableStateOf(appLockManager.shouldLockOnLaunch()) }
+    var lockSessionNonce by remember { mutableIntStateOf(if (isAppLocked) 1 else 0) }
+    var isExternalAuthActive by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
+
+    val latestIsExternalAuthActive by rememberUpdatedState(isExternalAuthActive)
+    DisposableEffect(lifecycleOwner, viewModel, appLockManager, hostActivity) {
+        val observer = LifecycleEventObserver { _, event ->
+            val pipActiveNow = AuraAdsManager.isInPipModeFlow.value ||
+                (hostActivity?.isInPictureInPictureMode == true)
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.onAppEnteringBackground()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (hostActivity?.isInPictureInPictureMode != true && AuraAdsManager.isInPipModeFlow.value) {
+                        AuraAdsManager.setPipModeState(false)
+                    }
+                    // ON_STOP only fires once the activity is completely off-screen (including after dismissing PiP).
+                    if (!latestIsExternalAuthActive) {
+                        appLockManager.onAppBackgrounded()
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    viewModel.onAppReturnedToForeground()
+                    if (!latestIsExternalAuthActive && appLockManager.shouldLockOnForegroundResume(isInPip = pipActiveNow)) {
+                        isAppLocked = true
+                        lockSessionNonce++
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val pendingReminderVideoId by remember(hostActivity) {
         hostActivity?.pendingReminderVideoIdFlow ?: MutableStateFlow(null)
     }.collectAsStateWithLifecycle()
 
-    LaunchedEffect(pendingReminderVideoId) {
+    LaunchedEffect(pendingReminderVideoId, isAppLocked) {
+        if (isAppLocked) return@LaunchedEffect
         val targetId = pendingReminderVideoId ?: return@LaunchedEffect
         hostActivity?.pendingReminderVideoIdFlow?.value = null
         viewModel.openRemindedDramaById(targetId)
@@ -457,8 +511,8 @@ fun AuraStreamApp(
                 viewModel.popSubScreen() -> Unit
                 uiState.activeTab != PrimaryTab.HOME -> viewModel.selectTab(PrimaryTab.HOME)
                 else -> {
-                    val now = System.currentTimeMillis()
-                    if (now - lastBackPressMs < 2000L) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (lastBackPressMs > 0L && (now - lastBackPressMs) in 0L until 2000L) {
                         AppUpdater.findActivity(context)?.finish()
                     } else {
                         lastBackPressMs = now
@@ -468,10 +522,8 @@ fun AuraStreamApp(
             }
         }
 
-        val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
-
-        LaunchedEffect(hostActivity, isOverVideo, uiState.pictureInPictureEnabled) {
-            hostActivity?.syncPipParams(isOverVideo && uiState.pictureInPictureEnabled)
+        LaunchedEffect(hostActivity, isOverVideo, uiState.pictureInPictureEnabled, isAppLocked) {
+            hostActivity?.syncPipParams(isOverVideo && uiState.pictureInPictureEnabled && !isAppLocked)
         }
         DisposableEffect(hostActivity) {
             onDispose {
@@ -484,13 +536,14 @@ fun AuraStreamApp(
             val isVideoSceneHidden = isInPipMode || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
-            LaunchedEffect(auraColors.isDark, isOverVideo, showMobileBottomBar) {
+            val useDarkVideoBars = isOverVideo && !isAppLocked
+            LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window
                     if (window != null) {
                         val controller = WindowCompat.getInsetsController(window, window.decorView)
-                        controller.isAppearanceLightStatusBars = !auraColors.isDark && !isOverVideo
-                        controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!isOverVideo || showMobileBottomBar)
+                        controller.isAppearanceLightStatusBars = !auraColors.isDark && !useDarkVideoBars
+                        controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!useDarkVideoBars || showMobileBottomBar)
                     }
                 }
             }
@@ -554,7 +607,7 @@ fun AuraStreamApp(
                     LaunchedEffect(sceneKey) {
                         val prev = lastAdTrackedSceneKey
                         lastAdTrackedSceneKey = sceneKey
-                        if (prev != null && prev != sceneKey && !isOverVideo) {
+                        if (prev != null && prev != sceneKey && !isOverVideo && !isInPipMode && !isAppLocked) {
                             AuraAdsManager.onMeaningfulNavigation(
                                 activity = AuraAdsManager.resolveActiveActivity(context),
                                 isVideoScreen = false,
@@ -662,7 +715,12 @@ fun AuraStreamApp(
                             SettingsScreen(
                                 uiState = uiState,
                                 viewModel = viewModel,
-                                onBack = { viewModel.popSubScreen() }
+                                onBack = { viewModel.popSubScreen() },
+                                onLockAppNow = {
+                                    appLockManager.resetBackgroundTimer()
+                                    isAppLocked = true
+                                    lockSessionNonce++
+                                }
                             )
                         }
                         is SubScreen.Downloads -> {
@@ -701,6 +759,7 @@ fun AuraStreamApp(
                                     contextTitle = sub.title,
                                     contextSessionId = sub.sessionId,
                                     initialIndex = sub.initialIndex,
+                                    isAppLocked = isAppLocked,
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                     onCleanViewChanged = { clean -> isCleanViewMode = clean }
@@ -714,6 +773,7 @@ fun AuraStreamApp(
                                         uiState = uiState,
                                         viewModel = viewModel,
                                         initialIndex = uiState.currentHomeIndex,
+                                        isAppLocked = isAppLocked,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                         onCleanViewChanged = { clean -> isCleanViewMode = clean }
                                     )
@@ -781,6 +841,21 @@ fun AuraStreamApp(
                         )
                     }
                 }
+            }
+
+            if (isAppLocked) {
+                AppLockOverlay(
+                    lockManager = appLockManager,
+                    lockSessionNonce = lockSessionNonce,
+                    onUnlocked = {
+                        appLockManager.resetBackgroundTimer()
+                        isExternalAuthActive = false
+                        isAppLocked = false
+                    },
+                    onExternalAuthActiveChanged = { active ->
+                        isExternalAuthActive = active
+                    }
+                )
             }
         }
     }
@@ -1013,142 +1088,165 @@ private fun AuraWideSidebar(
     val auraColors = LocalAuraColors.current
     val isSearchSelected = !isRankingsActive && activeTab == PrimaryTab.SEARCH
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .width(224.dp)
             .fillMaxHeight()
             .background(auraColors.surface1)
             .border(0.6.dp, auraColors.borderSubtle)
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start))
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 14.dp)
     ) {
-        // Brand Header
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+        val compactHeight = maxHeight < 500.dp
+        val verticalPad = if (compactHeight) 8.dp else 14.dp
+        val sectionGap = if (compactHeight) 8.dp else 14.dp
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp, vertical = verticalPad)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.aura_logo),
-                contentDescription = "AuraStream",
+            // Brand Header
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = if (compactHeight) 2.dp else 4.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.aura_logo),
+                    contentDescription = "AuraStream",
+                    modifier = Modifier
+                        .size(if (compactHeight) 24.dp else 28.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                )
+                Spacer(modifier = Modifier.width(9.dp))
+                Text(
+                    text = "AuraStream",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = auraColors.textPrimary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(sectionGap))
+
+            // Scrollable navigation body so the bottom profile card NEVER clips on compact landscape heights
+            Column(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(8.dp))
-            )
-            Spacer(modifier = Modifier.width(9.dp))
-            Text(
-                text = "AuraStream",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.ExtraBold,
-                color = auraColors.textPrimary
-            )
-        }
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // Sidebar Search Trigger Pill with active state highlight
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isSearchSelected) auraColors.accentSoft else auraColors.surface2)
+                        .border(
+                            width = if (isSearchSelected) 0.9.dp else 0.6.dp,
+                            color = if (isSearchSelected) auraColors.accent.copy(alpha = 0.45f) else auraColors.borderSubtle,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSelectTab(PrimaryTab.SEARCH) }
+                        .padding(horizontal = 12.dp, vertical = if (compactHeight) 8.dp else 10.dp)
+                        .testTag("nav_tab_search"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Search",
+                        tint = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Search dramas...",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (isSearchSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
-        Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(sectionGap))
 
-        // Sidebar Search Trigger Pill with active state highlight
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (isSearchSelected) auraColors.accentSoft else auraColors.surface2)
-                .border(
-                    width = if (isSearchSelected) 0.9.dp else 0.6.dp,
-                    color = if (isSearchSelected) auraColors.accent.copy(alpha = 0.45f) else auraColors.borderSubtle,
-                    shape = RoundedCornerShape(12.dp)
+                SidebarNavRow(
+                    icon = Icons.Default.Home,
+                    label = "Home",
+                    selected = !isRankingsActive && activeTab == PrimaryTab.HOME,
+                    compact = compactHeight,
+                    testTag = "nav_tab_home",
+                    onClick = { onSelectTab(PrimaryTab.HOME) }
                 )
-                .clickable { onSelectTab(PrimaryTab.SEARCH) }
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .testTag("nav_tab_search"),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.Default.Search,
-                contentDescription = "Search",
-                tint = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
-                modifier = Modifier.size(17.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Search dramas...",
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = if (isSearchSelected) FontWeight.Bold else FontWeight.Medium,
-                color = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        SidebarNavRow(
-            icon = Icons.Default.Home,
-            label = "Home",
-            selected = !isRankingsActive && activeTab == PrimaryTab.HOME,
-            testTag = "nav_tab_home",
-            onClick = { onSelectTab(PrimaryTab.HOME) }
-        )
-        SidebarNavRow(
-            icon = Icons.Default.GridView,
-            label = "Categories",
-            selected = !isRankingsActive && activeTab == PrimaryTab.CATEGORIES,
-            testTag = "nav_tab_categories",
-            onClick = { onSelectTab(PrimaryTab.CATEGORIES) }
-        )
-        SidebarNavRow(
-            icon = Icons.Default.Person,
-            label = "Profile",
-            selected = !isRankingsActive && activeTab == PrimaryTab.PROFILE,
-            badgeColor = profileBadgeColor,
-            testTag = "nav_tab_profile",
-            onClick = { onSelectTab(PrimaryTab.PROFILE) }
-        )
-        SidebarNavRow(
-            icon = Icons.Default.EmojiEvents,
-            label = "Rankings",
-            selected = isRankingsActive,
-            testTag = "nav_tab_rankings",
-            onClick = onOpenRankings
-        )
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        // Bottom User Footer synced with Profile Avatar customization
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(auraColors.surface2.copy(alpha = 0.65f))
-                .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
-                .clickable { onSelectTab(PrimaryTab.PROFILE) }
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            AuraProfileAvatar(
-                displayName = userNickname,
-                avatarSpec = userAvatarSpec,
-                avatarColorHex = userAvatarColorHex,
-                size = 36.dp
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = userNickname,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = auraColors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                SidebarNavRow(
+                    icon = Icons.Default.GridView,
+                    label = "Categories",
+                    selected = !isRankingsActive && activeTab == PrimaryTab.CATEGORIES,
+                    compact = compactHeight,
+                    testTag = "nav_tab_categories",
+                    onClick = { onSelectTab(PrimaryTab.CATEGORIES) }
                 )
-                Text(
-                    text = "Created by AAA",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = auraColors.textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                SidebarNavRow(
+                    icon = Icons.Default.Person,
+                    label = "Profile",
+                    selected = !isRankingsActive && activeTab == PrimaryTab.PROFILE,
+                    badgeColor = profileBadgeColor,
+                    compact = compactHeight,
+                    testTag = "nav_tab_profile",
+                    onClick = { onSelectTab(PrimaryTab.PROFILE) }
                 )
+                SidebarNavRow(
+                    icon = Icons.Default.EmojiEvents,
+                    label = "Rankings",
+                    selected = isRankingsActive,
+                    compact = compactHeight,
+                    testTag = "nav_tab_rankings",
+                    onClick = onOpenRankings
+                )
+            }
+
+            Spacer(modifier = Modifier.height(if (compactHeight) 6.dp else 10.dp))
+
+            // Pinned Bottom User Footer synced with Profile Avatar customization
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(auraColors.surface2.copy(alpha = 0.65f))
+                    .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                    .clickable { onSelectTab(PrimaryTab.PROFILE) }
+                    .padding(horizontal = 10.dp, vertical = if (compactHeight) 6.dp else 8.dp)
+                    .testTag("sidebar_user_footer"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AuraProfileAvatar(
+                    displayName = userNickname,
+                    avatarSpec = userAvatarSpec,
+                    avatarColorHex = userAvatarColorHex,
+                    size = if (compactHeight) 32.dp else 36.dp
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = userNickname,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Created by AAA",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -1160,6 +1258,7 @@ private fun SidebarNavRow(
     label: String,
     selected: Boolean,
     badgeColor: Color? = null,
+    compact: Boolean = false,
     testTag: String,
     onClick: () -> Unit
 ) {
@@ -1167,7 +1266,7 @@ private fun SidebarNavRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp)
+            .padding(vertical = if (compact) 1.dp else 2.dp)
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) auraColors.accentSoft else Color.Transparent)
@@ -1177,7 +1276,7 @@ private fun SidebarNavRow(
                 shape = RoundedCornerShape(10.dp)
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .padding(horizontal = 10.dp, vertical = if (compact) 8.dp else 10.dp)
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically
     ) {

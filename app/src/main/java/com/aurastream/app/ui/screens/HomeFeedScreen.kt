@@ -171,7 +171,8 @@ private data class DramaPlayerPageState(
     val autoSkipIntroSec: Int,
     val wifiTurboMode: Boolean,
     val sleepTimerTriggeredCount: Int,
-    val isProbingLines: Boolean
+    val isProbingLines: Boolean,
+    val isAppLocked: Boolean = false
 )
 
 @Stable
@@ -389,6 +390,7 @@ fun HomeFeedScreen(
     contextTitle: String? = null,
     contextSessionId: String? = null,
     initialIndex: Int = 0,
+    isAppLocked: Boolean = false,
     onBackFromContext: (() -> Unit)? = null,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
     onCleanViewChanged: (Boolean) -> Unit = {}
@@ -401,14 +403,18 @@ fun HomeFeedScreen(
             com.aurastream.app.ui.components.AuraCinemaStartupPreloader()
             return
         }
+        val emptyFeedBackdropBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
+            Brush.verticalGradient(listOf(auraColors.topGlow, auraColors.background, auraColors.canvas))
+        }
+        val emptyFeedIconBrush = remember(auraColors.accent) {
+            Brush.linearGradient(
+                listOf(auraColors.accent.copy(alpha = 0.16f), Color(0xFF0EA5E9).copy(alpha = 0.20f))
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-                    )
-                )
+                .background(emptyFeedBackdropBrush)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(start = 24.dp, end = 24.dp, bottom = 84.dp),
@@ -433,11 +439,7 @@ fun HomeFeedScreen(
                         modifier = Modifier
                             .size(64.dp)
                             .clip(CircleShape)
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(auraColors.accent.copy(alpha = 0.16f), Color(0xFF0EA5E9).copy(alpha = 0.20f))
-                                )
-                            ),
+                            .background(emptyFeedIconBrush),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -606,7 +608,7 @@ fun HomeFeedScreen(
             } else 1
             val settledOffline = settledVideo != null &&
                 uiState.verifiedOfflineKeys.contains(settledVideo.id to settledEp)
-            if (!isOfflineOnlyFeed && !settledOffline && !uiState.playbackLocked) {
+            if (!isOfflineOnlyFeed && !settledOffline && !uiState.playbackLocked && !isAppLocked) {
                 com.aurastream.app.data.AuraAdsManager.onEpisodeTransition(context = context)
             }
         }
@@ -674,16 +676,18 @@ fun HomeFeedScreen(
         viewModel.setPlaybackLocked(false, silent = false)
     }
 
+    val latestOnSheetVisibilityChanged by rememberUpdatedState(onSheetVisibilityChanged)
+    val latestOnCleanViewChanged by rememberUpdatedState(onCleanViewChanged)
     LaunchedEffect(activeSheet) {
-        onSheetVisibilityChanged(activeSheet != ActivePlayerSheet.NONE)
+        latestOnSheetVisibilityChanged(activeSheet != ActivePlayerSheet.NONE)
     }
     LaunchedEffect(uiState.playbackLocked) {
-        onCleanViewChanged(uiState.playbackLocked)
+        latestOnCleanViewChanged(uiState.playbackLocked)
     }
     DisposableEffect(Unit) {
         onDispose {
-            onSheetVisibilityChanged(false)
-            onCleanViewChanged(false)
+            latestOnSheetVisibilityChanged(false)
+            latestOnCleanViewChanged(false)
             if (onBackFromContext != null) {
                 viewModel.setPlaybackLocked(false, silent = true)
             }
@@ -724,8 +728,30 @@ fun HomeFeedScreen(
             wasPlayingBeforeBackground = false
         }
     }
-    LaunchedEffect(isInPipMode, sharedExoPlayer) {
-        if (isInPipMode && wasPlayingBeforeBackground) {
+    val latestIsAppLocked by rememberUpdatedState(isAppLocked)
+    LaunchedEffect(isAppLocked, sharedExoPlayer) {
+        if (isAppLocked) {
+            runCatching {
+                if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
+                    wasPlayingBeforeBackground = true
+                }
+                sharedExoPlayer?.pause()
+                WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
+            }
+        } else if (wasPlayingBeforeBackground) {
+            wasPlayingBeforeBackground = false
+            runCatching {
+                if (latestActiveBridge.isPlayingState.value &&
+                    sharedExoPlayer != null &&
+                    sharedExoPlayer.playbackState != Player.STATE_IDLE
+                ) {
+                    sharedExoPlayer.play()
+                }
+            }
+        }
+    }
+    LaunchedEffect(isInPipMode, sharedExoPlayer, isAppLocked) {
+        if (isInPipMode && wasPlayingBeforeBackground && !isAppLocked) {
             wasPlayingBeforeBackground = false
             runCatching {
                 if (latestActiveBridge.isPlayingState.value &&
@@ -743,7 +769,7 @@ fun HomeFeedScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     val inPipNow = hostMainActivity?.isInPictureInPictureMode == true ||
                         com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.value
-                    if (!inPipNow) {
+                    if (!inPipNow || latestIsAppLocked) {
                         runCatching {
                             if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
                                 wasPlayingBeforeBackground = true
@@ -764,7 +790,7 @@ fun HomeFeedScreen(
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     runCatching {
-                        if (wasPlayingBeforeBackground) {
+                        if (wasPlayingBeforeBackground && !latestIsAppLocked) {
                             wasPlayingBeforeBackground = false
                             if (latestActiveBridge.isPlayingState.value &&
                                 sharedExoPlayer != null &&
@@ -789,12 +815,14 @@ fun HomeFeedScreen(
             onDispose { }
         } else {
             val callback: (Int) -> Unit = { keyAction ->
-                when (keyAction) {
-                    MainActivity.MEDIA_KEY_PLAY_PAUSE -> latestActiveBridge.onTogglePlayPause()
-                    MainActivity.MEDIA_KEY_PLAY -> latestActiveBridge.onSetPlaying(true)
-                    MainActivity.MEDIA_KEY_PAUSE -> latestActiveBridge.onSetPlaying(false)
-                    MainActivity.MEDIA_KEY_REWIND_10 -> latestActiveBridge.onSeekBySeconds(-10, -1)
-                    MainActivity.MEDIA_KEY_FORWARD_10 -> latestActiveBridge.onSeekBySeconds(10, 1)
+                if (!latestIsAppLocked) {
+                    when (keyAction) {
+                        MainActivity.MEDIA_KEY_PLAY_PAUSE -> latestActiveBridge.onTogglePlayPause()
+                        MainActivity.MEDIA_KEY_PLAY -> latestActiveBridge.onSetPlaying(true)
+                        MainActivity.MEDIA_KEY_PAUSE -> latestActiveBridge.onSetPlaying(false)
+                        MainActivity.MEDIA_KEY_REWIND_10 -> latestActiveBridge.onSeekBySeconds(-10, -1)
+                        MainActivity.MEDIA_KEY_FORWARD_10 -> latestActiveBridge.onSeekBySeconds(10, 1)
+                    }
                 }
             }
             host.onMediaKeyAction = callback
@@ -851,7 +879,8 @@ fun HomeFeedScreen(
                 } else if (!scrolling && pausedBySwipe) {
                     pausedBySwipe = false
                     runCatching {
-                        if (latestActiveBridge.isPlayingState.value &&
+                        if (!latestIsAppLocked &&
+                            latestActiveBridge.isPlayingState.value &&
                             sharedExoPlayer.playbackState != Player.STATE_IDLE &&
                             !sharedExoPlayer.playWhenReady
                         ) {
@@ -975,7 +1004,8 @@ fun HomeFeedScreen(
                 uiState.autoSkipIntroSec,
                 uiState.wifiTurboMode,
                 uiState.sleepTimerTriggeredCount,
-                uiState.isProbingLines
+                uiState.isProbingLines,
+                isAppLocked
             ) {
                 DramaPlayerPageState(
                     detail = pageDetail,
@@ -998,7 +1028,8 @@ fun HomeFeedScreen(
                     autoSkipIntroSec = uiState.autoSkipIntroSec,
                     wifiTurboMode = uiState.wifiTurboMode,
                     sleepTimerTriggeredCount = uiState.sleepTimerTriggeredCount,
-                    isProbingLines = uiState.isProbingLines
+                    isProbingLines = uiState.isProbingLines,
+                    isAppLocked = isAppLocked
                 )
             }
             val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size
@@ -1039,6 +1070,7 @@ fun HomeFeedScreen(
                 isPagerSettled = isPagerSettled,
                 isContextFeed = contextItems != null,
                 isOfflineOnlyFeed = isOfflineOnlyFeed,
+                isInPipMode = isInPipMode,
                 videoScaleMode = videoScaleMode,
                 onSetVideoScaleMode = { mode -> viewModel.setVideoScaleMode(mode) },
                 playerBundle = if (isCurrentPage) playerBundle else null,
@@ -1067,6 +1099,7 @@ fun HomeFeedScreen(
             isContextFeed = contextItems != null,
             playbackLocked = uiState.playbackLocked,
             cleanViewMode = uiState.playbackLocked,
+            isInPipMode = isInPipMode,
             pagerOverlayAlpha = pagerOverlayAlpha,
             bridge = activeBridge,
             viewModel = viewModel,
@@ -1101,7 +1134,8 @@ fun HomeFeedScreen(
         )
 
         // Bottom-most feed load-more indicator or retry banner when user reaches end of loaded pages
-        if (contextItems == null &&
+        if (!isInPipMode &&
+            contextItems == null &&
             !uiState.playbackLocked &&
             safeCurrentPage == feedItems.lastIndex &&
             (uiState.isLoadingMoreFeed || !uiState.homeLoadMoreError.isNullOrBlank())
@@ -1150,8 +1184,8 @@ fun HomeFeedScreen(
             }
         }
 
-        // Single-Row Minimal Cinema Top Bar (TikTok / DramaBox style)
-        if (!uiState.playbackLocked) {
+        // Single-Row Minimal Cinema Top Bar (TikTok / DramaBox style) — hidden in PiP mode
+        if (!isInPipMode && !uiState.playbackLocked) {
             val topShadow = Shadow(color = Color(0xB8000000), offset = Offset(0f, 1.5f), blurRadius = 6f)
             Box(
                 modifier = Modifier
@@ -1350,7 +1384,7 @@ fun HomeFeedScreen(
                     }
                 }
             }
-        } else {
+        } else if (!isInPipMode) {
             // Subtle Top-Right Action Pair in Clean View & Lock (Clean View icon + Volume icon at exact same top-right position)
             Box(
                 modifier = Modifier
@@ -1592,6 +1626,7 @@ private fun DramaPlayerPage(
     isPagerSettled: Boolean,
     isContextFeed: Boolean,
     isOfflineOnlyFeed: Boolean,
+    isInPipMode: Boolean,
     videoScaleMode: VideoScaleMode,
     onSetVideoScaleMode: (VideoScaleMode) -> Unit,
     playerBundle: AuraPlayerBundle?,
@@ -1927,13 +1962,15 @@ private fun DramaPlayerPage(
                             } else {
                                 loopSyncReset()
                             }
-                        } else if (latestStopAfterOneEp && !latestIsContextFeed && latestHasNextFeedVideo && latestOnAdvanceToNextSeries != null) {
-                            // 1-Episode Mode: stop advancing episodes of this drama and move cleanly to the next series
+                        } else if (latestStopAfterOneEp && !latestIsContextFeed) {
+                            // 1-Episode Mode: stop advancing episodes of this drama and move cleanly to the next series when available
                             isPlaying = false
                             runCatching {
                                 exoPlayer.pause()
                             }
-                            latestOnAdvanceToNextSeries?.invoke()
+                            if (latestHasNextFeedVideo) {
+                                latestOnAdvanceToNextSeries?.invoke()
+                            }
                         } else {
                             val onlineNow = viewModel.isNetworkAvailable()
                             val offlineNext = latestNextOfflineEp
@@ -2129,7 +2166,7 @@ private fun DramaPlayerPage(
             }.getOrNull()
             val effectiveSpeedNow = (if (isHolding2x) 2.0f else pageState.playbackSpeed).coerceIn(0.25f, 4.0f)
 
-            val shouldPlayNow = isPlaying
+            val shouldPlayNow = isPlaying && !pageState.isAppLocked
             val videoAlreadyPrepared = lastPreparedUrl == activeStreamUrl &&
                 loadedUri == expectedMediaUri &&
                 runCatching { exoPlayer.playbackState != Player.STATE_IDLE }.getOrDefault(false)
@@ -2247,12 +2284,12 @@ private fun DramaPlayerPage(
         }
     }
 
-    LaunchedEffect(isPlaying, isActivePage, exoPlayer, activeStreamUrl) {
+    LaunchedEffect(isPlaying, pageState.isAppLocked, isActivePage, exoPlayer, activeStreamUrl) {
         if (exoPlayer != null && isActivePage) {
             runCatching {
                 val loadedUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
                 val expectedUri = resolveExpectedMediaUri(activeStreamUrl)
-                if (!isPlaying) {
+                if (!isPlaying || pageState.isAppLocked) {
                     exoPlayer.playWhenReady = false
                 } else if (!expectedUri.isNullOrBlank() && loadedUri == expectedUri) {
                     exoPlayer.playWhenReady = true
@@ -2264,6 +2301,7 @@ private fun DramaPlayerPage(
     // Hold low-latency Wi-Fi radio lock only during active online playback when Wi-Fi Max Speed Mode is enabled
     val isLiveStreamPlaying = isActivePage &&
         isPlaying &&
+        !pageState.isAppLocked &&
         !isPlayingOfflineFile &&
         !activeStreamUrl.isNullOrBlank()
     val shouldHoldWifiTurbo = isLiveStreamPlaying &&
@@ -2336,7 +2374,8 @@ private fun DramaPlayerPage(
                 if (durInt != timelineState.durationSec) timelineState.durationSec = durInt
                 if (bufInt != timelineState.bufferedSec) timelineState.bufferedSec = bufInt
                 val manualSeekCooldownActive =
-                    (android.os.SystemClock.elapsedRealtime() - lastManualSeekRealtimeMs) < 650L
+                    lastManualSeekRealtimeMs > 0L &&
+                        (android.os.SystemClock.elapsedRealtime() - lastManualSeekRealtimeMs) < 650L
                 if (!timelineState.isScrubbing && seekStepFeedback == null && !manualSeekCooldownActive) {
                     timelineState.positionMs = playerPosMs.coerceIn(0L, playerDurationMs)
                     if (posInt != timelineState.positionSec) {
@@ -2374,8 +2413,8 @@ private fun DramaPlayerPage(
     }
 
     // Buffering stall watchdog: automatically advance candidate stream or refresh play token if stalled > 11s
-    LaunchedEffect(isBuffering, isPlaying, isActivePage, isPagerSettled, activeStreamUrl, streamExhausted, isPlayingOfflineFile) {
-        if (exoPlayer != null && isActivePage && isPagerSettled && isPlaying && isBuffering && !streamExhausted && !isPlayingOfflineFile && !activeStreamUrl.isNullOrBlank()) {
+    LaunchedEffect(isBuffering, isPlaying, pageState.isAppLocked, isActivePage, isPagerSettled, activeStreamUrl, streamExhausted, isPlayingOfflineFile) {
+        if (exoPlayer != null && isActivePage && isPagerSettled && isPlaying && !pageState.isAppLocked && isBuffering && !streamExhausted && !isPlayingOfflineFile && !activeStreamUrl.isNullOrBlank()) {
             val startPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
             delay(11_000L)
             val currentPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
@@ -2427,7 +2466,8 @@ private fun DramaPlayerPage(
         userInteractionTick++
         if (exoPlayer != null) {
             val nowMs = android.os.SystemClock.elapsedRealtime()
-            val manualSeekCooldownActive = (nowMs - lastManualSeekRealtimeMs) < 650L
+            val manualSeekCooldownActive =
+                lastManualSeekRealtimeMs > 0L && (nowMs - lastManualSeekRealtimeMs) < 650L
             val liveDurMs = runCatching { exoPlayer.duration }.getOrDefault(0L)
             val liveDurSec = if (liveDurMs > 0L && liveDurMs != C.TIME_UNSET) {
                 (liveDurMs / 1000L).toInt()
@@ -2515,8 +2555,10 @@ private fun DramaPlayerPage(
             bridge.onSeekTo = { targetSec ->
                 userInteractionTick++
                 lastManualSeekRealtimeMs = android.os.SystemClock.elapsedRealtime()
+                timelineState.positionSec = targetSec.coerceAtLeast(0)
+                timelineState.positionMs = targetSec.coerceAtLeast(0) * 1000L
                 runCatching {
-                    exoPlayer?.seekTo(targetSec * 1000L)
+                    exoPlayer?.seekTo(targetSec.coerceAtLeast(0) * 1000L)
                 }
             }
             bridge.onSeekBySeconds = { delta, side ->
@@ -2846,7 +2888,7 @@ private fun DramaPlayerPage(
                         scaleMode = videoScaleMode,
                         bakedLetterboxZoom = bakedLetterboxZoom
                     )
-                    val shouldKeepScreenOn = isActivePage && isPlaying
+                    val shouldKeepScreenOn = isActivePage && isPlaying && !pageState.isAppLocked
                     if (container.keepScreenOn != shouldKeepScreenOn) {
                         container.keepScreenOn = shouldKeepScreenOn
                     }
@@ -2901,7 +2943,7 @@ private fun DramaPlayerPage(
             )
         }
 
-        val isInPipNow by com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
+        val isInPipNow = isInPipMode
 
         // Narrow Left-Edge Brightness Gesture Strip (disabled in PiP mode)
         if (activity != null && !isInPipNow) {
@@ -2932,6 +2974,7 @@ private fun DramaPlayerPage(
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
+                    .zIndex(1.5f)
                     .width(26.dp)
                     .height(200.dp)
                     .pointerInput(activity, bridge) {
@@ -2979,6 +3022,7 @@ private fun DramaPlayerPage(
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
+                    .zIndex(1.5f)
                     .width(26.dp)
                     .height(200.dp)
                     .pointerInput(audioManager, bridge) {
@@ -2991,8 +3035,9 @@ private fun DramaPlayerPage(
                                 val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                                 dragFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
                                 dragFraction = (dragFraction - overSlop / 480f).coerceIn(0f, 1f)
-                                val targetVol = (dragFraction * maxVol).toInt().coerceIn(0, maxVol)
+                                val targetVol = kotlin.math.round(dragFraction * maxVol).toInt().coerceIn(0, maxVol)
                                 runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
+                                viewModel.setMuted(targetVol == 0)
                                 volumeHudValue = dragFraction
                                 volumeHudTick++
                                 userInteractionTick++
@@ -3010,8 +3055,9 @@ private fun DramaPlayerPage(
                                             dragFraction = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol.toFloat()
                                         }
                                         dragFraction = (dragFraction - dy / 480f).coerceIn(0f, 1f)
-                                        val targetVol = (dragFraction * maxVol).toInt().coerceIn(0, maxVol)
+                                        val targetVol = kotlin.math.round(dragFraction * maxVol).toInt().coerceIn(0, maxVol)
                                         runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
+                                        viewModel.setMuted(targetVol == 0)
                                         volumeHudValue = dragFraction
                                         volumeHudTick++
                                         userInteractionTick++
@@ -3026,6 +3072,31 @@ private fun DramaPlayerPage(
 
     }
 }
+
+private val PLAYER_CINEMA_SHADOW = Shadow(
+    color = Color(0xB3000000),
+    offset = Offset(0f, 1.5f),
+    blurRadius = 5f
+)
+
+private val PLAYER_TIME_SHADOW = Shadow(
+    color = Color(0xAA000000),
+    offset = Offset(0f, 1f),
+    blurRadius = 4f
+)
+
+private val PLAYER_TOP_SCRIM_BRUSH = Brush.verticalGradient(
+    0.0f to Color.Black.copy(alpha = 0.42f),
+    0.45f to Color.Black.copy(alpha = 0.16f),
+    1.0f to Color.Transparent
+)
+
+private val PLAYER_BOTTOM_SCRIM_BRUSH = Brush.verticalGradient(
+    0.0f to Color.Transparent,
+    0.38f to Color.Black.copy(alpha = 0.14f),
+    0.72f to Color.Black.copy(alpha = 0.44f),
+    1.0f to Color.Black.copy(alpha = 0.74f)
+)
 
 @Composable
 private fun ActivePlayerOverlayLayer(
@@ -3043,6 +3114,7 @@ private fun ActivePlayerOverlayLayer(
     isContextFeed: Boolean,
     playbackLocked: Boolean,
     cleanViewMode: Boolean,
+    isInPipMode: Boolean,
     pagerOverlayAlpha: Float,
     bridge: ActivePlayerBridge,
     viewModel: AuraViewModel,
@@ -3084,43 +3156,30 @@ private fun ActivePlayerOverlayLayer(
     val overlayPillBorder = Color.White.copy(alpha = 0.18f)
     val overlayFg = Color.White
     val overlaySubFg = Color.White.copy(alpha = 0.80f)
-    val cinemaShadow = Shadow(color = Color(0xB3000000), offset = Offset(0f, 1.5f), blurRadius = 5f)
+    val cinemaShadow = PLAYER_CINEMA_SHADOW
 
     Box(modifier = modifier) {
         // Feathered multi-stop cinema scrims keep text razor-sharp without darkening the center scene
-        if (!cleanViewMode && !playbackLocked) {
+        if (!isInPipMode && !cleanViewMode && !playbackLocked) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(132.dp)
                     .align(Alignment.TopCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Black.copy(alpha = 0.42f),
-                            0.45f to Color.Black.copy(alpha = 0.16f),
-                            1.0f to Color.Transparent
-                        )
-                    )
+                    .background(PLAYER_TOP_SCRIM_BRUSH)
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(236.dp)
                     .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.38f to Color.Black.copy(alpha = 0.14f),
-                            0.72f to Color.Black.copy(alpha = 0.44f),
-                            1.0f to Color.Black.copy(alpha = 0.74f)
-                        )
-                    )
+                    .background(PLAYER_BOTTOM_SCRIM_BRUSH)
             )
         }
 
         // Floating Brightness HUD Pill
         AnimatedVisibility(
-            visible = brightnessHudValue != null,
+            visible = !isInPipMode && brightnessHudValue != null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -3156,7 +3215,7 @@ private fun ActivePlayerOverlayLayer(
 
         // Floating Volume HUD Pill
         AnimatedVisibility(
-            visible = volumeHudValue != null && brightnessHudValue == null,
+            visible = !isInPipMode && volumeHudValue != null && brightnessHudValue == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -3192,7 +3251,7 @@ private fun ActivePlayerOverlayLayer(
 
         // 2.0x Hold-to-Speed Pill
         AnimatedVisibility(
-            visible = isHolding2x,
+            visible = !isInPipMode && isHolding2x,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
             exit = fadeOut() + scaleOut(targetScale = 0.92f),
             modifier = Modifier
@@ -3227,7 +3286,7 @@ private fun ActivePlayerOverlayLayer(
 
         // Animated Curved Side-Arc Double-Tap Seek Feedback with Triple-Chevron Ripples & Live Timecode Preview
         AnimatedVisibility(
-            visible = seekStepFeedback != null && seekStepSide != 0,
+            visible = !isInPipMode && seekStepFeedback != null && seekStepSide != 0,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(220)),
             modifier = Modifier.fillMaxSize()
@@ -3332,7 +3391,7 @@ private fun ActivePlayerOverlayLayer(
         }
 
         // Center Stream Retry, Smooth Buffering Ring, or Single Centered Play Icon (when paused)
-        if (hasFatalStreamError) {
+        if (!isInPipMode && hasFatalStreamError) {
             val isOfflineNow = offlineEpisodeMissing || !viewModel.isNetworkAvailable()
             Column(
                 modifier = Modifier
@@ -3414,7 +3473,7 @@ private fun ActivePlayerOverlayLayer(
                                     text = if (isProbingLines) "Switching..." else "Switch Mirror",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = auraColors.onAccent
                                 )
                             }
                         }
@@ -3433,7 +3492,7 @@ private fun ActivePlayerOverlayLayer(
                                     text = "Play Ep $fallbackOfflineEp",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = auraColors.onAccent
                                 )
                             }
                         }
@@ -3486,7 +3545,7 @@ private fun ActivePlayerOverlayLayer(
         }
 
         AnimatedVisibility(
-            visible = !hasFatalStreamError && !isPlaying && !isInPreviewOrRobolectric,
+            visible = !isInPipMode && !hasFatalStreamError && !isPlaying && !isInPreviewOrRobolectric,
             enter = fadeIn(tween(140)) + scaleIn(
                 initialScale = 0.86f,
                 animationSpec = spring(dampingRatio = 0.72f, stiffness = 500f)
@@ -3513,7 +3572,7 @@ private fun ActivePlayerOverlayLayer(
         )
         val effectiveChromeAlpha = (chromeIdleAlpha * pagerOverlayAlpha).coerceIn(0f, 1f)
 
-        if (!playbackLocked && !cleanViewMode) {
+        if (!isInPipMode && !playbackLocked && !cleanViewMode) {
             // Minimal Borderless Right Action Rail (Fav, Comments, Download, More)
             val isOfflineSaved = verifiedOfflineUrl != null
             val baseCollect = maxOf(video.collectCount, detail?.collectCount ?: 0)
@@ -3615,7 +3674,7 @@ private fun ActivePlayerOverlayLayer(
         ) {
                 // Seamless Bottom-Left Episode Up-Next Indicator (1.5s transition toast)
                 AnimatedVisibility(
-                    visible = episodeSwitchBanner != null && !isActivelyScrubbing,
+                    visible = !isInPipMode && episodeSwitchBanner != null && !isActivelyScrubbing,
                     enter = fadeIn(tween(160)) + slideInVertically(initialOffsetY = { it / 3 }),
                     exit = fadeOut(tween(220)),
                     modifier = Modifier.padding(start = 14.dp, bottom = 6.dp)
@@ -3645,7 +3704,7 @@ private fun ActivePlayerOverlayLayer(
                     }
                 }
 
-                if (!playbackLocked && !cleanViewMode) {
+                if (!isInPipMode && !playbackLocked && !cleanViewMode) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3796,17 +3855,19 @@ private fun ActivePlayerOverlayLayer(
 
                 }
 
-                PlayerTimelineOverlay(
-                    timelineState = timelineState,
-                    isPaused = !isPlaying,
-                    isBuffering = isBuffering,
-                    interactive = true,
-                    accentColor = auraColors.accent,
-                    onSeekTo = { targetSec -> bridge.onSeekTo(targetSec) },
-                    modifier = Modifier
-                        .padding(horizontal = 14.dp)
-                        .graphicsLayer { alpha = pagerOverlayAlpha }
-                )
+                if (!isInPipMode) {
+                    PlayerTimelineOverlay(
+                        timelineState = timelineState,
+                        isPaused = !isPlaying,
+                        isBuffering = isBuffering,
+                        interactive = true,
+                        accentColor = auraColors.accent,
+                        onSeekTo = { targetSec -> bridge.onSeekTo(targetSec) },
+                        modifier = Modifier
+                            .padding(horizontal = 14.dp)
+                            .graphicsLayer { alpha = pagerOverlayAlpha }
+                    )
+                }
         }
     }
 }
@@ -3852,7 +3913,7 @@ private fun PlayerTimelineOverlay(
     val pillBg = Color(0xC80A0D14)
     val timePrimaryFg = Color.White.copy(alpha = 0.92f)
     val timeMutedFg = Color.White.copy(alpha = 0.68f)
-    val timeShadow = Shadow(color = Color(0xAA000000), offset = Offset(0f, 1f), blurRadius = 4f)
+    val timeShadow = PLAYER_TIME_SHADOW
 
     val scrubFraction = if (durationSec > 0) {
         (timelineState.scrubPreviewSec.toFloat() / durationSec.toFloat()).coerceIn(0f, 1f)
@@ -3868,7 +3929,7 @@ private fun PlayerTimelineOverlay(
             exit = fadeOut(tween(130))
         ) {
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val bubbleWidth = 104.dp
+                val bubbleWidth = if (durationSec >= 3600) 138.dp else 104.dp
                 val maxOffset = (maxWidth - bubbleWidth).coerceAtLeast(0.dp)
                 val targetOffset = (maxWidth * scrubFraction - bubbleWidth / 2).coerceIn(0.dp, maxOffset)
                 Box(
@@ -4389,7 +4450,7 @@ private fun EpisodesBottomSheet(
                             text = label,
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) Color.White else auraColors.textSecondary,
+                            color = if (selected) auraColors.onAccent else auraColors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -4633,13 +4694,13 @@ private fun EpisodesBottomSheet(
                                     text = "Next",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (canNext) Color.White else auraColors.textMuted.copy(alpha = 0.45f)
+                                    color = if (canNext) auraColors.onAccent else auraColors.textMuted.copy(alpha = 0.45f)
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                                 Icon(
                                     imageVector = Icons.Default.SkipNext,
                                     contentDescription = "Next episode",
-                                    tint = if (canNext) Color.White else auraColors.textMuted.copy(alpha = 0.45f),
+                                    tint = if (canNext) auraColors.onAccent else auraColors.textMuted.copy(alpha = 0.45f),
                                     modifier = Modifier.size(15.dp)
                                 )
                             }
@@ -4696,7 +4757,7 @@ private fun EpisodesBottomSheet(
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
                                     color = when {
-                                        isCurrent -> Color.White
+                                        isCurrent -> auraColors.onAccent
                                         isCompleted -> auraColors.textMuted
                                         else -> auraColors.textPrimary
                                     }
@@ -4706,7 +4767,7 @@ private fun EpisodesBottomSheet(
                                         text = formatDurationSec(durSec),
                                         fontFamily = JetBrainsMono,
                                         fontSize = 9.sp,
-                                        color = if (isCurrent) Color.White.copy(alpha = 0.85f) else auraColors.textMuted
+                                        color = if (isCurrent) auraColors.onAccent.copy(alpha = 0.85f) else auraColors.textMuted
                                     )
                                 }
                             }
@@ -4717,7 +4778,7 @@ private fun EpisodesBottomSheet(
                                         .padding(4.dp)
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(if (isCurrent) Color.White else auraColors.success)
+                                        .background(if (isCurrent) auraColors.onAccent else auraColors.success)
                                 )
                             }
                             if (watchedFrac > 0.02f) {
@@ -4727,7 +4788,7 @@ private fun EpisodesBottomSheet(
                                         .fillMaxWidth()
                                         .height(3.dp)
                                         .background(
-                                            if (isCurrent) Color.White.copy(alpha = 0.25f)
+                                            if (isCurrent) auraColors.onAccent.copy(alpha = 0.25f)
                                             else auraColors.borderSubtle.copy(alpha = 0.5f)
                                         )
                                 ) {
@@ -4735,7 +4796,7 @@ private fun EpisodesBottomSheet(
                                         modifier = Modifier
                                             .fillMaxWidth(watchedFrac.coerceIn(0.08f, 1f))
                                             .fillMaxHeight()
-                                            .background(if (isCurrent) Color.White else auraColors.accent)
+                                            .background(if (isCurrent) auraColors.onAccent else auraColors.accent)
                                     )
                                 }
                             }
@@ -5301,7 +5362,7 @@ fun DownloadAndBatchSheet(
                             fontFamily = JetBrainsMono,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (chosen && !alreadySaved && !inProgress) Color.White else auraColors.textPrimary
+                            color = if (chosen && !alreadySaved && !inProgress) auraColors.onAccent else auraColors.textPrimary
                         )
                     }
                 }

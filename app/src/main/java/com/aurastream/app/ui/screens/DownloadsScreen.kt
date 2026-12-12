@@ -63,6 +63,25 @@ private fun isGenericFolderTitle(title: String): Boolean {
         trimmed.equals("Untitled", ignoreCase = true)
 }
 
+internal fun formatDownloadEtaLabel(remainingBytes: Long, speedBytesPerSec: Long): String {
+    if (remainingBytes <= 0L || speedBytesPerSec <= 0L) return ""
+    val etaSec = (remainingBytes / speedBytesPerSec + if (remainingBytes % speedBytesPerSec > 0L) 1L else 0L)
+        .coerceIn(1L, 86_400L)
+    return when {
+        etaSec < 60L -> "ETA ${etaSec}s"
+        etaSec < 3600L -> {
+            val mins = etaSec / 60L
+            val secs = etaSec % 60L
+            if (secs == 0L) "ETA ${mins}m" else "ETA ${mins}m ${secs}s"
+        }
+        else -> {
+            val hrs = etaSec / 3600L
+            val mins = (etaSec % 3600L) / 60L
+            "ETA ${hrs}h ${mins}m"
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadsStudioScreen(
@@ -78,8 +97,9 @@ fun DownloadsStudioScreen(
     val storageContext = LocalContext.current
 
     var selectedTab by remember(initialTab) {
-        val restored = scrollStore.getString("sub:downloads:tab", initialTab.toString()).toIntOrNull()
-        mutableIntStateOf(if (initialTab == 1) 1 else (restored ?: initialTab))
+        val safeInitial = initialTab.coerceIn(0, 1)
+        val restored = scrollStore.getString("sub:downloads:tab", safeInitial.toString()).toIntOrNull()?.coerceIn(0, 1)
+        mutableIntStateOf(if (safeInitial == 1) 1 else (restored ?: safeInitial))
     } // 0 = Downloaded, 1 = Queue
     val downloadedListState = rememberPreservedLazyListState("sub:downloads:saved")
     val queueListState = rememberPreservedLazyListState("sub:downloads:queue")
@@ -95,6 +115,7 @@ fun DownloadsStudioScreen(
     var showManageSheet by remember { mutableStateOf(false) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
 
+    val latestOnSheetVisibilityChanged by rememberUpdatedState(onSheetVisibilityChanged)
     LaunchedEffect(
         batchTargetVideo,
         showManageSheet,
@@ -103,7 +124,7 @@ fun DownloadsStudioScreen(
         manageEpisodesVideoId,
         showClearAllConfirm
     ) {
-        onSheetVisibilityChanged(
+        latestOnSheetVisibilityChanged(
             batchTargetVideo != null ||
                 showManageSheet ||
                 deleteSeriesConfirm != null ||
@@ -113,7 +134,7 @@ fun DownloadsStudioScreen(
         )
     }
     DisposableEffect(Unit) {
-        onDispose { onSheetVisibilityChanged(false) }
+        onDispose { latestOnSheetVisibilityChanged(false) }
     }
     BackHandler(enabled = searchVisible) {
         searchVisible = false
@@ -272,9 +293,11 @@ fun DownloadsStudioScreen(
         groupedSeries.mapNotNull { (vid, _) -> resolvedCardByVideo[vid] }
     }
 
-    val backgroundBrush = Brush.verticalGradient(
-        listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
-    )
+    val backgroundBrush = remember(auraColors.topGlow, auraColors.background, auraColors.canvas) {
+        Brush.verticalGradient(
+            listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
+        )
+    }
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     Box(
@@ -432,9 +455,14 @@ fun DownloadsStudioScreen(
                             focusedContainerColor = Color.Transparent,
                             unfocusedContainerColor = Color.Transparent,
                             focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedTextColor = auraColors.textPrimary,
+                            unfocusedTextColor = auraColors.textPrimary,
+                            cursorColor = auraColors.accent
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("downloads_search_input")
                     )
                 }
             }
@@ -825,7 +853,7 @@ fun DownloadsStudioScreen(
                                                     fontFamily = JetBrainsMono,
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = Color.White
+                                                    color = auraColors.onAccent
                                                 )
                                             }
                                         }
@@ -910,7 +938,7 @@ fun DownloadsStudioScreen(
                                                 Icon(
                                                     imageVector = Icons.Default.PlayArrow,
                                                     contentDescription = "Play $displayTitle",
-                                                    tint = Color.White,
+                                                    tint = auraColors.onAccent,
                                                     modifier = Modifier.size(21.dp)
                                                 )
                                             }
@@ -1043,7 +1071,7 @@ fun DownloadsStudioScreen(
                                                                     fontFamily = JetBrainsMono,
                                                                     fontSize = 8.5.sp,
                                                                     fontWeight = FontWeight.Bold,
-                                                                    color = Color.White
+                                                                    color = auraColors.onAccent
                                                                 )
                                                             }
                                                             if (isWatchedEp || isResumeEp) {
@@ -1062,7 +1090,7 @@ fun DownloadsStudioScreen(
                                                                         fontFamily = JetBrainsMono,
                                                                         fontSize = 8.sp,
                                                                         fontWeight = FontWeight.Bold,
-                                                                        color = Color.White
+                                                                        color = if (isWatchedEp) Color.White else auraColors.onAccent
                                                                     )
                                                                 }
                                                             }
@@ -1676,7 +1704,7 @@ fun DownloadsStudioScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = auraColors.accent,
-                        contentColor = Color.White
+                        contentColor = auraColors.onAccent
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1992,7 +2020,7 @@ private fun FilterPillChip(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (selected) Color.White else auraColors.textSecondary,
+                tint = if (selected) auraColors.onAccent else auraColors.textSecondary,
                 modifier = Modifier.size(14.dp)
             )
             Spacer(modifier = Modifier.width(5.dp))
@@ -2000,7 +2028,7 @@ private fun FilterPillChip(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                color = if (selected) Color.White else auraColors.textPrimary
+                color = if (selected) auraColors.onAccent else auraColors.textPrimary
             )
         }
     }
@@ -2051,12 +2079,9 @@ private fun QueueItemCard(
     )
     val isActive = item.isActivelyDownloading && !isFailed && !isPaused && waiting == null
     val cleanTitle = resolvedTitle.ifBlank { item.title.substringBefore(" - EP").ifBlank { item.title } }
-    val etaSeconds = if (isActive && item.speedBytesPerSec > 0L && displayTotal > displayDownloaded) {
-        ((displayTotal - displayDownloaded) / item.speedBytesPerSec)
-            .coerceIn(0L, Int.MAX_VALUE.toLong())
-            .toInt()
-    } else 0
-    val etaLabel = if (etaSeconds >= 60) "ETA ${etaSeconds / 60}m ${etaSeconds % 60}s" else "ETA ${etaSeconds}s"
+    val etaLabel = if (isActive && item.speedBytesPerSec > 0L && displayTotal > displayDownloaded) {
+        formatDownloadEtaLabel(displayTotal - displayDownloaded, item.speedBytesPerSec)
+    } else ""
     val borderColor = when {
         isFailed -> auraColors.danger.copy(alpha = 0.34f)
         isActive -> auraColors.accent.copy(alpha = 0.34f)
@@ -2110,7 +2135,7 @@ private fun QueueItemCard(
                             fontFamily = JetBrainsMono,
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White
+                            color = auraColors.onAccent
                         )
                     }
                 }
@@ -2176,7 +2201,7 @@ private fun QueueItemCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        if (isActive && etaSeconds > 0) {
+                        if (isActive && etaLabel.isNotEmpty()) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = etaLabel,

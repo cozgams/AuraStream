@@ -775,10 +775,15 @@ object DramaTranslator {
         return "Creator$shortCode"
     }
 
+    private val hanLatinTransliterator = object : ThreadLocal<Any?>() {}
+
     internal fun transliterateHanToLatin(text: String): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ""
         return runCatching {
-            val transliterator = android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII")
+            val transliterator = (hanLatinTransliterator.get() as? android.icu.text.Transliterator)
+                ?: android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII").also {
+                    hanLatinTransliterator.set(it)
+                }
             val raw = transliterator.transliterate(text).orEmpty()
             val cleaned = cleanPunctuation(CJK_REGEX.replace(raw, " "))
             cleaned.split(WHITESPACE_REGEX)
@@ -806,7 +811,7 @@ object DramaTranslator {
         if (CJK_REGEX.containsMatchIn(msg)) {
             return "This content is temporarily unavailable."
         }
-        return msg
+        return AuraSecurityGuard.maskSecretDomains(msg).ifBlank { "An unexpected error occurred." }
     }
 
     fun translateTitle(rawTitle: String?, id: Int = 0): String = formatDramaTitle(rawTitle)
