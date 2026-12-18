@@ -1323,7 +1323,7 @@ object VoiceSubtitleEngine {
         return counts.entries.maxByOrNull { it.value }?.key.orEmpty()
     }
 
-    private fun formatUserFacingError(e: Throwable): String {
+    internal fun formatUserFacingError(e: Throwable): String {
         if (e is TimeoutCancellationException) {
             return "Voice CC timed out. Tap Retry CC in More."
         }
@@ -1332,10 +1332,14 @@ object VoiceSubtitleEngine {
         }
         val isPublic = GeminiApiKeyPool.currentIsPublicEdition()
         if (e is ApiKeyPoolExhaustedException) {
-            return if (isPublic) {
-                "Public Edition needs a live Gemini or Groq API key. Open API Keys Setup."
-            } else {
-                "API keys hit rate limit or error. Check Settings > AI API Keys."
+            val detail = GeminiApiKeyPool.redactSecrets(e.message).lowercase(Locale.US)
+            return when {
+                isPublic && ("rate limit" in detail || "429" in detail || "quota" in detail) ->
+                    "Public API keys hit rate limit (429). Add extra keys or reset cooldowns."
+                isPublic ->
+                    "Public Edition needs a live Gemini or Groq API key. Open API Keys Setup."
+                else ->
+                    "Backup API keys hit rate limit or error. Check Settings > AI API Keys."
             }
         }
         val msg = GeminiApiKeyPool.redactSecrets(e.localizedMessage.orEmpty())

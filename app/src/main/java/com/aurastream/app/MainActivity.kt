@@ -350,6 +350,18 @@ fun AuraStreamRoot() {
                         }
                     }
                 )
+                LaunchedEffect(currentLocal.accountKey, currentLocal.mode) {
+                    if (currentLocal.mode == AuthMode.GOOGLE &&
+                        runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull().isNullOrBlank()
+                    ) {
+                        val recovered = runCatching {
+                            GoogleCredentialAuthHelper.attemptAutoSignIn(context)
+                        }.getOrNull()
+                        if (recovered != null) {
+                            vm.attachFirebaseUidIfNeeded(recovered.uid)
+                        }
+                    }
+                }
                 AuraStreamApp(
                     viewModel = vm,
                     onSignOutSession = {

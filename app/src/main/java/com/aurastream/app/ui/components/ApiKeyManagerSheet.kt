@@ -185,23 +185,44 @@ fun ApiKeyManagerSheet(
                         fontWeight = FontWeight.Bold,
                         color = auraColors.textPrimary
                     )
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = auraColors.accentSoft,
-                        border = BorderStroke(0.7.dp, auraColors.accent.copy(alpha = 0.45f))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = when {
-                                snapshot.isPublicEdition -> "Live Keys Only"
-                                snapshot.effectiveApiKeysPrimary() -> "API Keys Main"
-                                else -> "Firebase Main"
-                            },
-                            fontFamily = JetBrainsMono,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = auraColors.accent,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                        )
+                        if (authMode == AuthMode.GOOGLE) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = auraColors.success.copy(alpha = 0.14f),
+                                border = BorderStroke(0.7.dp, auraColors.success.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "Cloud Synced",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.success,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = auraColors.accentSoft,
+                            border = BorderStroke(0.7.dp, auraColors.accent.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = when {
+                                    snapshot.isPublicEdition -> "Live Keys Only"
+                                    snapshot.effectiveApiKeysPrimary() -> "API Keys Main"
+                                    else -> "Firebase Main"
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
 

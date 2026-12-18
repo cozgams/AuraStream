@@ -329,6 +329,12 @@ fun ApiKeyOnboardingDialog(
                         .testTag("onboarding_key_input")
                 )
 
+                Text(
+                    text = "Tip: Paste multiple keys separated by spaces or new lines to enable automatic quota failover.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = auraColors.textMuted
+                )
+
                 if (!verifyFeedbackError.isNullOrBlank()) {
                     Row(
                         modifier = Modifier

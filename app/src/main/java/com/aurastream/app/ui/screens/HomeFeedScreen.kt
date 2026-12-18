@@ -6371,11 +6371,14 @@ private fun MoreControlsSheet(
                                 }
                                 else -> "Ready to detect spoken language and translate"
                             }
+                            val isCcError = !subtitleTrack?.errorMessage.isNullOrBlank() &&
+                                (subtitleTrack?.cues?.isEmpty() != false) &&
+                                subtitleTrack?.isGenerating != true
                             Text(
                                 text = ccStatusText,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontSize = 11.5.sp,
-                                color = auraColors.textSecondary,
+                                color = if (isCcError) auraColors.danger else auraColors.textSecondary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -6487,10 +6490,18 @@ private fun MoreControlsSheet(
                         }
 
                         val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
+                        val needsPublicLiveKey = apiKeyPool.isPublicEdition && apiKeyPool.verifiedLiveCount == 0
                         OutlinedButton(
                             onClick = onOpenApiKeys,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            border = BorderStroke(
+                                0.9.dp,
+                                if (needsPublicLiveKey || uiState.authMode == AuthMode.GUEST) {
+                                    auraColors.warning.copy(alpha = 0.7f)
+                                } else {
+                                    auraColors.borderSubtle
+                                }
+                            ),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -6500,15 +6511,16 @@ private fun MoreControlsSheet(
                             Icon(
                                 imageVector = Icons.Default.Key,
                                 contentDescription = null,
-                                tint = auraColors.accent,
+                                tint = if (needsPublicLiveKey || uiState.authMode == AuthMode.GUEST) auraColors.warning else auraColors.accent,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (apiKeyPool.keys.isEmpty()) {
-                                    "AI API Keys (Gemini / Groq) & Guide"
-                                } else {
-                                    "AI API Keys (${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready)"
+                                text = when {
+                                    uiState.authMode == AuthMode.GUEST -> "Sign In Required · API Keys & Guide"
+                                    needsPublicLiveKey -> "Add Live Gemini / Groq Key (Required)"
+                                    apiKeyPool.keys.isEmpty() -> "AI API Keys (Gemini / Groq) & Guide"
+                                    else -> "AI API Keys (${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready)"
                                 },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,

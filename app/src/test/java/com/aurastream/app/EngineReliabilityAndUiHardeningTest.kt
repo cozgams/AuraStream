@@ -2736,12 +2736,61 @@ class EngineReliabilityAndUiHardeningTest {
             com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
         }
     }
+
+    @Test
+    fun geminiApiKeyPool_filtersBearerPrefixesRedactsHeadersAndSkipsGroqHallucinations() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+
+            // 1. Pasting "Authorization: Bearer <key>" should add key with zero spurious invalid tokens
+            val sampleGroq = "gsk_test_bearer_cleaned_000012345"
+            val addRes = com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context = context,
+                rawInput = "Authorization: Bearer $sampleGroq",
+                customLabel = "BearerTest"
+            )
+            assertEquals(1, addRes.addedCount)
+            assertEquals(0, addRes.invalidFormatCount)
+
+            // 2. Bearer secrets are redacted
+            val redactedBearer = com.aurastream.app.data.GeminiApiKeyPool.redactSecrets(
+                "401 error sending Bearer secretTokenValue_123456789"
+            )
+            assertFalse(redactedBearer.contains("secretTokenValue"))
+            assertTrue(redactedBearer.contains("[REDACTED_KEY]"))
+
+            // 3. Groq Whisper high no_speech_prob / hallucination boilerplate / high compression_ratio filtered out
+            val whisperJson = """
+                {
+                  "language": "korean",
+                  "segments": [
+                    {"start": 0.2, "end": 1.8, "text": "Thank you for watching.", "no_speech_prob": 0.75},
+                    {"start": 2.0, "end": 3.5, "text": "Subtitles by fans", "no_speech_prob": 0.90},
+                    {"start": 3.6, "end": 5.0, "text": "haha haha haha haha haha", "no_speech_prob": 0.10, "compression_ratio": 3.4},
+                    {"start": 5.2, "end": 7.6, "text": "Do not let go!", "no_speech_prob": 0.12, "compression_ratio": 1.2}
+                  ]
+                }
+            """.trimIndent()
+            val normalized = com.aurastream.app.data.GeminiApiKeyPool.normalizeGroqVerboseResponseToCueJson(whisperJson)
+            val obj = org.json.JSONObject(normalized)
+            val cues = obj.getJSONArray("cues")
+            assertEquals("Only real dialogue segment must remain", 1, cues.length())
+            assertEquals("Do not let go!", cues.getJSONObject(0).getString("text"))
+
+            // 4. VoiceSubtitleEngine.formatUserFacingError distinguishes rate-limit exhaustion vs missing key in Public Edition
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
+            val rateErr = com.aurastream.app.data.VoiceSubtitleEngine.formatUserFacingError(
+                com.aurastream.app.data.ApiKeyPoolExhaustedException("Node #1: Rate limited 429 (cooldown 60s)")
+            )
+            assertTrue(rateErr.contains("429") || rateErr.contains("rate limit", ignoreCase = true))
+
+            val deadErr = com.aurastream.app.data.VoiceSubtitleEngine.formatUserFacingError(
+                com.aurastream.app.data.ApiKeyPoolExhaustedException("No active Gemini or Groq API keys available in pool.")
+            )
+            assertTrue(deadErr.contains("Public Edition", ignoreCase = true))
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
 }
-
-
-
-
-
-
-
-

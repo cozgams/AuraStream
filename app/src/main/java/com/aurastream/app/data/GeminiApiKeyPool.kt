@@ -253,8 +253,16 @@ object GeminiApiKeyPool {
         val failureCount: Int = 0
     )
 
-    private val SECRET_KEY_REGEX = Regex("""(?:AIza[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z_\-]{10,})""")
+    private val SECRET_KEY_REGEX = Regex("""(?:AIza[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z_\-]{10,}|Bearer\s+[0-9A-Za-z._\-]{10,})""", RegexOption.IGNORE_CASE)
     private val SPLIT_DELIMITERS_REGEX = Regex("""[\r\n,;\s]+""")
+    private val NOISE_PREFIX_TOKENS = setOf("bearer", "authorization", "authorization:", "token", "key", "apikey", "api_key")
+    private val GROQ_HALLUCINATION_PHRASES = listOf(
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subtitles by",
+        "amara.org"
+    )
     private val SAFE_ACCOUNT_CHARS = Regex("""[^A-Za-z0-9_\-]""")
     private val json = Json {
         ignoreUnknownKeys = true
@@ -519,7 +527,9 @@ object GeminiApiKeyPool {
         initialize(context)
         val tokens = SPLIT_DELIMITERS_REGEX.split(rawInput)
             .map { normalizeBulkKeyToken(it) }
-            .filter { it.isNotEmpty() }
+            .filter { token ->
+                token.isNotEmpty() && token.lowercase(Locale.US) !in NOISE_PREFIX_TOKENS
+            }
 
         var added = 0
         var duplicates = 0
@@ -936,9 +946,10 @@ object GeminiApiKeyPool {
     }
 
     private fun parseRetryAfterHeaderMs(rawHeader: String?): Long? {
-        val sec = rawHeader?.trim()?.toLongOrNull() ?: return null
-        if (sec <= 0L) return null
-        return (sec * 1000L).coerceIn(5_000L, DAILY_QUOTA_COOLDOWN_MS)
+        val secDouble = rawHeader?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+        if (secDouble <= 0.0) return null
+        val ms = (secDouble * 1000.0).roundToLong()
+        return ms.coerceIn(5_000L, DAILY_QUOTA_COOLDOWN_MS)
     }
 
     private fun resolveCooldownDurationMs(
@@ -1136,6 +1147,14 @@ object GeminiApiKeyPool {
                 val seg = segments.optJSONObject(i) ?: continue
                 val segText = seg.optString("text", "").trim()
                 if (segText.isEmpty()) continue
+                val noSpeechProb = seg.optDouble("no_speech_prob", -1.0)
+                val compressionRatio = seg.optDouble("compression_ratio", -1.0)
+                if (compressionRatio.isFinite() && compressionRatio > 2.8) continue
+                if (noSpeechProb.isFinite()) {
+                    if (noSpeechProb >= 0.85) continue
+                    val lowerSeg = segText.lowercase(Locale.US)
+                    if (noSpeechProb >= 0.68 && GROQ_HALLUCINATION_PHRASES.any { it in lowerSeg }) continue
+                }
                 val startSec = seg.optDouble("start", 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
                 val endSecRaw = seg.optDouble("end", startSec + 2.0)
                 val endSec = if (endSecRaw.isFinite() && endSecRaw > startSec) endSecRaw else startSec + 2.0
@@ -1179,6 +1198,9 @@ object GeminiApiKeyPool {
         promptText: String,
         onStreamText: ((String) -> Unit)? = null
     ): Pair<String, String> = withContext(Dispatchers.IO) {
+        if (audioBytes.isEmpty()) {
+            throw IllegalArgumentException("Audio clip is empty.")
+        }
         val candidates = buildCandidateOrder(System.currentTimeMillis())
         if (candidates.isEmpty()) {
             throw ApiKeyPoolExhaustedException("No active Gemini or Groq API keys available in pool.")

@@ -289,6 +289,8 @@ class AuraViewModel(
     private var cloudApiKeysJob: Job? = null
     private var cloudSettingsUploadJob: Job? = null
     @Volatile
+    private var activeFirebaseUid: String? = firebaseUid?.takeIf { it.isNotBlank() }
+    @Volatile
     private var suppressCloudUpload: Boolean = false
     @Volatile
     private var onboardingCompletedLocal: Boolean = true
@@ -350,8 +352,9 @@ class AuraViewModel(
             if (!isSyntheticKey && !alreadySeen && GeminiApiKeyPool.stateFlow.value.keys.isEmpty()) {
                 _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
             }
-            if (authMode == AuthMode.GOOGLE && !firebaseUid.isNullOrBlank()) {
-                startCloudSyncIfAuthenticated(appCtx, firebaseUid)
+            val initialUid = activeFirebaseUid
+            if (authMode == AuthMode.GOOGLE && !initialUid.isNullOrBlank()) {
+                startCloudSyncIfAuthenticated(appCtx, initialUid)
             }
         }
         viewModelScope.launch(Dispatchers.Default) {
@@ -1036,9 +1039,18 @@ class AuraViewModel(
         )
     }
 
+    fun attachFirebaseUidIfNeeded(uid: String) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isEmpty() || authMode != AuthMode.GOOGLE) return
+        if (activeFirebaseUid == cleanUid && _uiState.value.isCloudSyncActive) return
+        activeFirebaseUid = cleanUid
+        val appCtx = repository.appContext ?: return
+        startCloudSyncIfAuthenticated(appCtx, cleanUid)
+    }
+
     private fun scheduleCloudSettingsSync() {
         if (suppressCloudUpload) return
-        val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+        val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
         val repo = cloudSyncRepo ?: return
         cloudSettingsUploadJob?.cancel()
         cloudSettingsUploadJob = viewModelScope.launch {
@@ -1117,6 +1129,7 @@ class AuraViewModel(
         cloudSyncRepo = repo
         _uiState.update { it.copy(isCloudSyncActive = true) }
 
+        var cloudReportedOnboardingDone = false
         cloudSettingsJob?.cancel()
         cloudSettingsJob = viewModelScope.launch {
             var seededInitial = false
@@ -1129,6 +1142,7 @@ class AuraViewModel(
                         }
                     } else {
                         seededInitial = true
+                        cloudReportedOnboardingDone = cloud.onboardingCompleted
                         applyCloudUserSettings(appCtx, cloud)
                     }
                 }
@@ -1144,13 +1158,18 @@ class AuraViewModel(
                         val importedCount = withContext(Dispatchers.IO) {
                             GeminiApiKeyPool.importKeysFromCloud(appCtx, restoredKeys)
                         }
-                        if (!onboardingCompletedLocal) {
+                        val markedNewlyCompleted = !onboardingCompletedLocal
+                        if (markedNewlyCompleted) {
                             markOnboardingSeenLocally(appCtx)
+                        }
+                        if (markedNewlyCompleted || !cloudReportedOnboardingDone) {
+                            scheduleCloudSettingsSync()
                         }
                         if (_uiState.value.showApiKeyOnboardingSheet) {
                             _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
                         }
                         if (importedCount > 0) {
+                            clearErrorOnlySubtitleTracks()
                             showToast("Restored $importedCount API ${if (importedCount == 1) "key" else "keys"} from cloud")
                             withContext(Dispatchers.IO) {
                                 GeminiApiKeyPool.testAllKeys()
@@ -1173,7 +1192,7 @@ class AuraViewModel(
     }
 
     private fun syncAllLocalKeysToCloudIfSignedIn() {
-        val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+        val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
         val repo = cloudSyncRepo ?: return
         viewModelScope.launch {
             val exported = withContext(Dispatchers.IO) {
@@ -6404,6 +6423,7 @@ class AuraViewModel(
                 val totalAdded = res.addedLiveCount + res.addedPendingCount
                 if (totalAdded > 0) {
                     markOnboardingSeenLocally(ctx)
+                    clearErrorOnlySubtitleTracks()
                     syncAllLocalKeysToCloudIfSignedIn()
                     scheduleCloudSettingsSync()
                 }
@@ -6436,7 +6456,7 @@ class AuraViewModel(
     fun removeGeminiApiKey(keyId: String) {
         val ctx = repository.appContext ?: return
         GeminiApiKeyPool.removeKey(ctx, keyId)
-        val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
+        val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
         val repo = cloudSyncRepo
         if (uid != null && repo != null) {
             viewModelScope.launch {
@@ -6449,6 +6469,7 @@ class AuraViewModel(
     fun setGeminiApiKeyEnabled(keyId: String, enabled: Boolean) {
         val ctx = repository.appContext ?: return
         GeminiApiKeyPool.setKeyEnabled(ctx, keyId, enabled)
+        if (enabled) clearErrorOnlySubtitleTracks()
         syncAllLocalKeysToCloudIfSignedIn()
     }
 
@@ -6463,6 +6484,9 @@ class AuraViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val entry = GeminiApiKeyPool.testSingleKey(keyId) ?: return@launch
+                if (entry.status == ApiKeyHealthStatus.ACTIVE) {
+                    clearErrorOnlySubtitleTracks()
+                }
                 val msg = when (entry.status) {
                     ApiKeyHealthStatus.ACTIVE -> "${entry.label} working (${entry.lastLatencyMs ?: 0}ms · ${entry.lastModel})"
                     ApiKeyHealthStatus.RATE_LIMITED -> "${entry.label} rate limited (429)"
@@ -6483,6 +6507,9 @@ class AuraViewModel(
             try {
                 GeminiApiKeyPool.testAllKeys()
                 val snap = GeminiApiKeyPool.stateFlow.value
+                if (snap.verifiedLiveCount > 0) {
+                    clearErrorOnlySubtitleTracks()
+                }
                 showToast("Live test complete: ${snap.activeHealthyCount}/${snap.enabledCount} keys ready")
             } catch (ce: CancellationException) {
                 throw ce
@@ -6494,6 +6521,7 @@ class AuraViewModel(
 
     fun clearGeminiApiKeyCooldowns() {
         GeminiApiKeyPool.clearAllCooldowns()
+        clearErrorOnlySubtitleTracks()
         showToast("Cleared API key cooldowns")
     }
 
@@ -6504,7 +6532,7 @@ class AuraViewModel(
         if (removed > 0) {
             val afterIds = GeminiApiKeyPool.stateFlow.value.keys.map { it.id }.toSet()
             val deletedIds = beforeIds - afterIds
-            val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
+            val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
             val repo = cloudSyncRepo
             if (uid != null && repo != null && deletedIds.isNotEmpty()) {
                 viewModelScope.launch {
@@ -6585,6 +6613,15 @@ class AuraViewModel(
             if (fromFile != null && fromFile.isDirectory) return fromFile
         }
         return File(repository.offlineMediaDir(), "${videoId}_ep${epNum}").takeIf { it.isDirectory }
+    }
+
+    private fun clearErrorOnlySubtitleTracks() {
+        _uiState.update { st ->
+            val cleaned = st.subtitleTracks.filterValues { track ->
+                track.cues.isNotEmpty() || track.isGenerating || track.errorMessage.isNullOrBlank()
+            }
+            if (cleaned.size == st.subtitleTracks.size) st else st.copy(subtitleTracks = cleaned)
+        }
     }
 
     /**
@@ -6730,7 +6767,7 @@ class AuraViewModel(
                     epNum = epNum,
                     isGenerating = false,
                     isPartial = false,
-                    errorMessage = "Could not generate English CC right now. Tap Retry to try again."
+                    errorMessage = VoiceSubtitleEngine.formatUserFacingError(t)
                 )
                 _uiState.update { st ->
                     val existing = st.subtitleTracks[key]
@@ -6879,6 +6916,19 @@ class AuraViewModel(
                     "Connect to internet to generate offline CC"
                 }
                 showToast(msg)
+                return@launch
+            }
+
+            if (authMode == AuthMode.GUEST && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                showToast("Sign in with Google or Email to generate offline AI CC")
+                return@launch
+            }
+
+            if (GeminiApiKeyPool.currentIsPublicEdition() &&
+                VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                !GeminiApiKeyPool.hasVerifiedLiveKeys()
+            ) {
+                showToast("Public Edition needs a live verified Gemini or Groq API key")
                 return@launch
             }
 
