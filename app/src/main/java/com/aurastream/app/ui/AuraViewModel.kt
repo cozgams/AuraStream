@@ -6379,8 +6379,8 @@ class AuraViewModel(
         _uiState.update { it.copy(ccEnabled = enabled) }
         saveLocalOnly()
         scheduleCloudSettingsSync()
-        if (enabled && authMode == AuthMode.GUEST) {
-            showToast("Sign in with Google or Email to use AI Closed Captions")
+        if (enabled && GeminiApiKeyPool.currentIsPublicEdition() && !GeminiApiKeyPool.hasVerifiedLiveKeys()) {
+            showToast("Add a live Gemini or Groq API key to use AI Closed Captions")
         }
     }
 
@@ -6698,20 +6698,8 @@ class AuraViewModel(
             }
         }
 
-        // 1b. Auth gate: Guest users can watch dramas and pre-bundled offline VTTs,
-        // but must sign in with Google or Email to generate new AI Closed Captions.
-        if (authMode == AuthMode.GUEST && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
-            val guestErr = EpisodeSubtitleTrack(
-                videoId = videoId,
-                epNum = epNum,
-                isGenerating = false,
-                errorMessage = "Sign in with Google or Email to unlock AI Closed Captions."
-            )
-            _uiState.update { st ->
-                st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, guestErr, 24))
-            }
-            return
-        }
+        // 1b. Personal Edition uses built-in Firebase AI Logic without requiring sign-in;
+        // Public Edition proceeds directly to the live verified API key gate below.
 
         // 2. Avoid duplicate in-flight AI voice jobs for the same URL; cancel stale URL jobs on CDN failover
         val activeJob = subtitleJobs[key]
@@ -6940,10 +6928,8 @@ class AuraViewModel(
                 return@launch
             }
 
-            if (authMode == AuthMode.GUEST && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
-                showToast("Sign in with Google or Email to generate offline AI CC")
-                return@launch
-            }
+            // Personal Edition uses built-in Firebase AI Logic without requiring sign-in;
+            // Public Edition is enforced by the live API key gate right below.
 
             if (GeminiApiKeyPool.currentIsPublicEdition() &&
                 VoiceSubtitleEngine.testChunkTranscriberOverride == null &&

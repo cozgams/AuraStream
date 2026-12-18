@@ -40,8 +40,8 @@ import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.delay
 
 /**
- * Multi-provider Gemini (`AIza...`) & Groq Whisper (`gsk_...`) API Key Pool Manager & Live Tester.
- * - Personal Edition: Firebase AI Logic (Main) -> API Key Pool (Backup)
+ * Multi-provider Gemini (`AIza...` / `AQ....`) & Groq Whisper (`gsk_...`) API Key Pool Manager & Live Tester.
+ * - Personal Edition: Built-in Firebase AI (no login required) -> API Key Pool (Backup)
  * - Public Edition: Verified Live API Key Pool ONLY (zero Firebase AI resources)
  * - Supports bulk paste, AES encryption, Cloud Firestore sync (Google login), live testing,
  *   and automatic rate-limit/quota cooldown rotation.
@@ -97,10 +97,10 @@ fun ApiKeyManagerSheet(
         snapshot.isPublicEdition ->
             "Main: Verified Gemini / Groq Key Pool (Round-Robin)  |  Live Keys Required"
         snapshot.keys.isEmpty() ->
-            "Main: Firebase AI Logic  |  Add backup Gemini / Groq API keys below"
+            "Main: Built-in Firebase AI (no login required)  |  Optional backup keys below"
         snapshot.effectiveApiKeysPrimary() ->
             "Main: Gemini / Groq API Key Pool  |  Backup: Firebase AI Logic"
-        else -> "Main: Firebase AI Logic  |  Backup: API Key Pool (${snapshot.enabledCount} saved)"
+        else -> "Main: Built-in Firebase AI  |  Backup: API Key Pool (${snapshot.enabledCount} saved)"
     }
 
     ModalBottomSheet(
@@ -560,7 +560,7 @@ fun ApiKeyManagerSheet(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Verifying Live & Saving...",
+                            text = "Verifying Key...",
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
                         )
@@ -635,9 +635,9 @@ fun ApiKeyManagerSheet(
                     )
                     Text(
                         text = if (snapshot.isPublicEdition) {
-                            "Add free live Gemini (AIza...) or Groq Whisper (gsk_...) keys above so Public Edition auto-rotates across your keys whenever rate limits happen. Dead keys are rejected."
+                            "Add free live Gemini (AIza... / AQ....) or Groq Whisper (gsk_...) keys above so Public Edition auto-rotates across your keys whenever rate limits happen. Dead keys are rejected."
                         } else {
-                            "Personal Edition uses Firebase AI Logic by default. Add backup Gemini or Groq Whisper keys above so captions seamlessly switch to your pool on quota limits."
+                            "Personal Edition uses built-in Firebase AI by default (no login required). Add backup Gemini or Groq Whisper keys above so captions seamlessly switch to your pool on quota limits."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = auraColors.textSecondary,

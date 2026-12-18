@@ -833,15 +833,28 @@ object VoiceSubtitleEngine {
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }
+        val clsName = e.javaClass.simpleName.lowercase(Locale.US)
+        if ("responsestopped" in clsName) {
+            return true
+        }
+        val message = e.message.orEmpty().lowercase(Locale.US)
+        if ("app check" in message || "api key not valid" in message || "api_key_invalid" in message) {
+            return false
+        }
         if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase(Locale.US)
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            if (NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) && "404" !in message) {
                 return false
             }
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                "404" in message ||
+                "not found" in message ||
+                "not supported" in message ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
-        return false
+        return "404" in message ||
+            "not found" in message ||
+            "not supported" in message ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
     }
 
     private suspend fun <T> runWithFallback(
@@ -1344,10 +1357,14 @@ object VoiceSubtitleEngine {
         }
         val msg = GeminiApiKeyPool.redactSecrets(e.localizedMessage.orEmpty())
         return when {
+            msg.contains("api key not valid", ignoreCase = true) || msg.contains("api_key_invalid", ignoreCase = true) ->
+                "Firebase API key is invalid in this build. Refresh google-services.json secret or add a backup API key."
             msg.contains("app check", ignoreCase = true) || (!isPublic && msg.contains("403")) ->
                 "Voice CC verification failed (App Check). Add a backup API key in Settings or retry."
             msg.contains("quota", ignoreCase = true) || msg.contains("429") ->
                 "AI quota reached. Add or test Gemini/Groq API keys in Settings."
+            msg.contains("timeout", ignoreCase = true) || msg.contains("deadline", ignoreCase = true) ->
+                "AI CC timed out on this connection. Tap Retry CC or switch network."
             msg.isNotBlank() -> AuraSecurityGuard.maskSecretDomains(msg).take(120)
             else -> "Unable to generate English CC right now."
         }

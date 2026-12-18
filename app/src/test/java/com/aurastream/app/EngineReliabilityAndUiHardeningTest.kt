@@ -2687,7 +2687,8 @@ class EngineReliabilityAndUiHardeningTest {
             com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
             com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
 
-            // 1. Guest user cannot start new AI CC generation
+            // 1. Personal Edition Guest user is NOT blocked by a sign-in gate (built-in Firebase AI works directly)
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
             val guestVm = AuraViewModel(
                 repository = AuraRepository(context, accountKey = guestAcc),
                 authMode = com.aurastream.app.data.AuthMode.GUEST,
@@ -2699,11 +2700,12 @@ class EngineReliabilityAndUiHardeningTest {
                 mediaUrl = "https://example.com/drama/7101/ep1.m3u8"
             )
             val guestTrack = guestVm.uiState.value.subtitleTracks["7101:1"]
-            assertNotNull(guestTrack)
-            assertFalse(guestTrack!!.isGenerating)
-            assertTrue(guestTrack.errorMessage.orEmpty().contains("Sign in"))
+            assertFalse(
+                "Personal Edition Guest users must not be forced to sign in for AI CC",
+                guestTrack?.errorMessage.orEmpty().contains("Sign in", ignoreCase = true)
+            )
 
-            // 2. Signed-in user in Public Edition without verified live key is gated before network call
+            // 2. Public Edition without verified live key is strictly gated before network call
             com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
             val emailVm = AuraViewModel(
                 repository = AuraRepository(context, accountKey = publicAcc),
@@ -2733,6 +2735,38 @@ class EngineReliabilityAndUiHardeningTest {
         } finally {
             com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
             com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun geminiApiKeyPool_liveTestProbesLiteFirstFallsBackOnTimeoutAndSkipsCooldown() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+            val sampleKey = "AQ.Ab8TimeoutTestKey_0123456789abcdef"
+            val added = com.aurastream.app.data.GeminiApiKeyPool.addKeys(context, sampleKey, "AQ Test")
+            val keyId = added.addedIds.single()
+            val probedModels = mutableListOf<String>()
+
+            // Both attempts time out -> tries lite first, falls back once, and sets NO cooldown
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, model, isLiveTest ->
+                assertTrue(isLiveTest)
+                probedModels.add(model)
+                com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                    httpCode = 408,
+                    responseText = "",
+                    errorBody = "Live test timed out",
+                    latencyMs = 200L
+                )
+            }
+            val res = com.aurastream.app.data.GeminiApiKeyPool.testSingleKey(keyId)
+            assertNotNull(res)
+            assertEquals(listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen"), probedModels)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ERROR, res!!.status)
+            assertEquals(0L, res.cooldownUntilMs)
+            assertTrue(res.lastError.orEmpty().contains("Timed out", ignoreCase = true))
+        } finally {
             com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
         }
     }

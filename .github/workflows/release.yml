@@ -154,17 +154,17 @@ jobs:
       - name: Prepare Firebase google-services.json
         id: firebase_cfg
         env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          SIGN_CERT_SHA1: ${{ steps.signing.outputs.cert_sha1 }}
         run: |
           set -euo pipefail
-          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > app/google-services.json
-            chmod 600 app/google-services.json
-            echo "injected=true" >> "$GITHUB_OUTPUT"
-            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
-          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            python3 - <<'PY'
+          import os
+          raw = os.environ["GOOGLE_SERVICES_JSON"].lstrip("\ufeff").strip()
+          with open("app/google-services.json", "w", encoding="utf-8") as f:
+              f.write(raw + "\n")
+          PY
             chmod 600 app/google-services.json
             echo "injected=true" >> "$GITHUB_OUTPUT"
             echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON secret."
@@ -172,21 +172,124 @@ jobs:
             echo "injected=false" >> "$GITHUB_OUTPUT"
             echo "Using existing workspace app/google-services.json."
           else
-            echo "ERROR: Missing GOOGLE_SERVICES_JSON_BASE64 / GOOGLE_SERVICES_JSON secret and app/google-services.json is absent." >&2
+            echo "ERROR: Missing GOOGLE_SERVICES_JSON secret and app/google-services.json is absent." >&2
             exit 1
           fi
           python3 - <<'PY'
           import json
-          with open("app/google-services.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-          pkgs = {
-              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
-              for c in data.get("client", [])
-          }
-          missing = {"com.aurastream.app", "com.aurastream.publicapp"} - pkgs
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          expected_project_id = "gen-lang-client-0344533483"
+          required_pkgs = {"com.aurastream.app", "com.aurastream.publicapp"}
+          sign_sha1 = os.environ.get("SIGN_CERT_SHA1", "").strip().lower()
+
+          try:
+              with open("app/google-services.json", "r", encoding="utf-8-sig") as f:
+                  data = json.load(f)
+          except Exception as exc:
+              raise SystemExit(f"ERROR: app/google-services.json is not valid JSON ({type(exc).__name__}).")
+
+          project_id = str(data.get("project_info", {}).get("project_id", "")).strip()
+          project_num = str(data.get("project_info", {}).get("project_number", "")).strip()
+          if not project_id:
+              raise SystemExit("ERROR: app/google-services.json is missing project_info.project_id.")
+          if project_id != expected_project_id:
+              print(f"::warning::Firebase project_id is '{project_id}' (expected '{expected_project_id}').")
+
+          clients = data.get("client", [])
+          by_pkg = {}
+          for c in clients:
+              pkg = c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+              if pkg:
+                  by_pkg[pkg] = c
+
+          missing = sorted(required_pkgs - set(by_pkg.keys()))
           if missing:
-              raise SystemExit(f"ERROR: app/google-services.json is missing package(s): {sorted(missing)}")
-          print("Verified app/google-services.json covers both com.aurastream.app and com.aurastream.publicapp.")
+              raise SystemExit(f"ERROR: app/google-services.json is missing package(s): {missing}")
+
+          probed_keys = {}
+          warnings = []
+          for pkg in sorted(required_pkgs):
+              c = by_pkg[pkg]
+              keys = c.get("api_key", [])
+              cur = keys[0].get("current_key", "").strip() if keys else ""
+              if len(cur) < 30:
+                  raise SystemExit(f"ERROR: app/google-services.json has missing or malformed api_key for {pkg}.")
+
+              oauth_clients = c.get("oauth_client", [])
+              web_clients = [o for o in oauth_clients if o.get("client_type") == 3]
+              android_sha1s = sorted({
+                  str(o.get("android_info", {}).get("certificate_hash", "")).strip().lower()
+                  for o in oauth_clients
+                  if o.get("client_type") == 1 and o.get("android_info", {}).get("certificate_hash")
+              })
+              if not web_clients:
+                  raise SystemExit(
+                      f"ERROR: app/google-services.json has no Web OAuth client (client_type=3) for {pkg}. "
+                      "Enable Google Sign-In in Firebase Console and update GOOGLE_SERVICES_JSON."
+                  )
+
+              if sign_sha1 and sign_sha1 not in android_sha1s:
+                  msg = (
+                      f"SHA-1 mismatch for {pkg}: signing cert SHA-1 '{sign_sha1}' is NOT listed in "
+                      f"google-services.json android_info.certificate_hash ({android_sha1s or ['none']}). "
+                      "Google Sign-In and Firebase App Check will fail until you add this SHA-1 in Firebase Console "
+                      "and refresh the GOOGLE_SERVICES_JSON secret."
+                  )
+                  print(f"::warning::{msg}")
+                  warnings.append(msg)
+              elif sign_sha1:
+                  print(f"Verified SHA-1 match for {pkg} ({sign_sha1[:8]}...).")
+
+              if cur not in probed_keys:
+                  url = "https://identitytoolkit.googleapis.com/v1/projects?key=" + urllib.parse.quote(cur, safe="")
+                  req = urllib.request.Request(url, method="GET")
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          status = int(resp.status)
+                          probed_keys[cur] = (status, "OK")
+                  except urllib.error.HTTPError as err:
+                      status = int(err.code)
+                      reason = "HTTP_ERROR"
+                      try:
+                          payload = json.loads(err.read().decode("utf-8", errors="ignore"))
+                          err_obj = payload.get("error", {}) if isinstance(payload, dict) else {}
+                          err_msg = str(err_obj.get("message", "")).strip()
+                          details = err_obj.get("details", [])
+                          if isinstance(details, list):
+                              for d in details:
+                                  if isinstance(d, dict) and d.get("reason"):
+                                      reason = str(d["reason"])
+                                      break
+                          if reason == "HTTP_ERROR" and err_msg:
+                              reason = err_msg.replace("\n", " ")[:80]
+                      except Exception:
+                          pass
+                      probed_keys[cur] = (status, reason)
+                  except Exception as exc:
+                      probed_keys[cur] = (0, type(exc).__name__)
+
+              status, reason = probed_keys[cur]
+              if status in (400, 403):
+                  raise SystemExit(
+                      f"ERROR: Firebase API key live check FAILED for {pkg} (HTTP {status}, reason={reason}). "
+                      "Check Google Cloud API key restrictions (Android app package/SHA-1 or API restrictions) "
+                      "and update the GOOGLE_SERVICES_JSON GitHub secret."
+                  )
+              elif status == 0:
+                  print(f"::warning::Firebase live key probe skipped for {pkg} due to network error ({reason}).")
+              elif 200 <= status < 300:
+                  print(f"Verified live Firebase API key check for {pkg}: HTTP {status}.")
+              else:
+                  print(f"::warning::Firebase live key probe for {pkg} returned HTTP {status} ({reason}).")
+
+          print(
+              f"Firebase config summary: project_id={project_id} project_number={project_num or 'n/a'} "
+              f"packages={sorted(required_pkgs)} warnings={len(warnings)}"
+          )
           PY
 
       - name: Build normal personal release APK

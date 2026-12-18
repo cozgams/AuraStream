@@ -218,34 +218,50 @@ fun SettingsScreen(
                                         ThemePreference.DARK -> Icons.Default.DarkMode
                                         ThemePreference.LIGHT -> Icons.Default.LightMode
                                     }
-                                    Box(
+                                    Surface(
+                                        onClick = { viewModel.setThemePreference(pref) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) {
+                                            if (auraColors.isDark) auraColors.accent else Color.White
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                        shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
                                         modifier = Modifier
                                             .weight(1f)
                                             .heightIn(min = 48.dp)
-                                            .clip(RoundedCornerShape(11.dp))
-                                            .background(if (selected) auraColors.accent else Color.Transparent)
-                                            .clickable { viewModel.setThemePreference(pref) }
-                                            .padding(horizontal = 6.dp, vertical = 8.dp)
-                                            .testTag("theme_pref_${pref.name.lowercase()}"),
-                                        contentAlignment = Alignment.Center
+                                            .testTag("theme_pref_${pref.name.lowercase()}")
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
                                         ) {
-                                            Icon(
-                                                imageVector = prefIcon,
-                                                contentDescription = null,
-                                                tint = if (selected) auraColors.onAccent else auraColors.textSecondary,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            Text(
-                                                text = pref.label,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (selected) auraColors.onAccent else auraColors.textSecondary,
-                                                maxLines = 1
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = prefIcon,
+                                                    contentDescription = null,
+                                                    tint = when {
+                                                        selected && auraColors.isDark -> auraColors.onAccent
+                                                        selected -> auraColors.accent
+                                                        else -> auraColors.textSecondary
+                                                    },
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Text(
+                                                    text = pref.label,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = when {
+                                                        selected && auraColors.isDark -> auraColors.onAccent
+                                                        selected -> auraColors.accent
+                                                        else -> auraColors.textSecondary
+                                                    },
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1032,28 +1048,40 @@ fun SettingsScreen(
                                 ) {
                                     AppLockTimeout.entries.forEach { timeoutOpt ->
                                         val selected = lockConfig.lockTimeout == timeoutOpt
-                                        Box(
+                                        Surface(
+                                            onClick = {
+                                                lockManager.setLockTimeout(timeoutOpt)
+                                                lockConfig = lockManager.loadConfig()
+                                            },
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (selected) {
+                                                if (auraColors.isDark) auraColors.accent else Color.White
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                            shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .heightIn(min = 48.dp)
-                                                .clip(RoundedCornerShape(9.dp))
-                                                .background(if (selected) auraColors.accent else Color.Transparent)
-                                                .clickable {
-                                                    lockManager.setLockTimeout(timeoutOpt)
-                                                    lockConfig = lockManager.loadConfig()
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 8.dp)
-                                                .testTag("lock_timeout_${timeoutOpt.name.lowercase()}"),
-                                            contentAlignment = Alignment.Center
+                                                .testTag("lock_timeout_${timeoutOpt.name.lowercase()}")
                                         ) {
-                                            Text(
-                                                text = timeoutOpt.label,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (selected) auraColors.onAccent else auraColors.textSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
+                                            ) {
+                                                Text(
+                                                    text = timeoutOpt.label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = when {
+                                                        selected && auraColors.isDark -> auraColors.onAccent
+                                                        selected -> auraColors.accent
+                                                        else -> auraColors.textSecondary
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1616,34 +1644,44 @@ private fun SettingsAppPinDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(auraColors.surface2)
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     listOf(4, 6).forEach { len ->
                         val selected = targetLen == len
-                        Box(
+                        Surface(
+                            onClick = {
+                                targetLen = len
+                                newPin = newPin.take(len)
+                                confirmPin = confirmPin.take(len)
+                                errorText = null
+                            },
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (selected) {
+                                if (auraColors.isDark) auraColors.accent else Color.White
+                            } else {
+                                Color.Transparent
+                            },
+                            shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) auraColors.accent else Color.Transparent)
-                                .clickable {
-                                    targetLen = len
-                                    newPin = newPin.take(len)
-                                    confirmPin = confirmPin.take(len)
-                                    errorText = null
-                                }
-                                .testTag("pin_length_$len"),
-                            contentAlignment = Alignment.Center
+                                .testTag("pin_length_$len")
                         ) {
-                            Text(
-                                text = "$len-Digit PIN",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (selected) auraColors.onAccent else auraColors.textSecondary
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "$len-Digit PIN",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when {
+                                        selected && auraColors.isDark -> auraColors.onAccent
+                                        selected -> auraColors.accent
+                                        else -> auraColors.textSecondary
+                                    }
+                                )
+                            }
                         }
                     }
                 }

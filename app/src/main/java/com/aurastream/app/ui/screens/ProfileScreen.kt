@@ -1742,7 +1742,7 @@ fun ProfileScreen(
                     SheetStatMini(favoriteCount.toString(), "Favs", Color(0xFFD97706))
                     SheetStatMini(watchLaterCount.toString(), "Later", auraColors.accent)
                     SheetStatMini(
-                        if (totalOfflineBytes > 0L) "$downloadsCount (${formatBytes(totalOfflineBytes)})" else downloadsCount.toString(),
+                        downloadsCount.toString(),
                         "Offline",
                         auraColors.success
                     )

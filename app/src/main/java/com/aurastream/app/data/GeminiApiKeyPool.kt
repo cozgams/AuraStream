@@ -218,7 +218,7 @@ object GeminiApiKeyPool {
     private const val GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
     private const val GROQ_TRANSLATIONS_URL = "https://api.groq.com/openai/v1/audio/translations"
     const val GROQ_WHISPER_MODEL = "whisper-large-v3"
-    private const val LIVE_TEST_TIMEOUT_MS = 15_000L
+    private const val LIVE_TEST_TIMEOUT_MS = 22_000L
     private const val CHUNK_CALL_TIMEOUT_MS = 28_000L
     private const val STREAM_EMIT_INTERVAL_MS = 120L
 
@@ -234,6 +234,16 @@ object GeminiApiKeyPool {
         ModelSpec("gemini-flash-latest", null),
         ModelSpec("gemini-2.5-flash", null),
         ModelSpec("gemini-2.5-flash-lite", null)
+    )
+
+    // Probe lightweight low-latency model first for quick key verification on mobile networks.
+    private val LIVE_TEST_MODEL_CASCADE = listOf(
+        ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
+        ModelSpec("gemini-4-hydrogen", "LOW"),
+        ModelSpec("gemini-3.8-flash", "LOW"),
+        ModelSpec("gemini-flash-latest", null),
+        ModelSpec("gemini-2.5-flash-lite", null),
+        ModelSpec("gemini-2.5-flash", null)
     )
 
     internal data class RestCallResult(
@@ -1493,14 +1503,16 @@ object GeminiApiKeyPool {
                 }
             } else {
                 val (status, msg) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
-                val cooldownDurationMs = resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
+                val isClientTimeoutOrNet = res.httpCode == 408 || res.httpCode == 0
+                val displayMsg = if (res.httpCode == 408) "Timed out — check connection and tap Test again" else msg
+                val cooldownDurationMs = if (isClientTimeoutOrNet) 0L else resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
                 val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
                 updateKeyHealth(record.id) {
                     it.copy(
                         status = status,
                         lastLatencyMs = res.latencyMs.takeIf { l -> l > 0L },
                         lastModel = GROQ_WHISPER_MODEL,
-                        lastError = msg,
+                        lastError = displayMsg,
                         cooldownUntilMs = cooldownUntil
                     )
                 }
@@ -1508,10 +1520,11 @@ object GeminiApiKeyPool {
             return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
         }
 
-        // Gemini live probe
+        // Gemini live probe: start with fastest lightweight model, fall through on 404 or one transient timeout/5xx
         var lastResult: RestCallResult? = null
         var testedModel = ""
-        for (spec in MODEL_CASCADE) {
+        var transientFallbackAttempts = 0
+        for (spec in LIVE_TEST_MODEL_CASCADE) {
             currentCoroutineContext().ensureActive()
             testedModel = spec.modelName
             val startMs = System.currentTimeMillis()
@@ -1551,20 +1564,35 @@ object GeminiApiKeyPool {
             if (isModelNotFound(res.httpCode, res.errorBody)) {
                 continue
             }
+            val isTransientModelBlip = res.httpCode == 408 || res.httpCode == 500 || res.httpCode == 502 || res.httpCode == 503 || res.httpCode == 504
+            if (isTransientModelBlip && transientFallbackAttempts < 1) {
+                transientFallbackAttempts++
+                continue
+            }
             break
         }
 
         val finalRes = lastResult
         if (finalRes != null) {
             val (status, msg) = classifyHttpFailure(finalRes.httpCode, finalRes.errorBody, finalRes.retryAfterMs)
-            val cooldownDurationMs = resolveCooldownDurationMs(status, finalRes.errorBody, finalRes.retryAfterMs)
+            val isClientTimeoutOrNet = finalRes.httpCode == 408 || finalRes.httpCode == 0
+            val displayMsg = if (finalRes.httpCode == 408) {
+                "Timed out — check connection and tap Test again"
+            } else {
+                msg
+            }
+            val cooldownDurationMs = if (isClientTimeoutOrNet) {
+                0L
+            } else {
+                resolveCooldownDurationMs(status, finalRes.errorBody, finalRes.retryAfterMs)
+            }
             val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
             updateKeyHealth(record.id) {
                 it.copy(
                     status = status,
                     lastLatencyMs = finalRes.latencyMs.takeIf { l -> l > 0L },
                     lastModel = testedModel,
-                    lastError = msg,
+                    lastError = displayMsg,
                     cooldownUntilMs = cooldownUntil
                 )
             }

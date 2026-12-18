@@ -72,6 +72,56 @@ jobs:
               -dname "CN=AuraStream,O=AAA,C=US"
           fi
 
+      - name: Prepare Firebase google-services.json
+        id: firebase_cfg
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            python3 - <<'PY'
+          import os
+          raw = os.environ["GOOGLE_SERVICES_JSON"].lstrip("\ufeff").strip()
+          with open("app/google-services.json", "w", encoding="utf-8") as f:
+              f.write(raw + "\n")
+          PY
+            chmod 600 app/google-services.json
+            echo "injected=true" >> "$GITHUB_OUTPUT"
+            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON secret."
+          elif [ -f "app/google-services.json" ]; then
+            echo "injected=false" >> "$GITHUB_OUTPUT"
+            echo "Using existing workspace app/google-services.json."
+          else
+            echo "ERROR: Missing GOOGLE_SERVICES_JSON secret and app/google-services.json is absent." >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          required_pkgs = {"com.aurastream.app", "com.aurastream.publicapp"}
+          try:
+              with open("app/google-services.json", "r", encoding="utf-8-sig") as f:
+                  data = json.load(f)
+          except Exception as exc:
+              raise SystemExit(f"ERROR: app/google-services.json is not valid JSON ({type(exc).__name__}).")
+          by_pkg = {
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name", ""): c
+              for c in data.get("client", [])
+          }
+          missing = sorted(required_pkgs - set(by_pkg.keys()))
+          if missing:
+              raise SystemExit(f"ERROR: app/google-services.json is missing package(s): {missing}")
+          for pkg in sorted(required_pkgs):
+              c = by_pkg[pkg]
+              keys = c.get("api_key", [])
+              cur = keys[0].get("current_key", "").strip() if keys else ""
+              if len(cur) < 30:
+                  raise SystemExit(f"ERROR: app/google-services.json has missing or malformed api_key for {pkg}.")
+              web_clients = [o for o in c.get("oauth_client", []) if o.get("client_type") == 3]
+              if not web_clients:
+                  raise SystemExit(f"ERROR: app/google-services.json has no Web OAuth client (client_type=3) for {pkg}.")
+          print(f"Verified app/google-services.json for packages: {sorted(required_pkgs)}.")
+          PY
+
       - name: Run Unit Tests and Assemble Personal Debug APK
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
@@ -80,4 +130,10 @@ jobs:
 
       - name: Clean up temporary credentials
         if: always()
-        run: rm -f debug.keystore
+        env:
+          INJECTED_GS: ${{ steps.firebase_cfg.outputs.injected }}
+        run: |
+          rm -f debug.keystore
+          if [ "${INJECTED_GS:-false}" = "true" ]; then
+            rm -f app/google-services.json
+          fi

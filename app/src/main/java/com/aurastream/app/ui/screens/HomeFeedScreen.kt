@@ -4119,10 +4119,10 @@ private fun ActivePlayerOverlayLayer(
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                                 Icon(
-                                    imageVector = Icons.Default.ChevronRight,
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                     contentDescription = "Open episodes",
                                     tint = overlaySubFg,
-                                    modifier = Modifier.size(15.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
@@ -4430,7 +4430,7 @@ private fun CcPositionEditorOverlay(
                             color = previewTextColor,
                             textAlign = TextAlign.Center,
                             platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            shadow = PLAYER_CINEMA_SHADOW
+                            shadow = if (ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST) null else PLAYER_CINEMA_SHADOW
                         ),
                         textAlign = TextAlign.Center,
                         maxLines = 3,
@@ -5180,25 +5180,37 @@ private fun EpisodesBottomSheet(
                 )
                 tabs.forEachIndexed { idx, label ->
                     val selected = activeTab == idx
-                    Box(
+                    Surface(
+                        onClick = { activeTab = idx },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (selected) {
+                            if (auraColors.isDark) auraColors.accent else Color.White
+                        } else {
+                            Color.Transparent
+                        },
+                        shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (selected) auraColors.accent else Color.Transparent)
-                            .clickable { activeTab = idx }
-                            .padding(vertical = 8.dp)
-                            .testTag(if (idx == 0) "episodes_tab_episodes" else "episodes_tab_related"),
-                        contentAlignment = Alignment.Center
+                            .testTag(if (idx == 0) "episodes_tab_episodes" else "episodes_tab_related")
                     ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) auraColors.onAccent else auraColors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = when {
+                                    selected && auraColors.isDark -> auraColors.onAccent
+                                    selected -> auraColors.accent
+                                    else -> auraColors.textSecondary
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

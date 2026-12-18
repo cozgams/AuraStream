@@ -52,7 +52,7 @@ import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 
 /**
- * First-time opening onboarding guide for adding free Gemini (`AIza...`) or Groq Whisper (`gsk_...`)
+ * First-time opening onboarding guide for adding free Gemini (`AIza...` / `AQ....`) or Groq Whisper (`gsk_...`)
  * API keys with direct provider console links, live verification feedback, and Google cloud sync prompt.
  *
  * This App Created by AAA. All rights reserved.
@@ -193,7 +193,11 @@ fun ApiKeyOnboardingDialog(
                                 text = when (authMode) {
                                     AuthMode.GOOGLE -> "Signed in with Google · Keys & settings auto-sync to your cloud account."
                                     AuthMode.EMAIL -> "Signed in · Keys stay encrypted on this device."
-                                    AuthMode.GUEST -> "Guest Mode · Sign in with Google or Email to use AI CC and auto-sync keys."
+                                    AuthMode.GUEST -> if (snapshot.isPublicEdition) {
+                                        "Guest Mode · Add a live key for AI CC. Sign in with Google to sync keys."
+                                    } else {
+                                        "Guest Mode · Built-in AI CC works now. Sign in with Google to sync keys."
+                                    }
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = auraColors.textPrimary
@@ -231,7 +235,7 @@ fun ApiKeyOnboardingDialog(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Sign in with Google to use AI CC",
+                                        text = "Connect Google to auto-sync keys",
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold,
                                         color = auraColors.textPrimary
@@ -461,7 +465,7 @@ fun ApiKeyOnboardingDialog(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Verifying Live...", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Text("Verifying...", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                         } else {
                             Icon(
                                 imageVector = Icons.Default.Add,

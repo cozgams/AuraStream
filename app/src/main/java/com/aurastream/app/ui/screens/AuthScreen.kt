@@ -990,7 +990,7 @@ fun AuthScreen(
                             errorMessage = null
                             infoMessage = null
                             val guestSession = accountStore.startGuestSession()
-                            onLocalSessionStarted(guestSession)
+                            latestOnLocalSessionStarted(guestSession)
                         }
                     },
                     enabled = !isEmailLoading && !isGoogleLoading,
