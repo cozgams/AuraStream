@@ -49,14 +49,16 @@ object EpisodePrebufferManager {
 
     private const val TAG = "EpisodePrebuffer"
     private const val CACHE_DIR_NAME = "aura_video_prebuffer"
-    private const val LOW_RAM_CACHE_BYTES = 64L * 1024L * 1024L
-    private const val STANDARD_CACHE_BYTES = 150L * 1024L * 1024L
+    private const val LOW_RAM_CACHE_BYTES = 160L * 1024L * 1024L
+    private const val STANDARD_CACHE_BYTES = 512L * 1024L * 1024L
     private const val LOW_RAM_MP4_PREBUFFER_BYTES = 1024L * 1024L // 1.0 MB
     private const val STANDARD_MP4_PREBUFFER_BYTES = 1_536L * 1024L // 1.5 MB
     private const val TURBO_MP4_PREBUFFER_BYTES = 2_560L * 1024L // 2.5 MB under Wi-Fi Turbo Mode
-    private const val MAX_SINGLE_HLS_SEGMENT_BYTES = 3L * 1024L * 1024L // 3.0 MB cap per segment
+    private const val MAX_SINGLE_HLS_SEGMENT_BYTES = 6L * 1024L * 1024L // 6.0 MB cap per segment
+    private const val MAX_FULL_EPISODE_CACHE_BYTES = 160L * 1024L * 1024L // 160 MB cap per 2-10 min episode
+    internal const val MAX_FULL_HLS_SEGMENTS = 300
     private const val MAX_PLAYLIST_BYTES = 512 * 1024 // 512 KB playlist safety limit
-    private const val MAX_TRACKED_URLS = 18
+    private const val MAX_TRACKED_URLS = 32
 
     private const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -70,7 +72,9 @@ object EpisodePrebufferManager {
     @Volatile
     private var activeCacheDirPath: String? = null
     private val prebufferedUrls: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+    private val fullyCachedUrls: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
     private val prebufferedCacheKeys: MutableMap<String, List<String>> = HashMap()
+    private val cachedHlsVariants: MutableMap<String, String> = HashMap()
 
     private val warmupScope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
@@ -166,7 +170,9 @@ object EpisodePrebufferManager {
     fun releaseCache() {
         synchronized(prebufferedUrls) {
             prebufferedUrls.clear()
+            fullyCachedUrls.clear()
             prebufferedCacheKeys.clear()
+            cachedHlsVariants.clear()
         }
         synchronized(cacheLock) {
             runCatching { simpleCache?.release() }
@@ -306,6 +312,273 @@ object EpisodePrebufferManager {
         }
     }
 
+    /**
+     * Automatically caches the ENTIRE online episode (2-10 minute MP4 or HLS stream) into the
+     * bounded Media3 SimpleCache while the user watches, enabling instant scrubbing/replay and
+     * zero-extra-bandwidth audio extraction for synced English CC generation.
+     */
+    suspend fun cacheFullEpisode(
+        context: Context,
+        streamUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        onProgress: ((Float) -> Unit)? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanUrl = streamUrl.trim()
+        if (cleanUrl.isBlank()) return@withContext false
+        if (cleanUrl.startsWith("file://")) {
+            onProgress?.invoke(1f)
+            return@withContext true
+        }
+        if (!cleanUrl.startsWith("http")) return@withContext false
+        val cache = getOrCreateCache(context) ?: return@withContext false
+        if (isTrackedFullyCached(cache, cleanUrl)) {
+            onProgress?.invoke(1f)
+            return@withContext true
+        }
+
+        val conserve = shouldConserveResources(context)
+        val sourceBundle = buildPrebufferCacheDataSource(cache, headers)
+        try {
+            if (isHlsUrl(cleanUrl)) {
+                val primaryPlaylistText = fetchAndCachePlaylist(sourceBundle, cleanUrl)
+                    ?: return@withContext false
+                val audioRenditionUrl = EpisodeAudioExtractor.extractPreferredAudioRenditionUrl(
+                    playlistUrl = cleanUrl,
+                    playlistText = primaryPlaylistText
+                )
+                var plan = parseHlsPrebufferPlan(
+                    playlistUrl = cleanUrl,
+                    playlistText = primaryPlaylistText,
+                    maxSegments = MAX_FULL_HLS_SEGMENTS,
+                    preferLowerBandwidth = conserve
+                )
+                val variantUrl = plan.variantPlaylistUrl
+                if (!variantUrl.isNullOrBlank()) {
+                    if (!currentCoroutineContext().isActive) throw CancellationException("Full cache cancelled")
+                    val variantText = fetchAndCachePlaylist(sourceBundle, variantUrl)
+                        ?: return@withContext false
+                    plan = parseHlsPrebufferPlan(
+                        playlistUrl = variantUrl,
+                        playlistText = variantText,
+                        maxSegments = MAX_FULL_HLS_SEGMENTS,
+                        preferLowerBandwidth = conserve
+                    )
+                }
+                val audioAssets = if (!audioRenditionUrl.isNullOrBlank() && audioRenditionUrl != variantUrl) {
+                    if (!currentCoroutineContext().isActive) throw CancellationException("Full cache cancelled")
+                    val audioPlaylistText = fetchAndCachePlaylist(sourceBundle, audioRenditionUrl)
+                    if (!audioPlaylistText.isNullOrBlank()) {
+                        parseHlsPrebufferPlan(
+                            playlistUrl = audioRenditionUrl,
+                            playlistText = audioPlaylistText,
+                            maxSegments = MAX_FULL_HLS_SEGMENTS,
+                            preferLowerBandwidth = conserve
+                        ).assetUrls
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
+                val assets = (plan.assetUrls + audioAssets).distinct()
+                if (assets.isEmpty()) {
+                    onProgress?.invoke(1f)
+                    return@withContext false
+                }
+                val warmedKeys = Collections.synchronizedList(mutableListOf<String>())
+                val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
+                val totalCount = assets.size.coerceAtLeast(1)
+                val permits = if (conserve) 1 else 3
+                val gate = Semaphore(permits = permits)
+                coroutineScope {
+                    assets.map { assetUrl ->
+                        async(Dispatchers.IO) {
+                            gate.withPermit {
+                                if (!currentCoroutineContext().isActive) {
+                                    throw CancellationException("Full cache cancelled")
+                                }
+                                val assetSourceBundle = buildPrebufferCacheDataSource(cache, headers)
+                                val ok = cacheWholeAssetWithCap(
+                                    sourceBundle = assetSourceBundle,
+                                    url = assetUrl,
+                                    maxBytes = MAX_SINGLE_HLS_SEGMENT_BYTES
+                                )
+                                if (ok) warmedKeys.add(assetUrl)
+                                val done = completedCount.incrementAndGet()
+                                onProgress?.invoke((done.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f))
+                            }
+                        }
+                    }.awaitAll()
+                }
+                val allOk = warmedKeys.size >= assets.size
+                if (warmedKeys.isNotEmpty()) {
+                    val tracked = synchronized(warmedKeys) {
+                        buildList {
+                            add(cleanUrl)
+                            if (!variantUrl.isNullOrBlank()) add(variantUrl)
+                            if (!audioRenditionUrl.isNullOrBlank()) add(audioRenditionUrl)
+                            addAll(warmedKeys)
+                        }
+                    }
+                    rememberPrebufferedUrl(cleanUrl, tracked)
+                    synchronized(prebufferedUrls) {
+                        if (!variantUrl.isNullOrBlank()) {
+                            cachedHlsVariants[cleanUrl] = variantUrl
+                        }
+                        if (allOk) {
+                            fullyCachedUrls.add(cleanUrl)
+                        }
+                    }
+                }
+                allOk
+            } else {
+                var reachedSizeCap = false
+                val ok = cacheWholeAssetWithCap(
+                    sourceBundle = sourceBundle,
+                    url = cleanUrl,
+                    maxBytes = MAX_FULL_EPISODE_CACHE_BYTES,
+                    onBytesProgress = { reqLen, bytesCached ->
+                        if (bytesCached >= MAX_FULL_EPISODE_CACHE_BYTES) {
+                            reachedSizeCap = true
+                        }
+                        if (reqLen > 0L) {
+                            onProgress?.invoke((bytesCached.toFloat() / reqLen.toFloat()).coerceIn(0f, 1f))
+                        }
+                    }
+                )
+                if (ok) {
+                    rememberPrebufferedUrl(cleanUrl, listOf(cleanUrl))
+                    if (!reachedSizeCap) {
+                        synchronized(prebufferedUrls) { fullyCachedUrls.add(cleanUrl) }
+                        onProgress?.invoke(1f)
+                    }
+                }
+                ok && !reachedSizeCap
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val safeUrl = AuraSecurityGuard.maskSecretDomains(cleanUrl)
+            val safeMsg = AuraSecurityGuard.maskSecretDomains(e.message)
+            Log.d(TAG, "Full episode cache skipped for $safeUrl: $safeMsg")
+            false
+        }
+    }
+
+    fun isEpisodeFullyCached(context: Context, streamUrl: String): Boolean {
+        val cleanUrl = streamUrl.trim()
+        if (cleanUrl.startsWith("file://")) return true
+        val cache = getOrCreateCache(context) ?: return false
+        return isTrackedFullyCached(cache, cleanUrl)
+    }
+
+    internal fun getCachedHlsVariantUrl(masterPlaylistUrl: String): String? {
+        val cleanUrl = masterPlaylistUrl.trim()
+        if (cleanUrl.isBlank()) return null
+        return synchronized(prebufferedUrls) { cachedHlsVariants[cleanUrl] }
+    }
+
+    /**
+     * Reads a URL (playlist, key, or HLS segment) directly from Media3's SimpleCache in read-only
+     * mode (zero write-lock contention with ExoPlayer or full-episode caching), falling back to
+     * the shared OkHttp upstream when not yet cached.
+     */
+    internal suspend fun readAssetBytesFromCacheOrNetwork(
+        context: Context,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxBytes: Long = MAX_SINGLE_HLS_SEGMENT_BYTES
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank() || !cleanUrl.startsWith("http")) return@withContext null
+        val cache = getOrCreateCache(context) ?: return@withContext null
+        val sourceBundle = buildPrebufferCacheDataSource(cache, headers, readOnlyCache = true)
+        val ds = sourceBundle.cacheDataSource
+        val ctx = currentCoroutineContext()
+        val spec = DataSpec.Builder().setUri(cleanUrl.toUri()).build()
+        val out = ByteArrayOutputStream(16 * 1024)
+        val buf = ByteArray(16 * 1024)
+        val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) sourceBundle.cancelUpstream()
+        }
+        try {
+            if (!ctx.isActive) throw CancellationException("Cache read cancelled")
+            ds.open(spec)
+            var total = 0L
+            while (ctx.isActive) {
+                val n = ds.read(buf, 0, buf.size)
+                if (n == C.RESULT_END_OF_INPUT || n < 0) break
+                if (n > 0) {
+                    total += n
+                    if (total > maxBytes) return@withContext null
+                    out.write(buf, 0, n)
+                }
+            }
+            if (!ctx.isActive) throw CancellationException("Cache read cancelled")
+            out.toByteArray()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            if (!ctx.isActive) throw CancellationException("Cache read cancelled")
+            null
+        } finally {
+            cancelHandle?.dispose()
+            runCatching { ds.close() }
+        }
+    }
+
+    /**
+     * Copies a cached or streaming MP4 from Media3's SimpleCache (read-only cache mode so it never
+     * contends for write locks with active playback) to a local temporary file for audio demuxing.
+     */
+    internal suspend fun copyStreamFromCacheOrNetworkToFile(
+        context: Context,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        destFile: File,
+        maxBytes: Long = MAX_FULL_EPISODE_CACHE_BYTES
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank() || !cleanUrl.startsWith("http")) return@withContext false
+        val cache = getOrCreateCache(context) ?: return@withContext false
+        val sourceBundle = buildPrebufferCacheDataSource(cache, headers, readOnlyCache = true)
+        val ds = sourceBundle.cacheDataSource
+        val ctx = currentCoroutineContext()
+        val spec = DataSpec.Builder().setUri(cleanUrl.toUri()).build()
+        val buf = ByteArray(32 * 1024)
+        val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) sourceBundle.cancelUpstream()
+        }
+        try {
+            if (!ctx.isActive) throw CancellationException("Cache copy cancelled")
+            ds.open(spec)
+            var total = 0L
+            destFile.outputStream().buffered(64 * 1024).use { fos ->
+                while (ctx.isActive) {
+                    val n = ds.read(buf, 0, buf.size)
+                    if (n == C.RESULT_END_OF_INPUT || n < 0) break
+                    if (n > 0) {
+                        total += n
+                        if (total > maxBytes) break
+                        fos.write(buf, 0, n)
+                    }
+                }
+            }
+            if (!ctx.isActive) throw CancellationException("Cache copy cancelled")
+            total > 4096L
+        } catch (ce: CancellationException) {
+            runCatching { destFile.delete() }
+            throw ce
+        } catch (_: Exception) {
+            runCatching { destFile.delete() }
+            if (!ctx.isActive) throw CancellationException("Cache copy cancelled")
+            false
+        } finally {
+            cancelHandle?.dispose()
+            runCatching { ds.close() }
+        }
+    }
+
     fun cacheSizeBytes(context: Context): Long {
         val dir = cacheDir(context)
         val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
@@ -329,7 +602,9 @@ object EpisodePrebufferManager {
         val beforeBytes = cacheSizeBytes(context)
         synchronized(prebufferedUrls) {
             prebufferedUrls.clear()
+            fullyCachedUrls.clear()
             prebufferedCacheKeys.clear()
+            cachedHlsVariants.clear()
         }
         synchronized(cacheLock) {
             val active = simpleCache
@@ -354,6 +629,28 @@ object EpisodePrebufferManager {
         return (beforeBytes - afterBytes).coerceAtLeast(0L)
     }
 
+    private fun isTrackedFullyCached(cache: SimpleCache, url: String): Boolean {
+        val keysToCheck: List<String>? = synchronized(prebufferedUrls) {
+            if (!fullyCachedUrls.contains(url)) return false
+            prebufferedCacheKeys[url]?.toList() ?: listOf(url)
+        }
+        if (keysToCheck.isNullOrEmpty()) return false
+        val probeKeys = if (keysToCheck.size <= 3) {
+            keysToCheck
+        } else {
+            listOf(keysToCheck.first(), keysToCheck[keysToCheck.size / 2], keysToCheck.last())
+        }
+        val allPresent = probeKeys.all { key ->
+            runCatching { cache.getCachedBytes(key, 0L, 1L) > 0L }.getOrDefault(false)
+        }
+        if (!allPresent) {
+            synchronized(prebufferedUrls) {
+                fullyCachedUrls.remove(url)
+            }
+        }
+        return allPresent
+    }
+
     private fun isTrackedAndStillCached(cache: SimpleCache, url: String): Boolean {
         val keysToCheck: List<String>? = synchronized(prebufferedUrls) {
             if (!prebufferedUrls.contains(url)) return false
@@ -366,7 +663,9 @@ object EpisodePrebufferManager {
         if (!stillPresent) {
             synchronized(prebufferedUrls) {
                 prebufferedUrls.remove(url)
+                fullyCachedUrls.remove(url)
                 prebufferedCacheKeys.remove(url)
+                cachedHlsVariants.remove(url)
             }
         }
         return stillPresent
@@ -382,7 +681,9 @@ object EpisodePrebufferManager {
                 if (iter.hasNext()) {
                     val evicted = iter.next()
                     iter.remove()
+                    fullyCachedUrls.remove(evicted)
                     prebufferedCacheKeys.remove(evicted)
+                    cachedHlsVariants.remove(evicted)
                 }
             }
             prebufferedUrls.add(url)
@@ -401,7 +702,8 @@ object EpisodePrebufferManager {
 
     private fun buildPrebufferCacheDataSource(
         cache: SimpleCache,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        readOnlyCache: Boolean = false
     ): PrebufferDataSourceBundle {
         val props = HashMap<String, String>(headers.size + 3).apply {
             put("Referer", "${AuraApiClient.currentBase}/")
@@ -413,11 +715,14 @@ object EpisodePrebufferManager {
             .setUserAgent(DEFAULT_USER_AGENT)
             .setDefaultRequestProperties(props)
             .createDataSource()
-        val cacheDataSource = CacheDataSource.Factory()
+        val factory = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory { upstreamDataSource }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            .createDataSource()
+        if (readOnlyCache) {
+            factory.setCacheWriteDataSinkFactory(null)
+        }
+        val cacheDataSource = factory.createDataSource()
         return PrebufferDataSourceBundle(
             cacheDataSource = cacheDataSource,
             upstreamDataSource = upstreamDataSource
@@ -474,7 +779,8 @@ object EpisodePrebufferManager {
     private suspend fun cacheWholeAssetWithCap(
         sourceBundle: PrebufferDataSourceBundle,
         url: String,
-        maxBytes: Long
+        maxBytes: Long,
+        onBytesProgress: ((requestLength: Long, bytesCached: Long) -> Unit)? = null
     ): Boolean {
         val cacheDataSource = sourceBundle.cacheDataSource
         val ctx = currentCoroutineContext()
@@ -485,7 +791,8 @@ object EpisodePrebufferManager {
             .build()
         var writerRef: CacheWriter? = null
         var hitCap = false
-        val progressListener = CacheWriter.ProgressListener { _, bytesCached, _ ->
+        val progressListener = CacheWriter.ProgressListener { requestLength, bytesCached, _ ->
+            onBytesProgress?.invoke(requestLength, bytesCached)
             if (!ctx.isActive || bytesCached >= maxBytes) {
                 hitCap = bytesCached >= maxBytes
                 writerRef?.cancel()
@@ -647,7 +954,7 @@ object EpisodePrebufferManager {
             return match.groupValues.drop(1).firstOrNull { it.isNotBlank() }
         }
         var segmentsAdded = 0
-        val limit = maxSegments.coerceIn(1, 3)
+        val limit = maxSegments.coerceIn(1, MAX_FULL_HLS_SEGMENTS)
 
         for (line in lines) {
             when {

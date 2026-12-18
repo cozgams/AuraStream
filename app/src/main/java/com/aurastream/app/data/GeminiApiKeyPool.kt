@@ -1,0 +1,1906 @@
+package com.aurastream.app.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import android.util.Log
+import com.aurastream.app.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.roundToLong
+
+enum class AiKeyProvider(
+    val label: String,
+    val consoleUrl: String,
+    val keyPrefixHint: String
+) {
+    GEMINI(
+        label = "Gemini",
+        consoleUrl = "https://aistudio.google.com/apikey",
+        keyPrefixHint = "AIza..."
+    ),
+    GROQ(
+        label = "Groq Whisper",
+        consoleUrl = "https://console.groq.com/keys",
+        keyPrefixHint = "gsk_..."
+    )
+}
+
+/**
+ * Controls routing precedence between Firebase AI Logic and the user's API Key Pool on Personal Edition.
+ * Public Edition strictly uses the API Key Pool only (never Firebase AI Logic).
+ */
+enum class ApiKeyRoutingMode(val label: String) {
+    AUTO("Auto (Edition)"),
+    API_KEYS_FIRST("API Keys Main"),
+    FIREBASE_FIRST("Firebase Main")
+}
+
+enum class ApiKeyHealthStatus {
+    UNTESTED,
+    TESTING,
+    ACTIVE,
+    RATE_LIMITED,
+    INVALID,
+    ERROR
+}
+
+@Serializable
+internal data class StoredApiKeyRecord(
+    val id: String,
+    val label: String,
+    val encryptedKey: String,
+    val maskedPreview: String,
+    val keyFingerprint: String,
+    val enabled: Boolean = true,
+    val addedAtMs: Long = 0L,
+    val provider: String = AiKeyProvider.GEMINI.name
+) {
+    fun resolvedProvider(): AiKeyProvider =
+        AiKeyProvider.entries.firstOrNull { it.name.equals(provider, ignoreCase = true) }
+            ?: AiKeyProvider.GEMINI
+}
+
+@Serializable
+internal data class StoredApiKeyVault(
+    val routingMode: String = ApiKeyRoutingMode.AUTO.name,
+    val records: List<StoredApiKeyRecord> = emptyList()
+)
+
+/**
+ * UI-safe representation of a saved Gemini or Groq API key. Never contains the plaintext key.
+ */
+data class ApiKeyEntry(
+    val id: String,
+    val label: String,
+    val maskedKey: String,
+    val enabled: Boolean,
+    val provider: AiKeyProvider = AiKeyProvider.GEMINI,
+    val status: ApiKeyHealthStatus = ApiKeyHealthStatus.UNTESTED,
+    val lastLatencyMs: Long? = null,
+    val lastModel: String = "",
+    val lastError: String? = null,
+    val cooldownUntilMs: Long = 0L,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val addedAtMs: Long = 0L
+)
+
+data class ApiKeyPoolSnapshot(
+    val keys: List<ApiKeyEntry> = emptyList(),
+    val routingMode: ApiKeyRoutingMode = ApiKeyRoutingMode.AUTO,
+    val isPublicEdition: Boolean = BuildConfig.ADS_ENABLED,
+    val isTestingAll: Boolean = false,
+    val totalRoutedRequests: Long = 0L,
+    val lastActiveBackendLabel: String = "",
+    val activeAccountKey: String = LocalAccountStore.GUEST_ACCOUNT_KEY
+) {
+    val enabledCount: Int get() = keys.count { it.enabled }
+    val verifiedLiveCount: Int
+        get() = keys.count { it.enabled && it.status == ApiKeyHealthStatus.ACTIVE }
+    val activeHealthyCount: Int
+        get() {
+            val now = System.currentTimeMillis()
+            return keys.count {
+                it.enabled &&
+                    it.status != ApiKeyHealthStatus.INVALID &&
+                    it.cooldownUntilMs <= now
+            }
+        }
+    val coolingDownCount: Int
+        get() {
+            val now = System.currentTimeMillis()
+            return keys.count { it.enabled && it.cooldownUntilMs > now }
+        }
+    val invalidCount: Int get() = keys.count { it.enabled && it.status == ApiKeyHealthStatus.INVALID }
+
+    /**
+     * Public Edition ALWAYS routes exclusively through the user's API Key Pool (zero Firebase AI).
+     */
+    fun effectiveApiKeysPrimary(): Boolean {
+        if (isPublicEdition) return true
+        val hasCandidate = keys.any { it.enabled && it.status != ApiKeyHealthStatus.INVALID }
+        if (!hasCandidate) return false
+        return when (routingMode) {
+            ApiKeyRoutingMode.AUTO -> false
+            ApiKeyRoutingMode.API_KEYS_FIRST -> true
+            ApiKeyRoutingMode.FIREBASE_FIRST -> false
+        }
+    }
+}
+
+data class AddKeysResult(
+    val addedCount: Int,
+    val duplicateCount: Int,
+    val invalidFormatCount: Int,
+    val capReached: Boolean,
+    val addedIds: List<String> = emptyList()
+)
+
+data class AddAndVerifyKeysResult(
+    val addedLiveCount: Int,
+    val addedPendingCount: Int,
+    val rejectedDeadCount: Int,
+    val duplicateCount: Int,
+    val invalidFormatCount: Int,
+    val capReached: Boolean,
+    val lastErrorMessage: String? = null
+)
+
+class ApiKeyPoolExhaustedException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
+ * Per-account encrypted multi-API-key vault, live key tester, and round-robin failover router
+ * supporting both Google Gemini (`AIza...`) and Groq Whisper (`gsk_...`) for AI closed captions.
+ *
+ * Edition policy:
+ * - Personal Edition: Firebase AI Logic (Main) + API Key Pool (Backup), or API Keys Main.
+ * - Public Edition: Verified live API Keys ONLY (zero Firebase AI usage; dead keys rejected).
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+object GeminiApiKeyPool {
+
+    private const val TAG = "GeminiApiKeyPool"
+    private const val LEGACY_PREFS_NAME = "aurastream_ai_keys_vault"
+    private const val SCOPED_PREFS_PREFIX = "aurastream_ai_keys_vault_"
+    private const val KEY_VAULT_JSON = "vault_json_v1"
+    private const val KEY_LEGACY_MIGRATED = "legacy_vault_migrated_v1"
+    private const val KEYSTORE_ALIAS = "aurastream_gemini_apikey_aes_v1"
+    private const val ENC_PREFIX_GCM = "gcm1:"
+    private const val ENC_PREFIX_OBF = "obf1:"
+    private const val MAX_KEYS = 30
+    private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+    private const val DAILY_QUOTA_COOLDOWN_MS = 15 * 60_000L
+    private const val TRANSIENT_ERROR_COOLDOWN_MS = 15_000L
+    private const val REST_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    private const val GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+    private const val GROQ_TRANSLATIONS_URL = "https://api.groq.com/openai/v1/audio/translations"
+    const val GROQ_WHISPER_MODEL = "whisper-large-v3"
+    private const val LIVE_TEST_TIMEOUT_MS = 15_000L
+    private const val CHUNK_CALL_TIMEOUT_MS = 28_000L
+    private const val STREAM_EMIT_INTERVAL_MS = 120L
+
+    internal data class ModelSpec(
+        val modelName: String,
+        val thinkingLevel: String?
+    )
+
+    internal val MODEL_CASCADE = listOf(
+        ModelSpec("gemini-4-hydrogen", "LOW"),
+        ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
+        ModelSpec("gemini-3.8-flash", "LOW"),
+        ModelSpec("gemini-flash-latest", null)
+    )
+
+    internal data class RestCallResult(
+        val httpCode: Int,
+        val responseText: String,
+        val errorBody: String = "",
+        val latencyMs: Long = 0L,
+        val transportException: Throwable? = null,
+        val retryAfterMs: Long? = null
+    )
+
+    private data class RuntimeKeyHealth(
+        val status: ApiKeyHealthStatus = ApiKeyHealthStatus.UNTESTED,
+        val lastLatencyMs: Long? = null,
+        val lastModel: String = "",
+        val lastError: String? = null,
+        val cooldownUntilMs: Long = 0L,
+        val successCount: Int = 0,
+        val failureCount: Int = 0
+    )
+
+    private val SECRET_KEY_REGEX = Regex("""(?:AIza[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z_\-]{10,})""")
+    private val SPLIT_DELIMITERS_REGEX = Regex("""[\r\n,;\s]+""")
+    private val SAFE_ACCOUNT_CHARS = Regex("""[^A-Za-z0-9_\-]""")
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val stateLock = Any()
+    private val initialized = AtomicBoolean(false)
+    private val roundRobinCursor = AtomicInteger(0)
+    private val totalRoutedCounter = AtomicLong(0L)
+    private val runtimeHealth = ConcurrentHashMap<String, RuntimeKeyHealth>()
+    private var cachedRecords: List<StoredApiKeyRecord> = emptyList()
+    private var cachedRoutingMode: ApiKeyRoutingMode = ApiKeyRoutingMode.AUTO
+    private var currentAccountKey: String = LocalAccountStore.GUEST_ACCOUNT_KEY
+    private var lastBackendLabel: String = ""
+    private var testingAllInProgress: Boolean = false
+    private var appContextRef: Context? = null
+
+    private val _stateFlow = MutableStateFlow(ApiKeyPoolSnapshot())
+    val stateFlow: StateFlow<ApiKeyPoolSnapshot> = _stateFlow.asStateFlow()
+
+    // Test hooks for deterministic JVM unit testing without live network calls
+    internal var testHttpExecutorOverride: (suspend (apiKey: String, model: String, isLiveTest: Boolean) -> RestCallResult)? = null
+    internal var testEditionOverride: Boolean? = null
+
+    internal fun currentIsPublicEdition(): Boolean = testEditionOverride ?: BuildConfig.ADS_ENABLED
+
+    fun detectProviderFromKey(rawKey: String): AiKeyProvider {
+        val clean = rawKey.trim()
+        return if (clean.startsWith("gsk_", ignoreCase = true)) {
+            AiKeyProvider.GROQ
+        } else {
+            AiKeyProvider.GEMINI
+        }
+    }
+
+    private fun normalizeAccountKey(accountKey: String): String {
+        val sanitized = SAFE_ACCOUNT_CHARS.replace(accountKey.trim(), "_").take(80)
+        return sanitized.ifBlank { LocalAccountStore.GUEST_ACCOUNT_KEY }
+    }
+
+    private fun prefsNameForAccount(accountKey: String): String =
+        SCOPED_PREFS_PREFIX + normalizeAccountKey(accountKey)
+
+    fun initialize(context: Context) {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        if (initialized.compareAndSet(false, true)) {
+            loadFromDiskLocked(appCtx, currentAccountKey)
+        }
+    }
+
+    /**
+     * Switches the active per-account encrypted key vault when signing in or changing accounts.
+     */
+    fun setActiveAccount(context: Context, accountKey: String) {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        val normalized = normalizeAccountKey(accountKey)
+        synchronized(stateLock) {
+            if (initialized.get() && currentAccountKey == normalized) return
+            initialized.set(true)
+            currentAccountKey = normalized
+            runtimeHealth.clear()
+            cachedRecords = emptyList()
+            cachedRoutingMode = ApiKeyRoutingMode.AUTO
+            lastBackendLabel = ""
+            totalRoutedCounter.set(0L)
+            loadFromDiskLocked(appCtx, normalized)
+        }
+    }
+
+    private fun loadFromDiskLocked(context: Context, accountKey: String) {
+        synchronized(stateLock) {
+            val prefsName = prefsNameForAccount(accountKey)
+            val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            var raw = prefs.getString(KEY_VAULT_JSON, null)
+
+            // One-time migration from legacy unscoped vault into first non-guest account (or guest fallback)
+            if (raw.isNullOrBlank()) {
+                val legacyPrefs = context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+                val alreadyMigrated = legacyPrefs.getBoolean(KEY_LEGACY_MIGRATED, false)
+                val legacyRaw = if (!alreadyMigrated) legacyPrefs.getString(KEY_VAULT_JSON, null) else null
+                if (!legacyRaw.isNullOrBlank() && accountKey != LocalAccountStore.GUEST_ACCOUNT_KEY) {
+                    prefs.edit().putString(KEY_VAULT_JSON, legacyRaw).apply()
+                    legacyPrefs.edit().putBoolean(KEY_LEGACY_MIGRATED, true).apply()
+                    raw = legacyRaw
+                }
+            }
+
+            if (!raw.isNullOrBlank()) {
+                val parsed = runCatching { json.decodeFromString<StoredApiKeyVault>(raw) }.getOrNull()
+                if (parsed != null) {
+                    cachedRoutingMode = runCatching { ApiKeyRoutingMode.valueOf(parsed.routingMode) }
+                        .getOrDefault(ApiKeyRoutingMode.AUTO)
+                    cachedRecords = parsed.records.take(MAX_KEYS)
+                }
+            }
+            publishSnapshotLocked()
+        }
+    }
+
+    private fun persistToDiskLocked(context: Context?) {
+        val ctx = context ?: appContextRef ?: return
+        val vault = StoredApiKeyVault(
+            routingMode = cachedRoutingMode.name,
+            records = cachedRecords
+        )
+        val encoded = runCatching { json.encodeToString(vault) }.getOrNull() ?: return
+        ctx.getSharedPreferences(prefsNameForAccount(currentAccountKey), Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VAULT_JSON, encoded)
+            .apply()
+    }
+
+    private fun publishSnapshotLocked() {
+        val entries = cachedRecords.map { rec ->
+            val health = runtimeHealth[rec.id] ?: RuntimeKeyHealth()
+            ApiKeyEntry(
+                id = rec.id,
+                label = rec.label,
+                maskedKey = rec.maskedPreview,
+                enabled = rec.enabled,
+                provider = rec.resolvedProvider(),
+                status = health.status,
+                lastLatencyMs = health.lastLatencyMs,
+                lastModel = health.lastModel,
+                lastError = health.lastError,
+                cooldownUntilMs = health.cooldownUntilMs,
+                successCount = health.successCount,
+                failureCount = health.failureCount,
+                addedAtMs = rec.addedAtMs
+            )
+        }
+        _stateFlow.value = ApiKeyPoolSnapshot(
+            keys = entries,
+            routingMode = cachedRoutingMode,
+            isPublicEdition = currentIsPublicEdition(),
+            isTestingAll = testingAllInProgress,
+            totalRoutedRequests = totalRoutedCounter.get(),
+            lastActiveBackendLabel = lastBackendLabel,
+            activeAccountKey = currentAccountKey
+        )
+    }
+
+    fun maskApiKey(rawKey: String): String {
+        val trimmed = rawKey.trim()
+        if (trimmed.length <= 10) return "••••"
+        val prefix = trimmed.take(6)
+        val suffix = trimmed.takeLast(4)
+        return "$prefix••••$suffix"
+    }
+
+    fun redactSecrets(message: String?): String {
+        if (message.isNullOrBlank()) return ""
+        return SECRET_KEY_REGEX.replace(message, "[REDACTED_KEY]")
+    }
+
+    private fun fingerprintKey(rawKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(rawKey.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(Locale.US, it) }.take(24)
+    }
+
+    private fun isValidCandidateKey(candidate: String): Boolean {
+        if (candidate.length < 20 || candidate.length > 160) return false
+        if (candidate.any { it.isWhitespace() }) return false
+        return candidate.all { it.code in 33..126 }
+    }
+
+    private fun getOrCreateKeystoreKey(): SecretKey? {
+        return runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+            if (existing != null) return@runCatching existing
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            val spec = KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            keyGenerator.generateKey()
+        }.getOrNull()
+    }
+
+    private fun encryptKey(plainKey: String): String {
+        val secretKey = getOrCreateKeystoreKey()
+        if (secretKey != null) {
+            val encrypted = runCatching {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+                val iv = cipher.iv
+                val ct = cipher.doFinal(plainKey.toByteArray(StandardCharsets.UTF_8))
+                val combined = ByteArray(1 + iv.size + ct.size)
+                combined[0] = iv.size.toByte()
+                System.arraycopy(iv, 0, combined, 1, iv.size)
+                System.arraycopy(ct, 0, combined, 1 + iv.size, ct.size)
+                ENC_PREFIX_GCM + Base64.encodeToString(combined, Base64.NO_WRAP)
+            }.getOrNull()
+            if (encrypted != null) return encrypted
+        }
+        val raw = plainKey.toByteArray(StandardCharsets.UTF_8)
+        val mask = "AuraStreamKeyVault2026".toByteArray(StandardCharsets.UTF_8)
+        val xored = ByteArray(raw.size) { i -> (raw[i].toInt() xor mask[i % mask.size].toInt()).toByte() }
+        return ENC_PREFIX_OBF + Base64.encodeToString(xored, Base64.NO_WRAP)
+    }
+
+    private fun decryptKey(stored: String): String? {
+        if (stored.startsWith(ENC_PREFIX_GCM)) {
+            val secretKey = getOrCreateKeystoreKey() ?: return null
+            return runCatching {
+                val payload = Base64.decode(stored.removePrefix(ENC_PREFIX_GCM), Base64.NO_WRAP)
+                if (payload.size < 14) return@runCatching null
+                val ivLen = payload[0].toInt() and 0xFF
+                if (ivLen < 12 || payload.size <= 1 + ivLen) return@runCatching null
+                val iv = payload.copyOfRange(1, 1 + ivLen)
+                val ct = payload.copyOfRange(1 + ivLen, payload.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+                String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+            }.getOrNull()
+        }
+        if (stored.startsWith(ENC_PREFIX_OBF)) {
+            return runCatching {
+                val xored = Base64.decode(stored.removePrefix(ENC_PREFIX_OBF), Base64.NO_WRAP)
+                val mask = "AuraStreamKeyVault2026".toByteArray(StandardCharsets.UTF_8)
+                val raw = ByteArray(xored.size) { i -> (xored[i].toInt() xor mask[i % mask.size].toInt()).toByte() }
+                String(raw, StandardCharsets.UTF_8)
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun normalizeBulkKeyToken(rawToken: String): String {
+        val stripped = rawToken.trim().trim('"', '\'', '`', ' ')
+        val eqIdx = stripped.indexOf('=')
+        if (eqIdx in 1 until (stripped.length - 1)) {
+            val rhs = stripped.substring(eqIdx + 1).trim().trim('"', '\'', '`', ' ')
+            if (rhs.length >= 20) return rhs
+        }
+        return stripped
+    }
+
+    /**
+     * Adds one or multiple Gemini / Groq API keys into the per-account encrypted vault.
+     */
+    fun addKeys(context: Context, rawInput: String, customLabel: String = ""): AddKeysResult {
+        initialize(context)
+        val tokens = SPLIT_DELIMITERS_REGEX.split(rawInput)
+            .map { normalizeBulkKeyToken(it) }
+            .filter { it.isNotEmpty() }
+
+        var added = 0
+        var duplicates = 0
+        var invalid = 0
+        var capReached = false
+        val addedIds = mutableListOf<String>()
+
+        synchronized(stateLock) {
+            val existingFingerprints = cachedRecords.map { it.keyFingerprint }.toMutableSet()
+            val updated = cachedRecords.toMutableList()
+            val cleanBaseLabel = customLabel.trim().take(28)
+
+            for (token in tokens) {
+                if (!isValidCandidateKey(token)) {
+                    invalid++
+                    continue
+                }
+                val fp = fingerprintKey(token)
+                if (!existingFingerprints.add(fp)) {
+                    duplicates++
+                    continue
+                }
+                if (updated.size >= MAX_KEYS) {
+                    capReached = true
+                    break
+                }
+                val provider = detectProviderFromKey(token)
+                val ordinal = updated.size + 1
+                val resolvedLabel = when {
+                    cleanBaseLabel.isNotBlank() && tokens.size == 1 -> cleanBaseLabel
+                    cleanBaseLabel.isNotBlank() -> "$cleanBaseLabel #$ordinal"
+                    else -> "${provider.label} Key $ordinal"
+                }
+                val newId = UUID.randomUUID().toString()
+                val rec = StoredApiKeyRecord(
+                    id = newId,
+                    label = resolvedLabel,
+                    encryptedKey = encryptKey(token),
+                    maskedPreview = maskApiKey(token),
+                    keyFingerprint = fp,
+                    enabled = true,
+                    addedAtMs = System.currentTimeMillis(),
+                    provider = provider.name
+                )
+                updated.add(rec)
+                addedIds.add(newId)
+                added++
+            }
+
+            if (added > 0) {
+                cachedRecords = updated
+                persistToDiskLocked(context)
+                publishSnapshotLocked()
+            }
+        }
+        return AddKeysResult(added, duplicates, invalid, capReached, addedIds)
+    }
+
+    /**
+     * Adds key(s) and runs live verification right away.
+     * On Public Edition (`rejectDeadKeys = true`), any key that fails live probing (401/403/invalid/unreachable)
+     * is rejected and automatically removed so dead keys cannot unlock AI captions.
+     */
+    suspend fun addAndVerifyKeys(
+        context: Context,
+        rawInput: String,
+        customLabel: String = "",
+        rejectDeadKeys: Boolean = currentIsPublicEdition()
+    ): AddAndVerifyKeysResult {
+        val addRes = addKeys(context, rawInput, customLabel)
+        if (addRes.addedIds.isEmpty()) {
+            return AddAndVerifyKeysResult(
+                addedLiveCount = 0,
+                addedPendingCount = 0,
+                rejectedDeadCount = 0,
+                duplicateCount = addRes.duplicateCount,
+                invalidFormatCount = addRes.invalidFormatCount,
+                capReached = addRes.capReached
+            )
+        }
+
+        val testedResults = coroutineScope {
+            val sem = Semaphore(4)
+            addRes.addedIds.map { id ->
+                async {
+                    sem.withPermit {
+                        id to testSingleKey(id)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        var liveCount = 0
+        var pendingCount = 0
+        var rejectedCount = 0
+        var lastErr: String? = null
+        val idsToRemove = mutableListOf<String>()
+
+        for ((id, entry) in testedResults) {
+            val status = entry?.status ?: ApiKeyHealthStatus.ERROR
+            val isLive = status == ApiKeyHealthStatus.ACTIVE || status == ApiKeyHealthStatus.RATE_LIMITED
+            val isDead = status == ApiKeyHealthStatus.INVALID || status == ApiKeyHealthStatus.ERROR
+            if (isLive) {
+                liveCount++
+            } else if (rejectDeadKeys && isDead) {
+                idsToRemove.add(id)
+                rejectedCount++
+                if (!entry?.lastError.isNullOrBlank()) {
+                    lastErr = entry?.lastError
+                }
+            } else {
+                pendingCount++
+            }
+        }
+
+        if (idsToRemove.isNotEmpty()) {
+            synchronized(stateLock) {
+                val removeSet = idsToRemove.toSet()
+                cachedRecords = cachedRecords.filterNot { it.id in removeSet }
+                idsToRemove.forEach { runtimeHealth.remove(it) }
+                persistToDiskLocked(context)
+                publishSnapshotLocked()
+            }
+        }
+
+        return AddAndVerifyKeysResult(
+            addedLiveCount = liveCount,
+            addedPendingCount = pendingCount,
+            rejectedDeadCount = rejectedCount,
+            duplicateCount = addRes.duplicateCount,
+            invalidFormatCount = addRes.invalidFormatCount,
+            capReached = addRes.capReached,
+            lastErrorMessage = lastErr
+        )
+    }
+
+    fun exportKeysForCloudSync(): List<SyncablePlainApiKey> {
+        synchronized(stateLock) {
+            return cachedRecords.mapNotNull { rec ->
+                val plain = decryptKey(rec.encryptedKey) ?: return@mapNotNull null
+                SyncablePlainApiKey(
+                    id = rec.id,
+                    label = rec.label,
+                    providerName = rec.resolvedProvider().name,
+                    plainKey = plain,
+                    maskedPreview = rec.maskedPreview,
+                    keyFingerprint = rec.keyFingerprint,
+                    enabled = rec.enabled,
+                    addedAtMs = rec.addedAtMs
+                )
+            }
+        }
+    }
+
+    /**
+     * Merges decrypted API keys restored from Cloud Firestore into the active account's local
+     * Android Keystore-encrypted vault without creating fingerprint duplicates.
+     * Returns number of newly added or updated keys.
+     */
+    fun importKeysFromCloud(
+        context: Context,
+        cloudKeys: List<RestoredCloudApiKey>,
+        routingModeFromCloud: ApiKeyRoutingMode? = null
+    ): Int {
+        initialize(context)
+        synchronized(stateLock) {
+            var changedCount = 0
+            val byFingerprint = cachedRecords.associateBy { it.keyFingerprint }.toMutableMap()
+            val orderedIds = cachedRecords.map { it.keyFingerprint }.toMutableList()
+
+            for (ck in cloudKeys) {
+                val plain = ck.plainKey.trim()
+                if (!isValidCandidateKey(plain)) continue
+                val fp = ck.keyFingerprint.ifBlank { fingerprintKey(plain) }
+                val provider = if (ck.providerName.equals("GROQ", ignoreCase = true) ||
+                    plain.startsWith("gsk_", ignoreCase = true)
+                ) {
+                    AiKeyProvider.GROQ
+                } else {
+                    AiKeyProvider.GEMINI
+                }
+                val existing = byFingerprint[fp]
+                if (existing == null) {
+                    if (byFingerprint.size >= MAX_KEYS) continue
+                    byFingerprint[fp] = StoredApiKeyRecord(
+                        id = ck.id.ifBlank { UUID.randomUUID().toString() },
+                        label = ck.label.trim().take(28).ifBlank { "${provider.label} Key" },
+                        encryptedKey = encryptKey(plain),
+                        maskedPreview = maskApiKey(plain),
+                        keyFingerprint = fp,
+                        enabled = ck.enabled,
+                        addedAtMs = ck.addedAtMs,
+                        provider = provider.name
+                    )
+                    orderedIds.add(fp)
+                    changedCount++
+                } else {
+                    val mergedEnabled = ck.enabled
+                    val mergedLabel = ck.label.trim().take(28).ifBlank { existing.label }
+                    if (existing.enabled != mergedEnabled || existing.label != mergedLabel) {
+                        byFingerprint[fp] = existing.copy(
+                            enabled = mergedEnabled,
+                            label = mergedLabel,
+                            provider = provider.name
+                        )
+                        changedCount++
+                    }
+                }
+            }
+
+            if (routingModeFromCloud != null && cachedRoutingMode != routingModeFromCloud) {
+                cachedRoutingMode = routingModeFromCloud
+                changedCount++
+            }
+
+            if (changedCount > 0) {
+                cachedRecords = orderedIds.mapNotNull { byFingerprint[it] }.take(MAX_KEYS)
+                persistToDiskLocked(context)
+                publishSnapshotLocked()
+            }
+            return changedCount
+        }
+    }
+
+    fun removeKey(context: Context, keyId: String) {
+        initialize(context)
+        synchronized(stateLock) {
+            val next = cachedRecords.filterNot { it.id == keyId }
+            if (next.size == cachedRecords.size) return
+            cachedRecords = next
+            runtimeHealth.remove(keyId)
+            persistToDiskLocked(context)
+            publishSnapshotLocked()
+        }
+    }
+
+    fun removeInvalidKeys(context: Context): Int {
+        initialize(context)
+        synchronized(stateLock) {
+            val invalidIds = cachedRecords
+                .filter { rec -> runtimeHealth[rec.id]?.status == ApiKeyHealthStatus.INVALID }
+                .map { it.id }
+                .toSet()
+            if (invalidIds.isEmpty()) return 0
+            cachedRecords = cachedRecords.filterNot { it.id in invalidIds }
+            invalidIds.forEach { runtimeHealth.remove(it) }
+            persistToDiskLocked(context)
+            publishSnapshotLocked()
+            return invalidIds.size
+        }
+    }
+
+    fun renameKey(context: Context, keyId: String, newLabel: String): Boolean {
+        initialize(context)
+        val clean = newLabel.trim().take(28)
+        if (clean.isEmpty()) return false
+        synchronized(stateLock) {
+            var changed = false
+            cachedRecords = cachedRecords.map { rec ->
+                if (rec.id == keyId && rec.label != clean) {
+                    changed = true
+                    rec.copy(label = clean)
+                } else {
+                    rec
+                }
+            }
+            if (changed) {
+                persistToDiskLocked(context)
+                publishSnapshotLocked()
+            }
+            return changed
+        }
+    }
+
+    fun setKeyEnabled(context: Context, keyId: String, enabled: Boolean) {
+        initialize(context)
+        synchronized(stateLock) {
+            var changed = false
+            cachedRecords = cachedRecords.map { rec ->
+                if (rec.id == keyId && rec.enabled != enabled) {
+                    changed = true
+                    rec.copy(enabled = enabled)
+                } else {
+                    rec
+                }
+            }
+            if (changed) {
+                if (enabled) {
+                    val prev = runtimeHealth[keyId]
+                    if (prev != null && prev.cooldownUntilMs > 0L) {
+                        runtimeHealth[keyId] = prev.copy(cooldownUntilMs = 0L)
+                    }
+                }
+                persistToDiskLocked(context)
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    fun setRoutingMode(context: Context, mode: ApiKeyRoutingMode) {
+        initialize(context)
+        synchronized(stateLock) {
+            if (cachedRoutingMode == mode) return
+            cachedRoutingMode = mode
+            persistToDiskLocked(context)
+            publishSnapshotLocked()
+        }
+    }
+
+    fun clearAllCooldowns() {
+        synchronized(stateLock) {
+            runtimeHealth.keys.toList().forEach { id ->
+                val cur = runtimeHealth[id] ?: return@forEach
+                if (cur.cooldownUntilMs > 0L ||
+                    cur.status == ApiKeyHealthStatus.RATE_LIMITED ||
+                    cur.status == ApiKeyHealthStatus.ERROR
+                ) {
+                    runtimeHealth[id] = cur.copy(
+                        status = if (cur.successCount > 0) ApiKeyHealthStatus.ACTIVE else ApiKeyHealthStatus.UNTESTED,
+                        cooldownUntilMs = 0L,
+                        lastError = null
+                    )
+                }
+            }
+            publishSnapshotLocked()
+        }
+    }
+
+    fun shouldUseApiKeysFirst(isPublicEdition: Boolean = currentIsPublicEdition()): Boolean {
+        if (isPublicEdition) return true
+        synchronized(stateLock) {
+            val hasCandidate = cachedRecords.any { rec ->
+                rec.enabled && runtimeHealth[rec.id]?.status != ApiKeyHealthStatus.INVALID
+            }
+            if (!hasCandidate) return false
+            return when (cachedRoutingMode) {
+                ApiKeyRoutingMode.AUTO -> false
+                ApiKeyRoutingMode.API_KEYS_FIRST -> true
+                ApiKeyRoutingMode.FIREBASE_FIRST -> false
+            }
+        }
+    }
+
+    fun hasUsableKeys(nowMs: Long = System.currentTimeMillis()): Boolean {
+        synchronized(stateLock) {
+            return cachedRecords.any { rec ->
+                if (!rec.enabled) return@any false
+                val h = runtimeHealth[rec.id]
+                h == null || h.status != ApiKeyHealthStatus.INVALID
+            }
+        }
+    }
+
+    fun hasVerifiedLiveKeys(): Boolean {
+        synchronized(stateLock) {
+            return cachedRecords.any { rec ->
+                if (!rec.enabled) return@any false
+                val h = runtimeHealth[rec.id] ?: return@any false
+                h.status == ApiKeyHealthStatus.ACTIVE ||
+                    (h.status == ApiKeyHealthStatus.RATE_LIMITED && h.successCount > 0)
+            }
+        }
+    }
+
+    internal fun recordFirebaseBackendUsed() {
+        synchronized(stateLock) {
+            lastBackendLabel = "Firebase AI Logic"
+            publishSnapshotLocked()
+        }
+    }
+
+    private fun buildCandidateOrder(nowMs: Long): List<StoredApiKeyRecord> {
+        val enabledNonInvalid = synchronized(stateLock) {
+            cachedRecords.filter { rec ->
+                rec.enabled && runtimeHealth[rec.id]?.status != ApiKeyHealthStatus.INVALID
+            }
+        }
+        if (enabledNonInvalid.isEmpty()) return emptyList()
+
+        val ready = mutableListOf<StoredApiKeyRecord>()
+        val cooling = mutableListOf<Pair<StoredApiKeyRecord, Long>>()
+        for (rec in enabledNonInvalid) {
+            val until = runtimeHealth[rec.id]?.cooldownUntilMs ?: 0L
+            if (until <= nowMs) {
+                ready.add(rec)
+            } else {
+                cooling.add(rec to until)
+            }
+        }
+
+        val orderedReady = if (ready.size > 1) {
+            val start = (roundRobinCursor.getAndIncrement() and Int.MAX_VALUE) % ready.size
+            ready.drop(start) + ready.take(start)
+        } else {
+            ready
+        }
+        val orderedCooling = cooling.sortedBy { it.second }.map { it.first }
+        return orderedReady + orderedCooling
+    }
+
+    private fun updateKeyHealth(
+        keyId: String,
+        backendLabel: String? = null,
+        transform: (RuntimeKeyHealth) -> RuntimeKeyHealth
+    ) {
+        synchronized(stateLock) {
+            val current = runtimeHealth[keyId] ?: RuntimeKeyHealth()
+            runtimeHealth[keyId] = transform(current)
+            if (backendLabel != null) {
+                lastBackendLabel = backendLabel
+            }
+            publishSnapshotLocked()
+        }
+    }
+
+    private fun parseRetryAfterHeaderMs(rawHeader: String?): Long? {
+        val sec = rawHeader?.trim()?.toLongOrNull() ?: return null
+        if (sec <= 0L) return null
+        return (sec * 1000L).coerceIn(5_000L, DAILY_QUOTA_COOLDOWN_MS)
+    }
+
+    private fun resolveCooldownDurationMs(
+        status: ApiKeyHealthStatus,
+        errorBody: String,
+        retryAfterMs: Long?
+    ): Long {
+        if (retryAfterMs != null && status == ApiKeyHealthStatus.RATE_LIMITED) {
+            return retryAfterMs
+        }
+        return when (status) {
+            ApiKeyHealthStatus.RATE_LIMITED -> {
+                val isDaily = errorBody.lowercase(Locale.US).let { "per day" in it || "daily" in it || "rpd" in it }
+                if (isDaily) DAILY_QUOTA_COOLDOWN_MS else RATE_LIMIT_COOLDOWN_MS
+            }
+            ApiKeyHealthStatus.INVALID -> 0L
+            else -> TRANSIENT_ERROR_COOLDOWN_MS
+        }
+    }
+
+    private fun classifyHttpFailure(
+        code: Int,
+        errorBody: String,
+        retryAfterMs: Long? = null
+    ): Pair<ApiKeyHealthStatus, String> {
+        val lower = errorBody.lowercase(Locale.US)
+        val cleanSnippet = extractApiErrorMessage(errorBody)
+        return when {
+            code == 429 || "resource_exhausted" in lower || "quota" in lower || "rate limit" in lower -> {
+                val isDaily = "per day" in lower || "daily" in lower || "rpd" in lower
+                val msg = when {
+                    isDaily -> "Daily quota reached (rotating to next key)"
+                    retryAfterMs != null -> "Rate limited 429 (cooldown ${retryAfterMs / 1000L}s)"
+                    else -> "Rate limited 429 (cooldown 60s)"
+                }
+                ApiKeyHealthStatus.RATE_LIMITED to msg
+            }
+            code == 401 || code == 403 ||
+                (code == 400 && (
+                    "api_key_invalid" in lower ||
+                        "api key not valid" in lower ||
+                        "invalid api key" in lower ||
+                        "invalid_api_key" in lower ||
+                        "expired" in lower
+                    )) -> {
+                ApiKeyHealthStatus.INVALID to (
+                    cleanSnippet.ifBlank { "Dead or invalid API key (HTTP $code)" }
+                )
+            }
+            else -> {
+                ApiKeyHealthStatus.ERROR to (
+                    cleanSnippet.ifBlank { "HTTP $code error" }
+                )
+            }
+        }
+    }
+
+    private fun extractApiErrorMessage(rawBody: String): String {
+        val redacted = redactSecrets(rawBody).trim()
+        if (redacted.isEmpty()) return ""
+        val parsed = runCatching {
+            val root = JSONObject(redacted)
+            root.optJSONObject("error")?.optString("message").orEmpty()
+                .ifBlank { root.optString("message").orEmpty() }
+        }.getOrNull()
+        val chosen = if (!parsed.isNullOrBlank()) parsed else redacted
+        return chosen.replace('\n', ' ').trim().take(120)
+    }
+
+    private fun isModelNotFound(code: Int, errorBody: String): Boolean {
+        if (code == 404) return true
+        val lower = errorBody.lowercase(Locale.US)
+        return code == 400 && ("not found" in lower || "not supported for generatecontent" in lower)
+    }
+
+    private suspend fun invokeGeminiSubtitleModelAttempt(
+        plainKey: String,
+        spec: ModelSpec,
+        audioBase64: String,
+        mimeType: String,
+        systemInstruction: String,
+        promptText: String,
+        onStreamText: ((String) -> Unit)?
+    ): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        return try {
+            withTimeout(CHUNK_CALL_TIMEOUT_MS) {
+                val override = testHttpExecutorOverride
+                if (override != null) {
+                    override(plainKey, spec.modelName, false)
+                } else {
+                    executeSubtitleRestStream(
+                        apiKey = plainKey,
+                        spec = spec,
+                        audioBase64 = audioBase64,
+                        mimeType = mimeType,
+                        systemInstruction = systemInstruction,
+                        promptText = promptText,
+                        onStreamText = onStreamText
+                    )
+                }
+            }
+        } catch (ce: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            RestCallResult(
+                httpCode = 408,
+                responseText = "",
+                errorBody = "Request timed out",
+                latencyMs = System.currentTimeMillis() - startMs,
+                transportException = ce
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            RestCallResult(
+                httpCode = 0,
+                responseText = "",
+                errorBody = redactSecrets(t.message ?: t.javaClass.simpleName),
+                latencyMs = System.currentTimeMillis() - startMs,
+                transportException = t
+            )
+        }
+    }
+
+    private suspend fun invokeGroqTranslationAttempt(
+        plainKey: String,
+        audioBytes: ByteArray,
+        mimeType: String,
+        promptText: String
+    ): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        return try {
+            withTimeout(CHUNK_CALL_TIMEOUT_MS) {
+                val override = testHttpExecutorOverride
+                val rawResult = if (override != null) {
+                    override(plainKey, GROQ_WHISPER_MODEL, false)
+                } else {
+                    executeGroqTranslationsRest(
+                        apiKey = plainKey,
+                        audioBytes = audioBytes,
+                        mimeType = mimeType,
+                        promptText = promptText
+                    )
+                }
+                if (rawResult.httpCode in 200..299 && rawResult.responseText.isNotBlank()) {
+                    rawResult.copy(
+                        responseText = normalizeGroqVerboseResponseToCueJson(rawResult.responseText)
+                    )
+                } else {
+                    rawResult
+                }
+            }
+        } catch (ce: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            RestCallResult(
+                httpCode = 408,
+                responseText = "",
+                errorBody = "Groq Whisper request timed out",
+                latencyMs = System.currentTimeMillis() - startMs,
+                transportException = ce
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            RestCallResult(
+                httpCode = 0,
+                responseText = "",
+                errorBody = redactSecrets(t.message ?: t.javaClass.simpleName),
+                latencyMs = System.currentTimeMillis() - startMs,
+                transportException = t
+            )
+        }
+    }
+
+    /**
+     * Converts Groq Whisper `verbose_json` (`/audio/translations`) response into canonical
+     * `{"detectedLanguage": ..., "cues": [{"startMs": ..., "endMs": ..., "text": ...}]}`.
+     * Passes through untouched if already formatted with a `"cues"` array.
+     */
+    internal fun normalizeGroqVerboseResponseToCueJson(rawBody: String): String {
+        val trimmed = rawBody.trim()
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return trimmed
+        if (obj.has("cues")) return trimmed
+
+        val rawLang = obj.optString("language", "").trim()
+        val normalizedLang = if (rawLang.isNotBlank()) {
+            rawLang.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString() }
+        } else {
+            ""
+        }
+        val cuesArr = JSONArray()
+        val segments = obj.optJSONArray("segments")
+        if (segments != null && segments.length() > 0) {
+            for (i in 0 until segments.length()) {
+                val seg = segments.optJSONObject(i) ?: continue
+                val segText = seg.optString("text", "").trim()
+                if (segText.isEmpty()) continue
+                val startSec = seg.optDouble("start", 0.0).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+                val endSecRaw = seg.optDouble("end", startSec + 2.0)
+                val endSec = if (endSecRaw.isFinite() && endSecRaw > startSec) endSecRaw else startSec + 2.0
+                val startMs = (startSec * 1000.0).roundToLong().coerceAtLeast(0L)
+                val endMs = (endSec * 1000.0).roundToLong().coerceAtLeast(startMs + 350L)
+                cuesArr.put(
+                    JSONObject().apply {
+                        put("startMs", startMs)
+                        put("endMs", endMs)
+                        put("text", segText)
+                    }
+                )
+            }
+        } else {
+            val fullText = obj.optString("text", "").trim()
+            if (fullText.isNotEmpty()) {
+                cuesArr.put(
+                    JSONObject().apply {
+                        put("startMs", 0L)
+                        put("endMs", 4_500L)
+                        put("text", fullText)
+                    }
+                )
+            }
+        }
+
+        return JSONObject().apply {
+            put("detectedLanguage", normalizedLang)
+            put("cues", cuesArr)
+        }.toString()
+    }
+
+    /**
+     * Routes an audio chunk transcription request across all enabled API keys (Gemini + Groq Whisper)
+     * with round-robin load balancing and automatic rate-limit/quota failover.
+     */
+    suspend fun transcribeAudioChunkViaKeyPool(
+        audioBytes: ByteArray,
+        mimeType: String,
+        systemInstruction: String,
+        promptText: String,
+        onStreamText: ((String) -> Unit)? = null
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val candidates = buildCandidateOrder(System.currentTimeMillis())
+        if (candidates.isEmpty()) {
+            throw ApiKeyPoolExhaustedException("No active Gemini or Groq API keys available in pool.")
+        }
+
+        var audioBase64Cache: String? = null
+        fun getAudioBase64(): String =
+            audioBase64Cache ?: Base64.encodeToString(audioBytes, Base64.NO_WRAP).also { audioBase64Cache = it }
+
+        var lastFailureMessage = "All API keys failed."
+        val fallbackEligibleGeminiKeys = mutableListOf<Triple<StoredApiKeyRecord, String, Int>>()
+
+        // Pass 1: Rotate across all ready keys (Groq uses whisper-large-v3; Gemini uses primary model first)
+        for (record in candidates) {
+            currentCoroutineContext().ensureActive()
+            val plainKey = decryptKey(record.encryptedKey)
+            if (plainKey.isNullOrBlank()) {
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = ApiKeyHealthStatus.INVALID,
+                        lastError = "Stored key could not be decrypted; please re-add it.",
+                        failureCount = it.failureCount + 1
+                    )
+                }
+                continue
+            }
+
+            val provider = record.resolvedProvider()
+            if (provider == AiKeyProvider.GROQ) {
+                val res = invokeGroqTranslationAttempt(
+                    plainKey = plainKey,
+                    audioBytes = audioBytes,
+                    mimeType = mimeType,
+                    promptText = promptText
+                )
+                if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                    val latency = res.latencyMs.coerceAtLeast(1L)
+                    totalRoutedCounter.incrementAndGet()
+                    updateKeyHealth(record.id, backendLabel = "Groq (${record.label})") {
+                        it.copy(
+                            status = ApiKeyHealthStatus.ACTIVE,
+                            lastLatencyMs = latency,
+                            lastModel = GROQ_WHISPER_MODEL,
+                            lastError = null,
+                            cooldownUntilMs = 0L,
+                            successCount = it.successCount + 1
+                        )
+                    }
+                    return@withContext res.responseText to record.label
+                }
+
+                val (status, friendlyErr) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
+                lastFailureMessage = "${record.label}: $friendlyErr"
+                val cooldownDurationMs = resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
+                val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = status,
+                        lastLatencyMs = res.latencyMs.takeIf { l -> l > 0L },
+                        lastModel = GROQ_WHISPER_MODEL,
+                        lastError = friendlyErr,
+                        cooldownUntilMs = cooldownUntil,
+                        failureCount = it.failureCount + 1
+                    )
+                }
+                Log.w(TAG, "Groq key ${record.maskedPreview} failed [${res.httpCode}]: $friendlyErr")
+                continue
+            }
+
+            // Gemini path
+            var rotatedEarly = false
+            val audioBase64 = getAudioBase64()
+            for ((idx, spec) in MODEL_CASCADE.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val result = invokeGeminiSubtitleModelAttempt(
+                    plainKey = plainKey,
+                    spec = spec,
+                    audioBase64 = audioBase64,
+                    mimeType = mimeType,
+                    systemInstruction = systemInstruction,
+                    promptText = promptText,
+                    onStreamText = onStreamText
+                )
+
+                if (result.httpCode in 200..299 && result.responseText.isNotBlank()) {
+                    val latency = result.latencyMs.coerceAtLeast(1L)
+                    totalRoutedCounter.incrementAndGet()
+                    updateKeyHealth(record.id, backendLabel = "Gemini (${record.label})") {
+                        it.copy(
+                            status = ApiKeyHealthStatus.ACTIVE,
+                            lastLatencyMs = latency,
+                            lastModel = spec.modelName,
+                            lastError = null,
+                            cooldownUntilMs = 0L,
+                            successCount = it.successCount + 1
+                        )
+                    }
+                    return@withContext result.responseText to record.label
+                }
+
+                if (isModelNotFound(result.httpCode, result.errorBody)) {
+                    continue
+                }
+
+                val (status, friendlyErr) = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
+                lastFailureMessage = "${record.label}: $friendlyErr"
+
+                val cooldownDurationMs = resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
+                val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = status,
+                        lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
+                        lastError = friendlyErr,
+                        cooldownUntilMs = cooldownUntil,
+                        failureCount = it.failureCount + 1
+                    )
+                }
+                Log.w(TAG, "Key ${record.maskedPreview} (${spec.modelName}) failed [${result.httpCode}]: $friendlyErr")
+
+                val isDailyQuota = result.errorBody.lowercase(Locale.US).let { "per day" in it || "daily" in it || "rpd" in it }
+                if (status != ApiKeyHealthStatus.INVALID && !isDailyQuota && idx + 1 < MODEL_CASCADE.size) {
+                    fallbackEligibleGeminiKeys.add(Triple(record, plainKey, idx + 1))
+                }
+                rotatedEarly = true
+                break
+            }
+
+            if (!rotatedEarly) {
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = ApiKeyHealthStatus.ERROR,
+                        lastError = "No supported Gemini Flash models available on this key.",
+                        cooldownUntilMs = System.currentTimeMillis() + TRANSIENT_ERROR_COOLDOWN_MS,
+                        failureCount = it.failureCount + 1
+                    )
+                }
+            }
+        }
+
+        // Pass 2: Lightweight Gemini fallback models if all Pass-1 attempts hit transient/RPM limits
+        val audioBase64 = if (fallbackEligibleGeminiKeys.isNotEmpty()) getAudioBase64() else ""
+        for ((record, plainKey, startIdx) in fallbackEligibleGeminiKeys) {
+            for (idx in startIdx until MODEL_CASCADE.size) {
+                currentCoroutineContext().ensureActive()
+                val spec = MODEL_CASCADE[idx]
+                val result = invokeGeminiSubtitleModelAttempt(
+                    plainKey = plainKey,
+                    spec = spec,
+                    audioBase64 = audioBase64,
+                    mimeType = mimeType,
+                    systemInstruction = systemInstruction,
+                    promptText = promptText,
+                    onStreamText = onStreamText
+                )
+                if (result.httpCode in 200..299 && result.responseText.isNotBlank()) {
+                    val latency = result.latencyMs.coerceAtLeast(1L)
+                    totalRoutedCounter.incrementAndGet()
+                    updateKeyHealth(record.id, backendLabel = "Gemini (${record.label})") {
+                        it.copy(
+                            status = ApiKeyHealthStatus.ACTIVE,
+                            lastLatencyMs = latency,
+                            lastModel = spec.modelName,
+                            lastError = null,
+                            cooldownUntilMs = 0L,
+                            successCount = it.successCount + 1
+                        )
+                    }
+                    return@withContext result.responseText to record.label
+                }
+                if (isModelNotFound(result.httpCode, result.errorBody)) {
+                    continue
+                }
+                val (status, friendlyErr) = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
+                lastFailureMessage = "${record.label}: $friendlyErr"
+                if (status == ApiKeyHealthStatus.INVALID) {
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            status = ApiKeyHealthStatus.INVALID,
+                            lastError = friendlyErr,
+                            cooldownUntilMs = 0L
+                        )
+                    }
+                    break
+                }
+            }
+        }
+
+        throw ApiKeyPoolExhaustedException(lastFailureMessage)
+    }
+
+    /**
+     * Runs a fast live probe against a single saved API key (Gemini or Groq Whisper),
+     * recording real live latency, responding model name, and exact health status.
+     */
+    suspend fun testSingleKey(keyId: String): ApiKeyEntry? = withContext(Dispatchers.IO) {
+        val record = synchronized(stateLock) { cachedRecords.firstOrNull { it.id == keyId } } ?: return@withContext null
+        val plainKey = decryptKey(record.encryptedKey)
+        if (plainKey.isNullOrBlank()) {
+            updateKeyHealth(record.id) {
+                it.copy(
+                    status = ApiKeyHealthStatus.INVALID,
+                    lastError = "Key could not be decrypted; remove and re-add it."
+                )
+            }
+            return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
+        }
+
+        updateKeyHealth(record.id) {
+            it.copy(status = ApiKeyHealthStatus.TESTING, lastError = null)
+        }
+
+        if (record.resolvedProvider() == AiKeyProvider.GROQ) {
+            val startMs = System.currentTimeMillis()
+            val res = try {
+                withTimeout(LIVE_TEST_TIMEOUT_MS) {
+                    val override = testHttpExecutorOverride
+                    if (override != null) {
+                        override(plainKey, GROQ_WHISPER_MODEL, true)
+                    } else {
+                        executeGroqLivePingRest(plainKey)
+                    }
+                }
+            } catch (ce: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                RestCallResult(408, "", "Groq live test timed out", System.currentTimeMillis() - startMs, ce)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
+            }
+
+            if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = ApiKeyHealthStatus.ACTIVE,
+                        lastLatencyMs = latency,
+                        lastModel = GROQ_WHISPER_MODEL,
+                        lastError = null,
+                        cooldownUntilMs = 0L
+                    )
+                }
+            } else {
+                val (status, msg) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
+                val cooldownDurationMs = resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
+                val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = status,
+                        lastLatencyMs = res.latencyMs.takeIf { l -> l > 0L },
+                        lastModel = GROQ_WHISPER_MODEL,
+                        lastError = msg,
+                        cooldownUntilMs = cooldownUntil
+                    )
+                }
+            }
+            return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
+        }
+
+        // Gemini live probe
+        var lastResult: RestCallResult? = null
+        var testedModel = ""
+        for (spec in MODEL_CASCADE) {
+            currentCoroutineContext().ensureActive()
+            testedModel = spec.modelName
+            val startMs = System.currentTimeMillis()
+            val res = try {
+                withTimeout(LIVE_TEST_TIMEOUT_MS) {
+                    val override = testHttpExecutorOverride
+                    if (override != null) {
+                        override(plainKey, spec.modelName, true)
+                    } else {
+                        executeLivePingRest(plainKey, spec)
+                    }
+                }
+            } catch (ce: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                RestCallResult(408, "", "Live test timed out", System.currentTimeMillis() - startMs, ce)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
+            }
+            lastResult = res
+
+            if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = ApiKeyHealthStatus.ACTIVE,
+                        lastLatencyMs = latency,
+                        lastModel = spec.modelName,
+                        lastError = null,
+                        cooldownUntilMs = 0L
+                    )
+                }
+                return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
+            }
+
+            if (isModelNotFound(res.httpCode, res.errorBody)) {
+                continue
+            }
+            break
+        }
+
+        val finalRes = lastResult
+        if (finalRes != null) {
+            val (status, msg) = classifyHttpFailure(finalRes.httpCode, finalRes.errorBody, finalRes.retryAfterMs)
+            val cooldownDurationMs = resolveCooldownDurationMs(status, finalRes.errorBody, finalRes.retryAfterMs)
+            val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+            updateKeyHealth(record.id) {
+                it.copy(
+                    status = status,
+                    lastLatencyMs = finalRes.latencyMs.takeIf { l -> l > 0L },
+                    lastModel = testedModel,
+                    lastError = msg,
+                    cooldownUntilMs = cooldownUntil
+                )
+            }
+        }
+        _stateFlow.value.keys.firstOrNull { it.id == keyId }
+    }
+
+    /**
+     * Tests all enabled keys concurrently (max 4 parallel probes) and updates live status pills.
+     */
+    suspend fun testAllKeys() = withContext(Dispatchers.IO) {
+        val targetIds = synchronized(stateLock) {
+            if (testingAllInProgress) return@withContext
+            val ids = cachedRecords.filter { it.enabled }.map { it.id }
+            if (ids.isEmpty()) return@withContext
+            testingAllInProgress = true
+            publishSnapshotLocked()
+            ids
+        }
+        try {
+            val sem = Semaphore(4)
+            coroutineScope {
+                targetIds.map { id ->
+                    async {
+                        sem.withPermit {
+                            testSingleKey(id)
+                        }
+                    }
+                }.awaitAll()
+            }
+        } finally {
+            synchronized(stateLock) {
+                testingAllInProgress = false
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    private suspend fun executeGroqLivePingRest(apiKey: String): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        val req = Request.Builder()
+            .url(GROQ_MODELS_URL)
+            .header("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+        val call = httpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                if (!resp.isSuccessful) {
+                    return RestCallResult(
+                        httpCode = resp.code,
+                        responseText = "",
+                        errorBody = redactSecrets(bodyStr),
+                        latencyMs = latency,
+                        retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                    )
+                }
+                val hasWhisper = runCatching {
+                    val dataArr = JSONObject(bodyStr).optJSONArray("data")
+                    var found = false
+                    if (dataArr != null) {
+                        for (i in 0 until dataArr.length()) {
+                            val id = dataArr.optJSONObject(i)?.optString("id").orEmpty()
+                            if (id.equals(GROQ_WHISPER_MODEL, ignoreCase = true)) {
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    found
+                }.getOrDefault(false)
+                if (!hasWhisper) {
+                    return RestCallResult(
+                        httpCode = 403,
+                        responseText = "",
+                        errorBody = "Groq key does not have access to $GROQ_WHISPER_MODEL",
+                        latencyMs = latency
+                    )
+                }
+                return RestCallResult(
+                    httpCode = resp.code,
+                    responseText = "OK",
+                    latencyMs = latency
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun executeGroqTranslationsRest(
+        apiKey: String,
+        audioBytes: ByteArray,
+        mimeType: String,
+        promptText: String
+    ): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        val lowerMime = mimeType.lowercase(Locale.US)
+        val fileExt = when {
+            "mp4" in lowerMime -> "m4a"
+            "mpeg" in lowerMime || "mp3" in lowerMime -> "mp3"
+            "wav" in lowerMime -> "wav"
+            "ogg" in lowerMime -> "ogg"
+            "webm" in lowerMime -> "webm"
+            else -> "m4a"
+        }
+        val uploadMime = if ("aac" in lowerMime) "audio/mp4" else mimeType
+        val audioBody = audioBytes.toRequestBody(uploadMime.toMediaType())
+
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", "audio.$fileExt", audioBody)
+            .addFormDataPart("model", GROQ_WHISPER_MODEL)
+            .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("temperature", "0")
+            .apply {
+                val cleanPrompt = promptText.trim().take(220)
+                if (cleanPrompt.isNotEmpty()) {
+                    addFormDataPart("prompt", cleanPrompt)
+                }
+            }
+            .build()
+
+        val req = Request.Builder()
+            .url(GROQ_TRANSLATIONS_URL)
+            .header("Authorization", "Bearer $apiKey")
+            .post(multipart)
+            .build()
+
+        val call = httpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                if (!resp.isSuccessful) {
+                    return RestCallResult(
+                        httpCode = resp.code,
+                        responseText = "",
+                        errorBody = redactSecrets(bodyStr),
+                        latencyMs = latency,
+                        retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                    )
+                }
+                return RestCallResult(
+                    httpCode = resp.code,
+                    responseText = bodyStr,
+                    latencyMs = latency
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun executeLivePingRest(apiKey: String, spec: ModelSpec): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK.")))
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("maxOutputTokens", 16)
+                    if (spec.thinkingLevel != null) {
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", spec.thinkingLevel))
+                    }
+                }
+            )
+        }
+
+        val url = "$REST_BASE_URL/${spec.modelName}:generateContent"
+        val req = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val call = httpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                if (!resp.isSuccessful) {
+                    return RestCallResult(
+                        httpCode = resp.code,
+                        responseText = "",
+                        errorBody = redactSecrets(bodyStr),
+                        latencyMs = latency,
+                        retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                    )
+                }
+                val replyText = extractTextFromCandidateJson(bodyStr)
+                return RestCallResult(
+                    httpCode = resp.code,
+                    responseText = replyText.ifBlank { "OK" },
+                    latencyMs = latency
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun executeSubtitleRestStream(
+        apiKey: String,
+        spec: ModelSpec,
+        audioBase64: String,
+        mimeType: String,
+        systemInstruction: String,
+        promptText: String,
+        onStreamText: ((String) -> Unit)?
+    ): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        val responseSchemaJson = JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put(
+                        "detectedLanguage",
+                        JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Primary spoken language detected from the voice track.")
+                        }
+                    )
+                    put(
+                        "cues",
+                        JSONObject().apply {
+                            put("type", "ARRAY")
+                            put(
+                                "items",
+                                JSONObject().apply {
+                                    put("type", "OBJECT")
+                                    put(
+                                        "properties",
+                                        JSONObject().apply {
+                                            put("startMs", JSONObject().put("type", "INTEGER"))
+                                            put("endMs", JSONObject().put("type", "INTEGER"))
+                                            put("text", JSONObject().put("type", "STRING"))
+                                        }
+                                    )
+                                    put("required", JSONArray().put("startMs").put("endMs").put("text"))
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+            put("required", JSONArray().put("detectedLanguage").put("cues"))
+        }
+
+        val payload = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put(
+                            "parts",
+                            JSONArray()
+                                .put(
+                                    JSONObject().put(
+                                        "inlineData",
+                                        JSONObject()
+                                            .put("mimeType", mimeType)
+                                            .put("data", audioBase64)
+                                    )
+                                )
+                                .put(JSONObject().put("text", promptText))
+                        )
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    put("responseSchema", responseSchemaJson)
+                    put("maxOutputTokens", 8192)
+                    if (spec.thinkingLevel != null) {
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", spec.thinkingLevel))
+                    }
+                }
+            )
+        }
+
+        val url = "$REST_BASE_URL/${spec.modelName}:streamGenerateContent?alt=sse"
+        val req = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val call = httpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errStr = resp.body?.string().orEmpty()
+                    return RestCallResult(
+                        httpCode = resp.code,
+                        responseText = "",
+                        errorBody = redactSecrets(errStr),
+                        latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
+                        retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                    )
+                }
+                val body = resp.body ?: return RestCallResult(resp.code, "", "Empty response stream")
+                val accumulated = StringBuilder(2048)
+                var lastEmitAt = 0L
+                BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        currentCoroutineContext().ensureActive()
+                        val trimmed = line?.trim().orEmpty()
+                        if (!trimmed.startsWith("data:")) continue
+                        val jsonPart = trimmed.removePrefix("data:").trim()
+                        if (jsonPart.isEmpty() || jsonPart == "[DONE]") continue
+                        val delta = extractTextFromCandidateJson(jsonPart)
+                        if (delta.isNotEmpty()) {
+                            accumulated.append(delta)
+                            if (onStreamText != null) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitAt >= STREAM_EMIT_INTERVAL_MS || delta.indexOf('}') >= 0) {
+                                    lastEmitAt = now
+                                    onStreamText(accumulated.toString())
+                                }
+                            }
+                        }
+                    }
+                }
+                return RestCallResult(
+                    httpCode = resp.code,
+                    responseText = accumulated.toString(),
+                    latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private fun extractTextFromCandidateJson(rawJson: String): String {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ""
+        val candidates = obj.optJSONArray("candidates") ?: return ""
+        if (candidates.length() == 0) return ""
+        val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return ""
+        val parts = content.optJSONArray("parts") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought", false)) continue
+            val text = part.optString("text", "")
+            if (text.isNotEmpty()) sb.append(text)
+        }
+        return sb.toString()
+    }
+
+    internal fun resetForTesting(context: Context? = null) {
+        synchronized(stateLock) {
+            testHttpExecutorOverride = null
+            testEditionOverride = null
+            initialized.set(false)
+            currentAccountKey = LocalAccountStore.GUEST_ACCOUNT_KEY
+            roundRobinCursor.set(0)
+            totalRoutedCounter.set(0L)
+            runtimeHealth.clear()
+            cachedRecords = emptyList()
+            cachedRoutingMode = ApiKeyRoutingMode.AUTO
+            lastBackendLabel = ""
+            testingAllInProgress = false
+            context?.applicationContext?.let { ctx ->
+                ctx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+                ctx.getSharedPreferences(prefsNameForAccount(LocalAccountStore.GUEST_ACCOUNT_KEY), Context.MODE_PRIVATE)
+                    .edit().clear().commit()
+            }
+            publishSnapshotLocked()
+        }
+    }
+}

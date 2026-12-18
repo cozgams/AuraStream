@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -72,8 +73,10 @@ fun SettingsScreen(
     var showAboutDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showHealthDialog by remember { mutableStateOf(false) }
+    var showApiKeySheet by remember { mutableStateOf(false) }
     var showAdvancedSettings by remember { mutableStateOf(false) }
     var openDialogAfterManualCheck by remember { mutableStateOf(false) }
+    val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
 
     val lockManager = remember(context) { AppLockManager(context) }
     var lockConfig by remember(lockManager) { mutableStateOf(lockManager.loadConfig()) }
@@ -128,7 +131,7 @@ fun SettingsScreen(
     val networkDotColor = if (uiState.isRunningSystemHealthCheck) auraColors.accent else auraColors.success
 
     val breakdown = uiState.cacheBreakdown
-    val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.coverImageBytes
+    val totalTempCacheBytes = breakdown.videoPrebufferBytes + breakdown.subtitleCacheBytes + breakdown.coverImageBytes
     val totalUsedBytes = breakdown.offlineDownloadsBytes + totalTempCacheBytes
     val updateState = uiState.appUpdateState
     val availableUpdate = updateState.availableUpdate
@@ -328,6 +331,151 @@ fun SettingsScreen(
                         title = "Playback & Diagnostics",
                         subtitle = "Feed behavior, instant start preferences & health check"
                     ) {
+                        SettingsToggleRow(
+                            icon = Icons.Default.ClosedCaption,
+                            title = "English Closed Captions (CC)",
+                            subtitle = "Auto-detect spoken language & sync English captions",
+                            checked = uiState.ccEnabled,
+                            iconTint = Color(0xFF06B6D4),
+                            testTag = "settings_cc_switch",
+                            onCheckedChange = { viewModel.setCcEnabled(it) }
+                        )
+                        if (uiState.ccEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Caption size",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = auraColors.textSecondary,
+                                    modifier = Modifier.padding(end = 4.dp)
+                                )
+                                CcTextSize.entries.forEach { sizeOption ->
+                                    val selected = uiState.ccTextSize == sizeOption
+                                    Surface(
+                                        onClick = { viewModel.setCcTextSize(sizeOption) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) auraColors.accentSoft else auraColors.surface2,
+                                        border = BorderStroke(
+                                            width = if (selected) 1.dp else 0.75.dp,
+                                            color = if (selected) auraColors.accent else auraColors.borderSubtle
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_cc_size_${sizeOption.name.lowercase()}")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = sizeOption.label,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (selected) auraColors.accent else auraColors.textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            val isCustomCcPos = kotlin.math.abs(uiState.ccPosX - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X) > 0.01f ||
+                                kotlin.math.abs(uiState.ccPosY - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y) > 0.01f
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isCustomCcPos) {
+                                        "Position: Custom (${(uiState.ccPosX * 100f).toInt()}%, ${(uiState.ccPosY * 100f).toInt()}%)"
+                                    } else {
+                                        "Position: Default (drag via Player > More)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = auraColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isCustomCcPos) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(
+                                        onClick = { viewModel.resetCcPosition() },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = auraColors.surface2,
+                                        border = BorderStroke(0.75.dp, auraColors.borderSubtle),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_cc_reset_position")
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 14.dp)
+                                        ) {
+                                            Text(
+                                                text = "Reset",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.accent
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        SettingsDivider()
+                        val apiKeySubtitle = when {
+                            apiKeyPool.keys.isEmpty() && apiKeyPool.isPublicEdition ->
+                                "Public Edition · Add verified Gemini or Groq keys (no Firebase quota)"
+                            apiKeyPool.isPublicEdition ->
+                                "Public Live Keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Zero Firebase"
+                            apiKeyPool.keys.isEmpty() ->
+                                "Personal Backup Pool · Gemini / Groq fallback if Firebase hits quota"
+                            apiKeyPool.effectiveApiKeysPrimary() ->
+                                "Main Pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Firebase Backup"
+                            else ->
+                                "Backup Pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Firebase Main"
+                        }
+                        SettingsNavigationRow(
+                            icon = Icons.Default.Key,
+                            title = "AI API Keys & Live Tester",
+                            subtitle = apiKeySubtitle,
+                            trailingText = if (apiKeyPool.keys.isEmpty()) "Add Keys" else "${apiKeyPool.keys.size} Keys",
+                            trailingColor = if (apiKeyPool.activeHealthyCount > 0) auraColors.success else auraColors.accent,
+                            iconTint = Color(0xFF0EA5E9),
+                            testTag = "settings_api_keys_row",
+                            onClick = { showApiKeySheet = true }
+                        )
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.AutoMirrored.Filled.HelpOutline,
+                            title = "API Key Setup Guide",
+                            subtitle = if (uiState.authMode == AuthMode.GOOGLE) {
+                                "Get free Gemini / Groq keys · Auto-synced to Google Cloud"
+                            } else {
+                                "Step-by-step free Gemini & Groq setup links"
+                            },
+                            trailingText = "Guide",
+                            trailingColor = auraColors.accent,
+                            iconTint = Color(0xFFF97316),
+                            testTag = "settings_api_key_guide_row",
+                            onClick = { viewModel.openApiKeyOnboarding() }
+                        )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            icon = Icons.Default.OfflineBolt,
+                            title = "Auto-Cache Full Episodes",
+                            subtitle = "Cache full 2-10 min online videos for smooth replay",
+                            checked = uiState.fullEpisodePreCache,
+                            iconTint = Color(0xFF10B981),
+                            testTag = "settings_full_cache_switch",
+                            onCheckedChange = { viewModel.setFullEpisodePreCache(it) }
+                        )
+                        SettingsDivider()
                         SettingsToggleRow(
                             icon = Icons.Default.Bolt,
                             title = "Instant Pre-Buffering",
@@ -670,37 +818,51 @@ fun SettingsScreen(
                                     testTag = "settings_fastest_mirror_button",
                                     onClick = { viewModel.switchToFastestMirror() }
                                 )
-                                SettingsDivider()
-                                SettingsCacheActionRow(
-                                    icon = Icons.Default.VideoLibrary,
-                                    title = "Video Pre-Buffer",
-                                    subtitle = "Cap ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode start",
-                                    sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
-                                    actionLabel = "Clear",
-                                    testTag = "clear_video_prebuffer_button",
-                                    onAction = { viewModel.clearVideoPrebufferCache(context) }
-                                )
-                                SettingsDivider()
-                                SettingsCacheActionRow(
-                                    icon = Icons.Default.Image,
-                                    title = "Cover Image Cache",
-                                    subtitle = "Cached posters for smooth scrolling",
-                                    sizeLabel = formatBytes(breakdown.coverImageBytes),
-                                    actionLabel = "Clear",
-                                    testTag = "clear_cover_cache_button",
-                                    onAction = { viewModel.clearCoverImageCache(context) }
-                                )
-                                SettingsDivider()
-                                SettingsCacheActionRow(
-                                    icon = Icons.Default.CloudDone,
-                                    title = "API Metadata Cache",
-                                    subtitle = "Cached feed lists and stream lookups",
-                                    sizeLabel = "${breakdown.apiCacheEntries} items",
-                                    actionLabel = "Clear",
-                                    testTag = "clear_api_cache_button",
-                                    onAction = { viewModel.clearApiMetadataCache(context) }
-                                )
                             }
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.VideoLibrary,
+                                title = "Video Pre-Buffer",
+                                subtitle = "Cap ${formatBytes(breakdown.videoPrebufferCapBytes)} · Instant episode start",
+                                sizeLabel = formatBytes(breakdown.videoPrebufferBytes),
+                                actionLabel = "Clear",
+                                testTag = "clear_video_prebuffer_button",
+                                onAction = { viewModel.clearVideoPrebufferCache(context) }
+                            )
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.ClosedCaption,
+                                title = "Voice CC Cache",
+                                subtitle = "Online translated WebVTT tracks · Offline CC stays saved",
+                                sizeLabel = if (breakdown.subtitleCacheCount > 0) {
+                                    "${breakdown.subtitleCacheCount} eps · ${formatBytes(breakdown.subtitleCacheBytes)}"
+                                } else {
+                                    formatBytes(breakdown.subtitleCacheBytes)
+                                },
+                                actionLabel = "Clear",
+                                testTag = "clear_subtitle_cache_button",
+                                onAction = { viewModel.clearSubtitleCache(context) }
+                            )
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.Image,
+                                title = "Cover Image Cache",
+                                subtitle = "Cached posters for smooth scrolling",
+                                sizeLabel = formatBytes(breakdown.coverImageBytes),
+                                actionLabel = "Clear",
+                                testTag = "clear_cover_cache_button",
+                                onAction = { viewModel.clearCoverImageCache(context) }
+                            )
+                            SettingsDivider()
+                            SettingsCacheActionRow(
+                                icon = Icons.Default.CloudDone,
+                                title = "API Metadata Cache",
+                                subtitle = "Cached feed lists and stream lookups",
+                                sizeLabel = "${breakdown.apiCacheEntries} items",
+                                actionLabel = "Clear",
+                                testTag = "clear_api_cache_button",
+                                onAction = { viewModel.clearApiMetadataCache(context) }
+                            )
                         }
                     }
                 }
@@ -954,6 +1116,28 @@ fun SettingsScreen(
                 viewModel.showToast(message)
             },
             onDismiss = { showPinDialog = false }
+        )
+    }
+
+    if (showApiKeySheet) {
+        com.aurastream.app.ui.components.ApiKeyManagerSheet(
+            snapshot = apiKeyPool,
+            authMode = uiState.authMode,
+            isVerifyingNewKeys = uiState.isVerifyingNewApiKeys,
+            onOpenSetupGuide = {
+                showApiKeySheet = false
+                viewModel.openApiKeyOnboarding()
+            },
+            onAddKeys = { raw, label -> viewModel.addGeminiApiKeys(raw, label) },
+            onRemoveKey = { id -> viewModel.removeGeminiApiKey(id) },
+            onToggleKeyEnabled = { id, enabled -> viewModel.setGeminiApiKeyEnabled(id, enabled) },
+            onSelectRoutingMode = { mode -> viewModel.setApiKeyRoutingMode(mode) },
+            onTestSingleKey = { id -> viewModel.testGeminiApiKey(id) },
+            onTestAllKeys = { viewModel.testAllGeminiApiKeys() },
+            onClearCooldowns = { viewModel.clearGeminiApiKeyCooldowns() },
+            onRemoveInvalidKeys = { viewModel.removeInvalidGeminiApiKeys() },
+            onRenameKey = { id, label -> viewModel.renameGeminiApiKey(id, label) },
+            onDismiss = { showApiKeySheet = false }
         )
     }
 

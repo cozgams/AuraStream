@@ -635,6 +635,9 @@ object AppUpdater {
         while (attempt < maxAttempts) {
             currentCoroutineContext().ensureActive()
             var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+            if (existingBytes == 0L && !tempMetaFile.exists()) {
+                runCatching { tempMetaFile.writeText(expectedPartSig) }
+            }
             val reqBuilder = Request.Builder()
                 .url(update.downloadUrl)
                 .header("Accept", "application/octet-stream")

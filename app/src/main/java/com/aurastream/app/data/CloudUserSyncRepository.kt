@@ -1,0 +1,460 @@
+package com.aurastream.app.data
+
+import android.content.Context
+import android.util.Base64
+import android.util.Log
+import androidx.annotation.Keep
+import com.aurastream.app.R
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+enum class OperationType {
+    CREATE,
+    UPDATE,
+    DELETE,
+    GET,
+    LIST,
+    WRITE
+}
+
+@Keep
+@IgnoreExtraProperties
+data class CloudUserSettings(
+    val uid: String = "",
+    val email: String = "",
+    val displayName: String = "",
+    val routingMode: String = ApiKeyRoutingMode.AUTO.name,
+    val ccEnabled: Boolean = true,
+    val ccTextSize: String = CcTextSize.MEDIUM.name,
+    val ccPosX: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_X.toDouble(),
+    val ccPosY: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_Y.toDouble(),
+    val playbackSpeed: Double = 1.0,
+    val streamQualityMode: String = StreamQualityMode.AUTO.name,
+    val downloadQuality: String = DownloadQuality.AUTO.name,
+    val themePreference: String = ThemePreference.LIGHT.name,
+    val accentColor: String = AccentColor.BLUE.name,
+    val autoSkipIntroSec: Int = 0,
+    val fullEpisodePreCache: Boolean = true,
+    val nextEpisodePreload: Boolean = true,
+    val stopAfterOneEp: Boolean = false,
+    val loopSingleEpisode: Boolean = false,
+    val muteOnStartup: Boolean = false,
+    val pictureInPictureEnabled: Boolean = true,
+    val wifiOnlyDownload: Boolean = false,
+    val autoDownloadNext: Boolean = false,
+    val autoDeleteWatched: Boolean = false,
+    val videoScaleMode: String = VideoScaleMode.SHORTS.name,
+    val onboardingCompleted: Boolean = false,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CloudApiKeyRecord(
+    @com.google.firebase.firestore.DocumentId
+    val id: String = "",
+    val userId: String = "",
+    val label: String = "",
+    val provider: String = "GEMINI",
+    val encryptedPayload: String = "",
+    val maskedPreview: String = "",
+    val keyFingerprint: String = "",
+    val enabled: Boolean = true,
+    val addedAtMs: Long = 0L,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class SyncablePlainApiKey(
+    val id: String,
+    val label: String,
+    val providerName: String,
+    val plainKey: String,
+    val maskedPreview: String,
+    val keyFingerprint: String,
+    val enabled: Boolean,
+    val addedAtMs: Long
+)
+
+data class RestoredCloudApiKey(
+    val id: String,
+    val label: String,
+    val providerName: String,
+    val plainKey: String,
+    val maskedPreview: String,
+    val keyFingerprint: String,
+    val enabled: Boolean,
+    val addedAtMs: Long
+)
+
+/**
+ * Cloud Firestore sync repository for signed-in Google users.
+ * Stores user playback/CC settings at `/users/{uid}` and encrypted API keys at
+ * `/users/{uid}/api_keys/{keyId}` so users' keys and preferences automatically restore
+ * across logins and devices.
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+class CloudUserSyncRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+) {
+    constructor(context: Context) : this(
+        db = FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        ),
+        auth = FirebaseAuth.getInstance()
+    )
+
+    private fun handleFirestoreError(
+        error: Throwable,
+        operationType: OperationType,
+        path: String
+    ) {
+        val currentUser = auth.currentUser
+        val payload = runCatching {
+            JSONObject().apply {
+                put("error", GeminiApiKeyPool.redactSecrets(error.message ?: error.javaClass.simpleName))
+                put("operationType", operationType.name.lowercase())
+                put("path", path)
+                put(
+                    "authInfo",
+                    JSONObject().apply {
+                        put("userId", currentUser?.uid.orEmpty())
+                        put("email", currentUser?.email.orEmpty())
+                    }
+                )
+            }.toString()
+        }.getOrElse { "{\"error\":\"firestore_error\",\"path\":\"$path\"}" }
+        Log.e(TAG, payload, error)
+    }
+
+    private fun requireActiveUid(expectedUid: String): String {
+        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Google authentication required for cloud sync.")
+        if (uid != expectedUid) {
+            throw SecurityException("Authenticated user mismatch for cloud sync.")
+        }
+        return uid
+    }
+
+    fun observeUserSettings(uid: String): Flow<Result<CloudUserSettings?>> {
+        val path = "$COLLECTION_USERS/$uid"
+        return db.collection(COLLECTION_USERS)
+            .document(uid)
+            .snapshots(MetadataChanges.INCLUDE)
+            .map { snapshot ->
+                if (!snapshot.exists()) {
+                    Result.success(null)
+                } else {
+                    val data = snapshot.toObject(
+                        CloudUserSettings::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    Result.success(data)
+                }
+            }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                val firestoreErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                handleFirestoreError(firestoreErr ?: error, OperationType.GET, path)
+                emit(Result.failure(firestoreErr ?: error))
+            }
+    }
+
+    fun observeSyncedApiKeys(uid: String): Flow<Result<List<RestoredCloudApiKey>>> {
+        val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_API_KEYS"
+        return db.collection(COLLECTION_USERS)
+            .document(uid)
+            .collection(SUBCOLLECTION_API_KEYS)
+            .snapshots(MetadataChanges.INCLUDE)
+            .map { querySnap ->
+                val restored = querySnap.documents.mapNotNull { doc ->
+                    val record = doc.toObject(
+                        CloudApiKeyRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ) ?: return@mapNotNull null
+                    val decrypted = decryptCloudKey(uid, record.encryptedPayload) ?: return@mapNotNull null
+                    RestoredCloudApiKey(
+                        id = doc.id,
+                        label = record.label,
+                        providerName = record.provider,
+                        plainKey = decrypted,
+                        maskedPreview = record.maskedPreview,
+                        keyFingerprint = record.keyFingerprint,
+                        enabled = record.enabled,
+                        addedAtMs = record.addedAtMs
+                    )
+                }
+                Result.success(restored)
+            }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                val firestoreErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                handleFirestoreError(firestoreErr ?: error, OperationType.LIST, path)
+                emit(Result.failure(firestoreErr ?: error))
+            }
+    }
+
+    suspend fun saveUserSettings(uid: String, settings: CloudUserSettings): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val path = "$COLLECTION_USERS/$uid"
+            try {
+                requireActiveUid(uid)
+                val sanitized = sanitizeSettings(uid, settings)
+                val docRef = db.collection(COLLECTION_USERS).document(uid)
+                val existing = docRef.get().await()
+                if (!existing.exists()) {
+                    docRef.set(toCreateSettingsMap(sanitized)).await()
+                } else {
+                    docRef.update(toUpdateSettingsMap(sanitized)).await()
+                }
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.WRITE, path)
+                Result.failure(e)
+            }
+        }
+
+    suspend fun upsertSyncedApiKey(uid: String, key: SyncablePlainApiKey): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val safeId = sanitizeDocId(key.id)
+            val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_API_KEYS/$safeId"
+            try {
+                requireActiveUid(uid)
+                val encrypted = encryptCloudKey(uid, key.plainKey)
+                val provider = if (key.providerName.equals("GROQ", ignoreCase = true)) "GROQ" else "GEMINI"
+                val label = key.label.trim().take(40).ifBlank { "Key" }
+                val masked = key.maskedPreview.trim().take(64).ifBlank { GeminiApiKeyPool.maskApiKey(key.plainKey) }
+                val fp = key.keyFingerprint.trim().take(64)
+                val addedMs = key.addedAtMs.coerceAtLeast(0L)
+
+                val docRef = db.collection(COLLECTION_USERS)
+                    .document(uid)
+                    .collection(SUBCOLLECTION_API_KEYS)
+                    .document(safeId)
+
+                val existing = docRef.get().await()
+                if (!existing.exists()) {
+                    val createMap = mapOf(
+                        "userId" to uid,
+                        "label" to label,
+                        "provider" to provider,
+                        "encryptedPayload" to encrypted,
+                        "maskedPreview" to masked,
+                        "keyFingerprint" to fp,
+                        "enabled" to key.enabled,
+                        "addedAtMs" to addedMs,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    docRef.set(createMap).await()
+                } else {
+                    val updateMap = mapOf(
+                        "label" to label,
+                        "provider" to provider,
+                        "encryptedPayload" to encrypted,
+                        "maskedPreview" to masked,
+                        "enabled" to key.enabled,
+                        "addedAtMs" to addedMs,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    docRef.update(updateMap).await()
+                }
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.WRITE, path)
+                Result.failure(e)
+            }
+        }
+
+    suspend fun deleteSyncedApiKey(uid: String, keyId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val safeId = sanitizeDocId(keyId)
+            val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_API_KEYS/$safeId"
+            try {
+                requireActiveUid(uid)
+                db.collection(COLLECTION_USERS)
+                    .document(uid)
+                    .collection(SUBCOLLECTION_API_KEYS)
+                    .document(safeId)
+                    .delete()
+                    .await()
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.DELETE, path)
+                Result.failure(e)
+            }
+        }
+
+    companion object {
+        private const val TAG = "FirestoreError"
+        private const val COLLECTION_USERS = "users"
+        private const val SUBCOLLECTION_API_KEYS = "api_keys"
+        private const val PAYLOAD_PREFIX = "cv1:"
+        private val DOC_ID_REGEX = Regex("[^a-zA-Z0-9_\\-]")
+
+        fun sanitizeDocId(rawId: String): String {
+            val cleaned = DOC_ID_REGEX.replace(rawId.trim(), "_").take(128)
+            return cleaned.ifBlank { "key_${System.currentTimeMillis()}" }
+        }
+
+        private fun deriveUidKey(uid: String): SecretKeySpec {
+            val material = "AuraStreamCloudVaultV1:${uid.trim()}:gen-lang-client-0344533483"
+            val hash = MessageDigest.getInstance("SHA-256")
+                .digest(material.toByteArray(StandardCharsets.UTF_8))
+            return SecretKeySpec(hash, "AES")
+        }
+
+        fun encryptCloudKey(uid: String, plainKey: String): String {
+            val keySpec = deriveUidKey(uid)
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
+            val encrypted = cipher.doFinal(plainKey.trim().toByteArray(StandardCharsets.UTF_8))
+            val combined = ByteArray(1 + iv.size + encrypted.size)
+            combined[0] = iv.size.toByte()
+            System.arraycopy(iv, 0, combined, 1, iv.size)
+            System.arraycopy(encrypted, 0, combined, 1 + iv.size, encrypted.size)
+            return PAYLOAD_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+        }
+
+        fun decryptCloudKey(uid: String, payload: String): String? {
+            if (!payload.startsWith(PAYLOAD_PREFIX)) return null
+            return runCatching {
+                val raw = Base64.decode(payload.removePrefix(PAYLOAD_PREFIX), Base64.NO_WRAP)
+                if (raw.size < 14) return@runCatching null
+                val ivLen = raw[0].toInt() and 0xFF
+                if (ivLen < 12 || raw.size <= 1 + ivLen) return@runCatching null
+                val iv = raw.copyOfRange(1, 1 + ivLen)
+                val ct = raw.copyOfRange(1 + ivLen, raw.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, deriveUidKey(uid), GCMParameterSpec(128, iv))
+                String(cipher.doFinal(ct), StandardCharsets.UTF_8).takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+
+        internal fun sanitizeSettings(uid: String, raw: CloudUserSettings): CloudUserSettings {
+            val validRouting = if (raw.routingMode in setOf("AUTO", "API_KEYS_FIRST", "FIREBASE_FIRST")) {
+                raw.routingMode
+            } else {
+                ApiKeyRoutingMode.AUTO.name
+            }
+            val validTextSize = if (raw.ccTextSize in setOf("SMALL", "MEDIUM", "LARGE")) {
+                raw.ccTextSize
+            } else {
+                CcTextSize.MEDIUM.name
+            }
+            val (clampedX, clampedY) = VoiceSubtitleEngine.clampCcPosition(
+                raw.ccPosX.toFloat(),
+                raw.ccPosY.toFloat()
+            )
+            return raw.copy(
+                uid = uid,
+                email = raw.email.trim().take(200),
+                displayName = raw.displayName.trim().take(80),
+                routingMode = validRouting,
+                ccTextSize = validTextSize,
+                ccPosX = clampedX.toDouble(),
+                ccPosY = clampedY.toDouble(),
+                playbackSpeed = raw.playbackSpeed.coerceIn(0.5, 3.0),
+                streamQualityMode = raw.streamQualityMode.trim().take(32),
+                downloadQuality = raw.downloadQuality.trim().take(32),
+                themePreference = raw.themePreference.trim().take(24),
+                accentColor = raw.accentColor.trim().take(24),
+                autoSkipIntroSec = raw.autoSkipIntroSec.coerceIn(0, 180),
+                videoScaleMode = raw.videoScaleMode.trim().take(24)
+            )
+        }
+
+        internal fun toCreateSettingsMap(s: CloudUserSettings): Map<String, Any> = mapOf(
+            "uid" to s.uid,
+            "email" to s.email,
+            "displayName" to s.displayName,
+            "routingMode" to s.routingMode,
+            "ccEnabled" to s.ccEnabled,
+            "ccTextSize" to s.ccTextSize,
+            "ccPosX" to s.ccPosX,
+            "ccPosY" to s.ccPosY,
+            "playbackSpeed" to s.playbackSpeed,
+            "streamQualityMode" to s.streamQualityMode,
+            "downloadQuality" to s.downloadQuality,
+            "themePreference" to s.themePreference,
+            "accentColor" to s.accentColor,
+            "autoSkipIntroSec" to s.autoSkipIntroSec,
+            "fullEpisodePreCache" to s.fullEpisodePreCache,
+            "nextEpisodePreload" to s.nextEpisodePreload,
+            "stopAfterOneEp" to s.stopAfterOneEp,
+            "loopSingleEpisode" to s.loopSingleEpisode,
+            "muteOnStartup" to s.muteOnStartup,
+            "pictureInPictureEnabled" to s.pictureInPictureEnabled,
+            "wifiOnlyDownload" to s.wifiOnlyDownload,
+            "autoDownloadNext" to s.autoDownloadNext,
+            "autoDeleteWatched" to s.autoDeleteWatched,
+            "videoScaleMode" to s.videoScaleMode,
+            "onboardingCompleted" to s.onboardingCompleted,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+
+        internal fun toUpdateSettingsMap(s: CloudUserSettings): Map<String, Any> = mapOf(
+            "email" to s.email,
+            "displayName" to s.displayName,
+            "routingMode" to s.routingMode,
+            "ccEnabled" to s.ccEnabled,
+            "ccTextSize" to s.ccTextSize,
+            "ccPosX" to s.ccPosX,
+            "ccPosY" to s.ccPosY,
+            "playbackSpeed" to s.playbackSpeed,
+            "streamQualityMode" to s.streamQualityMode,
+            "downloadQuality" to s.downloadQuality,
+            "themePreference" to s.themePreference,
+            "accentColor" to s.accentColor,
+            "autoSkipIntroSec" to s.autoSkipIntroSec,
+            "fullEpisodePreCache" to s.fullEpisodePreCache,
+            "nextEpisodePreload" to s.nextEpisodePreload,
+            "stopAfterOneEp" to s.stopAfterOneEp,
+            "loopSingleEpisode" to s.loopSingleEpisode,
+            "muteOnStartup" to s.muteOnStartup,
+            "pictureInPictureEnabled" to s.pictureInPictureEnabled,
+            "wifiOnlyDownload" to s.wifiOnlyDownload,
+            "autoDownloadNext" to s.autoDownloadNext,
+            "autoDeleteWatched" to s.autoDeleteWatched,
+            "videoScaleMode" to s.videoScaleMode,
+            "onboardingCompleted" to s.onboardingCompleted,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+}

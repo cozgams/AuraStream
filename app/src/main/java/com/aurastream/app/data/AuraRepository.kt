@@ -54,7 +54,11 @@ data class PersistedVaultState(
     val videoScaleMode: String = VideoScaleMode.SHORTS.name,
     val episodeReminders: List<EpisodeReminder> = emptyList(),
     val episodeReleaseNotificationsEnabled: Boolean = true,
-    val pictureInPictureEnabled: Boolean = true
+    val pictureInPictureEnabled: Boolean = true,
+    val ccEnabled: Boolean = true,
+    val ccTextSize: String = CcTextSize.MEDIUM.name,
+    val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
+    val ccPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
 )
 
 class AuraRepository internal constructor(
@@ -87,6 +91,7 @@ class AuraRepository internal constructor(
 
     val api = AuraApiClient
     val appContext: Context? get() = context
+    internal val activeAccountKey: String get() = accountKey
 
     @Volatile
     private var cachedVerifiedMediaDir: File? = null

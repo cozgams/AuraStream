@@ -38,7 +38,7 @@ class MainActivityStartupAndPrivacyTest {
     }
 
     @Test
-    fun manifest_hasZeroAdTrackingPermissionsAndZeroFirebaseOrGoogleSignIn() {
+    fun manifest_hasZeroAdTrackingPermissionsAndZeroAnalyticsTelemetry() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val pm = context.packageManager
         @Suppress("DEPRECATION")
@@ -51,7 +51,6 @@ class MainActivityStartupAndPrivacyTest {
         )
         val requested = pkgInfo.requestedPermissions?.toSet().orEmpty()
         val providerNames = pkgInfo.providers?.map { it.name }.orEmpty()
-        val activityNames = pkgInfo.activities?.map { it.name }.orEmpty()
         assertFalse("AD_ID tracking permission must be absent", requested.contains("com.google.android.gms.permission.AD_ID"))
         assertFalse("ACCESS_ADSERVICES_AD_ID must be absent", requested.contains("android.permission.ACCESS_ADSERVICES_AD_ID"))
         assertFalse("ACCESS_ADSERVICES_ATTRIBUTION must be absent", requested.contains("android.permission.ACCESS_ADSERVICES_ATTRIBUTION"))
@@ -61,12 +60,11 @@ class MainActivityStartupAndPrivacyTest {
             providerNames.any { it.contains("MobileAdsInitProvider") }
         )
         assertFalse(
-            "FirebaseInitProvider must not be present now that Firebase is completely removed",
-            providerNames.any { it.contains("Firebase", ignoreCase = true) }
-        )
-        assertFalse(
-            "Google Sign-In activities must not be present",
-            activityNames.any { it.contains("SignIn", ignoreCase = true) || it.contains("Credential", ignoreCase = true) }
+            "Firebase Analytics and Google Measurement providers must remain absent",
+            providerNames.any {
+                it.contains("FirebaseAnalytics", ignoreCase = true) ||
+                    it.contains("Measurement", ignoreCase = true)
+            }
         )
         assertTrue(
             "MainActivity should declare launcher intent",

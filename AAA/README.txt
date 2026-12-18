@@ -1,25 +1,26 @@
-AuraStream v0.1.196 (versionCode 296) Release Bundle
+AuraStream v0.1.206 (versionCode 306) Release Bundle
 This App Created by AAA. All rights reserved.
 
-Included Signed Release APKs (Strictly Two Editions):
-1. AuraStream_v0.1.196_personal_release.apk
-   - Edition: Personal Edition (Ad-Free)
+Included Artifacts (Strictly Two Release APKs):
+1. AuraStream_v0.1.206_personal_release.apk
+   - Edition: Personal (Ad-Free)
    - Package ID: com.aurastream.app
-   - Size: 6,322,023 bytes
-   - SHA-256: 3d6bf2565c76a3a446772efec446b925727d922dcfba128532e62f971f9a60b6
+   - Size: 9,324,416 bytes
 
-2. AuraStream_v0.1.196_public_ads_release.apk
-   - Edition: Public Edition (Adsterra)
+2. AuraStream_v0.1.206_public_ads_release.apk
+   - Edition: Public Ads (Adsterra)
    - Package ID: com.aurastream.publicapp
-   - Size: 6,322,179 bytes
-   - SHA-256: 8eba81f5aad150cea4cbd5e51ae9e6680ff21d3c6ffb8bdaecfe6237d482b7f6
+   - Size: 9,323,912 bytes
 
-Highlights in v0.1.196:
-- Fixed App Lock background timer arming when a Picture-in-Picture window is dismissed (ON_STOP) and cleared stale PiP state cleanly.
-- Deferred Episode Release Notification deep-links until after App Lock unlock and added cold-start fallback hydration so tapped notifications always open the target drama.
-- Hardened Phone Passkey sign-in against double submission and stale Compose callbacks across Auth, Profile, Downloads, and Home player screens, and pruned orphaned avatar files if the account sheet closes mid-import.
-- Improved HLS pre-buffer URL resolution for protocol-relative and unencoded signed CDN URLs, cancelled stale scroll-restoration timers with collectLatest, and confined offline .m3u8 entries to their episode directory.
+3. SHA256SUMS.txt
+   - SHA-256 verification checksums for both release APKs.
 
-Verification:
-- Verify APK checksums with: sha256sum -c SHA256SUMS.txt
-- Release page: https://github.com/cozgams/AuraStream/releases/tag/v0.1.196
+4. README.txt
+   - Release notes and artifact verification summary.
+
+What's New in v0.1.206:
+- Groq Whisper Large V3 Audio Provider: Added free Groq (`gsk_...`) Whisper Large V3 speech-to-English caption support alongside Google Gemini (`AIza...`), with automatic provider detection, live `/models` verification, and synchronized `/audio/translations` cue normalization.
+- First-Time API Key Setup Onboarding Guide: Added a dedicated first-open setup dialog (re-openable anytime from Settings > API Key Setup Guide and the API Key Manager) featuring step-by-step instructions, direct Google AI Studio and Groq Console links, inline live key testing, and a Google/Email sign-in prompt for Guests.
+- Zero Firebase AI Usage in Public Edition: Removed Firebase AI Logic backup from Public Edition so public builds run exclusively on user-supplied, verified live Gemini or Groq API keys, while Personal Edition retains Firebase AI Logic (Main) with multi-key pool backup.
+- Auth Gating & Strict Live-Key Validation: Signed-in Google and Email users can generate new AI Closed Captions while Guests watch dramas and bundled offline VTTs; Public Edition strictly verifies new keys live and rejects dead/invalid keys before saving.
+- Google Sign-In & Automatic Cloud Sync/Restore: Added Credential Manager Google Sign-In (`GetSignInWithGoogleOption`) and Cloud Firestore sync for encrypted API keys and playback/CC/theme preferences so returning users automatically restore keys and settings across logins and devices.

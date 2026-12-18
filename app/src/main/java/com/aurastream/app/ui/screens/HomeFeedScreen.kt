@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -29,6 +30,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -38,6 +40,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -69,6 +72,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -172,7 +176,12 @@ private data class DramaPlayerPageState(
     val wifiTurboMode: Boolean,
     val sleepTimerTriggeredCount: Int,
     val isProbingLines: Boolean,
-    val isAppLocked: Boolean = false
+    val ccEnabled: Boolean = true,
+    val fullEpisodePreCache: Boolean = true,
+    val subtitleTrack: EpisodeSubtitleTrack? = null,
+    val isFullyCached: Boolean = false,
+    val isAppLocked: Boolean = false,
+    val isHostForeground: Boolean = true
 )
 
 @Stable
@@ -211,6 +220,8 @@ private class ActivePlayerBridge(
     var offlineEpisodeMissing by mutableStateOf(false)
     var isPlayingOfflineFile by mutableStateOf(false)
     var fallbackOfflineEp by mutableStateOf<Int?>(null)
+    var activeStreamUrl: String? = null
+    var activeStreamHeaders: Map<String, String> = emptyMap()
     var onSeekTo: (Int) -> Unit = {}
     var onSeekBySeconds: (Int, Int) -> Unit = { _, _ -> }
     var onTogglePlayPause: () -> Unit = { isPlayingState.value = !isPlayingState.value }
@@ -234,7 +245,8 @@ private enum class ActivePlayerSheet {
     EPISODES,
     COMMENTS,
     DOWNLOAD,
-    MORE
+    MORE,
+    API_KEYS
 }
 
 private class VideoTextureHolder(
@@ -580,15 +592,27 @@ fun HomeFeedScreen(
     LaunchedEffect(contextSessionKey) {
         if (contextSessionKey != null && appliedContextSessionKey != contextSessionKey) {
             appliedContextSessionKey = contextSessionKey
-            if (pagerState.currentPage != safeInitial && safeInitial in feedItems.indices) {
-                pagerState.scrollToPage(safeInitial)
+            if (pagerState.currentPage != safeInitial && safeInitial in 0 until pagerState.pageCount) {
+                try {
+                    pagerState.scrollToPage(safeInitial)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Guard against concurrent feed mutation or detach
+                }
             }
         }
     }
 
     LaunchedEffect(uiState.homeRefreshNonce, contextItems) {
-        if (contextItems == null && uiState.homeRefreshNonce > 0 && feedItems.isNotEmpty()) {
-            pagerState.scrollToPage(0)
+        if (contextItems == null && uiState.homeRefreshNonce > 0 && pagerState.pageCount > 0) {
+            try {
+                pagerState.scrollToPage(0)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Guard against concurrent feed mutation or detach
+            }
         }
     }
 
@@ -618,8 +642,14 @@ fun HomeFeedScreen(
     LaunchedEffect(uiState.homeFilter, contextItems) {
         if (contextItems == null && lastObservedFilter != uiState.homeFilter) {
             lastObservedFilter = uiState.homeFilter
-            if (feedItems.isNotEmpty() && pagerState.currentPage != 0) {
-                pagerState.scrollToPage(0)
+            if (pagerState.pageCount > 0 && pagerState.currentPage != 0) {
+                try {
+                    pagerState.scrollToPage(0)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Guard against concurrent feed mutation or detach
+                }
             }
         }
     }
@@ -669,17 +699,18 @@ fun HomeFeedScreen(
     }
 
     var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
+    var isEditingCcPosition by remember { mutableStateOf(false) }
     val videoScaleMode = uiState.videoScaleMode
 
     // Pressing Back when in Clean View / Lock restores normal player controls instead of exiting the screen
-    BackHandler(enabled = uiState.playbackLocked) {
+    BackHandler(enabled = uiState.playbackLocked && !isEditingCcPosition) {
         viewModel.setPlaybackLocked(false, silent = false)
     }
 
     val latestOnSheetVisibilityChanged by rememberUpdatedState(onSheetVisibilityChanged)
     val latestOnCleanViewChanged by rememberUpdatedState(onCleanViewChanged)
-    LaunchedEffect(activeSheet) {
-        latestOnSheetVisibilityChanged(activeSheet != ActivePlayerSheet.NONE)
+    LaunchedEffect(activeSheet, isEditingCcPosition) {
+        latestOnSheetVisibilityChanged(activeSheet != ActivePlayerSheet.NONE || isEditingCcPosition)
     }
     LaunchedEffect(uiState.playbackLocked) {
         latestOnCleanViewChanged(uiState.playbackLocked)
@@ -723,12 +754,20 @@ fun HomeFeedScreen(
     val latestActiveBridge by rememberUpdatedState(activeBridge)
     val isInPipMode by com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
 
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode && isEditingCcPosition) {
+            isEditingCcPosition = false
+        }
+    }
+
     LaunchedEffect(activeBridge.isPlayingState.value) {
         if (!activeBridge.isPlayingState.value) {
             wasPlayingBeforeBackground = false
         }
     }
     val latestIsAppLocked by rememberUpdatedState(isAppLocked)
+    var isLifecycleActive by remember { mutableStateOf(true) }
+    val isHostForeground = isLifecycleActive || (isInPipMode && !isAppLocked)
     LaunchedEffect(isAppLocked, sharedExoPlayer) {
         if (isAppLocked) {
             runCatching {
@@ -736,6 +775,7 @@ fun HomeFeedScreen(
                     wasPlayingBeforeBackground = true
                 }
                 sharedExoPlayer?.pause()
+                AuraApiClient.isLivePlaybackActive = false
                 WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
             }
         } else if (wasPlayingBeforeBackground) {
@@ -770,25 +810,30 @@ fun HomeFeedScreen(
                     val inPipNow = hostMainActivity?.isInPictureInPictureMode == true ||
                         com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.value
                     if (!inPipNow || latestIsAppLocked) {
+                        isLifecycleActive = false
                         runCatching {
                             if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
                                 wasPlayingBeforeBackground = true
                             }
                             sharedExoPlayer?.pause()
+                            AuraApiClient.isLivePlaybackActive = false
                             WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
                         }
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    isLifecycleActive = false
                     runCatching {
                         if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
                             wasPlayingBeforeBackground = true
                         }
                         sharedExoPlayer?.pause()
+                        AuraApiClient.isLivePlaybackActive = false
                         WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    isLifecycleActive = true
                     runCatching {
                         if (wasPlayingBeforeBackground && !latestIsAppLocked) {
                             wasPlayingBeforeBackground = false
@@ -983,6 +1028,8 @@ fun HomeFeedScreen(
             val commentsCount = uiState.commentsByVideo[video.id]?.size ?: 0
             val activeEpisodeDownload = uiState.activeDownloads[playKey]
             val playError = uiState.playErrorByKey[playKey]
+            val pageSubtitleTrack = uiState.subtitleTracks[playKey]
+            val pageIsFullyCached = uiState.fullCachedEpisodeKeys.contains(playKey)
             val pageState = remember(
                 pageDetail,
                 isFav,
@@ -1005,7 +1052,12 @@ fun HomeFeedScreen(
                 uiState.wifiTurboMode,
                 uiState.sleepTimerTriggeredCount,
                 uiState.isProbingLines,
-                isAppLocked
+                uiState.ccEnabled,
+                uiState.fullEpisodePreCache,
+                pageSubtitleTrack,
+                pageIsFullyCached,
+                isAppLocked,
+                isHostForeground
             ) {
                 DramaPlayerPageState(
                     detail = pageDetail,
@@ -1029,7 +1081,12 @@ fun HomeFeedScreen(
                     wifiTurboMode = uiState.wifiTurboMode,
                     sleepTimerTriggeredCount = uiState.sleepTimerTriggeredCount,
                     isProbingLines = uiState.isProbingLines,
-                    isAppLocked = isAppLocked
+                    ccEnabled = uiState.ccEnabled,
+                    fullEpisodePreCache = uiState.fullEpisodePreCache,
+                    subtitleTrack = pageSubtitleTrack,
+                    isFullyCached = pageIsFullyCached,
+                    isAppLocked = isAppLocked,
+                    isHostForeground = isHostForeground
                 )
             }
             val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size
@@ -1099,6 +1156,12 @@ fun HomeFeedScreen(
             isContextFeed = contextItems != null,
             playbackLocked = uiState.playbackLocked,
             cleanViewMode = uiState.playbackLocked,
+            ccEnabled = uiState.ccEnabled,
+            ccTextSize = uiState.ccTextSize,
+            ccPosX = uiState.ccPosX,
+            ccPosY = uiState.ccPosY,
+            isEditingCcPosition = isEditingCcPosition,
+            subtitleTrack = uiState.subtitleTracks[currentPlayKey],
             isInPipMode = isInPipMode,
             pagerOverlayAlpha = pagerOverlayAlpha,
             bridge = activeBridge,
@@ -1453,6 +1516,31 @@ fun HomeFeedScreen(
             }
         }
 
+        // Live Full-Screen Draggable CC Position Editor (launched from More -> English CC -> Edit Position)
+        if (isEditingCcPosition && !isInPipMode) {
+            val activeSubtitleTrack = uiState.subtitleTracks[currentPlayKey]
+            val activeCuePreview = remember(activeSubtitleTrack, activeBridge.timelineState.positionMs) {
+                activeSubtitleTrack?.let { tr ->
+                    VoiceSubtitleEngine.findActiveCue(tr.cues, activeBridge.timelineState.positionMs)?.text
+                }
+            }
+            CcPositionEditorOverlay(
+                initialX = uiState.ccPosX,
+                initialY = uiState.ccPosY,
+                ccTextSize = uiState.ccTextSize,
+                previewText = activeCuePreview,
+                bottomDockOffset = if (contextItems != null) 0.dp else 72.dp,
+                onSave = { newX, newY ->
+                    viewModel.setCcPosition(newX, newY)
+                    isEditingCcPosition = false
+                    viewModel.showToast("Caption position saved")
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(6f)
+            )
+        }
+
         // Bottom Sheets with safe navigation bar clearance (v0.1.12)
         when (activeSheet) {
             ActivePlayerSheet.EPISODES -> {
@@ -1563,10 +1651,37 @@ fun HomeFeedScreen(
                 )
             }
             ActivePlayerSheet.MORE -> {
+                val currentSubtitleTrack = uiState.subtitleTracks[currentPlayKey]
+                val currentEpisodeFullyCached = uiState.fullCachedEpisodeKeys.contains(currentPlayKey)
                 MoreControlsSheet(
                     video = currentVideo,
                     epNum = currentEp,
                     isOfflineDownloaded = currentOffline || activeBridge.isPlayingOfflineFile,
+                    isFullyCached = currentEpisodeFullyCached,
+                    subtitleTrack = currentSubtitleTrack,
+                    onRetrySubtitles = {
+                        val streamUrl = activeBridge.activeStreamUrl ?: currentVerifiedOfflineUrl
+                        if (!streamUrl.isNullOrBlank()) {
+                            viewModel.setCcEnabled(true)
+                            viewModel.ensureEpisodeSubtitles(
+                                videoId = currentVideo.id,
+                                epNum = currentEp,
+                                mediaUrl = streamUrl,
+                                headers = activeBridge.activeStreamHeaders,
+                                forceRegenerate = true
+                            )
+                        } else {
+                            viewModel.showToast("Wait for episode playback to load before generating CC")
+                        }
+                    },
+                    onEditCcPosition = {
+                        activeSheet = ActivePlayerSheet.NONE
+                        viewModel.setCcEnabled(true)
+                        isEditingCcPosition = true
+                    },
+                    onOpenApiKeys = {
+                        activeSheet = ActivePlayerSheet.API_KEYS
+                    },
                     videoScaleMode = videoScaleMode,
                     onSetVideoScaleMode = { mode -> viewModel.setVideoScaleMode(mode) },
                     onEnterCleanView = {
@@ -1606,6 +1721,28 @@ fun HomeFeedScreen(
                     },
                     uiState = uiState,
                     viewModel = viewModel,
+                    onDismiss = { activeSheet = ActivePlayerSheet.NONE }
+                )
+            }
+            ActivePlayerSheet.API_KEYS -> {
+                val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
+                com.aurastream.app.ui.components.ApiKeyManagerSheet(
+                    snapshot = apiKeyPool,
+                    authMode = uiState.authMode,
+                    isVerifyingNewKeys = uiState.isVerifyingNewApiKeys,
+                    onOpenSetupGuide = {
+                        activeSheet = ActivePlayerSheet.NONE
+                        viewModel.openApiKeyOnboarding()
+                    },
+                    onAddKeys = { raw, label -> viewModel.addGeminiApiKeys(raw, label) },
+                    onRemoveKey = { id -> viewModel.removeGeminiApiKey(id) },
+                    onToggleKeyEnabled = { id, enabled -> viewModel.setGeminiApiKeyEnabled(id, enabled) },
+                    onSelectRoutingMode = { mode -> viewModel.setApiKeyRoutingMode(mode) },
+                    onTestSingleKey = { id -> viewModel.testGeminiApiKey(id) },
+                    onTestAllKeys = { viewModel.testAllGeminiApiKeys() },
+                    onClearCooldowns = { viewModel.clearGeminiApiKeyCooldowns() },
+                    onRemoveInvalidKeys = { viewModel.removeInvalidGeminiApiKeys() },
+                    onRenameKey = { id, label -> viewModel.renameGeminiApiKey(id, label) },
                     onDismiss = { activeSheet = ActivePlayerSheet.NONE }
                 )
             }
@@ -2247,6 +2384,93 @@ private fun DramaPlayerPage(
         }
     }
 
+    // Keep active stream URL & headers synced on the bridge for More sheet CC regeneration
+    LaunchedEffect(activeBridge, isActivePage, activeStreamUrl, latestPlayHeaders) {
+        if (isActivePage && activeBridge != null) {
+            activeBridge.activeStreamUrl = activeStreamUrl
+            activeBridge.activeStreamHeaders = LinkedHashMap<String, String>(8).apply {
+                put("Referer", "${AuraApiClient.currentBase}/")
+                put("Origin", AuraApiClient.currentBase)
+                put("Accept", "*/*")
+                latestPlayHeaders?.forEach { (k, v) -> put(k, v) }
+            }
+        }
+    }
+
+    // Automatically cache the full online episode (2-10 min video) into Media3 SimpleCache
+    LaunchedEffect(
+        firstFrameRendered,
+        isActivePage,
+        isPagerSettled,
+        video.id,
+        epNum,
+        activeStreamUrl,
+        pageState.fullEpisodePreCache,
+        isOfflineOnlyFeed,
+        isPlayingOfflineFile
+    ) {
+        val url = activeStreamUrl
+        if (firstFrameRendered &&
+            isActivePage &&
+            isPagerSettled &&
+            pageState.fullEpisodePreCache &&
+            !isInPreviewOrRobolectric &&
+            !isOfflineOnlyFeed &&
+            !isPlayingOfflineFile &&
+            !url.isNullOrBlank() &&
+            url.startsWith("http")
+        ) {
+            // Give uncached voice CC a brief bandwidth head-start so the first 15s audio chunk
+            // finishes immediately without competing against 3 parallel full-video downloaders.
+            if (pageState.ccEnabled && pageState.subtitleTrack?.cues?.isNotEmpty() != true) {
+                delay(2_800L)
+            }
+            val headers = LinkedHashMap<String, String>(8).apply {
+                put("Referer", "${AuraApiClient.currentBase}/")
+                put("Origin", AuraApiClient.currentBase)
+                put("Accept", "*/*")
+                latestPlayHeaders?.forEach { (k, v) -> put(k, v) }
+            }
+            viewModel.cacheFullOnlineEpisode(
+                videoId = video.id,
+                epNum = epNum,
+                streamUrl = url,
+                headers = headers
+            )
+        }
+    }
+
+    // Load offline/cached WebVTT English CC immediately or generate voice-synced English CC
+    LaunchedEffect(
+        isActivePage,
+        isPagerSettled,
+        video.id,
+        epNum,
+        activeStreamUrl,
+        pageState.ccEnabled
+    ) {
+        val url = activeStreamUrl
+        if (isActivePage &&
+            isPagerSettled &&
+            pageState.ccEnabled &&
+            !isInPreviewOrRobolectric &&
+            !url.isNullOrBlank()
+        ) {
+            val headers = LinkedHashMap<String, String>(8).apply {
+                put("Referer", "${AuraApiClient.currentBase}/")
+                put("Origin", AuraApiClient.currentBase)
+                put("Accept", "*/*")
+                latestPlayHeaders?.forEach { (k, v) -> put(k, v) }
+            }
+            viewModel.ensureEpisodeSubtitles(
+                videoId = video.id,
+                epNum = epNum,
+                mediaUrl = url,
+                headers = headers
+            )
+        }
+    }
+
     // Once the active video renders its first frame, silently pre-buffer the upcoming episode for instant start
     LaunchedEffect(
         firstFrameRendered,
@@ -2301,6 +2525,7 @@ private fun DramaPlayerPage(
     // Hold low-latency Wi-Fi radio lock only during active online playback when Wi-Fi Max Speed Mode is enabled
     val isLiveStreamPlaying = isActivePage &&
         isPlaying &&
+        pageState.isHostForeground &&
         !pageState.isAppLocked &&
         !isPlayingOfflineFile &&
         !activeStreamUrl.isNullOrBlank()
@@ -2349,12 +2574,20 @@ private fun DramaPlayerPage(
     }
 
     var lastManualSeekRealtimeMs by remember(video.id, epNum) { mutableLongStateOf(0L) }
+    val latestHighFreqCcSync by rememberUpdatedState(
+        pageState.ccEnabled && (pageState.subtitleTrack?.cues?.isNotEmpty() == true)
+    )
 
     // Isolated timeline polling writing ONLY to PlaybackTimelineState (zero DramaPlayerPage recomposition)
     LaunchedEffect(isActivePage, video.id, epNum, exoPlayer, bridge) {
         var lastPersistedSec = -1
         while (isActivePage && exoPlayer != null) {
-            delay(if (!isPlaying) 700L else 500L)
+            val pollDelayMs = when {
+                !isPlaying -> 700L
+                latestHighFreqCcSync -> 120L
+                else -> 500L
+            }
+            delay(pollDelayMs)
             val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
             val currentLoadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -3114,6 +3347,12 @@ private fun ActivePlayerOverlayLayer(
     isContextFeed: Boolean,
     playbackLocked: Boolean,
     cleanViewMode: Boolean,
+    ccEnabled: Boolean,
+    ccTextSize: com.aurastream.app.data.CcTextSize,
+    ccPosX: Float,
+    ccPosY: Float,
+    isEditingCcPosition: Boolean,
+    subtitleTrack: EpisodeSubtitleTrack?,
     isInPipMode: Boolean,
     pagerOverlayAlpha: Float,
     bridge: ActivePlayerBridge,
@@ -3664,6 +3903,37 @@ private fun ActivePlayerOverlayLayer(
             }
         }
 
+        // Draggable / user-positioned YouTube-style real voice-synced English CC overlay (works in Clean View too)
+        if (!isInPipMode && ccEnabled && subtitleTrack != null && !isEditingCcPosition) {
+            val (clampedCcX, clampedCcY) = VoiceSubtitleEngine.clampCcPosition(ccPosX, ccPosY)
+            val isClean = cleanViewMode || playbackLocked
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(
+                        start = 14.dp,
+                        end = 14.dp,
+                        top = 12.dp,
+                        bottom = bottomDockOffset + 12.dp
+                    )
+            ) {
+                YouTubeStyleSubtitleOverlay(
+                    subtitleTrack = subtitleTrack,
+                    timelineState = timelineState,
+                    cleanViewMode = isClean,
+                    ccTextSize = ccTextSize,
+                    modifier = Modifier.align(
+                        BiasAlignment(
+                            horizontalBias = (clampedCcX * 2f - 1f).coerceIn(-1f, 1f),
+                            verticalBias = (clampedCcY * 2f - 1f).coerceIn(-1f, 1f)
+                        )
+                    )
+                )
+            }
+        }
+
         // Clean Bottom Editorial Metadata (hidden in Clean View & Lock) + Hairline Scrubber (always active)
         Column(
             modifier = Modifier
@@ -3868,6 +4138,350 @@ private fun ActivePlayerOverlayLayer(
                             .graphicsLayer { alpha = pagerOverlayAlpha }
                     )
                 }
+        }
+    }
+}
+
+@Composable
+private fun YouTubeStyleSubtitleOverlay(
+    subtitleTrack: EpisodeSubtitleTrack,
+    timelineState: PlaybackTimelineState,
+    cleanViewMode: Boolean,
+    ccTextSize: com.aurastream.app.data.CcTextSize = com.aurastream.app.data.CcTextSize.MEDIUM,
+    modifier: Modifier = Modifier
+) {
+    val activePosMs = if (timelineState.isScrubbing) {
+        timelineState.scrubPreviewSec.toLong() * 1000L
+    } else {
+        timelineState.positionMs
+    }
+    val activeCue = remember(subtitleTrack.cues, activePosMs) {
+        VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
+    }
+
+    val captionText: String? = when {
+        activeCue != null -> activeCue.text
+        subtitleTrack.isGenerating && subtitleTrack.cues.isEmpty() -> {
+            val langPart = subtitleTrack.detectedLanguage.takeIf { it.isNotBlank() }
+            if (langPart != null) {
+                "Detected $langPart · Translating to English CC..."
+            } else {
+                "Detecting spoken language · Generating English CC..."
+            }
+        }
+        !cleanViewMode && !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
+            subtitleTrack.errorMessage
+        }
+        else -> null
+    }
+    val isStatusOnly = activeCue == null
+
+    AnimatedContent(
+        targetState = captionText to isStatusOnly,
+        transitionSpec = {
+            fadeIn(animationSpec = tween(85)) togetherWith fadeOut(animationSpec = tween(70))
+        },
+        modifier = modifier,
+        label = "youtube_cc_cue_transition"
+    ) { (text, statusOnly) ->
+        if (!text.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 360.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (statusOnly) Color(0x9E08080A) else Color(0xD608080A))
+                    .padding(horizontal = 12.dp, vertical = if (statusOnly) 4.dp else 6.dp)
+                    .testTag("youtube_cc_overlay"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = text,
+                    style = TextStyle(
+                        fontSize = if (statusOnly) 11.5.sp else ccTextSize.fontSp.sp,
+                        lineHeight = if (statusOnly) 15.sp else ccTextSize.lineHeightSp.sp,
+                        fontWeight = if (statusOnly) FontWeight.Medium else FontWeight.SemiBold,
+                        color = if (statusOnly) Color.White.copy(alpha = 0.88f) else Color.White,
+                        textAlign = TextAlign.Center,
+                        shadow = PLAYER_CINEMA_SHADOW
+                    ),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag(if (statusOnly) "youtube_cc_status_text" else "youtube_cc_cue_text")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CcPositionEditorOverlay(
+    initialX: Float,
+    initialY: Float,
+    ccTextSize: com.aurastream.app.data.CcTextSize,
+    previewText: String?,
+    bottomDockOffset: androidx.compose.ui.unit.Dp,
+    onSave: (Float, Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    val haptic = LocalHapticFeedback.current
+    val (clampedInitX, clampedInitY) = remember(initialX, initialY) {
+        VoiceSubtitleEngine.clampCcPosition(initialX, initialY)
+    }
+    var rawX by remember(clampedInitX) { mutableFloatStateOf(clampedInitX) }
+    var rawY by remember(clampedInitY) { mutableFloatStateOf(clampedInitY) }
+    var draftX by remember(clampedInitX) { mutableFloatStateOf(clampedInitX) }
+    var draftY by remember(clampedInitY) { mutableFloatStateOf(clampedInitY) }
+    var wasSnappedCenter by remember { mutableStateOf(kotlin.math.abs(clampedInitX - 0.50f) < 0.005f) }
+    var previewSize by remember { mutableStateOf(IntSize.Zero) }
+
+    BackHandler {
+        onSave(draftX, draftY)
+    }
+
+    val isSnappedCenter = kotlin.math.abs(draftX - 0.50f) < 0.005f
+    val sampleCaption = previewText?.takeIf { it.isNotBlank() }
+        ?: "Drag anywhere to move captions\nRelease to place your English CC"
+
+    Box(
+        modifier = modifier
+            .background(Color(0x66060912))
+            .testTag("cc_pos_editor_overlay")
+    ) {
+        // Subtle alignment guide crosshair so users can center captions cleanly
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val midX = size.width * 0.5f
+            val midY = size.height * 0.5f
+            val vColor = if (isSnappedCenter) auraColors.accent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f)
+            val vWidth = if (isSnappedCenter) 2.dp.toPx() else 1.dp.toPx()
+            drawLine(
+                color = vColor,
+                start = Offset(midX, 0f),
+                end = Offset(midX, size.height),
+                strokeWidth = vWidth
+            )
+            drawLine(
+                color = Color.White.copy(alpha = 0.14f),
+                start = Offset(0f, midY),
+                end = Offset(size.width, midY),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+
+        // Safe-area interactive drag canvas matching ActivePlayerOverlayLayer's exact caption bounds
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 12.dp,
+                    bottom = bottomDockOffset + 12.dp
+                )
+                .pointerInput(Unit) {
+                    detectDragGestures(
+                        onDragStart = {
+                            rawX = draftX
+                            rawY = draftY
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val availW = (size.width - previewSize.width).coerceAtLeast(1).toFloat()
+                            val availH = (size.height - previewSize.height).coerceAtLeast(1).toFloat()
+                            val (nextRawX, nextRawY) = VoiceSubtitleEngine.clampCcPosition(
+                                rawX + dragAmount.x / availW,
+                                rawY + dragAmount.y / availH
+                            )
+                            rawX = nextRawX
+                            rawY = nextRawY
+                            val snapped = kotlin.math.abs(nextRawX - 0.50f) < 0.025f
+                            if (snapped && !wasSnappedCenter) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            wasSnappedCenter = snapped
+                            draftX = if (snapped) 0.50f else nextRawX
+                            draftY = nextRawY
+                        }
+                    )
+                }
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(
+                        BiasAlignment(
+                            horizontalBias = (draftX * 2f - 1f).coerceIn(-1f, 1f),
+                            verticalBias = (draftY * 2f - 1f).coerceIn(-1f, 1f)
+                        )
+                    )
+                    .onSizeChanged { previewSize = it }
+                    .widthIn(max = 360.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xE008080A))
+                    .border(
+                        width = 1.5.dp,
+                        color = if (isSnappedCenter) auraColors.accent else Color.White.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .testTag("cc_pos_drag_box"),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = sampleCaption,
+                        style = TextStyle(
+                            fontSize = ccTextSize.fontSp.sp,
+                            lineHeight = ccTextSize.lineHeightSp.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            textAlign = TextAlign.Center,
+                            shadow = PLAYER_CINEMA_SHADOW
+                        ),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.OpenWith,
+                            contentDescription = null,
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = if (isSnappedCenter) "Centered · Drag to move" else "Drag to move",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.78f)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Top Floating Control Bar (Center, Reset, Done)
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp, start = 14.dp, end = 14.dp)
+                .widthIn(max = 420.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xEB0B0F19))
+                .border(0.9.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Caption Position",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Text(
+                    text = "X ${(draftX * 100f).toInt()}% · Y ${(draftY * 100f).toInt()}%",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = auraColors.accent
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        rawX = 0.50f
+                        draftX = 0.50f
+                        wasSnappedCenter = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("cc_pos_center_btn")
+                ) {
+                    Text(
+                        text = "Center",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        rawX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
+                        rawY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+                        draftX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
+                        draftY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+                        wasSnappedCenter = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("cc_pos_reset_btn")
+                ) {
+                    Text(
+                        text = "Reset",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+                Button(
+                    onClick = { onSave(draftX, draftY) },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = auraColors.accent,
+                        contentColor = auraColors.onAccent
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("cc_pos_done_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Done",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
         }
     }
 }
@@ -5420,6 +6034,11 @@ private fun MoreControlsSheet(
     video: VideoCard,
     epNum: Int,
     isOfflineDownloaded: Boolean,
+    isFullyCached: Boolean,
+    subtitleTrack: EpisodeSubtitleTrack?,
+    onRetrySubtitles: () -> Unit,
+    onEditCcPosition: () -> Unit,
+    onOpenApiKeys: () -> Unit,
     videoScaleMode: VideoScaleMode,
     onSetVideoScaleMode: (VideoScaleMode) -> Unit,
     onEnterCleanView: () -> Unit,
@@ -5674,6 +6293,228 @@ private fun MoreControlsSheet(
                                     selectedBorderColor = auraColors.accent
                                 ),
                                 modifier = Modifier.testTag(tag)
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
+
+                // Voice-Driven English Closed Captions (Auto Language Detection + Offline Bundle)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "English CC",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                val detectedLang = subtitleTrack?.detectedLanguage?.takeIf { it.isNotBlank() }
+                                val badgeLabel = when {
+                                    detectedLang != null -> detectedLang
+                                    isOfflineDownloaded && subtitleTrack?.isFromOfflineBundle == true -> "Offline"
+                                    else -> "Voice Auto"
+                                }
+                                Text(
+                                    text = badgeLabel,
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.accent
+                                )
+                            }
+                            val ccStatusText = when {
+                                !uiState.ccEnabled -> "Off · Auto-detects spoken voice language when enabled"
+                                subtitleTrack == null -> "Waiting for audio stream..."
+                                subtitleTrack.isGenerating -> {
+                                    val chunkProgress = if (subtitleTrack.totalChunks > 0) {
+                                        " (${subtitleTrack.completedChunks}/${subtitleTrack.totalChunks})"
+                                    } else {
+                                        ""
+                                    }
+                                    val lang = subtitleTrack.detectedLanguage?.takeIf { it.isNotBlank() }
+                                    if (lang != null) {
+                                        "Detected $lang · Syncing English CC$chunkProgress..."
+                                    } else {
+                                        "Detecting voice language & translating$chunkProgress..."
+                                    }
+                                }
+                                !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
+                                    subtitleTrack.errorMessage
+                                }
+                                subtitleTrack.cues.isNotEmpty() -> {
+                                    val sourceNote = when {
+                                        subtitleTrack.isFromOfflineBundle -> "Offline bundled"
+                                        subtitleTrack.sourceLabel.startsWith("API Key") -> subtitleTrack.sourceLabel
+                                        isFullyCached -> "Full video cached"
+                                        subtitleTrack.sourceLabel.isNotBlank() -> subtitleTrack.sourceLabel
+                                        else -> "Synced to voice"
+                                    }
+                                    "${subtitleTrack.cues.size} synced cues · $sourceNote"
+                                }
+                                else -> "Ready to detect spoken language and translate"
+                            }
+                            Text(
+                                text = ccStatusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontSize = 11.5.sp,
+                                color = auraColors.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = uiState.ccEnabled,
+                            onCheckedChange = { enabled -> viewModel.setCcEnabled(enabled) },
+                            modifier = Modifier.testTag("more_cc_toggle")
+                        )
+                    }
+
+                    if (uiState.ccEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            com.aurastream.app.data.CcTextSize.entries.forEach { sizeOption ->
+                                val selected = uiState.ccTextSize == sizeOption
+                                Surface(
+                                    onClick = { viewModel.setCcTextSize(sizeOption) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) auraColors.accentSoft else auraColors.surface1.copy(alpha = 0.75f),
+                                    border = BorderStroke(
+                                        width = if (selected) 1.dp else 0.75.dp,
+                                        color = if (selected) auraColors.accent else auraColors.borderSubtle
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("more_cc_size_${sizeOption.name.lowercase()}")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = sizeOption.label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) auraColors.accent else auraColors.textSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val isBusy = subtitleTrack?.isGenerating == true
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = onEditCcPosition,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(0.8.dp, auraColors.accent.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("more_cc_edit_position")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.OpenWith,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Edit Position",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = onRetrySubtitles,
+                                enabled = !isBusy,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("more_cc_retry")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = when {
+                                        isBusy -> "Generating..."
+                                        !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
+                                        else -> "Regenerate CC"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
+                        OutlinedButton(
+                            onClick = onOpenApiKeys,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("more_cc_manage_api_keys")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (apiKeyPool.keys.isEmpty()) {
+                                    "AI API Keys (Gemini / Groq) & Guide"
+                                } else {
+                                    "AI API Keys (${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready)"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

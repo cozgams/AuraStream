@@ -214,7 +214,8 @@ data class OfflineEpisode(
     val videoUrl: String,
     val sizeBytes: Long,
     val quality: String = "HEVC HD",
-    val downloadedAt: Long = System.currentTimeMillis()
+    val downloadedAt: Long = System.currentTimeMillis(),
+    val hasOfflineSubtitles: Boolean = false
 )
 
 data class ActiveDownload(
@@ -304,6 +305,12 @@ enum class VideoScaleMode(val label: String) {
     SHORTS("Shorts"),
     FILL("Fill"),
     FIT("Fit")
+}
+
+enum class CcTextSize(val label: String, val fontSp: Float, val lineHeightSp: Float) {
+    SMALL("Small", 12.5f, 16.5f),
+    MEDIUM("Medium", 14.5f, 19f),
+    LARGE("Large", 17f, 22f)
 }
 
 data class NetDiagReport(

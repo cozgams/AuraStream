@@ -187,16 +187,28 @@ data class AuraUiState(
     val episodeReminders: List<EpisodeReminder> = emptyList(),
     val episodeReleaseNotificationsEnabled: Boolean = true,
     val pictureInPictureEnabled: Boolean = true,
+    val ccEnabled: Boolean = true,
+    val ccTextSize: CcTextSize = CcTextSize.MEDIUM,
+    val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
+    val ccPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
+    val subtitleTracks: Map<String, EpisodeSubtitleTrack> = emptyMap(),
+    val fullCachedEpisodeKeys: Set<String> = emptySet(),
     val isCheckingEpisodeReminders: Boolean = false,
     val lastEpisodeReminderCheckAt: Long = 0L,
     val reminderOptInRequestCount: Int = 0,
+    val showApiKeyOnboardingSheet: Boolean = false,
+    val isVerifyingNewApiKeys: Boolean = false,
+    val lastApiKeyVerifyError: String? = null,
+    val isCloudSyncActive: Boolean = false,
     val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
 )
 
 data class CacheBreakdown(
     val videoPrebufferBytes: Long = 0L,
-    val videoPrebufferCapBytes: Long = 150L * 1024L * 1024L,
+    val videoPrebufferCapBytes: Long = 512L * 1024L * 1024L,
+    val subtitleCacheBytes: Long = 0L,
+    val subtitleCacheCount: Int = 0,
     val coverImageBytes: Long = 0L,
     val apiCacheEntries: Int = 0,
     val offlineDownloadsBytes: Long = 0L,
@@ -208,7 +220,8 @@ class AuraViewModel(
     private val authMode: AuthMode = AuthMode.GUEST,
     private val accountDisplayName: String = "",
     private val accountEmail: String? = null,
-    private val onLocalDisplayNameUpdated: ((String) -> Unit)? = null
+    private val onLocalDisplayNameUpdated: ((String) -> Unit)? = null,
+    private val firebaseUid: String? = null
 ) : ViewModel() {
 
     private val api get() = repository.api
@@ -254,6 +267,10 @@ class AuraViewModel(
     private var appUpdateCheckJob: Job? = null
     private var appUpdateDownloadJob: Job? = null
     private var prebufferJob: Job? = null
+    private var fullCacheJob: Job? = null
+    private var batchOfflineCcJob: Job? = null
+    private val subtitleJobs = ConcurrentHashMap<String, Job>()
+    private val subtitleJobUrls = ConcurrentHashMap<String, String>()
     private var networkObserverJob: Job? = null
     private var downloadWatchdogJob: Job? = null
     private var episodeReminderCheckJob: Job? = null
@@ -267,11 +284,22 @@ class AuraViewModel(
     private val tagConsecutiveEmptyBySlug = ConcurrentHashMap<String, Int>()
     private var lastRandomDiscoveryPage = 1
     private val sessionRng = kotlin.random.Random(System.currentTimeMillis())
+    private var cloudSyncRepo: CloudUserSyncRepository? = null
+    private var cloudSettingsJob: Job? = null
+    private var cloudApiKeysJob: Job? = null
+    private var cloudSettingsUploadJob: Job? = null
+    @Volatile
+    private var suppressCloudUpload: Boolean = false
+    @Volatile
+    private var onboardingCompletedLocal: Boolean = true
+    private val onboardingSeenKey: String
+        get() = "onboarding_seen_${repository.activeAccountKey.ifBlank { "default" }}"
 
     init {
         val vault = runCatching { repository.loadVaultState(verifyOfflineFiles = false) }
             .getOrElse { com.aurastream.app.data.PersistedVaultState() }
         val defaultLabel = when (authMode) {
+            AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
             AuthMode.GUEST -> "Guest Viewer"
         }
@@ -279,6 +307,7 @@ class AuraViewModel(
             vault.userProfile?.nickname?.ifBlank { null } ?: defaultLabel
         }
         val resolvedSign = when (authMode) {
+            AuthMode.GOOGLE -> "Google Account · Auto Cloud Sync"
             AuthMode.EMAIL -> "Email Account · Signed In on Device"
             AuthMode.GUEST -> "Guest Mode · Local Only"
         }
@@ -292,6 +321,7 @@ class AuraViewModel(
         val savedAvatarColor = vault.userProfile?.avatarColor?.trim().orEmpty()
             .takeIf { it.startsWith("#") && !it.equals("#4E5568", ignoreCase = true) }
             ?: when (authMode) {
+                AuthMode.GOOGLE -> "#0EA5E9"
                 AuthMode.EMAIL -> "#059669"
                 AuthMode.GUEST -> "#2563EB"
             }
@@ -308,6 +338,21 @@ class AuraViewModel(
         api.autoLineFailover = vault.autoLine
         if (api.wifiTurboMode != vault.wifiTurboMode) {
             api.setWifiTurboEnabled(vault.wifiTurboMode)
+        }
+        repository.appContext?.let { appCtx ->
+            GeminiApiKeyPool.setActiveAccount(appCtx, repository.activeAccountKey)
+            val onbPrefs = appCtx.applicationContext.getSharedPreferences(ONBOARDING_PREFS, Context.MODE_PRIVATE)
+            val alreadySeen = onbPrefs.getBoolean(onboardingSeenKey, false)
+            onboardingCompletedLocal = alreadySeen
+            val isSyntheticKey = repository.activeAccountKey.startsWith("test_") ||
+                repository.activeAccountKey.startsWith("cc_") ||
+                repository.activeAccountKey == "default"
+            if (!isSyntheticKey && !alreadySeen && GeminiApiKeyPool.stateFlow.value.keys.isEmpty()) {
+                _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
+            }
+            if (authMode == AuthMode.GOOGLE && !firebaseUid.isNullOrBlank()) {
+                startCloudSyncIfAuthenticated(appCtx, firebaseUid)
+            }
         }
         viewModelScope.launch(Dispatchers.Default) {
             DramaTranslator.translationUpdates.collect { delta ->
@@ -403,7 +448,11 @@ class AuraViewModel(
                 baseLineUrl = api.currentBase,
                 episodeReminders = sortEpisodeReminders(vault.episodeReminders),
                 episodeReleaseNotificationsEnabled = vault.episodeReleaseNotificationsEnabled,
-                pictureInPictureEnabled = vault.pictureInPictureEnabled
+                pictureInPictureEnabled = vault.pictureInPictureEnabled,
+                ccEnabled = vault.ccEnabled,
+                ccTextSize = runCatching { CcTextSize.valueOf(vault.ccTextSize) }.getOrDefault(CcTextSize.MEDIUM),
+                ccPosX = VoiceSubtitleEngine.clampCcPosition(vault.ccPosX, vault.ccPosY).first,
+                ccPosY = VoiceSubtitleEngine.clampCcPosition(vault.ccPosX, vault.ccPosY).second
             )
         }
 
@@ -475,21 +524,32 @@ class AuraViewModel(
                     }
                 }
             }
+            repository.appContext?.let { appCtx ->
+                EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx)
+            }
             val offlineToVerify = _uiState.value.offlineEpisodes
             if (offlineToVerify.isNotEmpty()) {
                 val verified = offlineToVerify
                     .filter { ep -> AuraRepository.isOfflineMediaPlayable(ep.videoUrl) }
                     .map { ep -> ep.videoId to ep.epNum }
                     .toSet()
+                val subtitleFlagsByKey = offlineToVerify.associate { ep ->
+                    val epDir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)
+                    val hasCc = epDir != null && VoiceSubtitleEngine.offlineSubtitleFile(epDir).let {
+                        it.exists() && it.length() > 12L
+                    }
+                    (ep.videoId to ep.epNum) to hasCc
+                }
                 val startupKeys = offlineToVerify.map { ep -> ep.videoId to ep.epNum }.toSet()
                 val prunedAny = verified.size < startupKeys.size
+                var ccFlagUpdated = false
                 _uiState.update { state ->
                     // Preserve any episodes newly completed since startup while pruning broken ones
                     val newlyAdded = state.offlineEpisodes
                         .filter { ep -> (ep.videoId to ep.epNum) !in startupKeys }
                         .map { ep -> ep.videoId to ep.epNum }
                         .toSet()
-                    val keptEpisodes = if (prunedAny) {
+                    val filtered = if (prunedAny) {
                         state.offlineEpisodes.filter { ep ->
                             val k = ep.videoId to ep.epNum
                             k in verified || k in newlyAdded
@@ -497,12 +557,21 @@ class AuraViewModel(
                     } else {
                         state.offlineEpisodes
                     }
+                    val syncedEpisodes = filtered.map { ep ->
+                        val actualCc = subtitleFlagsByKey[ep.videoId to ep.epNum]
+                        if (actualCc != null && actualCc != ep.hasOfflineSubtitles) {
+                            ccFlagUpdated = true
+                            ep.copy(hasOfflineSubtitles = actualCc)
+                        } else {
+                            ep
+                        }
+                    }
                     state.copy(
-                        offlineEpisodes = keptEpisodes,
+                        offlineEpisodes = syncedEpisodes,
                         verifiedOfflineKeys = verified + newlyAdded
                     )
                 }
-                if (prunedAny) {
+                if (prunedAny || ccFlagUpdated) {
                     saveLocalOnly()
                 }
             }
@@ -768,9 +837,28 @@ class AuraViewModel(
         }
     }
 
+    fun prepareForSignOut() {
+        cloudSettingsJob?.cancel()
+        cloudSettingsJob = null
+        cloudApiKeysJob?.cancel()
+        cloudApiKeysJob = null
+        cloudSettingsUploadJob?.cancel()
+        cloudSettingsUploadJob = null
+        cloudSyncRepo = null
+        _uiState.update { it.copy(isCloudSyncActive = false) }
+        runCatching { repository.saveVaultState(buildPersistedState()) }
+    }
+
     override fun onCleared() {
         super.onCleared()
         hasActiveOrQueuedDownloads.set(false)
+        cloudSettingsJob?.cancel()
+        cloudSettingsJob = null
+        cloudApiKeysJob?.cancel()
+        cloudApiKeysJob = null
+        cloudSettingsUploadJob?.cancel()
+        cloudSettingsUploadJob = null
+        cloudSyncRepo = null
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
         lastWorkerProgressMs.clear()
@@ -804,6 +892,11 @@ class AuraViewModel(
         appUpdateCheckJob?.cancel()
         appUpdateDownloadJob?.cancel()
         prebufferJob?.cancel()
+        fullCacheJob?.cancel()
+        batchOfflineCcJob?.cancel()
+        subtitleJobs.values.forEach { it.cancel() }
+        subtitleJobs.clear()
+        subtitleJobUrls.clear()
         networkObserverJob?.cancel()
         episodeReminderCheckJob?.cancel()
     }
@@ -861,7 +954,11 @@ class AuraViewModel(
             videoScaleMode = s.videoScaleMode.name,
             episodeReminders = s.episodeReminders,
             episodeReleaseNotificationsEnabled = s.episodeReleaseNotificationsEnabled,
-            pictureInPictureEnabled = s.pictureInPictureEnabled
+            pictureInPictureEnabled = s.pictureInPictureEnabled,
+            ccEnabled = s.ccEnabled,
+            ccTextSize = s.ccTextSize.name,
+            ccPosX = s.ccPosX,
+            ccPosY = s.ccPosY
         )
     }
 
@@ -884,6 +981,208 @@ class AuraViewModel(
 
     private fun persistVault() {
         saveLocalOnly()
+    }
+
+    private fun markOnboardingSeenLocally(appCtx: Context) {
+        onboardingCompletedLocal = true
+        runCatching {
+            appCtx.applicationContext
+                .getSharedPreferences(ONBOARDING_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(onboardingSeenKey, true)
+                .apply()
+        }
+    }
+
+    fun openApiKeyOnboarding() {
+        _uiState.update { it.copy(showApiKeyOnboardingSheet = true, lastApiKeyVerifyError = null) }
+    }
+
+    fun dismissApiKeyOnboarding() {
+        repository.appContext?.let { markOnboardingSeenLocally(it) }
+        _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
+        scheduleCloudSettingsSync()
+    }
+
+    private fun buildCloudSettingsSnapshot(uid: String): CloudUserSettings {
+        val st = _uiState.value
+        val routing = GeminiApiKeyPool.stateFlow.value.routingMode.name
+        return CloudUserSettings(
+            uid = uid,
+            email = accountEmail.orEmpty(),
+            displayName = st.userProfile?.nickname.orEmpty().ifBlank { accountDisplayName },
+            routingMode = routing,
+            ccEnabled = st.ccEnabled,
+            ccTextSize = st.ccTextSize.name,
+            ccPosX = st.ccPosX.toDouble(),
+            ccPosY = st.ccPosY.toDouble(),
+            playbackSpeed = st.playbackSpeed.toDouble(),
+            streamQualityMode = st.streamQualityMode.name,
+            downloadQuality = st.downloadQuality.name,
+            themePreference = st.themePreference.name,
+            accentColor = st.accentColor.name,
+            autoSkipIntroSec = st.autoSkipIntroSec,
+            fullEpisodePreCache = st.fullEpisodePreCache,
+            nextEpisodePreload = st.nextEpisodePreload,
+            stopAfterOneEp = st.stopAfterOneEp,
+            loopSingleEpisode = st.loopSingleEpisode,
+            muteOnStartup = st.muteOnStartup,
+            pictureInPictureEnabled = st.pictureInPictureEnabled,
+            wifiOnlyDownload = st.wifiOnlyDownload,
+            autoDownloadNext = st.autoDownloadNext,
+            autoDeleteWatched = st.autoDeleteWatched,
+            videoScaleMode = st.videoScaleMode.name,
+            onboardingCompleted = onboardingCompletedLocal
+        )
+    }
+
+    private fun scheduleCloudSettingsSync() {
+        if (suppressCloudUpload) return
+        val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+        val repo = cloudSyncRepo ?: return
+        cloudSettingsUploadJob?.cancel()
+        cloudSettingsUploadJob = viewModelScope.launch {
+            delay(450L)
+            repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+        }
+    }
+
+    private fun applyCloudUserSettings(appCtx: Context, cloud: CloudUserSettings) {
+        suppressCloudUpload = true
+        try {
+            val (safeX, safeY) = VoiceSubtitleEngine.clampCcPosition(
+                cloud.ccPosX.toFloat(),
+                cloud.ccPosY.toFloat()
+            )
+            val parsedRouting = runCatching { ApiKeyRoutingMode.valueOf(cloud.routingMode) }.getOrNull()
+            if (parsedRouting != null && GeminiApiKeyPool.stateFlow.value.routingMode != parsedRouting) {
+                GeminiApiKeyPool.setRoutingMode(appCtx, parsedRouting)
+            }
+            if (cloud.onboardingCompleted) {
+                markOnboardingSeenLocally(appCtx)
+            }
+            _uiState.update { st ->
+                val resolvedSpeed = cloud.playbackSpeed.toFloat().coerceIn(0.5f, 3.0f)
+                val resolvedScale = runCatching { VideoScaleMode.valueOf(cloud.videoScaleMode) }
+                    .getOrDefault(st.videoScaleMode)
+                val resolvedCcSize = runCatching { CcTextSize.valueOf(cloud.ccTextSize) }
+                    .getOrDefault(st.ccTextSize)
+                val resolvedTheme = runCatching { ThemePreference.valueOf(cloud.themePreference) }
+                    .getOrDefault(st.themePreference)
+                val resolvedAccent = runCatching { AccentColor.valueOf(cloud.accentColor) }
+                    .getOrDefault(st.accentColor)
+                val resolvedStreamQ = runCatching { StreamQualityMode.valueOf(cloud.streamQualityMode) }
+                    .getOrDefault(st.streamQualityMode)
+                val resolvedDownQ = runCatching { DownloadQuality.valueOf(cloud.downloadQuality) }
+                    .getOrDefault(st.downloadQuality)
+                val preferHevcNow = when (resolvedStreamQ) {
+                    StreamQualityMode.HIGH -> true
+                    StreamQualityMode.DATA_SAVER -> false
+                    StreamQualityMode.AUTO -> st.preferHevc
+                }
+                api.preferHevc = preferHevcNow
+                st.copy(
+                    ccEnabled = cloud.ccEnabled,
+                    ccTextSize = resolvedCcSize,
+                    ccPosX = safeX,
+                    ccPosY = safeY,
+                    playbackSpeed = resolvedSpeed,
+                    streamQualityMode = resolvedStreamQ,
+                    preferHevc = preferHevcNow,
+                    downloadQuality = resolvedDownQ,
+                    themePreference = resolvedTheme,
+                    accentColor = resolvedAccent,
+                    autoSkipIntroSec = cloud.autoSkipIntroSec.coerceIn(0, 90),
+                    fullEpisodePreCache = cloud.fullEpisodePreCache,
+                    nextEpisodePreload = cloud.nextEpisodePreload,
+                    stopAfterOneEp = cloud.stopAfterOneEp,
+                    loopSingleEpisode = cloud.loopSingleEpisode,
+                    muteOnStartup = cloud.muteOnStartup,
+                    pictureInPictureEnabled = cloud.pictureInPictureEnabled,
+                    wifiOnlyDownload = cloud.wifiOnlyDownload,
+                    autoDownloadNext = cloud.autoDownloadNext,
+                    autoDeleteWatched = cloud.autoDeleteWatched,
+                    videoScaleMode = resolvedScale,
+                    showApiKeyOnboardingSheet = if (cloud.onboardingCompleted) false else st.showApiKeyOnboardingSheet
+                )
+            }
+            saveLocalOnly()
+        } finally {
+            suppressCloudUpload = false
+        }
+    }
+
+    private fun startCloudSyncIfAuthenticated(appCtx: Context, uid: String) {
+        val repo = runCatching { CloudUserSyncRepository(appCtx) }.getOrNull() ?: return
+        cloudSyncRepo = repo
+        _uiState.update { it.copy(isCloudSyncActive = true) }
+
+        cloudSettingsJob?.cancel()
+        cloudSettingsJob = viewModelScope.launch {
+            var seededInitial = false
+            repo.observeUserSettings(uid).collect { result ->
+                result.onSuccess { cloud ->
+                    if (cloud == null) {
+                        if (!seededInitial) {
+                            seededInitial = true
+                            repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+                        }
+                    } else {
+                        seededInitial = true
+                        applyCloudUserSettings(appCtx, cloud)
+                    }
+                }
+            }
+        }
+
+        cloudApiKeysJob?.cancel()
+        cloudApiKeysJob = viewModelScope.launch {
+            var uploadedLocalOnConnect = false
+            repo.observeSyncedApiKeys(uid).collect { result ->
+                result.onSuccess { restoredKeys ->
+                    if (restoredKeys.isNotEmpty()) {
+                        val importedCount = withContext(Dispatchers.IO) {
+                            GeminiApiKeyPool.importKeysFromCloud(appCtx, restoredKeys)
+                        }
+                        if (!onboardingCompletedLocal) {
+                            markOnboardingSeenLocally(appCtx)
+                        }
+                        if (_uiState.value.showApiKeyOnboardingSheet) {
+                            _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
+                        }
+                        if (importedCount > 0) {
+                            showToast("Restored $importedCount API ${if (importedCount == 1) "key" else "keys"} from cloud")
+                            withContext(Dispatchers.IO) {
+                                GeminiApiKeyPool.testAllKeys()
+                            }
+                        }
+                    }
+                    if (!uploadedLocalOnConnect) {
+                        uploadedLocalOnConnect = true
+                        val cloudFingerprints = restoredKeys.map { it.keyFingerprint }.toSet()
+                        val localExport = withContext(Dispatchers.IO) {
+                            GeminiApiKeyPool.exportKeysForCloudSync()
+                        }
+                        localExport.filterNot { it.keyFingerprint in cloudFingerprints }.forEach { localKey ->
+                            repo.upsertSyncedApiKey(uid, localKey)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun syncAllLocalKeysToCloudIfSignedIn() {
+        val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+        val repo = cloudSyncRepo ?: return
+        viewModelScope.launch {
+            val exported = withContext(Dispatchers.IO) {
+                GeminiApiKeyPool.exportKeysForCloudSync()
+            }
+            exported.forEach { item ->
+                repo.upsertSyncedApiKey(uid, item)
+            }
+        }
     }
 
     private fun indexVideos(videos: List<VideoCard>) {
@@ -3216,21 +3515,31 @@ class AuraViewModel(
         removedStrKeys.forEach { k ->
             autoQueuedNextKeys.remove(k)
         }
+        val cancelledCcJobs = cancelOfflineSubtitleJobs(removedStrKeys)
+        keys.forEach { (vId, ep) -> VoiceSubtitleEngine.evictFromMemory(vId, ep) }
         _uiState.update { state ->
             state.copy(
                 offlineEpisodes = state.offlineEpisodes.filterNot {
                     keys.contains(it.videoId to it.epNum)
                 },
-                verifiedOfflineKeys = state.verifiedOfflineKeys - keys
+                verifiedOfflineKeys = state.verifiedOfflineKeys - keys,
+                subtitleTracks = state.subtitleTracks.filterNot { (k, track) ->
+                    k in removedStrKeys && (track.isFromOfflineBundle || track.isGenerating)
+                }
             )
         }
         val baseDir = repository.offlineMediaDir()
+        val appCtx = repository.appContext
         viewModelScope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(800L) {
+                cancelledCcJobs.forEach { it.join() }
+            }
             keys.forEach { (videoId, epNum) ->
                 if (!isEpisodeActiveOrSaved(videoId, epNum)) {
                     runCatching { File(baseDir, "${videoId}_ep${epNum}").deleteRecursively() }
                 }
             }
+            if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
         }
         saveLocalOnly()
         val label = if (keys.size == 1) "episode" else "episodes"
@@ -3817,6 +4126,7 @@ class AuraViewModel(
 
     fun setPlaybackSpeed(speed: Float) {
         _uiState.update { it.copy(playbackSpeed = speed) }
+        scheduleCloudSettingsSync()
     }
 
     fun togglePlaybackLock() {
@@ -4023,6 +4333,7 @@ class AuraViewModel(
         if (_uiState.value.stopAfterOneEp == enabled) return
         _uiState.update { it.copy(stopAfterOneEp = enabled) }
         persistVault()
+        scheduleCloudSettingsSync()
         showToast(
             if (enabled) "1-Ep Stop ON · Moves to next drama after 1 episode"
             else "1-Ep Stop OFF · Continues next episode"
@@ -4036,6 +4347,7 @@ class AuraViewModel(
     fun setLoopSingleEpisode(enabled: Boolean) {
         if (_uiState.value.loopSingleEpisode == enabled) return
         _uiState.update { it.copy(loopSingleEpisode = enabled) }
+        scheduleCloudSettingsSync()
         showToast(
             if (enabled) "Loop Episode ON · Repeating current episode"
             else "Loop Episode OFF · Auto-advancing episodes"
@@ -4045,6 +4357,7 @@ class AuraViewModel(
     fun setAutoSkipIntro(seconds: Int) {
         _uiState.update { it.copy(autoSkipIntroSec = seconds.coerceIn(0, 90)) }
         persistVault()
+        scheduleCloudSettingsSync()
         showToast(if (seconds == 0) "Auto-Skip Intro disabled" else "Auto-Skip Intro set to ${seconds}s")
     }
 
@@ -4065,6 +4378,7 @@ class AuraViewModel(
             )
         }
         persistVault()
+        scheduleCloudSettingsSync()
         showToast("Stream quality: ${mode.label}")
     }
 
@@ -4072,6 +4386,7 @@ class AuraViewModel(
         if (_uiState.value.videoScaleMode == mode) return
         _uiState.update { it.copy(videoScaleMode = mode) }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
         val toastText = when (mode) {
             VideoScaleMode.SHORTS -> "Screen Fit: Shorts"
             VideoScaleMode.FILL -> "Screen Fit: Fill Full Screen"
@@ -5016,6 +5331,59 @@ class AuraViewModel(
                     throw CorruptOfflineDownloadException("Downloaded file failed local playback verification")
                 }
 
+                // Automatically bundle synced English CC (.vtt) right inside the offline episode directory
+                var hasBundledOfflineCc = false
+                val appCtxForCc = repository.appContext
+                if (appCtxForCc != null) {
+                    hasBundledOfflineCc = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                        context = appCtxForCc,
+                        videoId = video.id,
+                        epNum = epNum,
+                        offlineEpisodeDir = targetDir
+                    )
+                    if (!hasBundledOfflineCc && canUseDownloadNetwork()) {
+                        updateActiveDownloadItem(key) { cur ->
+                            cur.copy(
+                                progressPercent = 99,
+                                waitingReason = "Generating English CC...",
+                                speedBytesPerSec = 0L,
+                                isActivelyDownloading = true
+                            )
+                        }
+                        syncBackgroundServiceNotification(_uiState.value)
+                        try {
+                            val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                                context = appCtxForCc,
+                                videoId = video.id,
+                                epNum = epNum,
+                                mediaUrl = localUrl,
+                                offlineEpisodeDir = targetDir,
+                                forceRegenerate = false
+                            ) { progressTrack ->
+                                if (progressTrack.cues.isNotEmpty()) {
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            subtitleTracks = boundedMapPut(
+                                                st.subtitleTracks,
+                                                key,
+                                                progressTrack,
+                                                24
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            hasBundledOfflineCc = generatedTrack.cues.isNotEmpty() &&
+                                VoiceSubtitleEngine.offlineSubtitleFile(targetDir).exists()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            // Never fail the offline video download if CC generation encounters a transient error
+                            hasBundledOfflineCc = VoiceSubtitleEngine.offlineSubtitleFile(targetDir).exists()
+                        }
+                    }
+                }
+
                 val snapAfter = _uiState.value
                 val latestMeta = snapAfter.activeDownloads[key]
                 val finalTitle = sequenceOf(
@@ -5041,7 +5409,8 @@ class AuraViewModel(
                     videoUrl = localUrl,
                     sizeBytes = totalBytes,
                     quality = qualityLabel,
-                    downloadedAt = System.currentTimeMillis()
+                    downloadedAt = System.currentTimeMillis(),
+                    hasOfflineSubtitles = hasBundledOfflineCc
                 )
                 _uiState.update { state ->
                     state.copy(
@@ -5682,22 +6051,47 @@ class AuraViewModel(
             state.offlineEpisodes.any { it.videoId == videoId && it.epNum == epNum }
     }
 
+    private fun cancelOfflineSubtitleJobs(keys: Set<String>): List<Job> {
+        val cancelled = mutableListOf<Job>()
+        keys.forEach { key ->
+            val url = subtitleJobUrls[key]
+            if (url == null || url.startsWith("file://")) {
+                subtitleJobUrls.remove(key)
+                subtitleJobs.remove(key)?.let { job ->
+                    job.cancel()
+                    cancelled.add(job)
+                }
+            }
+        }
+        return cancelled
+    }
+
     fun deleteOfflineEpisode(videoId: Int, epNum: Int, silent: Boolean = false) {
         val strKey = "$videoId:$epNum"
         autoQueuedNextKeys.remove(strKey)
+        val cancelledCcJobs = cancelOfflineSubtitleJobs(setOf(strKey))
+        VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
         _uiState.update { state ->
             state.copy(
                 offlineEpisodes = state.offlineEpisodes.filterNot {
                     it.videoId == videoId && it.epNum == epNum
                 },
-                verifiedOfflineKeys = state.verifiedOfflineKeys - (videoId to epNum)
+                verifiedOfflineKeys = state.verifiedOfflineKeys - (videoId to epNum),
+                subtitleTracks = state.subtitleTracks.filterNot { (k, track) ->
+                    k == strKey && (track.isFromOfflineBundle || track.isGenerating)
+                }
             )
         }
         val targetDir = File(repository.offlineMediaDir(), "${videoId}_ep${epNum}")
+        val appCtx = repository.appContext
         viewModelScope.launch(Dispatchers.IO) {
+            withTimeoutOrNull(800L) {
+                cancelledCcJobs.forEach { it.join() }
+            }
             if (!isEpisodeActiveOrSaved(videoId, epNum)) {
                 runCatching { targetDir.deleteRecursively() }
             }
+            if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
         }
         saveLocalOnly()
         if (!silent) {
@@ -5728,23 +6122,31 @@ class AuraViewModel(
         toDeleteKeys.forEach { key ->
             autoQueuedNextKeys.remove(key)
         }
+        val cancelledCcJobs = cancelOfflineSubtitleJobs(toDeleteKeys)
+        toDeleteEps.forEach { epNum -> VoiceSubtitleEngine.evictFromMemory(videoId, epNum) }
         _uiState.update { state ->
             state.copy(
                 activeDownloads = state.activeDownloads - matchingActiveKeys.toSet(),
                 offlineEpisodes = state.offlineEpisodes.filterNot { it.videoId == videoId },
-                verifiedOfflineKeys = state.verifiedOfflineKeys.filterNot { it.first == videoId }.toSet()
+                verifiedOfflineKeys = state.verifiedOfflineKeys.filterNot { it.first == videoId }.toSet(),
+                subtitleTracks = state.subtitleTracks.filterNot { (k, track) ->
+                    k in toDeleteKeys && (track.isFromOfflineBundle || track.isGenerating)
+                }
             )
         }
         val baseDir = repository.offlineMediaDir()
+        val appCtx = repository.appContext
         viewModelScope.launch(Dispatchers.IO) {
             withTimeoutOrNull(1_500L) {
                 cancelledJobs.forEach { it.join() }
+                cancelledCcJobs.forEach { it.join() }
             }
             toDeleteEps.forEach { epNum ->
                 if (!isEpisodeActiveOrSaved(videoId, epNum)) {
                     runCatching { File(baseDir, "${videoId}_ep$epNum").deleteRecursively() }
                 }
             }
+            if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
         }
         syncBackgroundServiceNotification(_uiState.value)
         saveLocalOnly()
@@ -5757,6 +6159,13 @@ class AuraViewModel(
             downloadJobs.values.toList().also { downloadJobs.clear() }
         }
         cancelledJobs.forEach { it.cancel() }
+        val activeBatchCcJob = batchOfflineCcJob
+        batchOfflineCcJob = null
+        activeBatchCcJob?.cancel()
+        val offlineSnapshot = _uiState.value.offlineEpisodes
+        val offlineKeys = offlineSnapshot.map { "${it.videoId}:${it.epNum}" }.toSet()
+        val cancelledCcJobs = cancelOfflineSubtitleJobs(offlineKeys)
+        offlineSnapshot.forEach { ep -> VoiceSubtitleEngine.evictFromMemory(ep.videoId, ep.epNum) }
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
         autoQueuedNextKeys.clear()
@@ -5769,13 +6178,19 @@ class AuraViewModel(
                 activeDownloads = emptyMap(),
                 offlineEpisodes = emptyList(),
                 verifiedOfflineKeys = emptySet(),
-                isDownloadQueuePaused = false
+                isDownloadQueuePaused = false,
+                subtitleTracks = it.subtitleTracks.filterNot { (k, track) ->
+                    track.isFromOfflineBundle || (k in offlineKeys && track.isGenerating)
+                }
             )
         }
         val baseDir = repository.offlineMediaDir()
+        val appCtx = repository.appContext
         viewModelScope.launch(Dispatchers.IO) {
             withTimeoutOrNull(1_500L) {
                 cancelledJobs.forEach { it.join() }
+                activeBatchCcJob?.join()
+                cancelledCcJobs.forEach { it.join() }
             }
             runCatching {
                 baseDir.listFiles()?.forEach { entry ->
@@ -5788,6 +6203,7 @@ class AuraViewModel(
                     }
                 }
             }
+            if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
         }
         syncBackgroundServiceNotification(_uiState.value)
         saveLocalOnly()
@@ -5799,21 +6215,25 @@ class AuraViewModel(
         userExplicitlyChangedThemeInSession = true
         _uiState.update { it.copy(themePreference = pref) }
         persistVault()
+        scheduleCloudSettingsSync()
     }
 
     fun setAccentColor(accent: AccentColor) {
         _uiState.update { it.copy(accentColor = accent) }
         persistVault()
+        scheduleCloudSettingsSync()
     }
 
     fun setMuteOnStartup(enabled: Boolean) {
         _uiState.update { it.copy(muteOnStartup = enabled) }
         persistVault()
+        scheduleCloudSettingsSync()
     }
 
     fun setPictureInPictureEnabled(enabled: Boolean) {
         _uiState.update { it.copy(pictureInPictureEnabled = enabled) }
         persistVault()
+        scheduleCloudSettingsSync()
         showToast(if (enabled) "Picture-in-Picture enabled" else "Picture-in-Picture turned off")
     }
 
@@ -5888,11 +6308,17 @@ class AuraViewModel(
     fun setDownloadQuality(quality: DownloadQuality) {
         _uiState.update { it.copy(downloadQuality = quality) }
         persistVault()
+        scheduleCloudSettingsSync()
     }
 
     fun setWifiOnlyDownload(enabled: Boolean) {
+        if (enabled && !repository.isOnWifi()) {
+            fullCacheJob?.cancel()
+            fullCacheJob = null
+        }
         _uiState.update { it.copy(wifiOnlyDownload = enabled) }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
         networkWakeFlow.tryEmit(Unit)
         if (!enabled) {
             autoRetryFailedDownloadsOnNetworkRestore()
@@ -5902,16 +6328,601 @@ class AuraViewModel(
     fun setAutoDownloadNext(enabled: Boolean) {
         _uiState.update { it.copy(autoDownloadNext = enabled) }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
     }
 
     fun setAutoDeleteWatched(enabled: Boolean) {
         _uiState.update { it.copy(autoDeleteWatched = enabled) }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
     }
 
     fun setFullEpisodePreCache(enabled: Boolean) {
+        if (!enabled) {
+            fullCacheJob?.cancel()
+            fullCacheJob = null
+        }
         _uiState.update { it.copy(fullEpisodePreCache = enabled) }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
+    }
+
+    fun setCcEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(ccEnabled = enabled) }
+        saveLocalOnly()
+        scheduleCloudSettingsSync()
+        if (enabled && authMode == AuthMode.GUEST) {
+            showToast("Sign in with Google or Email to use AI Closed Captions")
+        }
+    }
+
+    fun setCcTextSize(size: CcTextSize) {
+        if (_uiState.value.ccTextSize == size) return
+        _uiState.update { it.copy(ccTextSize = size) }
+        saveLocalOnly()
+        scheduleCloudSettingsSync()
+    }
+
+    fun setCcPosition(x: Float, y: Float) {
+        val (safeX, safeY) = VoiceSubtitleEngine.clampCcPosition(x, y)
+        val cur = _uiState.value
+        if (kotlin.math.abs(cur.ccPosX - safeX) < 0.001f && kotlin.math.abs(cur.ccPosY - safeY) < 0.001f) return
+        _uiState.update { it.copy(ccPosX = safeX, ccPosY = safeY) }
+        saveLocalOnly()
+        scheduleCloudSettingsSync()
+    }
+
+    fun resetCcPosition() {
+        _uiState.update {
+            it.copy(
+                ccPosX = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
+                ccPosY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+            )
+        }
+        saveLocalOnly()
+        scheduleCloudSettingsSync()
+        showToast("Caption position reset")
+    }
+
+    val apiKeyPoolState: StateFlow<ApiKeyPoolSnapshot> = GeminiApiKeyPool.stateFlow
+
+    fun addGeminiApiKeys(rawInput: String, label: String = "") {
+        val ctx = repository.appContext ?: return
+        if (_uiState.value.isVerifyingNewApiKeys) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isVerifyingNewApiKeys = true, lastApiKeyVerifyError = null) }
+            try {
+                val rejectDead = GeminiApiKeyPool.currentIsPublicEdition()
+                val res = withContext(Dispatchers.IO) {
+                    GeminiApiKeyPool.addAndVerifyKeys(
+                        context = ctx,
+                        rawInput = rawInput,
+                        customLabel = label,
+                        rejectDeadKeys = rejectDead
+                    )
+                }
+                val totalAdded = res.addedLiveCount + res.addedPendingCount
+                if (totalAdded > 0) {
+                    markOnboardingSeenLocally(ctx)
+                    syncAllLocalKeysToCloudIfSignedIn()
+                    scheduleCloudSettingsSync()
+                }
+                val verifyError = when {
+                    totalAdded == 0 && res.rejectedDeadCount > 0 ->
+                        res.lastErrorMessage?.takeIf { it.isNotBlank() }
+                            ?: "Dead or invalid API key rejected. Provide a live Gemini or Groq key."
+                    totalAdded == 0 && res.capReached -> "Maximum 30 API keys reached"
+                    totalAdded == 0 && res.duplicateCount > 0 -> "API key already exists in your pool"
+                    totalAdded == 0 -> "Enter a valid Gemini (AIza...) or Groq (gsk_...) key (20+ chars)"
+                    else -> null
+                }
+                _uiState.update { it.copy(lastApiKeyVerifyError = verifyError) }
+                val msg = when {
+                    res.addedLiveCount > 0 && res.rejectedDeadCount > 0 ->
+                        "Verified ${res.addedLiveCount} live key(s) · Rejected ${res.rejectedDeadCount} dead key(s)"
+                    res.addedLiveCount > 0 ->
+                        "Verified & saved ${res.addedLiveCount} live API ${if (res.addedLiveCount == 1) "key" else "keys"}"
+                    res.addedPendingCount > 0 ->
+                        "Saved ${res.addedPendingCount} backup API ${if (res.addedPendingCount == 1) "key" else "keys"}"
+                    else -> verifyError ?: "Could not verify API key"
+                }
+                showToast(msg)
+            } finally {
+                _uiState.update { it.copy(isVerifyingNewApiKeys = false) }
+            }
+        }
+    }
+
+    fun removeGeminiApiKey(keyId: String) {
+        val ctx = repository.appContext ?: return
+        GeminiApiKeyPool.removeKey(ctx, keyId)
+        val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
+        val repo = cloudSyncRepo
+        if (uid != null && repo != null) {
+            viewModelScope.launch {
+                repo.deleteSyncedApiKey(uid, keyId)
+            }
+        }
+        showToast("API key removed")
+    }
+
+    fun setGeminiApiKeyEnabled(keyId: String, enabled: Boolean) {
+        val ctx = repository.appContext ?: return
+        GeminiApiKeyPool.setKeyEnabled(ctx, keyId, enabled)
+        syncAllLocalKeysToCloudIfSignedIn()
+    }
+
+    fun setApiKeyRoutingMode(mode: ApiKeyRoutingMode) {
+        val ctx = repository.appContext ?: return
+        GeminiApiKeyPool.setRoutingMode(ctx, mode)
+        scheduleCloudSettingsSync()
+        showToast("AI routing set to ${mode.label}")
+    }
+
+    fun testGeminiApiKey(keyId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val entry = GeminiApiKeyPool.testSingleKey(keyId) ?: return@launch
+                val msg = when (entry.status) {
+                    ApiKeyHealthStatus.ACTIVE -> "${entry.label} working (${entry.lastLatencyMs ?: 0}ms · ${entry.lastModel})"
+                    ApiKeyHealthStatus.RATE_LIMITED -> "${entry.label} rate limited (429)"
+                    ApiKeyHealthStatus.INVALID -> "${entry.label} is invalid or unauthorized"
+                    else -> "${entry.label}: ${entry.lastError ?: "Test failed"}"
+                }
+                showToast(msg)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                showToast("Live API key test failed")
+            }
+        }
+    }
+
+    fun testAllGeminiApiKeys() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                GeminiApiKeyPool.testAllKeys()
+                val snap = GeminiApiKeyPool.stateFlow.value
+                showToast("Live test complete: ${snap.activeHealthyCount}/${snap.enabledCount} keys ready")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                showToast("Live API key test failed")
+            }
+        }
+    }
+
+    fun clearGeminiApiKeyCooldowns() {
+        GeminiApiKeyPool.clearAllCooldowns()
+        showToast("Cleared API key cooldowns")
+    }
+
+    fun removeInvalidGeminiApiKeys() {
+        val ctx = repository.appContext ?: return
+        val beforeIds = GeminiApiKeyPool.stateFlow.value.keys.map { it.id }.toSet()
+        val removed = GeminiApiKeyPool.removeInvalidKeys(ctx)
+        if (removed > 0) {
+            val afterIds = GeminiApiKeyPool.stateFlow.value.keys.map { it.id }.toSet()
+            val deletedIds = beforeIds - afterIds
+            val uid = firebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
+            val repo = cloudSyncRepo
+            if (uid != null && repo != null && deletedIds.isNotEmpty()) {
+                viewModelScope.launch {
+                    deletedIds.forEach { repo.deleteSyncedApiKey(uid, it) }
+                }
+            }
+            showToast("Removed $removed invalid API ${if (removed == 1) "key" else "keys"}")
+        } else {
+            showToast("No invalid keys to remove")
+        }
+    }
+
+    fun renameGeminiApiKey(keyId: String, newLabel: String) {
+        val ctx = repository.appContext ?: return
+        if (GeminiApiKeyPool.renameKey(ctx, keyId, newLabel)) {
+            syncAllLocalKeysToCloudIfSignedIn()
+            showToast("API key label updated")
+        }
+    }
+
+    internal fun shouldAllowFullEpisodeCache(
+        fullCacheEnabled: Boolean = _uiState.value.fullEpisodePreCache,
+        wifiOnly: Boolean = _uiState.value.wifiOnlyDownload,
+        onWifi: Boolean = repository.isOnWifi()
+    ): Boolean = fullCacheEnabled && (!wifiOnly || onWifi)
+
+    /**
+     * Automatically caches the entire active online episode (2-10 min video) in the background
+     * into Media3's bounded SimpleCache for smooth replay/scrubbing and instant voice CC extraction.
+     * Respects Wi-Fi Only mode so metered cellular plans are protected from large full-file caches.
+     */
+    fun cacheFullOnlineEpisode(
+        videoId: Int,
+        epNum: Int,
+        streamUrl: String,
+        headers: Map<String, String> = emptyMap()
+    ) {
+        val appCtx = repository.appContext ?: return
+        if (!shouldAllowFullEpisodeCache()) return
+        val cleanUrl = streamUrl.trim()
+        if (cleanUrl.isBlank() || cleanUrl.startsWith("file://") || !cleanUrl.startsWith("http")) return
+        val key = "$videoId:$epNum"
+        if (_uiState.value.fullCachedEpisodeKeys.contains(key) &&
+            EpisodePrebufferManager.isEpisodeFullyCached(appCtx, cleanUrl)
+        ) {
+            return
+        }
+        fullCacheJob?.cancel()
+        fullCacheJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cached = EpisodePrebufferManager.cacheFullEpisode(
+                    context = appCtx,
+                    streamUrl = cleanUrl,
+                    headers = headers
+                )
+                if (cached) {
+                    _uiState.update { st ->
+                        st.copy(fullCachedEpisodeKeys = (st.fullCachedEpisodeKeys + key).toList().takeLast(32).toSet())
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Background full-episode caching must never crash playback
+            }
+        }
+    }
+
+    private fun resolveOfflineEpisodeDir(
+        videoId: Int,
+        epNum: Int,
+        offlineVideoUrl: String? = null
+    ): File? {
+        val rawUrl = offlineVideoUrl
+            ?: _uiState.value.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }?.videoUrl
+        if (!rawUrl.isNullOrBlank() && rawUrl.startsWith("file://")) {
+            val fromFile = File(rawUrl.removePrefix("file://")).parentFile
+            if (fromFile != null && fromFile.isDirectory) return fromFile
+        }
+        return File(repository.offlineMediaDir(), "${videoId}_ep${epNum}").takeIf { it.isDirectory }
+    }
+
+    /**
+     * Loads cached/offline WebVTT English CC immediately or generates real synced English CC
+     * directly from the episode's voice audio track with automatic spoken-language detection.
+     */
+    fun ensureEpisodeSubtitles(
+        videoId: Int,
+        epNum: Int,
+        mediaUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        forceRegenerate: Boolean = false
+    ) {
+        val appCtx = repository.appContext ?: return
+        val cleanUrl = mediaUrl.trim()
+        if (cleanUrl.isBlank()) return
+        val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+        val offlineDir = resolveOfflineEpisodeDir(videoId, epNum, if (cleanUrl.startsWith("file://")) cleanUrl else null)
+
+        // 1. Instant path: check offline subtitles_en.vtt or online VTT cache first
+        if (!forceRegenerate) {
+            val existingState = _uiState.value.subtitleTracks[key]
+            if (existingState != null && existingState.cues.isNotEmpty() && !existingState.isGenerating) {
+                if (offlineDir != null && !existingState.isFromOfflineBundle) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val copied = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineDir)
+                        if (copied) {
+                            markOfflineEpisodeHasSubtitles(videoId, epNum)
+                        }
+                    }
+                }
+                return
+            }
+            val cachedTrack = VoiceSubtitleEngine.loadCachedSubtitles(
+                context = appCtx,
+                videoId = videoId,
+                epNum = epNum,
+                offlineEpisodeDir = offlineDir
+            )
+            if (cachedTrack != null && cachedTrack.cues.isNotEmpty()) {
+                if (offlineDir != null && !cachedTrack.isFromOfflineBundle) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val copied = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineDir)
+                        if (copied) {
+                            markOfflineEpisodeHasSubtitles(videoId, epNum)
+                        }
+                    }
+                }
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
+                }
+                return
+            }
+        }
+
+        // 1b. Auth gate: Guest users can watch dramas and pre-bundled offline VTTs,
+        // but must sign in with Google or Email to generate new AI Closed Captions.
+        if (authMode == AuthMode.GUEST && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+            val guestErr = EpisodeSubtitleTrack(
+                videoId = videoId,
+                epNum = epNum,
+                isGenerating = false,
+                errorMessage = "Sign in with Google or Email to unlock AI Closed Captions."
+            )
+            _uiState.update { st ->
+                st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, guestErr, 24))
+            }
+            return
+        }
+
+        // 2. Avoid duplicate in-flight AI voice jobs for the same URL; cancel stale URL jobs on CDN failover
+        val activeJob = subtitleJobs[key]
+        val activeUrl = subtitleJobUrls[key]
+        if (!forceRegenerate && activeJob != null && activeJob.isActive && activeUrl == cleanUrl) return
+        if (activeJob != null && activeJob.isActive) {
+            activeJob.cancel()
+        }
+
+        // 3. Offline without bundled CC and no internet: show clear message instead of hanging
+        if (!repository.isNetworkAvailable()) {
+            val offlineErr = EpisodeSubtitleTrack(
+                videoId = videoId,
+                epNum = epNum,
+                isGenerating = false,
+                errorMessage = "Connect to internet to generate English CC for this episode."
+            )
+            _uiState.update { st ->
+                st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
+            }
+            return
+        }
+
+        var jobRef: Job? = null
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                // 3b. Public Edition Live-Key Gate: strictly requires a live verified Gemini or Groq key.
+                if (GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                    if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
+                        val hasUntested = GeminiApiKeyPool.stateFlow.value.keys.any {
+                            it.enabled && it.status == ApiKeyHealthStatus.UNTESTED
+                        }
+                        if (hasUntested) {
+                            GeminiApiKeyPool.testAllKeys()
+                        }
+                    }
+                    if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
+                        val publicKeyErr = EpisodeSubtitleTrack(
+                            videoId = videoId,
+                            epNum = epNum,
+                            isGenerating = false,
+                            errorMessage = "Public Edition needs a live verified Gemini or Groq API key. Open Guide or AI API Keys."
+                        )
+                        _uiState.update { st ->
+                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, publicKeyErr, 24))
+                        }
+                        return@launch
+                    }
+                }
+                val resultTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = appCtx,
+                    videoId = videoId,
+                    epNum = epNum,
+                    mediaUrl = cleanUrl,
+                    headers = headers,
+                    offlineEpisodeDir = offlineDir,
+                    forceRegenerate = forceRegenerate
+                ) { progressTrack ->
+                    _uiState.update { st ->
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
+                    }
+                }
+                if (offlineDir != null &&
+                    resultTrack.cues.isNotEmpty() &&
+                    VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).let { it.exists() && it.length() > 12L }
+                ) {
+                    markOfflineEpisodeHasSubtitles(videoId, epNum)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val errTrack = EpisodeSubtitleTrack(
+                    videoId = videoId,
+                    epNum = epNum,
+                    isGenerating = false,
+                    isPartial = false,
+                    errorMessage = "Could not generate English CC right now. Tap Retry to try again."
+                )
+                _uiState.update { st ->
+                    val existing = st.subtitleTracks[key]
+                    val merged = if (existing != null && existing.cues.isNotEmpty()) {
+                        existing.copy(isGenerating = false, isPartial = false)
+                    } else {
+                        errTrack
+                    }
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, merged, 24))
+                }
+            } finally {
+                val isStillOwner = jobRef != null && subtitleJobs[key] === jobRef
+                if (isStillOwner) {
+                    subtitleJobs.remove(key)
+                    subtitleJobUrls.remove(key)
+                    // Never leave UI stuck in isGenerating=true if this job exited or was cancelled mid-way
+                    _uiState.update { st ->
+                        val cur = st.subtitleTracks[key]
+                        if (cur != null && cur.isGenerating) {
+                            st.copy(
+                                subtitleTracks = boundedMapPut(
+                                    st.subtitleTracks,
+                                    key,
+                                    cur.copy(isGenerating = false, isPartial = false),
+                                    24
+                                )
+                            )
+                        } else {
+                            st
+                        }
+                    }
+                }
+            }
+        }
+        jobRef = job
+        subtitleJobs[key] = job
+        subtitleJobUrls[key] = cleanUrl
+        job.start()
+    }
+
+    private fun markOfflineEpisodeHasSubtitles(videoId: Int, epNum: Int) {
+        var updatedFlag = false
+        _uiState.update { st ->
+            val nextOffline = st.offlineEpisodes.map { ep ->
+                if (ep.videoId == videoId && ep.epNum == epNum && !ep.hasOfflineSubtitles) {
+                    updatedFlag = true
+                    ep.copy(hasOfflineSubtitles = true)
+                } else {
+                    ep
+                }
+            }
+            if (updatedFlag) st.copy(offlineEpisodes = nextOffline) else st
+        }
+        if (updatedFlag) saveLocalOnly()
+    }
+
+    /**
+     * Retroactively generates or bundles offline English CC for a previously downloaded episode
+     * that does not yet have a local subtitles_en.vtt file.
+     */
+    fun generateOfflineSubtitlesForEpisode(episode: OfflineEpisode) {
+        val appCtx = repository.appContext ?: return
+        val offlineDir = resolveOfflineEpisodeDir(episode.videoId, episode.epNum, episode.videoUrl)
+        if (offlineDir == null) {
+            showToast("Offline video folder not found for EP ${episode.epNum}")
+            return
+        }
+        val existingOfflineFile = VoiceSubtitleEngine.offlineSubtitleFile(offlineDir)
+        if (existingOfflineFile.exists() && existingOfflineFile.length() > 12L) {
+            markOfflineEpisodeHasSubtitles(episode.videoId, episode.epNum)
+            showToast("Offline English CC already saved for EP ${episode.epNum}")
+            return
+        }
+        val copiedOnline = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+            context = appCtx,
+            videoId = episode.videoId,
+            epNum = episode.epNum,
+            offlineEpisodeDir = offlineDir
+        )
+        if (copiedOnline) {
+            markOfflineEpisodeHasSubtitles(episode.videoId, episode.epNum)
+            VoiceSubtitleEngine.loadCachedSubtitles(appCtx, episode.videoId, episode.epNum, offlineDir)?.let { loaded ->
+                val key = VoiceSubtitleEngine.cacheKey(episode.videoId, episode.epNum)
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, loaded, 24))
+                }
+            }
+            showToast("Saved offline English CC for EP ${episode.epNum}")
+            return
+        }
+        if (!repository.isNetworkAvailable()) {
+            showToast("Connect to internet to generate offline CC")
+            return
+        }
+        showToast("Generating offline English CC for EP ${episode.epNum}...")
+        ensureEpisodeSubtitles(
+            videoId = episode.videoId,
+            epNum = episode.epNum,
+            mediaUrl = episode.videoUrl,
+            forceRegenerate = false
+        )
+    }
+
+    /**
+     * Sequentially bundles or generates offline English CC for all downloaded episodes of a series
+     * that do not yet have a local subtitles_en.vtt track.
+     */
+    fun generateMissingOfflineSubtitlesForSeries(videoId: Int) {
+        val appCtx = repository.appContext ?: return
+        val missingEps = _uiState.value.offlineEpisodes
+            .filter { it.videoId == videoId && !it.hasOfflineSubtitles }
+            .sortedBy { it.epNum }
+        if (missingEps.isEmpty()) {
+            showToast("All downloaded episodes already have offline English CC")
+            return
+        }
+        batchOfflineCcJob?.cancel()
+        batchOfflineCcJob = viewModelScope.launch(Dispatchers.IO) {
+            var copiedFromCache = 0
+            val needGeneration = mutableListOf<Pair<OfflineEpisode, File>>()
+            for (ep in missingEps) {
+                currentCoroutineContext().ensureActive()
+                val dir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl) ?: continue
+                val existingOffline = VoiceSubtitleEngine.offlineSubtitleFile(dir)
+                if (existingOffline.exists() && existingOffline.length() > 12L) {
+                    markOfflineEpisodeHasSubtitles(ep.videoId, ep.epNum)
+                    copiedFromCache++
+                } else if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, ep.videoId, ep.epNum, dir)) {
+                    markOfflineEpisodeHasSubtitles(ep.videoId, ep.epNum)
+                    copiedFromCache++
+                } else {
+                    needGeneration.add(ep to dir)
+                }
+            }
+
+            if (needGeneration.isEmpty()) {
+                computeAndPublishCacheBreakdown(appCtx)
+                showToast("Saved offline English CC for $copiedFromCache ${if (copiedFromCache == 1) "episode" else "episodes"}")
+                return@launch
+            }
+
+            if (!repository.isNetworkAvailable()) {
+                val msg = if (copiedFromCache > 0) {
+                    "Saved $copiedFromCache cached CC · Connect to internet for remaining ${needGeneration.size}"
+                } else {
+                    "Connect to internet to generate offline CC"
+                }
+                showToast(msg)
+                return@launch
+            }
+
+            showToast("Generating offline English CC for ${needGeneration.size} ${if (needGeneration.size == 1) "episode" else "episodes"}...")
+            var generatedCount = 0
+            for ((ep, dir) in needGeneration) {
+                currentCoroutineContext().ensureActive()
+                // Skip if the user deleted this offline episode while the batch was running
+                val stillSaved = _uiState.value.offlineEpisodes.any { it.videoId == ep.videoId && it.epNum == ep.epNum }
+                if (!stillSaved || !dir.isDirectory) continue
+                val key = VoiceSubtitleEngine.cacheKey(ep.videoId, ep.epNum)
+                try {
+                    val track = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                        context = appCtx,
+                        videoId = ep.videoId,
+                        epNum = ep.epNum,
+                        mediaUrl = ep.videoUrl,
+                        offlineEpisodeDir = dir,
+                        forceRegenerate = false
+                    ) { progressTrack ->
+                        _uiState.update { st ->
+                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
+                        }
+                    }
+                    if (track.cues.isNotEmpty() &&
+                        VoiceSubtitleEngine.offlineSubtitleFile(dir).let { it.exists() && it.length() > 12L }
+                    ) {
+                        markOfflineEpisodeHasSubtitles(ep.videoId, ep.epNum)
+                        generatedCount++
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Continue remaining episodes if one fails transiently or hits a runtime/codec error
+                }
+            }
+            computeAndPublishCacheBreakdown(appCtx)
+            val totalSaved = copiedFromCache + generatedCount
+            if (totalSaved > 0) {
+                showToast("Saved offline English CC for $totalSaved ${if (totalSaved == 1) "episode" else "episodes"}")
+            } else {
+                showToast("Could not generate offline CC right now")
+            }
+        }
     }
 
     fun setNextEpisodePreload(enabled: Boolean) {
@@ -5921,6 +6932,7 @@ class AuraViewModel(
         }
         _uiState.update { it.copy(nextEpisodePreload = enabled) }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
     }
 
     fun updateDisplayName(nickname: String) {
@@ -6245,6 +7257,7 @@ class AuraViewModel(
     private fun computeAndPublishCacheBreakdown(appCtx: Context) {
         val videoBytes = EpisodePrebufferManager.cacheSizeBytes(appCtx)
         val videoCapBytes = EpisodePrebufferManager.maxCacheBytes(appCtx)
+        val (subtitleBytes, subtitleCount) = VoiceSubtitleEngine.cacheStats(appCtx)
         val coverBytes = AesImageDecryptor.cacheSizeBytes()
         val apiEntries = api.apiCacheEntryCount() + _uiState.value.playInfoCache.size
         val offlineBytes = repository.offlineDownloadsTotalBytes()
@@ -6254,6 +7267,8 @@ class AuraViewModel(
                 cacheBreakdown = CacheBreakdown(
                     videoPrebufferBytes = videoBytes,
                     videoPrebufferCapBytes = videoCapBytes,
+                    subtitleCacheBytes = subtitleBytes,
+                    subtitleCacheCount = subtitleCount,
                     coverImageBytes = coverBytes,
                     apiCacheEntries = apiEntries,
                     offlineDownloadsBytes = offlineBytes,
@@ -6274,12 +7289,44 @@ class AuraViewModel(
         val appCtx = context.applicationContext
         prebufferJob?.cancel()
         prebufferJob = null
+        fullCacheJob?.cancel()
+        fullCacheJob = null
         viewModelScope.launch(Dispatchers.IO) {
             val freedBytes = EpisodePrebufferManager.clearCache(appCtx)
             val freedMb = freedBytes.toFloat() / (1024f * 1024f)
-            _uiState.update { it.copy(ramCacheFreedMb = freedMb) }
+            _uiState.update {
+                it.copy(
+                    ramCacheFreedMb = freedMb,
+                    fullCachedEpisodeKeys = emptySet()
+                )
+            }
             computeAndPublishCacheBreakdown(appCtx)
             showToast(String.format(java.util.Locale.US, "Cleared %.1f MB of video pre-buffer cache", freedMb))
+        }
+    }
+
+    fun clearSubtitleCache(context: Context) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            val freedBytes = VoiceSubtitleEngine.clearOnlineCache(appCtx)
+            val freedKb = freedBytes.toFloat() / 1024f
+            _uiState.update { st ->
+                st.copy(
+                    subtitleTracks = st.subtitleTracks.filterValues { it.isGenerating || it.isFromOfflineBundle }
+                )
+            }
+            computeAndPublishCacheBreakdown(appCtx)
+            if (freedBytes >= 1024L * 1024L) {
+                showToast(
+                    String.format(
+                        java.util.Locale.US,
+                        "Cleared %.1f MB of online voice CC cache",
+                        freedBytes.toFloat() / (1024f * 1024f)
+                    )
+                )
+            } else {
+                showToast(String.format(java.util.Locale.US, "Cleared %.0f KB of online voice CC cache", freedKb))
+            }
         }
     }
 
@@ -6308,10 +7355,16 @@ class AuraViewModel(
     fun runRamBoosterAndCachePurge(context: Context? = null) {
         prebufferJob?.cancel()
         prebufferJob = null
+        fullCacheJob?.cancel()
+        fullCacheJob = null
         val appCtx = context?.applicationContext
         val isDownloadingUpdate = _uiState.value.appUpdateState.isDownloading
         viewModelScope.launch(Dispatchers.IO) {
             val videoBytes = if (appCtx != null) EpisodePrebufferManager.clearCache(appCtx) else 0L
+            val subtitleBytes = if (appCtx != null) VoiceSubtitleEngine.clearOnlineCache(appCtx) else 0L
+            val audioTmpBytes = if (appCtx != null && subtitleJobs.isEmpty()) {
+                EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx, maxAgeMs = 0L)
+            } else 0L
             val imageBytes = AesImageDecryptor.cacheSizeBytes()
             AesImageDecryptor.clearCache()
             api.clearApiCache()
@@ -6326,11 +7379,13 @@ class AuraViewModel(
                     }.getOrDefault(0L)
                 }
             } else 0L
-            val totalFreedBytes = videoBytes + imageBytes + updateApkBytes
+            val totalFreedBytes = videoBytes + subtitleBytes + audioTmpBytes + imageBytes + updateApkBytes
             val freedMb = totalFreedBytes.toFloat() / (1024f * 1024f)
             _uiState.update { state ->
                 state.copy(
                     playInfoCache = emptyMap(),
+                    fullCachedEpisodeKeys = emptySet(),
+                    subtitleTracks = state.subtitleTracks.filterValues { it.isFromOfflineBundle || it.isGenerating },
                     ramCacheFreedMb = freedMb,
                     appUpdateState = if (!isDownloadingUpdate && updateApkBytes > 0L) {
                         state.appUpdateState.copy(downloadedApkPath = null)
@@ -6511,6 +7566,7 @@ class AuraViewModel(
 
     companion object {
         private const val TAG = "AuraViewModel"
+        private const val ONBOARDING_PREFS = "aurastream_onboarding_v1"
         private const val MAX_AUTO_DOWNLOAD_RETRIES = 5
         private const val MAX_PARALLEL_DOWNLOADS = 2
         const val COMMUNITY_POST_VIDEO_ID_OFFSET = 900_000_000

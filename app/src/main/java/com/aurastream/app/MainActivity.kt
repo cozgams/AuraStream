@@ -83,13 +83,16 @@ import com.aurastream.app.data.AppUpdater
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.AuraRepository
+import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.DramaTranslator
+import com.aurastream.app.data.GoogleCredentialAuthHelper
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.data.ThemePreference
 import com.aurastream.app.data.WifiTurboController
+import com.aurastream.app.ui.components.ApiKeyOnboardingDialog
 import com.aurastream.app.ui.components.AppLockOverlay
 import com.aurastream.app.ui.components.AuraScrollStateStore
 import com.aurastream.app.ui.components.LocalAuraScrollStates
@@ -102,13 +105,16 @@ import android.content.Intent
 import com.aurastream.app.data.EpisodeReleaseNotifier
 import com.aurastream.app.ui.theme.AuraStreamTheme
 import com.aurastream.app.ui.theme.LocalAuraColors
+import com.google.firebase.auth.FirebaseAuth
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal enum class TrimMemoryAction {
     NONE,
@@ -148,6 +154,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.aurastream.app.data.configureAppCheck(this, intent)
         handleReminderLaunchIntent(intent)
         val appCtx = applicationContext
         runCatching {
@@ -278,10 +285,12 @@ class MainActivity : FragmentActivity() {
             TrimMemoryAction.FULL_CLEAR -> {
                 AesImageDecryptor.clearMemoryCache()
                 AuraApiClient.clearApiCache(preserveActiveSessions = keepDownloadsAlive)
+                com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(0)
             }
             TrimMemoryAction.GENTLE_TRIM -> {
                 AesImageDecryptor.trimCache(0.4f)
                 AuraApiClient.trimMemoryCache(12)
+                com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(12)
             }
             TrimMemoryAction.NONE -> Unit
         }
@@ -294,6 +303,7 @@ class MainActivity : FragmentActivity() {
             AuraViewModel.hasActiveOrQueuedDownloads.get()
         AesImageDecryptor.clearMemoryCache()
         AuraApiClient.clearApiCache(preserveActiveSessions = keepDownloadsAlive)
+        com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(0)
     }
 }
 
@@ -301,6 +311,7 @@ class MainActivity : FragmentActivity() {
 fun AuraStreamRoot() {
     val context = LocalContext.current
     val accountStore = remember(context) { LocalAccountStore(context) }
+    val rootScope = rememberCoroutineScope()
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
     val currentLocal = localSession
 
@@ -315,6 +326,13 @@ fun AuraStreamRoot() {
                             val app = checkNotNull(this[APPLICATION_KEY]) {
                                 "APPLICATION_KEY missing from CreationExtras"
                             }
+                            val activeFirebaseUid = if (latestLocal.mode == AuthMode.GOOGLE) {
+                                runCatching { FirebaseAuth.getInstance().currentUser?.uid }
+                                    .getOrNull()
+                                    ?.takeIf { it.isNotBlank() }
+                            } else {
+                                null
+                            }
                             AuraViewModel(
                                 repository = AuraRepository(
                                     app.applicationContext,
@@ -326,7 +344,8 @@ fun AuraStreamRoot() {
                                 onLocalDisplayNameUpdated = { newName ->
                                     val updated = accountStore.updateDisplayName(latestLocal, newName)
                                     localSession = updated
-                                }
+                                },
+                                firebaseUid = activeFirebaseUid
                             )
                         }
                     }
@@ -334,8 +353,14 @@ fun AuraStreamRoot() {
                 AuraStreamApp(
                     viewModel = vm,
                     onSignOutSession = {
-                        accountStore.clearActiveSession()
-                        localSession = null
+                        vm.prepareForSignOut()
+                        rootScope.launch {
+                            withContext(NonCancellable) {
+                                GoogleCredentialAuthHelper.signOutGoogleSafely(context)
+                            }
+                            accountStore.clearActiveSession()
+                            localSession = null
+                        }
                     }
                 )
             }
@@ -351,6 +376,16 @@ fun AuraStreamRoot() {
                         controller.isAppearanceLightStatusBars = true
                         controller.isAppearanceLightNavigationBars = true
                     }
+                }
+                val autoGoogleIdentity = runCatching {
+                    GoogleCredentialAuthHelper.attemptAutoSignIn(context)
+                }.getOrNull()
+                if (autoGoogleIdentity != null && localSession == null) {
+                    localSession = accountStore.signInGoogleAccount(
+                        uid = autoGoogleIdentity.uid,
+                        email = autoGoogleIdentity.email,
+                        displayName = autoGoogleIdentity.displayName
+                    )
                 }
             }
             AuraStreamTheme(
@@ -373,6 +408,7 @@ fun AuraStreamApp(
     onSignOutSession: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var isOverlaySheetOpen by remember { mutableStateOf(false) }
     var isCleanViewMode by remember { mutableStateOf(false) }
@@ -450,7 +486,9 @@ fun AuraStreamApp(
                     Manifest.permission.POST_NOTIFICATIONS
                 ) == PackageManager.PERMISSION_GRANTED
                 if (!granted) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    runCatching {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
             }
         }
@@ -508,6 +546,7 @@ fun AuraStreamApp(
         BackHandler(enabled = true) {
             when {
                 uiState.playbackLocked -> viewModel.setPlaybackLocked(false, silent = false)
+                isOverVideo && isCleanViewMode -> isCleanViewMode = false
                 viewModel.popSubScreen() -> Unit
                 uiState.activeTab != PrimaryTab.HOME -> viewModel.selectTab(PrimaryTab.HOME)
                 else -> {
@@ -554,7 +593,7 @@ fun AuraStreamApp(
                     it.isActivelyDownloading &&
                     it.failedReason == null &&
                     !it.paused &&
-                    it.waitingReason == null
+                    (it.waitingReason == null || it.waitingReason.startsWith("Generating", ignoreCase = true))
             }
             val hasUnseenEpisodeReleases = uiState.episodeReminders.any { it.hasNewEpisodes }
             val profileBadgeColor: Color? = when {
@@ -841,6 +880,21 @@ fun AuraStreamApp(
                         )
                     }
                 }
+            }
+
+            if (uiState.showApiKeyOnboardingSheet && !isAppLocked && !isInPipMode) {
+                ApiKeyOnboardingDialog(
+                    snapshot = apiKeyPool,
+                    authMode = uiState.authMode,
+                    isVerifyingKeys = uiState.isVerifyingNewApiKeys,
+                    verifyFeedbackError = uiState.lastApiKeyVerifyError,
+                    onAddAndVerifyKeys = { raw, label -> viewModel.addGeminiApiKeys(raw, label) },
+                    onSignInToUnlock = {
+                        viewModel.dismissApiKeyOnboarding()
+                        onSignOutSession()
+                    },
+                    onDismiss = { viewModel.dismissApiKeyOnboarding() }
+                )
             }
 
             if (isAppLocked) {

@@ -1,0 +1,931 @@
+package com.aurastream.app.ui.components
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aurastream.app.data.AiKeyProvider
+import com.aurastream.app.data.ApiKeyEntry
+import com.aurastream.app.data.ApiKeyHealthStatus
+import com.aurastream.app.data.ApiKeyPoolSnapshot
+import com.aurastream.app.data.ApiKeyRoutingMode
+import com.aurastream.app.data.AuthMode
+import com.aurastream.app.ui.theme.JetBrainsMono
+import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.delay
+
+/**
+ * Multi-provider Gemini (`AIza...`) & Groq Whisper (`gsk_...`) API Key Pool Manager & Live Tester.
+ * - Personal Edition: Firebase AI Logic (Main) -> API Key Pool (Backup)
+ * - Public Edition: Verified Live API Key Pool ONLY (zero Firebase AI resources)
+ * - Supports bulk paste, AES encryption, Cloud Firestore sync (Google login), live testing,
+ *   and automatic rate-limit/quota cooldown rotation.
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ApiKeyManagerSheet(
+    snapshot: ApiKeyPoolSnapshot,
+    authMode: AuthMode = AuthMode.GUEST,
+    isVerifyingNewKeys: Boolean = false,
+    onOpenSetupGuide: () -> Unit = {},
+    onAddKeys: (rawInput: String, label: String) -> Unit,
+    onRemoveKey: (keyId: String) -> Unit,
+    onToggleKeyEnabled: (keyId: String, enabled: Boolean) -> Unit,
+    onSelectRoutingMode: (ApiKeyRoutingMode) -> Unit,
+    onTestSingleKey: (keyId: String) -> Unit,
+    onTestAllKeys: () -> Unit,
+    onClearCooldowns: () -> Unit,
+    onRemoveInvalidKeys: () -> Unit = {},
+    onRenameKey: (keyId: String, newLabel: String) -> Unit = { _, _ -> },
+    onDismiss: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var labelInput by remember { mutableStateOf("") }
+    var rawKeysInput by remember { mutableStateOf("") }
+    var showRawInput by remember { mutableStateOf(false) }
+    var renamingEntry by remember { mutableStateOf<ApiKeyEntry?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+
+    BackHandler(enabled = renamingEntry != null) {
+        renamingEntry = null
+    }
+
+    // Tick every second only while at least one key is cooling down
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(snapshot.coolingDownCount, snapshot.keys.size) {
+        nowMs = System.currentTimeMillis()
+        while (snapshot.keys.any { it.enabled && it.cooldownUntilMs > nowMs }) {
+            delay(1000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    val editionLabel = if (snapshot.isPublicEdition) "Public Edition" else "Personal Edition"
+    val effectivePrimaryText = when {
+        snapshot.isPublicEdition && snapshot.keys.isEmpty() ->
+            "Public Edition uses verified Gemini or Groq Whisper keys only (no built-in Firebase quota)."
+        snapshot.isPublicEdition ->
+            "Main: Verified Gemini / Groq Key Pool (Round-Robin)  |  Live Keys Required"
+        snapshot.keys.isEmpty() ->
+            "Main: Firebase AI Logic  |  Add backup Gemini / Groq API keys below"
+        snapshot.effectiveApiKeysPrimary() ->
+            "Main: Gemini / Groq API Key Pool  |  Backup: Firebase AI Logic"
+        else -> "Main: Firebase AI Logic  |  Backup: API Key Pool (${snapshot.enabledCount} saved)"
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = auraColors.surface1,
+        contentColor = auraColors.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 26.dp)
+                .testTag("apikey_manager_sheet"),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Sheet Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "AI API Keys & Live Tester",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary
+                    )
+                    Text(
+                        text = "$editionLabel · Gemini & Groq Whisper auto-rotation",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textSecondary
+                    )
+                }
+                TextButton(
+                    onClick = onOpenSetupGuide,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("apikey_open_guide_btn")
+                ) {
+                    Text(
+                        text = "Guide",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.accent
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("apikey_sheet_close_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close API Key Manager",
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // 1. Routing & Pool Health Overview Card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(auraColors.surface2.copy(alpha = 0.7f))
+                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (snapshot.isPublicEdition) "Public AI Engine" else "Routing Priority",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = auraColors.accentSoft,
+                        border = BorderStroke(0.7.dp, auraColors.accent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = when {
+                                snapshot.isPublicEdition -> "Live Keys Only"
+                                snapshot.effectiveApiKeysPrimary() -> "API Keys Main"
+                                else -> "Firebase Main"
+                            },
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.accent,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = effectivePrimaryText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textSecondary,
+                    lineHeight = 17.sp
+                )
+
+                // 3-way Routing Mode Selector (Personal Edition only; Public Edition is keys-only)
+                if (!snapshot.isPublicEdition) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ApiKeyRoutingMode.entries.forEach { mode ->
+                            val selected = snapshot.routingMode == mode
+                            Surface(
+                                onClick = { onSelectRoutingMode(mode) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) auraColors.accentSoft else auraColors.surface1.copy(alpha = 0.85f),
+                                border = BorderStroke(
+                                    width = if (selected) 1.dp else 0.75.dp,
+                                    color = if (selected) auraColors.accent else auraColors.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("apikey_mode_${mode.name.lowercase()}")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) auraColors.accent else auraColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Live Pool Stats Strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PoolStatChip(
+                        label = "Ready",
+                        value = snapshot.activeHealthyCount.toString(),
+                        accentColor = auraColors.success,
+                        modifier = Modifier.weight(1f)
+                    )
+                    PoolStatChip(
+                        label = "Cooldown",
+                        value = snapshot.coolingDownCount.toString(),
+                        accentColor = auraColors.warning,
+                        modifier = Modifier.weight(1f)
+                    )
+                    PoolStatChip(
+                        label = "Invalid",
+                        value = snapshot.invalidCount.toString(),
+                        accentColor = auraColors.danger,
+                        modifier = Modifier.weight(1f)
+                    )
+                    PoolStatChip(
+                        label = "Routed",
+                        value = snapshot.totalRoutedRequests.toString(),
+                        accentColor = auraColors.accent,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Test All, Clear Cooldowns & Remove Invalid Action Bar
+                val hasInvalidAny = snapshot.keys.any { it.status == ApiKeyHealthStatus.INVALID }
+                val hasResettable = snapshot.coolingDownCount > 0 || snapshot.keys.any { it.status == ApiKeyHealthStatus.ERROR }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onTestAllKeys,
+                        enabled = snapshot.enabledCount > 0 && !snapshot.isTestingAll,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = auraColors.accent,
+                            contentColor = auraColors.onAccent
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("apikey_test_all_btn")
+                    ) {
+                        if (snapshot.isTestingAll) {
+                            CircularProgressIndicator(
+                                color = auraColors.onAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Testing...",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Speed,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Live Test All",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (hasResettable) {
+                        OutlinedButton(
+                            onClick = onClearCooldowns,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("apikey_clear_cooldowns_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.RestartAlt,
+                                contentDescription = null,
+                                tint = auraColors.warning,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Reset Cooldowns",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                        }
+                    }
+
+                    if (hasInvalidAny) {
+                        OutlinedButton(
+                            onClick = onRemoveInvalidKeys,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.8.dp, auraColors.danger.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("apikey_remove_invalid_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = null,
+                                tint = auraColors.danger,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Remove Invalid",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.danger
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Add Key(s) Card (supports single or multi-line bulk paste)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(auraColors.surface2.copy(alpha = 0.55f))
+                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Add Gemini or Groq API Key(s)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GEMINI.consoleUrl))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("apikey_get_gemini_btn")
+                    ) {
+                        Text(
+                            text = "Get Gemini Key",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.accent
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GROQ.consoleUrl))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.75.dp, Color(0xFFF97316).copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("apikey_get_groq_btn")
+                    ) {
+                        Text(
+                            text = "Get Groq Key",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFF97316)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = labelInput,
+                    onValueChange = { labelInput = it.take(28) },
+                    label = { Text("Label (optional, e.g. Project 1)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("apikey_label_input")
+                )
+
+                OutlinedTextField(
+                    value = rawKeysInput,
+                    onValueChange = { rawKeysInput = it },
+                    label = { Text("Paste Gemini (AIza...) or Groq (gsk_...) key(s)") },
+                    minLines = 1,
+                    maxLines = 4,
+                    visualTransformation = if (showRawInput || rawKeysInput.contains('\n')) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        autoCorrectEnabled = false
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { showRawInput = !showRawInput }) {
+                            Icon(
+                                imageVector = if (showRawInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showRawInput) "Hide API key" else "Show API key",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("apikey_raw_input")
+                )
+
+                Button(
+                    onClick = {
+                        val trimmed = rawKeysInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onAddKeys(trimmed, labelInput.trim())
+                            rawKeysInput = ""
+                            labelInput = ""
+                        }
+                    },
+                    enabled = rawKeysInput.isNotBlank() && !isVerifyingNewKeys,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = auraColors.accent,
+                        contentColor = auraColors.onAccent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("apikey_add_button")
+                ) {
+                    if (isVerifyingNewKeys) {
+                        CircularProgressIndicator(
+                            color = auraColors.onAccent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Verifying Live & Saving...",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (snapshot.isPublicEdition) "Verify Live & Save Key" else "Verify & Save to Pool",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+
+                Text(
+                    text = when (authMode) {
+                        AuthMode.GOOGLE -> "Encrypted with AES-256 and auto-synced to your Google Cloud account for automatic restore."
+                        else -> "Encrypted per account on this device. Sign in with Google to auto-sync API keys across devices."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = auraColors.textMuted
+                )
+            }
+
+            // 3. Saved API Keys List
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Saved API Keys (${snapshot.keys.size}/30)",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.textPrimary
+                )
+                if (snapshot.lastActiveBackendLabel.isNotBlank()) {
+                    Text(
+                        text = "Last used: ${snapshot.lastActiveBackendLabel}",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        color = auraColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (snapshot.keys.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(auraColors.surface2.copy(alpha = 0.45f))
+                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (snapshot.isPublicEdition) {
+                            "No verified live API keys added yet"
+                        } else {
+                            "No backup API keys added yet"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary
+                    )
+                    Text(
+                        text = if (snapshot.isPublicEdition) {
+                            "Add free live Gemini (AIza...) or Groq Whisper (gsk_...) keys above so Public Edition auto-rotates across your keys whenever rate limits happen. Dead keys are rejected."
+                        } else {
+                            "Personal Edition uses Firebase AI Logic by default. Add backup Gemini or Groq Whisper keys above so captions seamlessly switch to your pool on quota limits."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = auraColors.textSecondary,
+                        lineHeight = 18.sp
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    snapshot.keys.forEach { entry ->
+                        ApiKeyEntryCard(
+                            entry = entry,
+                            nowMs = nowMs,
+                            onToggleEnabled = { onToggleKeyEnabled(entry.id, it) },
+                            onRename = {
+                                renamingEntry = entry
+                                renameDraft = entry.label
+                            },
+                            onTest = { onTestSingleKey(entry.id) },
+                            onDelete = { onRemoveKey(entry.id) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val targetToRename = renamingEntry
+    if (targetToRename != null) {
+        AlertDialog(
+            onDismissRequest = { renamingEntry = null },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
+            title = {
+                Text(
+                    text = "Rename API Key",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = targetToRename.maskedKey,
+                        fontFamily = JetBrainsMono,
+                        fontSize = 12.sp,
+                        color = auraColors.textMuted
+                    )
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it.take(28) },
+                        label = { Text("Key Label") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("apikey_rename_input")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameDraft.trim().isNotEmpty(),
+                    onClick = {
+                        onRenameKey(targetToRename.id, renameDraft.trim())
+                        renamingEntry = null
+                    },
+                    modifier = Modifier.testTag("apikey_rename_confirm")
+                ) {
+                    Text("Save", fontWeight = FontWeight.Bold, color = auraColors.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingEntry = null }) {
+                    Text("Cancel", color = auraColors.textSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PoolStatChip(
+    label: String,
+    value: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(auraColors.surface1.copy(alpha = 0.85f))
+            .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
+            .padding(vertical = 7.dp, horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = value,
+            fontFamily = JetBrainsMono,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = accentColor
+        )
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            color = auraColors.textMuted,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun ApiKeyEntryCard(
+    entry: ApiKeyEntry,
+    nowMs: Long,
+    onToggleEnabled: (Boolean) -> Unit,
+    onRename: () -> Unit,
+    onTest: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val remainingCooldownSec = ((entry.cooldownUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
+    val isCooling = entry.enabled && remainingCooldownSec > 0L
+
+    val (statusText, statusColor) = when {
+        !entry.enabled -> "Disabled" to auraColors.textMuted
+        entry.status == ApiKeyHealthStatus.TESTING -> "Testing..." to auraColors.accent
+        isCooling -> "Cooldown ${remainingCooldownSec}s" to auraColors.warning
+        entry.status == ApiKeyHealthStatus.ACTIVE -> {
+            val ms = entry.lastLatencyMs?.let { " · ${it}ms" }.orEmpty()
+            "Active$ms" to auraColors.success
+        }
+        entry.status == ApiKeyHealthStatus.RATE_LIMITED -> "Rate Limited" to auraColors.warning
+        entry.status == ApiKeyHealthStatus.INVALID -> "Invalid Key" to auraColors.danger
+        entry.status == ApiKeyHealthStatus.ERROR -> "Error" to auraColors.danger
+        else -> "Untested" to auraColors.textSecondary
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(auraColors.surface2.copy(alpha = if (entry.enabled) 0.72f else 0.35f))
+            .border(
+                width = 0.8.dp,
+                color = if (entry.status == ApiKeyHealthStatus.ACTIVE && entry.enabled) {
+                    auraColors.success.copy(alpha = 0.4f)
+                } else {
+                    auraColors.borderSubtle
+                },
+                shape = RoundedCornerShape(14.dp)
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag("apikey_row_${entry.id}"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Text(
+                        text = entry.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    val providerColor = if (entry.provider == AiKeyProvider.GROQ) Color(0xFFF97316) else auraColors.accent
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = providerColor.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = if (entry.provider == AiKeyProvider.GROQ) "Groq" else "Gemini",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = providerColor,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = entry.maskedKey,
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.5.sp,
+                    color = auraColors.textSecondary
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = statusColor.copy(alpha = 0.14f),
+                border = BorderStroke(0.6.dp, statusColor.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = statusText,
+                    fontFamily = JetBrainsMono,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = statusColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        val detailLine = when {
+            !entry.lastError.isNullOrBlank() -> entry.lastError
+            entry.lastModel.isNotBlank() -> buildString {
+                append("Model: ${entry.lastModel}")
+                if (entry.successCount > 0) append(" · ${entry.successCount} routed")
+            }
+            entry.successCount > 0 -> "${entry.successCount} requests routed"
+            else -> "Tap Test to verify live quota & latency"
+        }
+        Text(
+            text = detailLine,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (!entry.lastError.isNullOrBlank()) auraColors.danger else auraColors.textMuted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Switch(
+                    checked = entry.enabled,
+                    onCheckedChange = onToggleEnabled,
+                    modifier = Modifier.testTag("apikey_toggle_${entry.id}")
+                )
+                Text(
+                    text = if (entry.enabled) "Enabled" else "Paused",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = auraColors.textSecondary
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onTest,
+                    enabled = entry.status != ApiKeyHealthStatus.TESTING,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("apikey_test_${entry.id}")
+                ) {
+                    if (entry.status == ApiKeyHealthStatus.TESTING) {
+                        CircularProgressIndicator(
+                            color = auraColors.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (entry.status == ApiKeyHealthStatus.TESTING) "Testing" else "Live Test",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary
+                    )
+                }
+
+                IconButton(
+                    onClick = onRename,
+                    modifier = Modifier.testTag("apikey_rename_${entry.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "Rename API key ${entry.label}",
+                        tint = auraColors.textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("apikey_delete_${entry.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "Remove API key ${entry.label}",
+                        tint = auraColors.danger,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}

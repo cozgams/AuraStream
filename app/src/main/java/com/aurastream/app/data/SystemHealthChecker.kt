@@ -47,6 +47,7 @@ object SystemHealthChecker {
             val mirrorDeferred = async { probeMirrorNodes() }
             val storageDeferred = async { probeOfflineMediaVault(context) }
             val vaultDeferred = async { probeLocalAccountVault(context) }
+            val aiCaptionsDeferred = async { probeAiCaptionPipeline(context) }
 
             SystemHealthReport(
                 checkedAtMs = System.currentTimeMillis(),
@@ -54,7 +55,8 @@ object SystemHealthChecker {
                     cdnDeferred.await(),
                     mirrorDeferred.await(),
                     storageDeferred.await(),
-                    vaultDeferred.await()
+                    vaultDeferred.await(),
+                    aiCaptionsDeferred.await()
                 )
             )
         }
@@ -178,6 +180,7 @@ object SystemHealthChecker {
             val activeSession = store.loadActiveSession()
             val savedAccounts = store.listSavedEmailAccounts().size
             val detail = when (activeSession?.mode) {
+                AuthMode.GOOGLE -> "Google Cloud Sync active (${activeSession.email.ifBlank { activeSession.displayName }})"
                 AuthMode.EMAIL -> "Private email vault active (${activeSession.email.ifBlank { activeSession.displayName }})"
                 AuthMode.GUEST -> if (savedAccounts > 0) {
                     "Guest session active · $savedAccounts local email account(s) saved on device"
@@ -196,6 +199,51 @@ object SystemHealthChecker {
                 title = "Local Account Vault",
                 status = HealthCheckStatus.WARN,
                 detail = "Could not verify account vault (${err.message?.take(48) ?: "storage error"})"
+            )
+        }
+    }
+
+    private fun probeAiCaptionPipeline(context: Context): HealthCheckItem {
+        return runCatching {
+            GeminiApiKeyPool.initialize(context)
+            val snap = GeminiApiKeyPool.stateFlow.value
+            val enabled = snap.enabledCount
+            val ready = snap.activeHealthyCount
+            val invalid = snap.invalidCount
+            val verifiedLive = snap.verifiedLiveCount
+            val primaryLabel = if (snap.effectiveApiKeysPrimary()) "API Key Pool" else "Firebase AI Logic"
+            when {
+                snap.isPublicEdition && verifiedLive == 0 -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.WARN,
+                    detail = "Public Edition requires a live verified Gemini or Groq API key in Settings"
+                )
+                snap.isPublicEdition -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.PASS,
+                    detail = "Public Edition · $verifiedLive live API key(s) verified ($enabled enabled)"
+                )
+                enabled > 0 && ready == 0 -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.WARN,
+                    detail = "$invalid invalid / ${snap.coolingDownCount} cooling down of $enabled keys · Firebase backup active"
+                )
+                enabled > 0 -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.PASS,
+                    detail = "Main: $primaryLabel · $ready/$enabled API keys ready (${snap.routingMode.label})"
+                )
+                else -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.PASS,
+                    detail = "Main: Firebase AI Logic · Add backup Gemini or Groq keys in Settings"
+                )
+            }
+        }.getOrElse { err ->
+            HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.WARN,
+                detail = "Could not inspect AI pool (${err.message?.take(48) ?: "init error"})"
             )
         }
     }

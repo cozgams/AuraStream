@@ -57,6 +57,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aurastream.app.R
 import com.aurastream.app.data.AppLockManager
 import com.aurastream.app.data.AppUpdater
+import com.aurastream.app.data.GoogleCredentialAuthHelper
+import com.aurastream.app.data.GoogleInteractiveOutcome
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
 import com.aurastream.app.ui.theme.LocalAuraColors
@@ -121,6 +123,7 @@ fun AuthScreen(
     }
 
     var isEmailLoading by remember { mutableStateOf(false) }
+    var isGoogleLoading by remember { mutableStateOf(false) }
     var emailTab by remember { mutableStateOf(EmailAuthTab.SIGN_IN) }
     var displayName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
@@ -132,6 +135,34 @@ fun AuthScreen(
     var pendingPasskeyEmail by remember { mutableStateOf<String?>(null) }
     var pendingRemoveAccount by remember { mutableStateOf<LocalSession?>(null) }
     val latestOnLocalSessionStarted by rememberUpdatedState(onLocalSessionStarted)
+
+    fun triggerGoogleSignIn() {
+        if (isEmailLoading || isGoogleLoading) return
+        focusManager.clearFocus()
+        errorMessage = null
+        infoMessage = null
+        isGoogleLoading = true
+        scope.launch {
+            try {
+                when (val outcome = GoogleCredentialAuthHelper.launchInteractiveSignIn(context)) {
+                    is GoogleInteractiveOutcome.Success -> {
+                        val session = accountStore.signInGoogleAccount(
+                            uid = outcome.identity.uid,
+                            email = outcome.identity.email,
+                            displayName = outcome.identity.displayName
+                        )
+                        latestOnLocalSessionStarted(session)
+                    }
+                    GoogleInteractiveOutcome.Cancelled -> Unit
+                    is GoogleInteractiveOutcome.Error -> {
+                        errorMessage = outcome.message
+                    }
+                }
+            } finally {
+                isGoogleLoading = false
+            }
+        }
+    }
 
     val legacyPasskeyLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -380,6 +411,70 @@ fun AuthScreen(
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        // Google Sign-In CTA (Unlocks AI CC & Automatic Cloud Key/Settings Sync)
+                        Button(
+                            onClick = { triggerGoogleSignIn() },
+                            enabled = !isEmailLoading && !isGoogleLoading,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (auraColors.isDark) Color.White else Color(0xFF0F172A),
+                                contentColor = if (auraColors.isDark) Color(0xFF0F172A) else Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("google_sign_in_button")
+                        ) {
+                            if (isGoogleLoading) {
+                                CircularProgressIndicator(
+                                    color = if (auraColors.isDark) Color(0xFF0F172A) else Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Connecting Google...",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            } else {
+                                Text(
+                                    text = "G",
+                                    fontWeight = FontWeight.Black,
+                                    fontSize = 17.sp,
+                                    color = auraColors.accent
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Sign in with Google",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Unlocks AI Closed Captions and auto-syncs your API keys & settings across devices.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = auraColors.textSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(modifier = Modifier.weight(1f), color = cardBorder)
+                            Text(
+                                text = "or use email / guest",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.textMuted
+                            )
+                            HorizontalDivider(modifier = Modifier.weight(1f), color = cardBorder)
+                        }
+
                         // Saved Accounts Quick-Switch Strip (shown only when saved accounts exist)
                         if (savedAccounts.isNotEmpty()) {
                             Column(
@@ -851,14 +946,14 @@ fun AuthScreen(
                         // Quiet Guest Mode Entry
                         OutlinedButton(
                             onClick = {
-                                if (!isEmailLoading) {
+                                if (!isEmailLoading && !isGoogleLoading) {
                                     errorMessage = null
                                     infoMessage = null
                                     val guestSession = accountStore.startGuestSession()
                                     onLocalSessionStarted(guestSession)
                                 }
                             },
-                            enabled = !isEmailLoading,
+                            enabled = !isEmailLoading && !isGoogleLoading,
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.dp, cardBorder),
                             colors = ButtonDefaults.outlinedButtonColors(

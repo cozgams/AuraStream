@@ -45,6 +45,8 @@ class AuraOkHttpDataSource private constructor(
     private var opened = false
     @Volatile
     private var closed = false
+    @Volatile
+    private var cancelled = false
     private var bytesToRead: Long = 0L
     private var bytesRead: Long = 0L
 
@@ -81,6 +83,7 @@ class AuraOkHttpDataSource private constructor(
      * from any thread without racing Media3's non-thread-safe CacheDataSource.close().
      */
     fun cancelActiveCall() {
+        cancelled = true
         closed = true
         runCatching { activeCall?.cancel() }
         runCatching { responseByteStream?.close() }
@@ -116,6 +119,7 @@ class AuraOkHttpDataSource private constructor(
     override fun open(dataSpec: DataSpec): Long {
         closeConnectionQuietly()
         this.closed = false
+        this.cancelled = false
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L
@@ -255,8 +259,16 @@ class AuraOkHttpDataSource private constructor(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (offset < 0 || length < 0 || offset > buffer.size - length) return 0
+        val currentDataSpec = dataSpec
+        if (cancelled && currentDataSpec != null) {
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                InterruptedIOException("Stream read cancelled"),
+                currentDataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_READ
+            )
+        }
         if (!opened || closed) return C.RESULT_END_OF_INPUT
-        val currentDataSpec = dataSpec ?: return C.RESULT_END_OF_INPUT
+        if (currentDataSpec == null) return C.RESULT_END_OF_INPUT
         return try {
             readInternal(buffer, offset, length)
         } catch (e: IOException) {
@@ -347,7 +359,6 @@ class AuraOkHttpDataSource private constructor(
                     )
                 }
                 remaining -= read
-                bytesTransferred(read)
             }
         } catch (e: HttpDataSource.HttpDataSourceException) {
             throw e
@@ -367,9 +378,16 @@ class AuraOkHttpDataSource private constructor(
             if (remaining <= 0L) return C.RESULT_END_OF_INPUT
             length = min(length.toLong(), remaining).toInt()
         }
-        val ins = responseByteStream ?: return C.RESULT_END_OF_INPUT
+        val ins = responseByteStream ?: return if (cancelled) {
+            throw InterruptedIOException("Stream read cancelled")
+        } else {
+            C.RESULT_END_OF_INPUT
+        }
         val read = ins.read(buffer, offset, length)
-        if (read == -1) return C.RESULT_END_OF_INPUT
+        if (read == -1) {
+            if (cancelled) throw InterruptedIOException("Stream read cancelled")
+            return C.RESULT_END_OF_INPUT
+        }
         bytesRead += read
         bytesTransferred(read)
         return read

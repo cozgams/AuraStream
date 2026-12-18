@@ -1,0 +1,128 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // ===============================================================
+    // Validators
+    // ===============================================================
+    function isValidUserSyncProfile(userId) {
+      return incoming().keys().hasOnly([
+        'uid', 'email', 'displayName', 'routingMode',
+        'ccEnabled', 'ccTextSize', 'ccPosX', 'ccPosY',
+        'playbackSpeed', 'streamQualityMode', 'downloadQuality',
+        'themePreference', 'accentColor', 'autoSkipIntroSec',
+        'fullEpisodePreCache', 'nextEpisodePreload',
+        'stopAfterOneEp', 'loopSingleEpisode', 'muteOnStartup',
+        'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
+        'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
+        'createdAt', 'updatedAt'
+      ]) &&
+      incoming().uid == userId &&
+      isBoundedString(incoming().email, 200) &&
+      isBoundedString(incoming().displayName, 80) &&
+      incoming().routingMode in ['AUTO', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
+      incoming().ccEnabled is bool &&
+      incoming().ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
+      incoming().ccPosX is number && incoming().ccPosX >= 0.0 && incoming().ccPosX <= 1.0 &&
+      incoming().ccPosY is number && incoming().ccPosY >= 0.0 && incoming().ccPosY <= 1.0 &&
+      incoming().playbackSpeed is number && incoming().playbackSpeed >= 0.5 && incoming().playbackSpeed <= 3.0 &&
+      isBoundedString(incoming().streamQualityMode, 32) &&
+      isBoundedString(incoming().downloadQuality, 32) &&
+      isBoundedString(incoming().themePreference, 24) &&
+      isBoundedString(incoming().accentColor, 24) &&
+      incoming().autoSkipIntroSec is int && incoming().autoSkipIntroSec >= 0 && incoming().autoSkipIntroSec <= 180 &&
+      incoming().fullEpisodePreCache is bool &&
+      incoming().nextEpisodePreload is bool &&
+      incoming().stopAfterOneEp is bool &&
+      incoming().loopSingleEpisode is bool &&
+      incoming().muteOnStartup is bool &&
+      incoming().pictureInPictureEnabled is bool &&
+      incoming().wifiOnlyDownload is bool &&
+      incoming().autoDownloadNext is bool &&
+      incoming().autoDeleteWatched is bool &&
+      isBoundedString(incoming().videoScaleMode, 24) &&
+      incoming().onboardingCompleted is bool &&
+      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+    }
+
+    function isValidSyncedApiKey(userId) {
+      return incoming().keys().hasOnly([
+        'userId', 'label', 'provider', 'encryptedPayload',
+        'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
+        'createdAt', 'updatedAt'
+      ]) &&
+      incoming().userId == userId &&
+      isBoundedString(incoming().label, 40) &&
+      incoming().provider in ['GEMINI', 'GROQ'] &&
+      isNonEmptyString(incoming().encryptedPayload, 2048) &&
+      isNonEmptyString(incoming().maskedPreview, 64) &&
+      isNonEmptyString(incoming().keyFingerprint, 64) &&
+      incoming().enabled is bool &&
+      incoming().addedAtMs is int && incoming().addedAtMs >= 0 &&
+      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserSyncProfile(userId);
+      allow update: if isOwner(userId) &&
+        isValidUserSyncProfile(userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isOwner(userId);
+
+      match /api_keys/{keyId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(keyId) &&
+          isValidSyncedApiKey(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(keyId) &&
+          isValidSyncedApiKey(userId) &&
+          incoming().userId == existing().userId &&
+          incoming().keyFingerprint == existing().keyFingerprint &&
+          incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

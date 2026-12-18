@@ -1,0 +1,566 @@
+package com.aurastream.app.ui.components
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.aurastream.app.data.AiKeyProvider
+import com.aurastream.app.data.ApiKeyHealthStatus
+import com.aurastream.app.data.ApiKeyPoolSnapshot
+import com.aurastream.app.data.AuthMode
+import com.aurastream.app.ui.theme.JetBrainsMono
+import com.aurastream.app.ui.theme.LocalAuraColors
+
+/**
+ * First-time opening onboarding guide for adding free Gemini (`AIza...`) or Groq Whisper (`gsk_...`)
+ * API keys with direct provider console links, live verification feedback, and Google cloud sync prompt.
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+@Composable
+fun ApiKeyOnboardingDialog(
+    snapshot: ApiKeyPoolSnapshot,
+    authMode: AuthMode,
+    isVerifyingKeys: Boolean,
+    verifyFeedbackError: String?,
+    onAddAndVerifyKeys: (rawInput: String, label: String) -> Unit,
+    onSignInToUnlock: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val context = LocalContext.current
+    var rawKeyInput by remember { mutableStateOf("") }
+    var labelInput by remember { mutableStateOf("") }
+    var showRawInput by remember { mutableStateOf(false) }
+
+    val verifiedCount = snapshot.verifiedLiveCount
+    val hasAnyReady = snapshot.activeHealthyCount > 0
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = auraColors.surface1,
+            contentColor = auraColors.textPrimary,
+            border = BorderStroke(1.dp, auraColors.borderSubtle),
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+                .widthIn(max = 520.dp)
+                .heightIn(max = 680.dp)
+                .testTag("apikey_onboarding_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(auraColors.accentSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Enable English Voice CC",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = if (snapshot.isPublicEdition) {
+                                    "Public Edition · Free Gemini or Groq Whisper key required"
+                                } else {
+                                    "Personal Edition · Add optional backup Gemini / Groq keys"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("onboarding_close_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Skip API Key Setup",
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                // Edition policy notice
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = auraColors.surface2.copy(alpha = 0.72f),
+                    border = BorderStroke(0.75.dp, auraColors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (snapshot.isPublicEdition) {
+                                "AuraStream translates foreign drama audio into synced English captions in real time using your free personal API key. Dead or invalid keys are rejected."
+                            } else {
+                                "Personal Edition includes built-in AI captions and seamlessly rotates to your backup Gemini or Groq Whisper keys whenever quota limits are reached."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.textSecondary,
+                            lineHeight = 18.sp
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (authMode == AuthMode.GOOGLE) Icons.Default.CloudDone else Icons.Default.VerifiedUser,
+                                contentDescription = null,
+                                tint = if (authMode == AuthMode.GOOGLE) auraColors.success else auraColors.accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = when (authMode) {
+                                    AuthMode.GOOGLE -> "Signed in with Google · Keys & settings auto-sync to your cloud account."
+                                    AuthMode.EMAIL -> "Signed in · Keys stay encrypted on this device."
+                                    AuthMode.GUEST -> "Guest Mode · Sign in with Google or Email to use AI CC and auto-sync keys."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = auraColors.textPrimary
+                            )
+                        }
+                    }
+                }
+
+                // Guest sign-in CTA banner
+                if (authMode == AuthMode.GUEST) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = auraColors.accentSoft,
+                        border = BorderStroke(0.9.dp, auraColors.accent.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Sign in required for AI CC",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = "Google Sign-In backs up your API keys and CC settings automatically.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = auraColors.textSecondary
+                                )
+                            }
+                            Button(
+                                onClick = onSignInToUnlock,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = auraColors.accent,
+                                    contentColor = auraColors.onAccent
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("onboarding_sign_in_btn")
+                            ) {
+                                Text(
+                                    text = "Sign In",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Step 1: Get Free Key Links
+                OnboardingStepRow(stepNumber = 1, title = "Create a free API key (1 minute)")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ProviderGuideCard(
+                        provider = AiKeyProvider.GEMINI,
+                        description = "Free Google AI Studio tier (AIza...). Great for multi-language drama captions.",
+                        buttonLabel = "Get Free Gemini Key",
+                        buttonTag = "onboarding_get_gemini_btn",
+                        onOpenSite = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GEMINI.consoleUrl))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                            }
+                        }
+                    )
+                    ProviderGuideCard(
+                        provider = AiKeyProvider.GROQ,
+                        description = "Free Groq Whisper Large V3 (gsk_...). Ultra-fast speech-to-English captions.",
+                        buttonLabel = "Get Free Groq Key",
+                        buttonTag = "onboarding_get_groq_btn",
+                        onOpenSite = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GROQ.consoleUrl))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                            }
+                        }
+                    )
+                }
+
+                // Step 2: Paste & Verify Live
+                OnboardingStepRow(stepNumber = 2, title = "Paste your key below & verify live")
+
+                OutlinedTextField(
+                    value = labelInput,
+                    onValueChange = { labelInput = it.take(28) },
+                    label = { Text("Label (optional, e.g. My Groq Key)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("onboarding_label_input")
+                )
+
+                OutlinedTextField(
+                    value = rawKeyInput,
+                    onValueChange = { rawKeyInput = it },
+                    label = { Text("Paste Gemini (AIza...) or Groq (gsk_...) key(s)") },
+                    minLines = 1,
+                    maxLines = 3,
+                    visualTransformation = if (showRawInput || rawKeyInput.contains('\n')) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        autoCorrectEnabled = false
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { showRawInput = !showRawInput }) {
+                            Icon(
+                                imageVector = if (showRawInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showRawInput) "Hide API key" else "Show API key",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("onboarding_key_input")
+                )
+
+                if (!verifyFeedbackError.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(auraColors.danger.copy(alpha = 0.12f))
+                            .border(0.75.dp, auraColors.danger.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = auraColors.danger,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = verifyFeedbackError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.danger
+                        )
+                    }
+                }
+
+                if (verifiedCount > 0 || (hasAnyReady && snapshot.keys.isNotEmpty())) {
+                    val activeKey = snapshot.keys.firstOrNull { it.enabled && it.status == ApiKeyHealthStatus.ACTIVE }
+                        ?: snapshot.keys.firstOrNull { it.enabled }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(auraColors.success.copy(alpha = 0.12f))
+                            .border(0.75.dp, auraColors.success.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = auraColors.success,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (activeKey != null) {
+                                "${activeKey.provider.label} verified live (${activeKey.maskedKey}). Ready for captions."
+                            } else {
+                                "${snapshot.activeHealthyCount} API key(s) ready for captions."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.textPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("onboarding_skip_btn")
+                    ) {
+                        Text(
+                            text = if (hasAnyReady) "Done" else "Later",
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textSecondary
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            val cleaned = rawKeyInput.trim()
+                            if (cleaned.isNotEmpty()) {
+                                onAddAndVerifyKeys(cleaned, labelInput.trim())
+                                rawKeyInput = ""
+                                labelInput = ""
+                            }
+                        },
+                        enabled = rawKeyInput.isNotBlank() && !isVerifyingKeys,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = auraColors.accent,
+                            contentColor = auraColors.onAccent
+                        ),
+                        modifier = Modifier
+                            .weight(1.5f)
+                            .heightIn(min = 48.dp)
+                            .testTag("onboarding_verify_save_btn")
+                    ) {
+                        if (isVerifyingKeys) {
+                            CircularProgressIndicator(
+                                color = auraColors.onAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Verifying Live...", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verify & Save Key", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnboardingStepRow(
+    stepNumber: Int,
+    title: String
+) {
+    val auraColors = LocalAuraColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(auraColors.accent),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = stepNumber.toString(),
+                fontFamily = JetBrainsMono,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = auraColors.onAccent
+            )
+        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = auraColors.textPrimary
+        )
+    }
+}
+
+@Composable
+private fun ProviderGuideCard(
+    provider: AiKeyProvider,
+    description: String,
+    buttonLabel: String,
+    buttonTag: String,
+    onOpenSite: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    val badgeColor = if (provider == AiKeyProvider.GROQ) Color(0xFFF97316) else auraColors.accent
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(auraColors.surface2.copy(alpha = 0.65f))
+            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badgeColor.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = provider.label,
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Text(
+                    text = provider.keyPrefixHint,
+                    fontFamily = JetBrainsMono,
+                    fontSize = 10.sp,
+                    color = auraColors.textMuted
+                )
+            }
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = auraColors.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                lineHeight = 16.sp
+            )
+        }
+
+        OutlinedButton(
+            onClick = onOpenSite,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.55f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag(buttonTag)
+        ) {
+            Text(
+                text = buttonLabel,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = badgeColor
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                contentDescription = null,
+                tint = badgeColor,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+    }
+}

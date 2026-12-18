@@ -1,0 +1,106 @@
+{
+  "entities": {
+    "UserSyncProfile": {
+      "title": "UserSyncProfile",
+      "description": "Per-user synced settings, CC preferences, and AI routing preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "email": { "type": "string", "description": "User email address." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "routingMode": { "type": "string", "enum": ["AUTO", "API_KEYS_FIRST", "FIREBASE_FIRST"] },
+        "ccEnabled": { "type": "boolean" },
+        "ccTextSize": { "type": "string", "enum": ["SMALL", "MEDIUM", "LARGE"] },
+        "ccPosX": { "type": "number" },
+        "ccPosY": { "type": "number" },
+        "playbackSpeed": { "type": "number" },
+        "streamQualityMode": { "type": "string" },
+        "downloadQuality": { "type": "string" },
+        "themePreference": { "type": "string" },
+        "accentColor": { "type": "string" },
+        "autoSkipIntroSec": { "type": "integer" },
+        "fullEpisodePreCache": { "type": "boolean" },
+        "nextEpisodePreload": { "type": "boolean" },
+        "stopAfterOneEp": { "type": "boolean" },
+        "loopSingleEpisode": { "type": "boolean" },
+        "muteOnStartup": { "type": "boolean" },
+        "pictureInPictureEnabled": { "type": "boolean" },
+        "wifiOnlyDownload": { "type": "boolean" },
+        "autoDownloadNext": { "type": "boolean" },
+        "autoDeleteWatched": { "type": "boolean" },
+        "videoScaleMode": { "type": "string" },
+        "onboardingCompleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "routingMode",
+        "ccEnabled",
+        "ccTextSize",
+        "ccPosX",
+        "ccPosY",
+        "playbackSpeed",
+        "streamQualityMode",
+        "downloadQuality",
+        "themePreference",
+        "accentColor",
+        "autoSkipIntroSec",
+        "fullEpisodePreCache",
+        "nextEpisodePreload",
+        "stopAfterOneEp",
+        "loopSingleEpisode",
+        "muteOnStartup",
+        "pictureInPictureEnabled",
+        "wifiOnlyDownload",
+        "autoDownloadNext",
+        "autoDeleteWatched",
+        "videoScaleMode",
+        "onboardingCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedApiKey": {
+      "title": "SyncedApiKey",
+      "description": "User-owned encrypted API key record synced across signed-in devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase UID." },
+        "label": { "type": "string", "description": "Short key label." },
+        "provider": { "type": "string", "enum": ["GEMINI", "GROQ"] },
+        "encryptedPayload": { "type": "string", "description": "AES-GCM UID-bound encrypted API key payload." },
+        "maskedPreview": { "type": "string" },
+        "keyFingerprint": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "addedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "label",
+        "provider",
+        "encryptedPayload",
+        "maskedPreview",
+        "keyFingerprint",
+        "enabled",
+        "addedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserSyncProfile",
+      "description": "Per-user synced settings document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/api_keys/{keyId}": {
+      "schema": "SyncedApiKey",
+      "description": "Per-user encrypted API key entries for automatic cross-device restore."
+    }
+  }
+}

@@ -168,7 +168,7 @@ fun DownloadsStudioScreen(
                 it.isActivelyDownloading &&
                 it.failedReason == null &&
                 !it.paused &&
-                it.waitingReason == null
+                (it.waitingReason == null || it.waitingReason.startsWith("Generating", ignoreCase = true))
         }
     }
     val queueIndicatorColor = when {
@@ -870,8 +870,16 @@ fun DownloadsStudioScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Spacer(modifier = Modifier.height(3.dp))
+                                            val ccReadyCount = sortedEps.count { it.hasOfflineSubtitles }
+                                            val ccMetaBadge = when {
+                                                ccReadyCount == sortedEps.size && sortedEps.isNotEmpty() -> " · EN CC"
+                                                ccReadyCount > 0 -> " · $ccReadyCount/${sortedEps.size} CC"
+                                                else -> ""
+                                            }
                                             Text(
-                                                text = formatBytes(totalSeriesBytes) + if (seriesHistory != null) " · Resume Ep $resumeEpNum" else " · Offline Ready",
+                                                text = formatBytes(totalSeriesBytes) +
+                                                    (if (seriesHistory != null) " · Resume Ep $resumeEpNum" else " · Offline Ready") +
+                                                    ccMetaBadge,
                                                 fontFamily = JetBrainsMono,
                                                 fontSize = 10.5.sp,
                                                 color = auraColors.textSecondary,
@@ -981,6 +989,24 @@ fun DownloadsStudioScreen(
                                                         manageEpisodesVideoId = videoId
                                                     }
                                                 )
+                                                val missingCcCount = sortedEps.count { !it.hasOfflineSubtitles }
+                                                if (missingCcCount > 0) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Generate Missing CC ($missingCcCount)") },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                Icons.Default.ClosedCaption,
+                                                                contentDescription = null,
+                                                                tint = auraColors.accent,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            showFolderMenu = false
+                                                            viewModel.generateMissingOfflineSubtitlesForSeries(videoId)
+                                                        }
+                                                    )
+                                                }
                                                 DropdownMenuItem(
                                                     text = { Text("Delete Folder", color = auraColors.danger) },
                                                     leadingIcon = {
@@ -1461,29 +1487,76 @@ fun DownloadsStudioScreen(
                         )
                     }
 
-                    Row(
+                    val missingCcEps = folderEps.filter { !it.hasOfflineSubtitles }
+                    val isBatchGeneratingCc = missingCcEps.any { ep ->
+                        uiState.subtitleTracks["${ep.videoId}:${ep.epNum}"]?.isGenerating == true
+                    }
+                    LazyRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val allSelected = selectedEpNums.size == folderEps.size
-                        FilterChip(
-                            selected = allSelected,
-                            onClick = {
-                                selectedEpNums = if (allSelected) emptySet() else folderEps.map { it.epNum }.toSet()
-                            },
-                            label = { Text(if (allSelected) "Clear All" else "Select All") },
-                            modifier = Modifier.testTag("manage_select_all_chip")
-                        )
-                        if (watchedEpNums.isNotEmpty()) {
-                            val watchedSelected = selectedEpNums == watchedEpNums
+                        item(key = "select_all") {
+                            val allSelected = selectedEpNums.size == folderEps.size
                             FilterChip(
-                                selected = watchedSelected,
+                                selected = allSelected,
                                 onClick = {
-                                    selectedEpNums = if (watchedSelected) emptySet() else watchedEpNums
+                                    selectedEpNums = if (allSelected) emptySet() else folderEps.map { it.epNum }.toSet()
                                 },
-                                label = { Text("Watched (${watchedEpNums.size})") },
-                                modifier = Modifier.testTag("manage_select_watched_chip")
+                                label = { Text(if (allSelected) "Clear All" else "Select All") },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("manage_select_all_chip")
                             )
+                        }
+                        if (watchedEpNums.isNotEmpty()) {
+                            item(key = "watched") {
+                                val watchedSelected = selectedEpNums == watchedEpNums
+                                FilterChip(
+                                    selected = watchedSelected,
+                                    onClick = {
+                                        selectedEpNums = if (watchedSelected) emptySet() else watchedEpNums
+                                    },
+                                    label = { Text("Watched (${watchedEpNums.size})") },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("manage_select_watched_chip")
+                                )
+                            }
+                        }
+                        if (missingCcEps.isNotEmpty()) {
+                            item(key = "batch_cc") {
+                                AssistChip(
+                                    onClick = { viewModel.generateMissingOfflineSubtitlesForSeries(vid) },
+                                    enabled = !isBatchGeneratingCc,
+                                    leadingIcon = {
+                                        if (isBatchGeneratingCc) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = auraColors.accent
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.ClosedCaption,
+                                                contentDescription = null,
+                                                tint = auraColors.accent,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (isBatchGeneratingCc) "Generating CC..." else "Get CC (${missingCcEps.size})",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("manage_batch_offline_cc_chip")
+                                )
+                            }
                         }
                     }
 
@@ -1539,6 +1612,15 @@ fun DownloadsStudioScreen(
                                                 color = if (isWatched) auraColors.success else auraColors.accent
                                             )
                                         }
+                                        if (ep.hasOfflineSubtitles) {
+                                            Text(
+                                                text = "EN CC",
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.textSecondary
+                                            )
+                                        }
                                     }
                                     Text(
                                         text = "${formatBytes(ep.sizeBytes)} · ${ep.quality.ifBlank { "Auto HD" }}",
@@ -1546,6 +1628,37 @@ fun DownloadsStudioScreen(
                                         fontSize = 10.5.sp,
                                         color = auraColors.textMuted
                                     )
+                                }
+                                val epCcTrack = uiState.subtitleTracks["${ep.videoId}:${ep.epNum}"]
+                                val isGeneratingEpCc = epCcTrack?.isGenerating == true
+                                if (!ep.hasOfflineSubtitles) {
+                                    if (isGeneratingEpCc) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("generating_offline_cc_${ep.videoId}_${ep.epNum}"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = auraColors.accent
+                                            )
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = { viewModel.generateOfflineSubtitlesForEpisode(ep) },
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("generate_offline_cc_${ep.videoId}_${ep.epNum}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ClosedCaption,
+                                                contentDescription = "Generate offline English CC for episode ${ep.epNum}",
+                                                tint = auraColors.accent
+                                            )
+                                        }
+                                    }
                                 }
                                 IconButton(
                                     onClick = { viewModel.deleteOfflineEpisode(ep.videoId, ep.epNum) },

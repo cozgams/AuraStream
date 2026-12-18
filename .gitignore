@@ -19,6 +19,7 @@ downloads/
 .DS_Store
 Thumbs.db
 *.log
+*-debug.log
 
 # Signing keys and secrets (never commit)
 *.keystore

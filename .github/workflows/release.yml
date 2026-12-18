@@ -151,6 +151,44 @@ jobs:
             echo "cert_sha1=${DEF_SHA1}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Prepare Firebase google-services.json
+        id: firebase_cfg
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > app/google-services.json
+            chmod 600 app/google-services.json
+            echo "injected=true" >> "$GITHUB_OUTPUT"
+            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            chmod 600 app/google-services.json
+            echo "injected=true" >> "$GITHUB_OUTPUT"
+            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON secret."
+          elif [ -f "app/google-services.json" ]; then
+            echo "injected=false" >> "$GITHUB_OUTPUT"
+            echo "Using existing workspace app/google-services.json."
+          else
+            echo "ERROR: Missing GOOGLE_SERVICES_JSON_BASE64 / GOOGLE_SERVICES_JSON secret and app/google-services.json is absent." >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          pkgs = {
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in data.get("client", [])
+          }
+          missing = {"com.aurastream.app", "com.aurastream.publicapp"} - pkgs
+          if missing:
+              raise SystemExit(f"ERROR: app/google-services.json is missing package(s): {sorted(missing)}")
+          print("Verified app/google-services.json covers both com.aurastream.app and com.aurastream.publicapp.")
+          PY
+
       - name: Build normal personal release APK
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -343,4 +381,10 @@ jobs:
 
       - name: Clean up temporary credentials
         if: always()
-        run: rm -f debug.keystore "${RUNNER_TEMP}/release.keystore" "${RUNNER_TEMP}/candidate.keystore"
+        env:
+          INJECTED_GS: ${{ steps.firebase_cfg.outputs.injected }}
+        run: |
+          rm -f debug.keystore "${RUNNER_TEMP}/release.keystore" "${RUNNER_TEMP}/candidate.keystore"
+          if [ "${INJECTED_GS:-false}" = "true" ]; then
+            rm -f app/google-services.json
+          fi

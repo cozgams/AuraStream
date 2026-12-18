@@ -266,6 +266,22 @@ object AuraAdsManager {
         return if (hostRegex.matches(cleaned)) cleaned else "www.highperformanceformat.com"
     }
 
+    internal fun escapeHtmlAttr(raw: String): String {
+        if (raw.isEmpty()) return ""
+        return buildString(raw.length + 8) {
+            for (ch in raw) {
+                when (ch) {
+                    '&' -> append("&amp;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&#39;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    else -> append(ch)
+                }
+            }
+        }
+    }
+
     fun computeAdaptiveBannerWidthDp(
         availableWidthDp: Int,
         fallbackScreenWidthDp: Int = 360
@@ -523,9 +539,10 @@ object AuraAdsManager {
         val cardBg = if (isDarkTheme) "#111827" else "#F8FAFC"
         val cardBorder = if (isDarkTheme) "#1F2937" else "#E2E8F0"
         val accentBg = "#2563EB"
-        val fallbackCardHtml = if (safeFallbackUrl.isNotEmpty()) {
+        val escapedFallbackUrl = escapeHtmlAttr(safeFallbackUrl)
+        val fallbackCardHtml = if (escapedFallbackUrl.isNotEmpty()) {
             """
-            <a id="aura-fallback-link" href="$safeFallbackUrl" rel="noopener noreferrer"
+            <a id="aura-fallback-link" href="$escapedFallbackUrl" rel="noopener noreferrer"
                style="display:flex;align-items:center;justify-content:space-between;width:100%;max-width:340px;height:50px;padding:0 12px;box-sizing:border-box;border-radius:10px;background:$cardBg;border:1px solid $cardBorder;text-decoration:none;color:$textColor;">
               <div style="display:flex;flex-direction:column;overflow:hidden;padding-right:8px;">
                 <span style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Featured Partner Offer</span>
@@ -728,9 +745,14 @@ object AuraAdsManager {
                 .setToolbarColor("#FFFFFF".toColorInt())
                 .setNavigationBarColor("#FFFFFF".toColorInt())
                 .build()
+            val darkParams = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor("#0F172A".toColorInt())
+                .setNavigationBarColor("#0F172A".toColorInt())
+                .build()
             val customTabsIntent = CustomTabsIntent.Builder()
-                .setColorScheme(CustomTabsIntent.COLOR_SCHEME_LIGHT)
+                .setColorScheme(CustomTabsIntent.COLOR_SCHEME_SYSTEM)
                 .setDefaultColorSchemeParams(lightParams)
+                .setColorSchemeParams(CustomTabsIntent.COLOR_SCHEME_DARK, darkParams)
                 .setShowTitle(true)
                 .setUrlBarHidingEnabled(true)
                 .setShareState(CustomTabsIntent.SHARE_STATE_ON)
@@ -768,7 +790,12 @@ object AuraAdsManager {
         }.getOrNull()?.takeIf { it.isNotBlank() && it != ownPkg && it != "android" }
         if (customTabsPkg != null) return customTabsPkg
 
-        val probeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        val probeUri = if (uri.scheme.equals("http", ignoreCase = true)) {
+            uri.buildUpon().scheme("https").build()
+        } else {
+            uri
+        }
+        val probeIntent = Intent(Intent.ACTION_VIEW, probeUri).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
         }
         val defaultResolved = runCatching {

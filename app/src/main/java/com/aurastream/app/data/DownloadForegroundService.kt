@@ -278,7 +278,7 @@ class DownloadForegroundService : Service() {
                     ?: holdLocks
 
                 ensureChannel(this)
-                val notification = buildNotification(
+                val fallbackNotification = buildNotification(
                     context = this,
                     title = title,
                     progress = progress,
@@ -288,7 +288,24 @@ class DownloadForegroundService : Service() {
                     waitingReason = waitingReason,
                     failed = failed
                 )
-                val promoted = promoteForegroundCompat(notification)
+                val intentGeneration = intent?.getLongExtra(EXTRA_SYNC_GENERATION, -1L) ?: -1L
+                val effectivePlan = synchronized(stateLock) {
+                    val isStaleSyncIntent = intentGeneration >= 0L && intentGeneration < syncGeneration && lastActiveCount > 0
+                    val cachedNotif = lastNotification
+                    val notif = if (isStaleSyncIntent && cachedNotif != null) cachedNotif else fallbackNotification
+                    val locks = if (isStaleSyncIntent && lastHoldLocksState != null) {
+                        lastHoldLocksState == true
+                    } else {
+                        holdLocks
+                    }
+                    val wifi = if (isStaleSyncIntent && lastHoldWifiState != null) {
+                        lastHoldWifiState == true
+                    } else {
+                        holdWifi
+                    }
+                    Triple(notif, locks, wifi)
+                }
+                val promoted = promoteForegroundCompat(effectivePlan.first)
                 synchronized(stateLock) {
                     pendingForegroundStart = false
                     pendingForegroundStartAtMs = 0L
@@ -300,8 +317,8 @@ class DownloadForegroundService : Service() {
                     }
                 }
                 if (promoted) {
-                    if (holdLocks) {
-                        acquireLocks(needWifiLock = holdWifi)
+                    if (effectivePlan.second) {
+                        acquireLocks(needWifiLock = effectivePlan.third)
                     } else {
                         releaseLocks()
                     }
@@ -456,6 +473,7 @@ class DownloadForegroundService : Service() {
         private const val EXTRA_FAILED = "extra_failed"
         private const val EXTRA_HOLD_LOCKS = "extra_hold_locks"
         private const val EXTRA_HOLD_WIFI_LOCK = "extra_hold_wifi_lock"
+        private const val EXTRA_SYNC_GENERATION = "extra_sync_generation"
 
         private val _commands = MutableSharedFlow<DownloadNotificationCommand>(extraBufferCapacity = 8)
         val commands: SharedFlow<DownloadNotificationCommand> = _commands.asSharedFlow()
@@ -548,6 +566,9 @@ class DownloadForegroundService : Service() {
 
         @Volatile
         private var lastNotification: Notification? = null
+
+        @Volatile
+        private var syncGeneration: Long = 0L
 
         @Suppress("DEPRECATION")
         internal fun backgroundWifiLockMode(): Int = WifiManager.WIFI_MODE_FULL_HIGH_PERF
@@ -758,6 +779,7 @@ class DownloadForegroundService : Service() {
                         lastItemKey = ""
                         lastItemTitle = ""
                         lastNotification = null
+                        syncGeneration++
                         if (pendingForegroundStart && !isServiceRunning) {
                             // A startForegroundService() intent is already in flight; let onStartCommand()
                             // promote foreground and stop itself cleanly instead of racing with stopService().
@@ -817,6 +839,7 @@ class DownloadForegroundService : Service() {
 
                 // Determine under stateLock whether to throttle, update notification, startService, or startForegroundService
                 val syncMode: Int // 0 = skip, 1 = notify only, 2 = notify + startService, 3 = startForegroundService + notify
+                var intentSyncGeneration = 0L
                 synchronized(stateLock) {
                     shouldStopAfterForeground = false
                     val pendingElapsed = now - pendingForegroundStartAtMs
@@ -856,6 +879,8 @@ class DownloadForegroundService : Service() {
                         lastActiveCount = notifCount
                         lastItemKey = notifKey
                         lastItemTitle = notifTitle
+                        syncGeneration++
+                        intentSyncGeneration = syncGeneration
                         syncMode = when {
                             isServiceRunning -> {
                                 if (stateChanged || needsWakeLockRefresh) {
@@ -895,7 +920,9 @@ class DownloadForegroundService : Service() {
                     failed = isFailed
                 )
                 synchronized(stateLock) {
-                    lastNotification = notification
+                    if (intentSyncGeneration == syncGeneration) {
+                        lastNotification = notification
+                    }
                 }
 
                 when (syncMode) {
@@ -917,6 +944,7 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_FAILED, isFailed)
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                             putExtra(EXTRA_HOLD_WIFI_LOCK, holdWifiNow)
+                            putExtra(EXTRA_SYNC_GENERATION, intentSyncGeneration)
                         }
                         runCatching { appCtx.startService(syncLockIntent) }
                             .onFailure {
@@ -960,6 +988,7 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_FAILED, isFailed)
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                             putExtra(EXTRA_HOLD_WIFI_LOCK, holdWifiNow)
+                            putExtra(EXTRA_SYNC_GENERATION, intentSyncGeneration)
                         }
                         val started = runCatching {
                             ContextCompat.startForegroundService(appCtx, intent)

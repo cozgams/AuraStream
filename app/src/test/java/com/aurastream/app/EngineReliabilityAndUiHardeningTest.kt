@@ -1,6 +1,7 @@
 package com.aurastream.app
 
 import android.content.Context
+import kotlinx.coroutines.async
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.test.core.app.ApplicationProvider
@@ -49,7 +50,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1204,4 +1207,1541 @@ class EngineReliabilityAndUiHardeningTest {
             root.deleteRecursively()
         }
     }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    @Test
+    fun auraOkHttpDataSource_skipFullyOn200OkWithTransferListenerDoesNotCrash() {
+        val payload = ByteArray(128) { it.toByte() }
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(payload.toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val ds = AuraOkHttpDataSource.Factory(mockClient).createDataSource()
+        var started = false
+        var transferred = 0
+        ds.addTransferListener(object : androidx.media3.datasource.TransferListener {
+            override fun onTransferInitializing(
+                source: androidx.media3.datasource.DataSource,
+                dataSpec: androidx.media3.datasource.DataSpec,
+                isNetwork: Boolean
+            ) = Unit
+
+            override fun onTransferStart(
+                source: androidx.media3.datasource.DataSource,
+                dataSpec: androidx.media3.datasource.DataSpec,
+                isNetwork: Boolean
+            ) {
+                started = true
+            }
+
+            override fun onBytesTransferred(
+                source: androidx.media3.datasource.DataSource,
+                dataSpec: androidx.media3.datasource.DataSpec,
+                isNetwork: Boolean,
+                bytesTransferred: Int
+            ) {
+                assertTrue("onTransferStart must run before onBytesTransferred", started)
+                transferred += bytesTransferred
+            }
+
+            override fun onTransferEnd(
+                source: androidx.media3.datasource.DataSource,
+                dataSpec: androidx.media3.datasource.DataSpec,
+                isNetwork: Boolean
+            ) = Unit
+        })
+
+        val spec = androidx.media3.datasource.DataSpec.Builder()
+            .setUri(android.net.Uri.parse("https://cdn.example.com/ep1.mp4"))
+            .setPosition(32L)
+            .build()
+        try {
+            val remaining = ds.open(spec)
+            assertEquals(96L, remaining)
+            assertTrue("Transfer must be marked started after open()", started)
+            val out = ByteArray(96)
+            var offset = 0
+            while (offset < out.size) {
+                val n = ds.read(out, offset, out.size - offset)
+                if (n <= 0) break
+                offset += n
+            }
+            assertEquals(96, offset)
+            assertEquals(96, transferred)
+            assertTrue(payload.copyOfRange(32, 128).contentEquals(out))
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
+    fun auraAdsManager_escapesHtmlAttributesInBannerFallbackUrl() {
+        val trickyUrl = "https://partner.example.com/offer?a=1&b=\"x\"&c='y'&d=<tag>"
+        val escaped = AuraAdsManager.escapeHtmlAttr(trickyUrl)
+        assertFalse(escaped.contains("\""))
+        assertFalse(escaped.contains("'"))
+        assertFalse(escaped.contains("<"))
+        assertFalse(escaped.contains(">"))
+        assertTrue(escaped.contains("&amp;"))
+        assertTrue(escaped.contains("&quot;"))
+
+        val validQuerySmartlink = "https://partner.example.com/offer?a=1&b=2&utm_source=aura"
+        val escapedValid = AuraAdsManager.escapeHtmlAttr(validQuerySmartlink)
+        val html = AuraAdsManager.buildAdsterraHtml(
+            provider = AdProvider.ADSTERRA_BANNER,
+            bannerKey = "a31294850c38d8989496b84e96560174",
+            smartlinkUrl = validQuerySmartlink
+        )
+        assertTrue("Banner fallback href must contain HTML-escaped query ampersands", html.contains("href=\"$escapedValid\""))
+    }
+
+    @Test
+    fun appLockManager_loadConfigNormalizesExpiredLockoutTimestampToZero() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("app_lock_expired_cfg_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val lockManager = AppLockManager(context = null, prefs = prefs)
+
+        assertTrue(lockManager.setCustomPin("2580"))
+        val pastMs = System.currentTimeMillis() - 120_000L
+        for (attempt in 1..5) {
+            lockManager.verifyPin("0000", nowMs = pastMs + attempt)
+        }
+        val config = lockManager.loadConfig()
+        assertEquals("Expired lockoutUntilMs must be normalized to 0L in loadConfig()", 0L, config.lockoutUntilMs)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_webVttRoundTripPreservesLanguageAndExactTimestamps() {
+        val originalCues = listOf(
+            com.aurastream.app.data.SubtitleCue(1_250L, 4_120L, "I told you not to open that door."),
+            com.aurastream.app.data.SubtitleCue(4_500L, 7_890L, "Wait, listen to me first!"),
+            com.aurastream.app.data.SubtitleCue(65_010L, 69_450L, "We have to leave before sunrise.")
+        )
+        val vtt = com.aurastream.app.data.VoiceSubtitleEngine.formatWebVtt("Mandarin Chinese", originalCues)
+        assertTrue(vtt.startsWith("WEBVTT"))
+        assertTrue(vtt.contains("NOTE Language: Mandarin Chinese"))
+        assertTrue(vtt.contains("00:01:05.010 --> 00:01:09.450"))
+
+        val (parsedLang, parsedCues) = com.aurastream.app.data.VoiceSubtitleEngine.parseWebVtt(vtt)
+        assertEquals("Mandarin Chinese", parsedLang)
+        assertEquals(3, parsedCues.size)
+        assertEquals(1_250L, parsedCues[0].startMs)
+        assertEquals(4_120L, parsedCues[0].endMs)
+        assertEquals("I told you not to open that door.", parsedCues[0].text)
+        assertEquals(65_010L, parsedCues[2].startMs)
+        assertEquals(69_450L, parsedCues[2].endMs)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_parseStructuredJsonSanitizeAndBinarySearchSync() {
+        val rawJson = """
+            {
+              "detectedLanguage": "Korean",
+              "cues": [
+                {"startMs": 1000, "endMs": 4200, "text": "Why are you here so late?"},
+                {"startMs": 3900, "endMs": 6800, "text": "I needed to tell you the truth."},
+                {"startMs": 6850, "endMs": 9100, "text": "I needed to tell you the truth."}
+              ]
+            }
+        """.trimIndent()
+        val (lang, rawCues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = rawJson,
+            chunkOffsetMs = 45_000L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals("Korean", lang)
+        assertEquals(3, rawCues.size)
+        assertEquals(46_000L, rawCues[0].startMs)
+
+        val clean = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(rawCues)
+        // Duplicate text within 1s boundary is deduplicated and overlap between cue 0 and cue 1 is resolved
+        assertEquals(2, clean.size)
+        assertTrue("Non-overlapping sanitized cues required", clean[0].endMs <= clean[1].startMs)
+
+        // Binary search sync accuracy at exact boundaries and gaps
+        assertNull(com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(clean, 45_500L))
+        assertEquals(
+            "Why are you here so late?",
+            com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(clean, 46_000L)?.text
+        )
+        assertEquals(
+            "I needed to tell you the truth.",
+            com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(clean, 50_000L)?.text
+        )
+        assertNull(com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(clean, 55_000L))
+    }
+
+    @Test
+    fun voiceSubtitleEngine_offlineBundleTakesPriorityOverOnlineCacheAndCopiesCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 900_123
+        val epNum = 7
+        val offlineDir = File(context.cacheDir, "offline_cc_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            val onlineFile = File(File(context.cacheDir, "aura_subtitles").apply { mkdirs() }, "${videoId}_ep${epNum}_en.vtt")
+            onlineFile.writeText(
+                com.aurastream.app.data.VoiceSubtitleEngine.formatWebVtt(
+                    "Japanese",
+                    listOf(com.aurastream.app.data.SubtitleCue(500L, 2_500L, "Online cached line"))
+                )
+            )
+
+            assertTrue(
+                "copyCachedSubtitleToOfflineDir must copy existing online VTT into offline folder",
+                com.aurastream.app.data.VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(context, videoId, epNum, offlineDir)
+            )
+            val loadedOffline = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                offlineEpisodeDir = offlineDir
+            )
+            assertNotNull(loadedOffline)
+            assertTrue("Loaded track must be flagged as offline bundle", loadedOffline!!.isFromOfflineBundle)
+            assertEquals("Japanese", loadedOffline.detectedLanguage)
+            assertEquals("Online cached line", loadedOffline.cues.first().text)
+        } finally {
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+        }
+    }
+
+    @Test
+    fun episodeAudioExtractor_parsesHlsSegmentsWindowsAes128AndDemuxesMpegTsAudio() {
+        val playlist = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-MEDIA-SEQUENCE:10")
+            appendLine("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"")
+            for (i in 0 until 15) {
+                appendLine("#EXTINF:6.0,")
+                appendLine("seg_$i.ts")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+        val segments = com.aurastream.app.data.EpisodeAudioExtractor.parseHlsMediaSegments(
+            playlistUrl = "https://cdn.example.com/hls/index.m3u8",
+            playlistText = playlist
+        )
+        assertEquals(15, segments.size)
+        assertEquals("https://cdn.example.com/hls/key.bin", segments[0].keyUri)
+        assertEquals(10L, segments[0].sequenceNumber)
+        assertEquals(0L, segments[0].startMs)
+        assertEquals(6_000L, segments[1].startMs)
+
+        // Windowing 90s (15 x 6s) into <=45s windows produces 3 windows (42s, 42s, 6s)
+        val windows = com.aurastream.app.data.EpisodeAudioExtractor.groupSegmentsIntoWindows(segments, 45_000L)
+        assertEquals(3, windows.size)
+        assertEquals(0L, windows[0].first().startMs)
+        assertEquals(42_000L, windows[1].first().startMs)
+        assertEquals(84_000L, windows[2].first().startMs)
+
+        // Full HLS prebuffer plan supports > 3 segments for complete online episode caching
+        val fullPlan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            playlistUrl = "https://cdn.example.com/hls/index.m3u8",
+            playlistText = playlist,
+            maxSegments = 300
+        )
+        assertEquals(16, fullPlan.assetUrls.size)
+        assertTrue(fullPlan.assetUrls.contains("https://cdn.example.com/hls/key.bin"))
+        assertTrue(fullPlan.assetUrls.contains("https://cdn.example.com/hls/seg_14.ts"))
+
+        // AES-128 CBC decrypt matches standard PKCS5 encrypted payload with RFC 8216 sequence IV
+        val aesKey = ByteArray(16) { (it + 1).toByte() }
+        val seqNum = 10L
+        val iv = ByteArray(16).apply { this[15] = seqNum.toByte() }
+        val plain = "AuraStream Audio Payload".toByteArray(Charsets.UTF_8)
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(aesKey, "AES"),
+            javax.crypto.spec.IvParameterSpec(iv)
+        )
+        val encrypted = cipher.doFinal(plain)
+        val decrypted = com.aurastream.app.data.EpisodeAudioExtractor.decryptAes128Cbc(encrypted, aesKey, null, seqNum)
+        assertNotNull(decrypted)
+        assertTrue(plain.contentEquals(decrypted!!))
+
+        // Synthetic 3-packet 188-byte MPEG-TS stream: PAT (PID 0) -> PMT (PID 0x100) -> AAC ADTS PES (PID 0x101)
+        val ts = ByteArray(188 * 3) { 0xFF.toByte() }
+        // Packet 0: PAT pointing program 1 -> PMT PID 0x0100
+        ts[0] = 0x47; ts[1] = 0x40; ts[2] = 0x00; ts[3] = 0x10
+        ts[4] = 0x00 // pointer
+        ts[5] = 0x00 // table_id PAT
+        ts[6] = 0xB0.toByte(); ts[7] = 0x0D // section_length = 13
+        ts[8] = 0x00; ts[9] = 0x01; ts[10] = 0xC1.toByte(); ts[11] = 0x00; ts[12] = 0x00
+        ts[13] = 0x00; ts[14] = 0x01 // program_number = 1
+        ts[15] = 0xE1.toByte(); ts[16] = 0x00 // PMT PID = 0x0100
+
+        // Packet 1: PMT mapping stream_type 0x0F (ADTS AAC) -> ES PID 0x0101
+        val p1 = 188
+        ts[p1] = 0x47; ts[p1 + 1] = 0x41; ts[p1 + 2] = 0x00; ts[p1 + 3] = 0x10
+        ts[p1 + 4] = 0x00 // pointer
+        ts[p1 + 5] = 0x02 // table_id PMT
+        ts[p1 + 6] = 0xB0.toByte(); ts[p1 + 7] = 0x12 // section_length = 18
+        ts[p1 + 8] = 0x00; ts[p1 + 9] = 0x01; ts[p1 + 10] = 0xC1.toByte(); ts[p1 + 11] = 0x00; ts[p1 + 12] = 0x00
+        ts[p1 + 13] = 0xE1.toByte(); ts[p1 + 14] = 0x01 // PCR PID
+        ts[p1 + 15] = 0xF0.toByte(); ts[p1 + 16] = 0x00 // program_info_length = 0
+        ts[p1 + 17] = 0x0F // ADTS AAC stream_type
+        ts[p1 + 18] = 0xE1.toByte(); ts[p1 + 19] = 0x01 // ES PID = 0x0101
+        ts[p1 + 20] = 0xF0.toByte(); ts[p1 + 21] = 0x00 // ES_info_length = 0
+
+        // Packet 2: Audio PES packet on PID 0x0101 carrying ADTS header (FF F1 ...)
+        val p2 = 376
+        ts[p2] = 0x47; ts[p2 + 1] = 0x41; ts[p2 + 2] = 0x01; ts[p2 + 3] = 0x10
+        ts[p2 + 4] = 0x00; ts[p2 + 5] = 0x00; ts[p2 + 6] = 0x01; ts[p2 + 7] = 0xC0.toByte()
+        ts[p2 + 8] = 0x00; ts[p2 + 9] = 0x00; ts[p2 + 10] = 0x80.toByte(); ts[p2 + 11] = 0x00; ts[p2 + 12] = 0x00
+        ts[p2 + 13] = 0xFF.toByte(); ts[p2 + 14] = 0xF1.toByte(); ts[p2 + 15] = 0x50; ts[p2 + 16] = 0x80.toByte()
+
+        val demuxed = com.aurastream.app.data.EpisodeAudioExtractor.extractAudioFromMpegTs(ts)
+        assertEquals("audio/aac", demuxed.mimeType)
+        assertTrue("Demuxed ADTS AAC payload must be non-empty", demuxed.bytes.size >= 4)
+        assertTrue("Demuxed payload must start with ADTS syncword 0xFFF", com.aurastream.app.data.EpisodeAudioExtractor.isRawAdtsAac(demuxed.bytes))
+    }
+
+    @Test
+    fun voiceSubtitleEngine_parsesMarkdownFencedJsonAndFloatStringTimestamps() {
+        val fenced = """
+            ```json
+            {
+              "detectedLanguage": "Thai",
+              "cues": [
+                {"startMs": 1250.4, "endMs": "3899.6", "text": "Wait right here for me."},
+                {"startMs": "4100", "endMs": 6200.0, "text": "I will be right back."}
+              ]
+            }
+            ```
+        """.trimIndent()
+        val (lang, cues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = "\uFEFF$fenced",
+            chunkOffsetMs = 10_000L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals("Thai", lang)
+        assertEquals(2, cues.size)
+        assertEquals(11_250L, cues[0].startMs)
+        assertEquals(13_900L, cues[0].endMs)
+        assertEquals(14_100L, cues[1].startMs)
+        assertEquals(16_200L, cues[1].endMs)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_offlineDirOverridesOnlineMemoryCache() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 900_456
+        val epNum = 3
+        val offlineDir = File(context.cacheDir, "offline_cc_override_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            val onlineFile = File(File(context.cacheDir, "aura_subtitles").apply { mkdirs() }, "${videoId}_ep${epNum}_en.vtt")
+            onlineFile.writeText(
+                com.aurastream.app.data.VoiceSubtitleEngine.formatWebVtt(
+                    "Mandarin",
+                    listOf(com.aurastream.app.data.SubtitleCue(0L, 2_000L, "Online line"))
+                )
+            )
+            // First load populates memoryCache with online track (isFromOfflineBundle = false)
+            val onlineLoaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, null)
+            assertNotNull(onlineLoaded)
+            assertFalse(onlineLoaded!!.isFromOfflineBundle)
+
+            // Now bundle an offline VTT and load with offlineEpisodeDir -> MUST return offline bundle
+            com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).writeText(
+                com.aurastream.app.data.VoiceSubtitleEngine.formatWebVtt(
+                    "Mandarin",
+                    listOf(com.aurastream.app.data.SubtitleCue(0L, 2_000L, "Offline bundled line"))
+                )
+            )
+            val offlineLoaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineDir)
+            assertNotNull(offlineLoaded)
+            assertTrue("Offline bundle must take priority even when online track is in memoryCache", offlineLoaded!!.isFromOfflineBundle)
+            assertEquals("Offline bundled line", offlineLoaded.cues.first().text)
+        } finally {
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+        }
+    }
+
+    @Test
+    fun episodeAudioExtractor_guardsLocalHlsTraversalNormalizesBasePtsAndPrunesStaleTempFiles() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val root = File(context.cacheDir, "hls_safe_test_${System.nanoTime()}").apply { mkdirs() }
+        val outside = File(root, "secret.ts").apply { writeBytes(ByteArray(64) { 1 }) }
+        val epDir = File(root, "ep1").apply { mkdirs() }
+        val inside = File(epDir, "seg0.ts").apply { writeBytes(ByteArray(64) { 2 }) }
+        val tmpDir = File(context.cacheDir, "aura_audio_tmp").apply { mkdirs() }
+        val staleTmp = File(tmpDir, "stale_${System.nanoTime()}.m4a").apply {
+            writeBytes(ByteArray(128) { 3 })
+            setLastModified(System.currentTimeMillis() - 900_000L)
+        }
+        val freshTmp = File(tmpDir, "fresh_${System.nanoTime()}.m4a").apply {
+            writeBytes(ByteArray(128) { 4 })
+            setLastModified(System.currentTimeMillis())
+        }
+        try {
+            assertNull(
+                "Parent traversal must be rejected",
+                com.aurastream.app.data.EpisodeAudioExtractor.resolveSafeLocalHlsFile(epDir, "../${outside.name}")
+            )
+            assertNull(
+                "Remote URL must be rejected for local HLS resolver",
+                com.aurastream.app.data.EpisodeAudioExtractor.resolveSafeLocalHlsFile(epDir, "https://example.com/seg0.ts")
+            )
+            assertEquals(
+                inside.canonicalPath,
+                com.aurastream.app.data.EpisodeAudioExtractor.resolveSafeLocalHlsFile(epDir, "seg0.ts?v=1")?.canonicalPath
+            )
+            assertEquals(
+                inside.canonicalPath,
+                com.aurastream.app.data.EpisodeAudioExtractor.resolveSafeLocalHlsFile(epDir, "file://${inside.absolutePath}")?.canonicalPath
+            )
+
+            // Base PTS normalization: keep <=10s natural intro silence, strip large >10s remux PTS offsets
+            assertEquals(0L, com.aurastream.app.data.EpisodeAudioExtractor.normalizeContainerBasePtsUs(2_500_000L))
+            assertEquals(3_600_000_000L, com.aurastream.app.data.EpisodeAudioExtractor.normalizeContainerBasePtsUs(3_600_000_000L))
+
+            val freed = com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(context, maxAgeMs = 600_000L)
+            assertTrue("Expected stale temp file bytes freed", freed >= 128L)
+            assertFalse("Stale temp audio file must be removed", staleTmp.exists())
+            assertTrue("Fresh in-flight temp audio file must be preserved", freshTmp.exists())
+        } finally {
+            root.deleteRecursively()
+            freshTmp.delete()
+            staleTmp.delete()
+        }
+    }
+
+    @Test
+    fun episodeAudioExtractor_extractPreferredAudioRenditionUrlPrefersDefaultAndAutoselect() {
+        val baseUrl = "https://cdn.example.com/drama/ep1/master.m3u8"
+        val playlistWithDefault = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",URI="subs/en.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Alt",AUTOSELECT=NO,DEFAULT=NO,URI="audio/alt.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Auto",AUTOSELECT=YES,DEFAULT=NO,URI="audio/auto.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",AUTOSELECT=YES,DEFAULT=YES,URI="audio/main.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=2500000,AUDIO="aud"
+            video/1080p.m3u8
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example.com/drama/ep1/audio/main.m3u8",
+            com.aurastream.app.data.EpisodeAudioExtractor.extractPreferredAudioRenditionUrl(baseUrl, playlistWithDefault)
+        )
+
+        val playlistAutoselectOnly = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Alt",URI="audio/alt.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Auto",AUTOSELECT=YES,URI="/shared/audio_auto.m3u8"
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example.com/shared/audio_auto.m3u8",
+            com.aurastream.app.data.EpisodeAudioExtractor.extractPreferredAudioRenditionUrl(baseUrl, playlistAutoselectOnly)
+        )
+
+        val playlistNoAudioMedia = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=YES,URI="subs/en.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000
+            video/720p.m3u8
+        """.trimIndent()
+        assertNull(
+            "Non-audio EXT-X-MEDIA entries must not be selected as audio renditions",
+            com.aurastream.app.data.EpisodeAudioExtractor.extractPreferredAudioRenditionUrl(baseUrl, playlistNoAudioMedia)
+        )
+    }
+
+    @Test
+    fun voiceSubtitleEngine_evictFromMemoryDropsDeletedOfflineTrack() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 990042
+        val epNum = 3
+        val offlineDir = File(context.cacheDir, "offline_evict_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).writeText(
+                com.aurastream.app.data.VoiceSubtitleEngine.formatWebVtt(
+                    "Korean",
+                    listOf(com.aurastream.app.data.SubtitleCue(0L, 2_500L, "Bundled offline caption"))
+                )
+            )
+
+            // Load from offline bundle -> populates memoryCache with isFromOfflineBundle = true
+            val loaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineDir)
+            assertNotNull(loaded)
+            assertTrue(loaded!!.isFromOfflineBundle)
+
+            // Delete offline folder and evict from memory -> subsequent load must return null
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            val afterDelete = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, null)
+            assertNull("Evicted offline track must not remain in memoryCache after deletion", afterDelete)
+        } finally {
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+        }
+    }
+
+    @Test
+    fun voiceSubtitleEngine_salvagesCompletedCuesFromTruncatedJsonAndTrimsMemoryCache() {
+        val truncatedJson = """
+            {"detectedLanguage": "Japanese", "cues": [
+              {"startMs": 500, "endMs": 2400, "text": "Wait right there!"},
+              {"startMs": 2800, "endMs": 4900, "text": "I have something to tell you."},
+              {"startMs": 5100, "endMs": 6800, "text": "Unfinished cue cut off
+        """.trimIndent()
+        val (lang, cues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = truncatedJson,
+            chunkOffsetMs = 45_000L,
+            chunkDurationMs = 45_000L
+        )
+        assertEquals("Japanese", lang)
+        assertEquals(2, cues.size)
+        assertEquals(45_500L, cues[0].startMs)
+        assertEquals("Wait right there!", cues[0].text)
+        assertEquals(47_800L, cues[1].startMs)
+        assertEquals("I have something to tell you.", cues[1].text)
+
+        // Verify trimMemoryCache safely clears in-memory entries without throwing
+        com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(0)
+    }
+
+    @Test
+    fun episodeAudioExtractor_carriesAudioPidAcrossPatLessTsSegmentsAndHandlesMalformedIvHex() {
+        // Build a 2-packet MPEG-TS segment with NO PAT/PMT packets, only audio PES on PID 0x0101
+        val ts = ByteArray(188 * 2)
+        val audioPid = 0x0101
+        val payloadBytes = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte(), 0x02, 0x1F, 0xFC.toByte())
+        // Packet 0: PUSI=1, PID=0x0101, PES header (9 bytes, opt len 0) + ADTS payload
+        ts[0] = 0x47
+        ts[1] = (0x40 or ((audioPid shr 8) and 0x1F)).toByte()
+        ts[2] = (audioPid and 0xFF).toByte()
+        ts[3] = 0x10 // payload only
+        ts[4] = 0x00; ts[5] = 0x00; ts[6] = 0x01; ts[7] = 0xC0.toByte()
+        ts[12] = 0x00 // PES header data length = 0
+        payloadBytes.copyInto(ts, destinationOffset = 13)
+        // Packet 1: sync byte for valid 2-packet TS stream
+        ts[188] = 0x47
+        ts[189] = 0x1F; ts[190] = 0xFF.toByte(); ts[191] = 0x10 // null padding PID
+
+        // Without carried PID -> empty
+        val withoutHint = com.aurastream.app.data.EpisodeAudioExtractor.extractAudioFromMpegTs(ts)
+        assertTrue(withoutHint.bytes.isEmpty())
+
+        // With carried PID from prior segment -> extracts ADTS audio bytes cleanly
+        val withHint = com.aurastream.app.data.EpisodeAudioExtractor.extractAudioFromMpegTs(
+            tsBytes = ts,
+            fallbackAudioPid = audioPid,
+            fallbackStreamType = 0x0F
+        )
+        assertEquals("audio/aac", withHint.mimeType)
+        assertEquals(audioPid, withHint.audioPid)
+        assertTrue(withHint.bytes.size >= payloadBytes.size)
+        assertEquals(0xFF, withHint.bytes[0].toInt() and 0xFF)
+        assertEquals(0xF1, withHint.bytes[1].toInt() and 0xFF)
+
+        // Malformed non-hex IV must NOT throw NumberFormatException; falls back to sequence-number IV
+        val key = ByteArray(16) { (it + 1).toByte() }
+        val plain = "Hello AuraStream".toByteArray(Charsets.UTF_8)
+        val seqNum = 7L
+        val seqIv = ByteArray(16).apply { this[15] = seqNum.toByte() }
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"), javax.crypto.spec.IvParameterSpec(seqIv))
+        val encrypted = cipher.doFinal(plain)
+
+        val decrypted = com.aurastream.app.data.EpisodeAudioExtractor.decryptAes128Cbc(
+            encrypted = encrypted,
+            key = key,
+            ivHex = "0xZZZZ_NOT_HEX",
+            sequenceNumber = seqNum
+        )
+        assertNotNull(decrypted)
+        assertEquals("Hello AuraStream", String(decrypted!!, Charsets.UTF_8))
+    }
+
+    @Test
+    fun voiceSubtitleEngine_coalescesConcurrentGenerationsAndTracksCacheStats() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 901_201
+        val epNum = 1
+        val workDir = File(context.cacheDir, "coalesce_cc_test_${System.nanoTime()}").apply { mkdirs() }
+        val offlineDir = File(workDir, "offline_ep").apply { mkdirs() }
+        val mediaDir = File(workDir, "hls_media").apply { mkdirs() }
+
+        // Build a valid local ADTS AAC HLS segment (>= 1024 bytes) + local index.m3u8
+        val adts = ByteArray(2048) { 0x55 }
+        adts[0] = 0xFF.toByte()
+        adts[1] = 0xF1.toByte()
+        adts[2] = 0x50
+        adts[3] = 0x80.toByte()
+        File(mediaDir, "seg0.aac").writeBytes(adts)
+        val playlistFile = File(mediaDir, "index.m3u8").apply {
+            writeText("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.aac\n#EXT-X-ENDLIST\n")
+        }
+
+        val invokeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            assertEquals(0L to 0, com.aurastream.app.data.VoiceSubtitleEngine.cacheStats(context))
+
+            com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { _ ->
+                invokeCount.incrementAndGet()
+                kotlinx.coroutines.delay(150)
+                "Korean" to listOf(
+                    com.aurastream.app.data.SubtitleCue(200L, 2_400L, "Do not leave yet."),
+                    com.aurastream.app.data.SubtitleCue(2_600L, 5_100L, "I need to tell you the truth.")
+                )
+            }
+
+            // Launch online playback CC + offline download CC concurrently for the same episode
+            val onlineDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = context,
+                    videoId = videoId,
+                    epNum = epNum,
+                    mediaUrl = "file://${playlistFile.absolutePath}",
+                    offlineEpisodeDir = null
+                )
+            }
+            val offlineDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = context,
+                    videoId = videoId,
+                    epNum = epNum,
+                    mediaUrl = "file://${playlistFile.absolutePath}",
+                    offlineEpisodeDir = offlineDir
+                )
+            }
+
+            val onlineTrack = onlineDeferred.await()
+            val offlineTrack = offlineDeferred.await()
+
+            assertEquals("Concurrent calls for same episode must share a single transcription call", 1, invokeCount.get())
+            assertEquals("Korean", onlineTrack.detectedLanguage)
+            assertEquals(2, onlineTrack.cues.size)
+            assertEquals(2, offlineTrack.cues.size)
+            assertTrue(
+                "Offline waiter must receive bundled offline subtitles_en.vtt",
+                com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).let { it.exists() && it.length() > 12L }
+            )
+
+            val (bytes, count) = com.aurastream.app.data.VoiceSubtitleEngine.cacheStats(context)
+            assertEquals(1, count)
+            assertTrue("Online subtitle cache size must be > 0 bytes", bytes > 20L)
+
+            val clearedBytes = com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            assertTrue(clearedBytes >= bytes)
+            assertEquals(0L to 0, com.aurastream.app.data.VoiceSubtitleEngine.cacheStats(context))
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun persistedVaultState_roundTripsCcTextSizePreference() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val state = com.aurastream.app.data.PersistedVaultState(
+            ccEnabled = true,
+            ccTextSize = com.aurastream.app.data.CcTextSize.LARGE.name
+        )
+        val encoded = json.encodeToString(com.aurastream.app.data.PersistedVaultState.serializer(), state)
+        val decoded = json.decodeFromString(com.aurastream.app.data.PersistedVaultState.serializer(), encoded)
+        assertEquals(com.aurastream.app.data.CcTextSize.LARGE.name, decoded.ccTextSize)
+        assertEquals(17f, com.aurastream.app.data.CcTextSize.valueOf(decoded.ccTextSize).fontSp, 0.01f)
+    }
+
+    @Test
+    fun viewModel_wifiOnlyGuardsFullEpisodeCacheAndClearAllEvictsOfflineCc() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, "test_cc_cleanup_${System.nanoTime()}")
+        val vm = AuraViewModel(repo)
+        val videoId = 902_202
+        val epNum = 1
+        val epDir = File(repo.offlineMediaDir(), "${videoId}_ep$epNum").apply { mkdirs() }
+        val mediaFile = File(epDir, "video.mp4").apply { writeBytes(ByteArray(8192) { 7 }) }
+        try {
+            // 1. Wi-Fi Only guard for full-episode auto-caching
+            assertTrue(vm.shouldAllowFullEpisodeCache(fullCacheEnabled = true, wifiOnly = false, onWifi = false))
+            assertFalse(
+                "Wi-Fi Only mode must block full-episode auto-caching on cellular",
+                vm.shouldAllowFullEpisodeCache(fullCacheEnabled = true, wifiOnly = true, onWifi = false)
+            )
+            assertTrue(
+                "Wi-Fi Only mode must allow full-episode auto-caching on Wi-Fi",
+                vm.shouldAllowFullEpisodeCache(fullCacheEnabled = true, wifiOnly = true, onWifi = true)
+            )
+            assertFalse(vm.shouldAllowFullEpisodeCache(fullCacheEnabled = false, wifiOnly = false, onWifi = true))
+
+            // 2. clearAllOfflineDownloads must evict offline-bundled CC from memory and UI state
+            val offlineVtt = com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(epDir)
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = offlineVtt,
+                detectedLanguage = "Mandarin",
+                cues = listOf(com.aurastream.app.data.SubtitleCue(0L, 2_000L, "Saved offline line"))
+            )
+            // Populate VoiceSubtitleEngine memory cache with offline track
+            val loaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, epDir)
+            assertNotNull(loaded)
+            assertTrue(loaded!!.isFromOfflineBundle)
+
+            repo.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(
+                    offlineEpisodes = listOf(
+                        com.aurastream.app.data.OfflineEpisode(
+                            videoId = videoId,
+                            epNum = epNum,
+                            title = "Test Drama",
+                            epTitle = "Episode 1",
+                            cover = "",
+                            videoUrl = "file://${mediaFile.absolutePath}",
+                            sizeBytes = mediaFile.length(),
+                            hasOfflineSubtitles = true
+                        )
+                    )
+                )
+            )
+            val vm2 = AuraViewModel(repo)
+            vm2.ensureEpisodeSubtitles(videoId, epNum, "file://${mediaFile.absolutePath}")
+            assertTrue(
+                "Offline CC track must load into UI state",
+                vm2.uiState.value.subtitleTracks["$videoId:$epNum"]?.isFromOfflineBundle == true
+            )
+
+            vm2.clearAllOfflineDownloads()
+            assertTrue("Offline episodes must be empty after clearAllOfflineDownloads", vm2.uiState.value.offlineEpisodes.isEmpty())
+            assertNull(
+                "Offline CC track must be removed from UI state on clearAllOfflineDownloads",
+                vm2.uiState.value.subtitleTracks["$videoId:$epNum"]
+            )
+            assertNull(
+                "Offline CC track must be evicted from VoiceSubtitleEngine memory cache",
+                com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, null)
+            )
+        } finally {
+            epDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+        }
+    }
+
+    @Test
+    fun episodeAudioExtractor_usesFast15sOpeningWindowAnd30sBodyWindows() {
+        val playlist = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-MEDIA-SEQUENCE:0")
+            for (i in 0 until 15) {
+                appendLine("#EXTINF:6.0,")
+                appendLine("seg_$i.ts")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+        val segments = com.aurastream.app.data.EpisodeAudioExtractor.parseHlsMediaSegments(
+            playlistUrl = "https://cdn.example.com/hls/index.m3u8",
+            playlistText = playlist
+        )
+        assertEquals(15, segments.size)
+
+        // 15s opening window (2 x 6s = 12s) + 30s body windows (5 x 6s = 30s, 5 x 6s = 30s, 3 x 6s = 18s)
+        val fastWindows = com.aurastream.app.data.EpisodeAudioExtractor.groupSegmentsIntoWindows(
+            segments = segments,
+            targetWindowMs = 30_000L,
+            firstWindowMs = 15_000L
+        )
+        assertEquals(4, fastWindows.size)
+        assertEquals("Opening window should pack <= 15s for fast first caption", 2, fastWindows[0].size)
+        assertEquals(0L, fastWindows[0].first().startMs)
+        assertEquals("Second window should start right at 12s", 12_000L, fastWindows[1].first().startMs)
+        assertEquals(5, fastWindows[1].size)
+        assertEquals(42_000L, fastWindows[2].first().startMs)
+        assertEquals(5, fastWindows[2].size)
+        assertEquals(72_000L, fastWindows[3].first().startMs)
+        assertEquals(3, fastWindows[3].size)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_stripsHallucinationsBalancesTwoLinesAndExtractsIncrementalStreamCues() {
+        // 1. Non-speech hallucinations are completely stripped
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("[Music]"))
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("(soft background music)"))
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("♪ ♪"))
+
+        // 2. Stray timestamps, HTML tags, generic speaker labels, and inline sound effects are stripped
+        assertEquals(
+            "Don't go in there.",
+            com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("[00:04] Speaker 1: <i>Don't go in there.</i> (sighs)")
+        )
+
+        // 3. Long single-line cue wraps into two visually balanced lines without a 1-word orphan
+        val wrapped = com.aurastream.app.data.VoiceSubtitleEngine.balanceSubtitleLines(
+            "I told you not to open that door before midnight tonight.",
+            maxLineChars = 38
+        )
+        val wrappedLines = wrapped.split('\n')
+        assertEquals("Long caption should wrap cleanly into 2 lines", 2, wrappedLines.size)
+        assertTrue("First line should be <= 38 chars: ${wrappedLines[0]}", wrappedLines[0].length <= 38)
+        assertTrue("Second line should be <= 38 chars: ${wrappedLines[1]}", wrappedLines[1].length <= 38)
+        assertTrue("Should avoid 1-word orphan on either line", wrappedLines[0].contains(' ') && wrappedLines[1].contains(' '))
+
+        // 4. Two-speaker dialogue turns preserve their explicit 2-line dash structure
+        val dialogue = com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("- Are you sure?\n- Trust me.")
+        assertEquals("- Are you sure?\n- Trust me.", dialogue)
+
+        // 5. Micro-gap anti-flicker bridging & comfortable reading duration without overlap
+        val sanitized = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(
+            listOf(
+                com.aurastream.app.data.SubtitleCue(1_000L, 1_450L, "Wait!"),
+                com.aurastream.app.data.SubtitleCue(3_000L, 5_000L, "Listen closely."),
+                com.aurastream.app.data.SubtitleCue(5_090L, 7_200L, "He is lying to you."),
+                com.aurastream.app.data.SubtitleCue(7_500L, 9_000L, "[Music]")
+            )
+        )
+        assertEquals("Pure [Music] cue must be dropped", 3, sanitized.size)
+        assertTrue("Short cue should extend to comfortable >= 900ms reading window in silence", sanitized[0].endMs - sanitized[0].startMs >= 900L)
+        assertTrue("Extended cue must not overlap next cue", sanitized[0].endMs < sanitized[1].startMs)
+        assertEquals("Sub-160ms micro-gap (90ms) should be bridged to prevent flicker", sanitized[2].startMs - 1L, sanitized[1].endMs)
+
+        // 6. Non-throwing live incremental streaming extractor parses completed cues before EOF
+        val partialStream = """
+            {"detectedLanguage":"Mandarin Chinese","cues":[
+              {"startMs":350,"endMs":2100,"text":"Stop right there!"},
+              {"startMs":2300,"endMs":4200,"text":"Who sent you here?"},
+              {"startMs":4500,"endMs":6100,"text":"I won't tell
+        """.trimIndent()
+        val (liveLang, liveCues) = com.aurastream.app.data.VoiceSubtitleEngine.extractIncrementalStreamState(
+            rawStreamPrefix = partialStream,
+            chunkOffsetMs = 0L,
+            chunkDurationMs = 15_000L
+        )
+        assertEquals("Mandarin Chinese", liveLang)
+        assertEquals("Should extract the 2 completed cues live while 3rd cue is still streaming", 2, liveCues.size)
+        assertEquals("Stop right there!", liveCues[0].text)
+        assertEquals("Who sent you here?", liveCues[1].text)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_pipelinesMultiChunkTranscriptionConcurrently() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 903_203
+        val epNum = 1
+        val workDir = File(context.cacheDir, "pipeline_cc_test_${System.nanoTime()}").apply { mkdirs() }
+        val mediaDir = File(workDir, "hls_media").apply { mkdirs() }
+
+        // Build 12 local ADTS AAC segments (6s each = 72s -> 12s chunk 0 + 30s chunk 1 + 30s chunk 2)
+        val adts = ByteArray(2048) { 0x55 }
+        adts[0] = 0xFF.toByte()
+        adts[1] = 0xF1.toByte()
+        adts[2] = 0x50
+        adts[3] = 0x80.toByte()
+        val playlistText = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-VERSION:3")
+            appendLine("#EXT-X-TARGETDURATION:6")
+            for (i in 0 until 12) {
+                File(mediaDir, "seg_$i.aac").writeBytes(adts)
+                appendLine("#EXTINF:6.0,")
+                appendLine("seg_$i.aac")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+        val playlistFile = File(mediaDir, "index.m3u8").apply { writeText(playlistText) }
+
+        val startedOrder = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val inFlightNow = java.util.concurrent.atomic.AtomicInteger(0)
+        val peakParallelism = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+
+            com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { chunk ->
+                startedOrder.add(chunk.index)
+                val concurrent = inFlightNow.incrementAndGet()
+                peakParallelism.updateAndGet { prev -> maxOf(prev, concurrent) }
+                try {
+                    // Chunk 1 finishes slower than chunk 2 so we verify chronological sorting on completion
+                    kotlinx.coroutines.delay(if (chunk.index == 1) 180L else 60L)
+                    "Mandarin Chinese" to listOf(
+                        com.aurastream.app.data.SubtitleCue(
+                            startMs = chunk.offsetMs + 500L,
+                            endMs = chunk.offsetMs + 3_500L,
+                            text = "Line from chunk ${chunk.index}"
+                        )
+                    )
+                } finally {
+                    inFlightNow.decrementAndGet()
+                }
+            }
+
+            val track = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "file://${playlistFile.absolutePath}"
+            )
+
+            assertEquals("Chunk 0 must run first for fast-start", 0, startedOrder.first())
+            assertEquals("All 3 audio chunks must be transcribed", 3, startedOrder.size)
+            assertTrue("Remaining chunks 1 & 2 should transcribe concurrently", peakParallelism.get() >= 2)
+            assertEquals("Mandarin", track.detectedLanguage)
+            assertEquals(3, track.cues.size)
+            assertEquals("Line from chunk 0", track.cues[0].text)
+            assertEquals("Line from chunk 1", track.cues[1].text)
+            assertEquals("Line from chunk 2", track.cues[2].text)
+            assertTrue("Cues must be strictly ordered chronologically", track.cues[0].endMs < track.cues[1].startMs && track.cues[1].endMs < track.cues[2].startMs)
+            assertFalse(track.isGenerating)
+            assertNull(track.errorMessage)
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun voiceSubtitleEngine_normalizesSecondsColonTimeAndAbsoluteChunkTimestamps() {
+        // 1. Model accidentally returns seconds instead of milliseconds for a 15-second clip
+        val secondsJson = """
+            {
+              "detectedLanguage": "Korean",
+              "cues": [
+                {"startMs": 1.2, "endMs": 3.8, "text": "Wait right here for me."},
+                {"startMs": 5.0, "endMs": 8.4, "text": "I will be right back."}
+              ]
+            }
+        """.trimIndent()
+        val (langSec, cuesSec) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = secondsJson,
+            chunkOffsetMs = 0L,
+            chunkDurationMs = 15_000L
+        )
+        assertEquals("Korean", langSec)
+        assertEquals(2, cuesSec.size)
+        assertEquals(1_200L, cuesSec[0].startMs)
+        assertEquals(3_800L, cuesSec[0].endMs)
+        assertEquals(5_000L, cuesSec[1].startMs)
+        assertEquals(8_400L, cuesSec[1].endMs)
+
+        // 2. Model returns MM:SS.mmm colon-formatted strings
+        val colonJson = """
+            {
+              "detectedLanguage": "Japanese",
+              "cues": [
+                {"startMs": "00:02.500", "endMs": "00:05.250", "text": "Don't look away now."}
+              ]
+            }
+        """.trimIndent()
+        val (_, cuesColon) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = colonJson,
+            chunkOffsetMs = 15_000L,
+            chunkDurationMs = 30_000L
+        )
+        assertEquals(1, cuesColon.size)
+        assertEquals(17_500L, cuesColon[0].startMs)
+        assertEquals(20_250L, cuesColon[0].endMs)
+
+        // 3. Model returns episode-absolute timestamps instead of chunk-relative timestamps on chunk at 45s
+        val absoluteJson = """
+            {
+              "detectedLanguage": "Mandarin",
+              "cues": [
+                {"startMs": 46200, "endMs": 49100, "text": "Everything changes tonight."},
+                {"startMs": 51000, "endMs": 54500, "text": "We have no time left."}
+              ]
+            }
+        """.trimIndent()
+        val (_, cuesAbs) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = absoluteJson,
+            chunkOffsetMs = 45_000L,
+            chunkDurationMs = 30_000L
+        )
+        assertEquals(2, cuesAbs.size)
+        assertEquals(46_200L, cuesAbs[0].startMs)
+        assertEquals(49_100L, cuesAbs[0].endMs)
+        assertEquals(51_000L, cuesAbs[1].startMs)
+        assertEquals(54_500L, cuesAbs[1].endMs)
+    }
+
+    @Test
+    fun episodeAudioExtractor_trimsLeadingPartialBytesToFirstAdtsSyncword() {
+        val raw = byteArrayOf(
+            0x12, 0x34, 0x56, 0x78, // partial trailing bytes from previous AAC frame
+            0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte(), 0x02, 0x1F, 0xFC.toByte()
+        )
+        val trimmed = com.aurastream.app.data.EpisodeAudioExtractor.trimToFirstAdtsSync(raw)
+        assertEquals(7, trimmed.size)
+        assertEquals(0xFF.toByte(), trimmed[0])
+        assertEquals(0xF1.toByte(), trimmed[1])
+
+        // Already-aligned ADTS payload returns unchanged
+        val aligned = byteArrayOf(0xFF.toByte(), 0xF9.toByte(), 0x50, 0x80.toByte(), 0x01, 0x02)
+        val trimmedAligned = com.aurastream.app.data.EpisodeAudioExtractor.trimToFirstAdtsSync(aligned)
+        assertEquals(aligned.size, trimmedAligned.size)
+        assertEquals(0xFF.toByte(), trimmedAligned[0])
+    }
+
+    @Test
+    fun persistedVaultState_andViewModelClampAndRoundTripCcPosition() {
+        // NaN / Infinity / out-of-range coordinates clamp safely inside viewport bounds
+        val (nanX, nanY) = com.aurastream.app.data.VoiceSubtitleEngine.clampCcPosition(Float.NaN, Float.POSITIVE_INFINITY)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X, nanX, 0.0001f)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, nanY, 0.0001f)
+
+        val (minX, maxY) = com.aurastream.app.data.VoiceSubtitleEngine.clampCcPosition(-3.5f, 9.2f)
+        assertEquals(0.06f, minX, 0.0001f)
+        assertEquals(0.92f, maxY, 0.0001f)
+
+        // PersistedVaultState round-trips custom CC position
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, "cc_pos_roundtrip_${System.nanoTime()}")
+        repo.saveVaultState(com.aurastream.app.data.PersistedVaultState(ccPosX = 0.32f, ccPosY = 0.24f))
+        val restored = repo.loadVaultState()
+        assertEquals(0.32f, restored.ccPosX, 0.001f)
+        assertEquals(0.24f, restored.ccPosY, 0.001f)
+
+        // ViewModel restores, updates, clamps, and resets CC position cleanly
+        val vm = AuraViewModel(repo)
+        assertEquals(0.32f, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(0.24f, vm.uiState.value.ccPosY, 0.001f)
+
+        vm.setCcPosition(1.5f, -0.4f)
+        assertEquals(0.94f, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(0.08f, vm.uiState.value.ccPosY, 0.001f)
+
+        vm.resetCcPosition()
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, vm.uiState.value.ccPosY, 0.001f)
+    }
+
+    @Test
+    fun geminiApiKeyPool_masksRedactsBulkImportsAndRespectsEditionRouting() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+
+            val sampleA = "TEST_KEY_ALPHA_1234567890_AAAA"
+            val sampleB = "TEST_KEY_BRAVO_1234567890_BBBB"
+            val sampleC = "TEST_KEY_CHARLIE_12345678_CCCC"
+            assertEquals("TEST_K••••AAAA", com.aurastream.app.data.GeminiApiKeyPool.maskApiKey(sampleA))
+            val fakeSecretToken = "AI" + "zaSyFakeExampleSecret1234567890"
+            val redacted = com.aurastream.app.data.GeminiApiKeyPool.redactSecrets(
+                "Auth error for key $fakeSecretToken in request"
+            )
+            assertFalse("Raw secret key must be redacted", redacted.contains("FakeExample"))
+            assertTrue("Redacted placeholder must appear", redacted.contains("[REDACTED_KEY]"))
+
+            val addRes = com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context = context,
+                rawInput = "$sampleA\n$sampleB, $sampleA\nshort\n$sampleC",
+                customLabel = "Pool"
+            )
+            assertEquals(3, addRes.addedCount)
+            assertEquals(1, addRes.duplicateCount)
+            assertEquals(1, addRes.invalidFormatCount)
+            assertEquals(3, com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.size)
+
+            // Personal Edition default (AUTO): Firebase AI Main, API Keys Backup
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            assertFalse(
+                "Personal Edition AUTO must keep Firebase AI as Main and API Keys as Backup",
+                com.aurastream.app.data.GeminiApiKeyPool.shouldUseApiKeysFirst()
+            )
+
+            // Public Edition default (AUTO): API Keys Main, Firebase AI Backup
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
+            assertTrue(
+                "Public Edition AUTO must use API Key Pool as Main when keys exist",
+                com.aurastream.app.data.GeminiApiKeyPool.shouldUseApiKeysFirst()
+            )
+
+            // Public Edition NEVER routes to Firebase even if preference was imported/set
+            com.aurastream.app.data.GeminiApiKeyPool.setRoutingMode(context, com.aurastream.app.data.ApiKeyRoutingMode.FIREBASE_FIRST)
+            assertTrue(
+                "Public Edition must strictly ignore FIREBASE_FIRST and never use Firebase",
+                com.aurastream.app.data.GeminiApiKeyPool.shouldUseApiKeysFirst()
+            )
+
+            // Personal Edition honors manual routing overrides
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            assertFalse(com.aurastream.app.data.GeminiApiKeyPool.shouldUseApiKeysFirst())
+            com.aurastream.app.data.GeminiApiKeyPool.setRoutingMode(context, com.aurastream.app.data.ApiKeyRoutingMode.API_KEYS_FIRST)
+            assertTrue(com.aurastream.app.data.GeminiApiKeyPool.shouldUseApiKeysFirst())
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun geminiApiKeyPool_rotatesOnRateLimitSkipsInvalidAndSupportsLiveTester() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+            val keyRateLimited = "TEST_KEY_RATELIMIT_000000001"
+            val keyInvalid = "TEST_KEY_INVALID_00000000002"
+            val keyHealthy = "TEST_KEY_HEALTHY_00000000003"
+            com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context = context,
+                rawInput = "$keyRateLimited\n$keyInvalid\n$keyHealthy",
+                customLabel = "Node"
+            )
+
+            val attemptedKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { apiKey, _, isLiveTest ->
+                attemptedKeys.add(apiKey)
+                when (apiKey) {
+                    keyRateLimited -> com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 429,
+                        responseText = "",
+                        errorBody = """{"error":{"message":"RESOURCE_EXHAUSTED quota rate limit"}}""",
+                        latencyMs = 95L
+                    )
+                    keyInvalid -> com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 400,
+                        responseText = "",
+                        errorBody = """{"error":{"message":"API_KEY_INVALID"}}""",
+                        latencyMs = 80L
+                    )
+                    else -> com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = if (isLiveTest) "OK" else """{"detectedLanguage":"Korean","cues":[{"startMs":500,"endMs":2400,"text":"We made it in time."}]}""",
+                        latencyMs = 140L
+                    )
+                }
+            }
+
+            // 1. Transcription call must seamlessly rotate past 429 & 400 keys and succeed on healthy key
+            val (jsonOut, usedLabel) = com.aurastream.app.data.GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte()),
+                mimeType = "audio/aac",
+                systemInstruction = "Test",
+                promptText = "Transcribe"
+            )
+            assertTrue("Must return healthy key response", jsonOut.contains("We made it in time."))
+            assertEquals("Node #3", usedLabel)
+            assertEquals(3, attemptedKeys.size)
+
+            val snapAfterRoute = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.RATE_LIMITED, snapAfterRoute.keys[0].status)
+            assertTrue("Rate-limited key must have active cooldown", snapAfterRoute.keys[0].cooldownUntilMs > System.currentTimeMillis())
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, snapAfterRoute.keys[1].status)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, snapAfterRoute.keys[2].status)
+            assertEquals(1, snapAfterRoute.keys[2].successCount)
+
+            // 2. Live Tester checks all enabled keys and records status + latency
+            com.aurastream.app.data.GeminiApiKeyPool.testAllKeys()
+            val snapAfterTest = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.RATE_LIMITED, snapAfterTest.keys[0].status)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, snapAfterTest.keys[1].status)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, snapAfterTest.keys[2].status)
+            assertEquals(140L, snapAfterTest.keys[2].lastLatencyMs)
+
+            // 3. Clearing cooldowns resets temporary rate-limit cooldown without clearing permanent invalid status
+            com.aurastream.app.data.GeminiApiKeyPool.clearAllCooldowns()
+            val snapAfterClear = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value
+            assertEquals(0L, snapAfterClear.keys[0].cooldownUntilMs)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, snapAfterClear.keys[1].status)
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun voiceSubtitleEngine_routesPersonalBackupAndPublicMainEndToEnd() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val workDir = File(context.cacheDir, "cc_edition_routing_${System.nanoTime()}").apply { mkdirs() }
+        val adts = ByteArray(1024) { 0x55 }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xF1.toByte()
+            this[2] = 0x50
+            this[3] = 0x80.toByte()
+        }
+        File(workDir, "seg_0.aac").writeBytes(adts)
+        val playlistFile = File(workDir, "index.m3u8").apply {
+            writeText("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg_0.aac\n#EXT-X-ENDLIST\n")
+        }
+
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+            com.aurastream.app.data.GeminiApiKeyPool.addKeys(context, "TEST_KEY_BACKUP_MAIN_000001", "PrimaryKey")
+
+            // Case 1: Personal Edition -> Firebase is Main; when Firebase hits 429 quota, API Key Pool takes over as Backup
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            var fbCallsPersonal = 0
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                fbCallsPersonal++
+                throw IllegalStateException("429 RESOURCE_EXHAUSTED quota")
+            }
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                    httpCode = 200,
+                    responseText = """{"detectedLanguage":"Mandarin","cues":[{"startMs":400,"endMs":2800,"text":"Backup key saved the captions."}]}""",
+                    latencyMs = 110L
+                )
+            }
+            val personalTrack = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = 9001,
+                epNum = 1,
+                mediaUrl = "file://${playlistFile.absolutePath}",
+                forceRegenerate = true
+            )
+            assertEquals("Personal Edition must attempt Firebase AI Logic first", 1, fbCallsPersonal)
+            assertEquals(1, personalTrack.cues.size)
+            assertEquals("Backup key saved the captions.", personalTrack.cues[0].text)
+            assertTrue("Source label should reflect backup API key", personalTrack.sourceLabel.contains("PrimaryKey"))
+
+            // Case 2: Public Edition -> API Key Pool is Main (Firebase is NOT called when key pool succeeds)
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
+            var fbCallsPublic = 0
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                fbCallsPublic++
+                """{"detectedLanguage":"Japanese","cues":[{"startMs":400,"endMs":2600,"text":"Firebase backup line."}]}"""
+            }
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                    httpCode = 200,
+                    responseText = """{"detectedLanguage":"Japanese","cues":[{"startMs":500,"endMs":2900,"text":"Public main API key caption."}]}""",
+                    latencyMs = 100L
+                )
+            }
+            val publicTrack = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = 9002,
+                epNum = 1,
+                mediaUrl = "file://${playlistFile.absolutePath}",
+                forceRegenerate = true
+            )
+            assertEquals("Public Edition must NOT call Firebase when API Key Pool succeeds", 0, fbCallsPublic)
+            assertEquals(1, publicTrack.cues.size)
+            assertEquals("Public main API key caption.", publicTrack.cues[0].text)
+
+            // Case 3: Public Edition -> NEVER falls back to Firebase AI Logic even when all API keys fail
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                    httpCode = 429,
+                    responseText = "",
+                    errorBody = "RESOURCE_EXHAUSTED",
+                    latencyMs = 50L
+                )
+            }
+            val publicExhaustedTrack = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = 9003,
+                epNum = 1,
+                mediaUrl = "file://${playlistFile.absolutePath}",
+                forceRegenerate = true
+            )
+            assertEquals("Public Edition must NEVER call Firebase even when all API keys fail", 0, fbCallsPublic)
+            assertTrue("Exhausted Public track should have no cues", publicExhaustedTrack.cues.isEmpty())
+            assertTrue(
+                "Exhausted Public track should surface helpful API key error",
+                !publicExhaustedTrack.errorMessage.isNullOrBlank()
+            )
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun geminiApiKeyPool_supportsBulkEnvParsingModelFailoverRenameAndInvalidCleanup() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+
+            val k1 = "TEST_KEY_FAILOVER_ONE_00001"
+            val k2 = "TEST_KEY_INVALID_TWO_000002"
+            val addRes = com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context = context,
+                rawInput = "GEMINI_API_KEY=\"$k1\"  '$k2'",
+                customLabel = ""
+            )
+            assertEquals("Must parse quoted & KEY=VALUE space-separated keys", 2, addRes.addedCount)
+
+            val id1 = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys[0].id
+            val id2 = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys[1].id
+            assertTrue(com.aurastream.app.data.GeminiApiKeyPool.renameKey(context, id1, "Primary Env Key"))
+            assertEquals("Primary Env Key", com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys[0].label)
+
+            // Disable k2 temporarily so only k1 is active, then return 429 on gemini-4-hydrogen and 200 on gemini-3.5-flash-lite
+            com.aurastream.app.data.GeminiApiKeyPool.setKeyEnabled(context, id2, false)
+            val triedModels = mutableListOf<String>()
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { apiKey, model, _ ->
+                if (apiKey == k1 && model == "gemini-4-hydrogen") {
+                    triedModels.add(model)
+                    com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 429,
+                        responseText = "",
+                        errorBody = "RESOURCE_EXHAUSTED",
+                        latencyMs = 45L,
+                        retryAfterMs = 30_000L
+                    )
+                } else if (apiKey == k1 && model == "gemini-3.5-flash-lite") {
+                    triedModels.add(model)
+                    com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = """{"detectedLanguage":"Spanish","cues":[{"startMs":200,"endMs":1800,"text":"Rescued via Lite fallback."}]}""",
+                        latencyMs = 75L
+                    )
+                } else {
+                    com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 400,
+                        responseText = "",
+                        errorBody = """{"error":{"message":"API_KEY_INVALID"}}""",
+                        latencyMs = 40L
+                    )
+                }
+            }
+
+            val (jsonOut, usedLabel) = com.aurastream.app.data.GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte()),
+                mimeType = "audio/aac",
+                systemInstruction = "Test",
+                promptText = "Transcribe"
+            )
+            assertEquals("Primary Env Key", usedLabel)
+            assertTrue(jsonOut.contains("Rescued via Lite fallback."))
+            assertEquals(listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite"), triedModels)
+            val k1Snap = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.first { it.id == id1 }
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, k1Snap.status)
+            assertEquals("gemini-3.5-flash-lite", k1Snap.lastModel)
+
+            // Re-enable k2, mark invalid via Live Test, then sweep all invalid keys cleanly
+            com.aurastream.app.data.GeminiApiKeyPool.setKeyEnabled(context, id2, true)
+            com.aurastream.app.data.GeminiApiKeyPool.testSingleKey(id2)
+            assertEquals(
+                com.aurastream.app.data.ApiKeyHealthStatus.INVALID,
+                com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.first { it.id == id2 }.status
+            )
+            val removed = com.aurastream.app.data.GeminiApiKeyPool.removeInvalidKeys(context)
+            assertEquals(1, removed)
+            assertEquals(1, com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.size)
+            assertEquals(id1, com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys[0].id)
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun geminiApiKeyPool_supportsGroqDetectionLiveVerificationAndWhisperTranslation() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+            val groqLiveKey = "gsk_test_live_whisper_00000000001"
+            val deadGeminiKey = "AIzaTestDeadRejectedKey00000000002"
+
+            assertEquals(
+                com.aurastream.app.data.AiKeyProvider.GROQ,
+                com.aurastream.app.data.GeminiApiKeyPool.detectProviderFromKey(groqLiveKey)
+            )
+            assertEquals(
+                com.aurastream.app.data.AiKeyProvider.GEMINI,
+                com.aurastream.app.data.GeminiApiKeyPool.detectProviderFromKey(deadGeminiKey)
+            )
+
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { apiKey, model, isLiveTest ->
+                if (apiKey == deadGeminiKey) {
+                    com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 401,
+                        responseText = "",
+                        errorBody = """{"error":{"message":"invalid_api_key"}}""",
+                        latencyMs = 35L
+                    )
+                } else if (isLiveTest) {
+                    assertEquals(com.aurastream.app.data.GeminiApiKeyPool.GROQ_WHISPER_MODEL, model)
+                    com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = "OK",
+                        latencyMs = 60L
+                    )
+                } else {
+                    assertEquals(com.aurastream.app.data.GeminiApiKeyPool.GROQ_WHISPER_MODEL, model)
+                    com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = """{"language":"chinese","segments":[{"start":0.4,"end":2.2,"text":"Stand back!"},{"start":2.5,"end":4.0,"text":"Help is here."}]}""",
+                        latencyMs = 85L
+                    )
+                }
+            }
+
+            // Dead key must be strictly rejected on Public Edition
+            val deadResult = com.aurastream.app.data.GeminiApiKeyPool.addAndVerifyKeys(
+                context = context,
+                rawInput = deadGeminiKey,
+                customLabel = "DeadKey",
+                rejectDeadKeys = true
+            )
+            assertEquals(0, deadResult.addedLiveCount)
+            assertEquals(1, deadResult.rejectedDeadCount)
+            assertFalse(com.aurastream.app.data.GeminiApiKeyPool.hasVerifiedLiveKeys())
+            assertTrue(com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.isEmpty())
+
+            // Live Groq key is verified & saved
+            val liveResult = com.aurastream.app.data.GeminiApiKeyPool.addAndVerifyKeys(
+                context = context,
+                rawInput = groqLiveKey,
+                customLabel = "GroqWhisper",
+                rejectDeadKeys = true
+            )
+            assertEquals(1, liveResult.addedLiveCount)
+            assertEquals(0, liveResult.rejectedDeadCount)
+            assertTrue(com.aurastream.app.data.GeminiApiKeyPool.hasVerifiedLiveKeys())
+            val savedEntry = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.single()
+            assertEquals(com.aurastream.app.data.AiKeyProvider.GROQ, savedEntry.provider)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, savedEntry.status)
+
+            // Whisper verbose_json response normalizes to canonical cue JSON
+            val (cueJson, label) = com.aurastream.app.data.GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte()),
+                mimeType = "audio/aac",
+                systemInstruction = "Translate",
+                promptText = "Drama"
+            )
+            assertEquals("GroqWhisper", label)
+            val parsed = org.json.JSONObject(cueJson)
+            assertEquals("Chinese", parsed.getString("detectedLanguage"))
+            val cues = parsed.getJSONArray("cues")
+            assertEquals(2, cues.length())
+            assertEquals(400L, cues.getJSONObject(0).getLong("startMs"))
+            assertEquals(2200L, cues.getJSONObject(0).getLong("endMs"))
+            assertEquals("Stand back!", cues.getJSONObject(0).getString("text"))
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun geminiApiKeyPool_isolatesAccountVaultsAndCloudEncryptionRoundTrip() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+
+            val guestKey = "TEST_GUEST_ONLY_KEY_0000001"
+            val googleKey = "gsk_test_google_synced_00002"
+            com.aurastream.app.data.GeminiApiKeyPool.setActiveAccount(context, "test_guest_acc")
+            com.aurastream.app.data.GeminiApiKeyPool.addKeys(context, guestKey, "Guest")
+
+            com.aurastream.app.data.GeminiApiKeyPool.setActiveAccount(context, "google_uid_abc")
+            assertTrue(
+                "New Google account vault must not inherit guest account keys",
+                com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.isEmpty()
+            )
+
+            // Encrypt for uid_abc -> wrong uid cannot decrypt -> right uid restores cleanly
+            val encrypted = com.aurastream.app.data.CloudUserSyncRepository.encryptCloudKey("uid_abc", googleKey)
+            assertTrue(encrypted.startsWith("cv1:"))
+            assertNull(com.aurastream.app.data.CloudUserSyncRepository.decryptCloudKey("other_uid", encrypted))
+            val decrypted = com.aurastream.app.data.CloudUserSyncRepository.decryptCloudKey("uid_abc", encrypted)
+            assertEquals(googleKey, decrypted)
+
+            val importedCount = com.aurastream.app.data.GeminiApiKeyPool.importKeysFromCloud(
+                context = context,
+                cloudKeys = listOf(
+                    com.aurastream.app.data.RestoredCloudApiKey(
+                        id = "cloud_key_1",
+                        label = "Synced Groq",
+                        providerName = "GROQ",
+                        plainKey = decrypted!!,
+                        maskedPreview = com.aurastream.app.data.GeminiApiKeyPool.maskApiKey(decrypted),
+                        keyFingerprint = "",
+                        enabled = true,
+                        addedAtMs = 123456L
+                    )
+                ),
+                routingModeFromCloud = com.aurastream.app.data.ApiKeyRoutingMode.API_KEYS_FIRST
+            )
+            assertEquals(2, importedCount) // 1 key + 1 routing change
+            val exported = com.aurastream.app.data.GeminiApiKeyPool.exportKeysForCloudSync()
+            assertEquals(1, exported.size)
+            assertEquals(googleKey, exported[0].plainKey)
+            assertEquals("GROQ", exported[0].providerName)
+            assertEquals(
+                com.aurastream.app.data.ApiKeyRoutingMode.API_KEYS_FIRST,
+                com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.routingMode
+            )
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun auraViewModel_enforcesGuestAuthGateAndPublicLiveKeyGate() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val guestAcc = "test_cc_guest_${System.nanoTime()}"
+        val publicAcc = "test_cc_public_${System.nanoTime()}"
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+
+            // 1. Guest user cannot start new AI CC generation
+            val guestVm = AuraViewModel(
+                repository = AuraRepository(context, accountKey = guestAcc),
+                authMode = com.aurastream.app.data.AuthMode.GUEST,
+                accountDisplayName = "Guest"
+            )
+            guestVm.ensureEpisodeSubtitles(
+                videoId = 7101,
+                epNum = 1,
+                mediaUrl = "https://example.com/drama/7101/ep1.m3u8"
+            )
+            val guestTrack = guestVm.uiState.value.subtitleTracks["7101:1"]
+            assertNotNull(guestTrack)
+            assertFalse(guestTrack!!.isGenerating)
+            assertTrue(guestTrack.errorMessage.orEmpty().contains("Sign in"))
+
+            // 2. Signed-in user in Public Edition without verified live key is gated before network call
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
+            val emailVm = AuraViewModel(
+                repository = AuraRepository(context, accountKey = publicAcc),
+                authMode = com.aurastream.app.data.AuthMode.EMAIL,
+                accountDisplayName = "Member",
+                accountEmail = "member@example.com"
+            )
+            emailVm.ensureEpisodeSubtitles(
+                videoId = 7102,
+                epNum = 1,
+                mediaUrl = "https://example.com/drama/7102/ep1.m3u8"
+            )
+            // Poll briefly until coroutine gate emits error state
+            var publicTrack: com.aurastream.app.data.EpisodeSubtitleTrack? = null
+            repeat(30) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                publicTrack = emailVm.uiState.value.subtitleTracks["7102:1"]
+                if (publicTrack?.errorMessage != null) return@repeat
+                kotlinx.coroutines.delay(25)
+            }
+            assertNotNull(publicTrack)
+            assertFalse(publicTrack!!.isGenerating)
+            assertTrue(
+                "Public Edition should require a verified live API key",
+                publicTrack!!.errorMessage.orEmpty().contains("live verified", ignoreCase = true)
+            )
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
 }
+
+
+
+
+
+
+
+

@@ -96,6 +96,8 @@ class AppLockManager internal constructor(
         val pinLen = prefs.getInt(KEY_PIN_LENGTH, 4).coerceIn(4, 6)
         val hasPin = salt.isNotBlank() && hash.isNotBlank()
         val passkeyFp = prefs.getString(KEY_PASSKEY_FINGERPRINT, "").orEmpty()
+        val rawLockoutUntil = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L).coerceAtLeast(0L)
+        val effectiveLockoutUntil = if (rawLockoutUntil > System.currentTimeMillis()) rawLockoutUntil else 0L
         return AppLockConfig(
             isEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false),
             syncWithPhoneLock = prefs.getBoolean(KEY_SYNC_PHONE_LOCK, true),
@@ -105,7 +107,7 @@ class AppLockManager internal constructor(
             passkeyFingerprint = passkeyFp,
             lockTimeout = AppLockTimeout.fromName(prefs.getString(KEY_LOCK_TIMEOUT, AppLockTimeout.ONE_MINUTE.name)),
             failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0),
-            lockoutUntilMs = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L).coerceAtLeast(0L)
+            lockoutUntilMs = effectiveLockoutUntil
         )
     }
 

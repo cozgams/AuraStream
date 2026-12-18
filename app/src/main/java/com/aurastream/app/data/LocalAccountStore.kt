@@ -14,6 +14,7 @@ import javax.crypto.spec.PBEKeySpec
 
 enum class AuthMode(val label: String) {
     EMAIL("Email Account"),
+    GOOGLE("Google Account"),
     GUEST("Guest")
 }
 
@@ -71,6 +72,25 @@ class LocalAccountStore internal constructor(
             email = "",
             displayName = resolvedName,
             accountKey = GUEST_ACCOUNT_KEY
+        )
+        saveActiveSession(session)
+        session
+    }
+
+    fun signInGoogleAccount(
+        uid: String,
+        email: String,
+        displayName: String
+    ): LocalSession = synchronized(accountLock) {
+        val normalizedEmail = normalizeEmail(email)
+        val cleanUid = uid.trim().replace(Regex("[^A-Za-z0-9_\\-]"), "_")
+        val cleanName = displayName.trim().take(60)
+            .ifBlank { normalizedEmail.substringBefore("@").take(40).ifBlank { "Google User" } }
+        val session = LocalSession(
+            mode = AuthMode.GOOGLE,
+            email = normalizedEmail,
+            displayName = cleanName,
+            accountKey = computeGoogleAccountKey(cleanUid)
         )
         saveActiveSession(session)
         session
@@ -214,6 +234,9 @@ class LocalAccountStore internal constructor(
                     persistEmailAccounts(accounts)
                 }
                 saveActiveSession(updated.copy(email = normalizedKey.ifBlank { session.email }))
+            }
+            AuthMode.GOOGLE -> {
+                saveActiveSession(updated)
             }
         }
         updated
@@ -415,6 +438,11 @@ class LocalAccountStore internal constructor(
                 .digest(normalizeEmail(email).toByteArray(Charsets.UTF_8))
             val hex = digest.take(10).joinToString("") { "%02x".format(Locale.US, it) }
             return "email_$hex"
+        }
+
+        fun computeGoogleAccountKey(uid: String): String {
+            val clean = uid.trim().replace(Regex("[^A-Za-z0-9_\\-]"), "_")
+            return "google_$clean"
         }
 
         private fun bytesToHex(bytes: ByteArray): String =

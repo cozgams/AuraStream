@@ -2949,7 +2949,12 @@ object AuraApiClient {
                         val savedSoFar = totalDownloadedParts.get()
                         if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
                             // CDN rejected parallel range or negligible bytes saved: remember host and fall back cleanly to single-stream MP4
-                            if (streamHost.isNotEmpty()) parallelRangeDisabledHosts.add(streamHost)
+                            if (streamHost.isNotEmpty()) {
+                                if (parallelRangeDisabledHosts.size >= 64) {
+                                    parallelRangeDisabledHosts.clear()
+                                }
+                                parallelRangeDisabledHosts.add(streamHost)
+                            }
                             ranges.forEach { it.file.delete() }
                             partsMetaFile.delete()
                             false

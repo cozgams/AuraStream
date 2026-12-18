@@ -411,11 +411,13 @@ fun ProfileScreen(
                 item(key = "profile_identity_header") {
                     val profile = uiState.userProfile
                     val displayName = profile?.nickname?.ifBlank { null } ?: when (uiState.authMode) {
+                        AuthMode.GOOGLE -> "Google Member"
                         AuthMode.EMAIL -> "Email Member"
                         AuthMode.GUEST -> "Guest Viewer"
                     }
                     val avatarSpec = profile?.avatar.orEmpty()
                     val avatarColorHex = profile?.avatarColor?.ifBlank { null } ?: when (uiState.authMode) {
+                        AuthMode.GOOGLE -> ProfileAvatarColorPreset.EMERALD.hex
                         AuthMode.EMAIL -> ProfileAvatarColorPreset.EMERALD.hex
                         AuthMode.GUEST -> ProfileAvatarColorPreset.OCEAN.hex
                     }
@@ -424,6 +426,7 @@ fun ProfileScreen(
                         it.isNotBlank() && !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true)
                     }
                     val subtitleText = customBio ?: when (uiState.authMode) {
+                        AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
                         AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
                         AuthMode.GUEST -> "Tap avatar to customize · ${uiState.authMode.label}"
                     }
@@ -463,11 +466,12 @@ fun ProfileScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
+                                    val isSignedInBadge = uiState.authMode != AuthMode.GUEST
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(
-                                                if (uiState.authMode == AuthMode.EMAIL) auraColors.accentSoft
+                                                if (isSignedInBadge) auraColors.accentSoft
                                                 else auraColors.surface2
                                             )
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
@@ -477,7 +481,7 @@ fun ProfileScreen(
                                             fontFamily = JetBrainsMono,
                                             fontSize = 9.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = if (uiState.authMode == AuthMode.EMAIL) auraColors.accent else auraColors.textSecondary
+                                            color = if (isSignedInBadge) auraColors.accent else auraColors.textSecondary
                                         )
                                     }
                                 }
@@ -1501,6 +1505,7 @@ fun ProfileScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when (uiState.authMode) {
+                                AuthMode.GOOGLE -> "Google Account (Synced)"
                                 AuthMode.EMAIL -> "Email Account"
                                 AuthMode.GUEST -> "Guest Session"
                             },
@@ -1510,6 +1515,7 @@ fun ProfileScreen(
                         )
                         Text(
                             text = when (uiState.authMode) {
+                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Auto-syncs keys & settings"
                                 AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email Account"
                                 AuthMode.GUEST -> "Tap avatar or choose a style below"
                             },
