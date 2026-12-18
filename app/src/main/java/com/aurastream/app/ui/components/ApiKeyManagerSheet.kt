@@ -306,9 +306,8 @@ fun ApiKeyManagerSheet(
                 // Test All, Clear Cooldowns & Remove Invalid Action Bar
                 val hasInvalidAny = snapshot.keys.any { it.status == ApiKeyHealthStatus.INVALID }
                 val hasResettable = snapshot.coolingDownCount > 0 || snapshot.keys.any { it.status == ApiKeyHealthStatus.ERROR }
-                FlowRow(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
@@ -320,7 +319,7 @@ fun ApiKeyManagerSheet(
                             contentColor = auraColors.onAccent
                         ),
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("apikey_test_all_btn")
                     ) {
@@ -332,8 +331,8 @@ fun ApiKeyManagerSheet(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Testing...",
-                                fontSize = 12.sp,
+                                text = "Testing All Keys...",
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         } else {
@@ -345,59 +344,72 @@ fun ApiKeyManagerSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Live Test All",
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                     }
 
-                    if (hasResettable) {
-                        OutlinedButton(
-                            onClick = onClearCooldowns,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("apikey_clear_cooldowns_btn")
+                    if (hasResettable || hasInvalidAny) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.RestartAlt,
-                                contentDescription = null,
-                                tint = auraColors.warning,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Reset Cooldowns",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.textPrimary
-                            )
-                        }
-                    }
+                            if (hasResettable) {
+                                OutlinedButton(
+                                    onClick = onClearCooldowns,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("apikey_clear_cooldowns_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.RestartAlt,
+                                        contentDescription = null,
+                                        tint = auraColors.warning,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Reset Cooldowns",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = auraColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
 
-                    if (hasInvalidAny) {
-                        OutlinedButton(
-                            onClick = onRemoveInvalidKeys,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(0.8.dp, auraColors.danger.copy(alpha = 0.5f)),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("apikey_remove_invalid_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteSweep,
-                                contentDescription = null,
-                                tint = auraColors.danger,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Remove Invalid",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.danger
-                            )
+                            if (hasInvalidAny) {
+                                OutlinedButton(
+                                    onClick = onRemoveInvalidKeys,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(0.8.dp, auraColors.danger.copy(alpha = 0.5f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("apikey_remove_invalid_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteSweep,
+                                        contentDescription = null,
+                                        tint = auraColors.danger,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Remove Invalid",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = auraColors.danger,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }

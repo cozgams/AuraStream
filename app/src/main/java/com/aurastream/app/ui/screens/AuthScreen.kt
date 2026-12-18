@@ -311,23 +311,25 @@ fun AuthScreen(
             if (auraColors.isDark) {
                 listOf(auraColors.topGlow, auraColors.background, auraColors.canvas)
             } else {
-                listOf(Color(0xFFEAF2FF), Color(0xFFF4F8FF), Color(0xFFFFFFFF))
+                listOf(Color(0xFFF3F7FE), Color(0xFFF8FAFC), Color(0xFFFFFFFF))
             }
         )
     }
     val cardBg = if (auraColors.isDark) auraColors.surface1 else Color.White
-    val cardBorder = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFCBD5E1)
-    val fieldBorderUnfocused = if (auraColors.isDark) Color(0xFF475569) else Color(0xFF94A3B8)
+    val subtleDivider = if (auraColors.isDark) auraColors.borderSubtle else Color(0xFFE2E8F0)
+    val fieldUnfocusedBg = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.72f) else Color(0xFFF4F6FA)
+    val fieldFocusedBg = if (auraColors.isDark) auraColors.surface2 else Color.White
+    val fieldBorderUnfocused = if (auraColors.isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFE2E8F0)
     val textFieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = auraColors.accent,
+        focusedBorderColor = GoogleBrandColors.ActionBlue,
         unfocusedBorderColor = fieldBorderUnfocused,
-        focusedLabelColor = auraColors.accent,
-        unfocusedLabelColor = if (auraColors.isDark) auraColors.textMuted else Color(0xFF475569),
-        cursorColor = auraColors.accent,
+        focusedLabelColor = GoogleBrandColors.ActionBlue,
+        unfocusedLabelColor = if (auraColors.isDark) auraColors.textMuted else Color(0xFF64748B),
+        cursorColor = GoogleBrandColors.ActionBlue,
         focusedTextColor = auraColors.textPrimary,
         unfocusedTextColor = auraColors.textPrimary,
-        focusedContainerColor = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.65f) else Color.White,
-        unfocusedContainerColor = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.4f) else Color(0xFFF1F5F9)
+        focusedContainerColor = fieldFocusedBg,
+        unfocusedContainerColor = fieldUnfocusedBg
     )
 
     val strength = remember(password) { evaluatePasswordStrength(password) }
@@ -352,138 +354,170 @@ fun AuthScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 16.dp),
+                .padding(horizontal = 22.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
+            Spacer(modifier = Modifier.height(4.dp))
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 420.dp),
+                    .widthIn(max = 400.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Seamless Official Brand Header
-                Image(
-                    painter = painterResource(id = R.drawable.aura_logo),
-                    contentDescription = "AuraStream Official Logo",
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .border(
-                            width = 0.8.dp,
-                            color = if (auraColors.isDark) Color.White.copy(alpha = 0.16f) else Color(0xFF0F172A).copy(alpha = 0.10f),
-                            shape = RoundedCornerShape(18.dp)
-                        )
-                )
+                // 1. Clean Open-Canvas Brand Hero
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(76.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(
+                                        GoogleBrandColors.Blue.copy(alpha = if (auraColors.isDark) 0.24f else 0.14f),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    )
+                    Image(
+                        painter = painterResource(id = R.drawable.aura_logo),
+                        contentDescription = "AuraStream Official Logo",
+                        modifier = Modifier
+                            .size(58.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                    )
+                }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
                     text = "Welcome to AuraStream",
                     style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.ExtraBold,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.3).sp,
                     color = auraColors.textPrimary,
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Stream short dramas anywhere.",
+                    text = "Short dramas synced across your devices",
                     style = MaterialTheme.typography.bodyMedium,
                     color = auraColors.textSecondary,
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(22.dp))
 
-                // Unified Clean Sign-In Card
+                // 2. Standalone Primary Google Identity Action (no outer wrapper card)
+                val googleBtnBg = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBg else GoogleBrandColors.ButtonLightBg
+                val googleBtnBorder = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBorder else GoogleBrandColors.ButtonLightBorder
+                val googleBtnText = if (auraColors.isDark) GoogleBrandColors.ButtonDarkText else GoogleBrandColors.ButtonLightText
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
+                    onClick = { triggerGoogleSignIn() },
+                    enabled = !isEmailLoading && !isGoogleLoading,
+                    shape = RoundedCornerShape(26.dp),
+                    color = googleBtnBg,
+                    border = BorderStroke(1.dp, googleBtnBorder),
+                    shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("google_sign_in_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 20.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (isGoogleLoading) {
+                            CircularProgressIndicator(
+                                color = GoogleBrandColors.Blue,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Connecting Google...",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = googleBtnText
+                            )
+                        } else {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_google_g),
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = "Continue with Google",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = googleBtnText
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = GoogleBrandColors.Green,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "Auto-backs up API keys & CC settings",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textSecondary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = subtleDivider)
+                    Text(
+                        text = "or with email",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textMuted
+                    )
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = subtleDivider)
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // 3. Dedicated Airy Email Form Surface
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
                     color = cardBg,
-                    shadowElevation = if (auraColors.isDark) 0.dp else 6.dp,
-                    border = BorderStroke(1.dp, cardBorder),
+                    shadowElevation = if (auraColors.isDark) 0.dp else 3.dp,
+                    border = BorderStroke(0.8.dp, subtleDivider),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // Official Google Identity Button
-                        val googleBtnBg = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBg else GoogleBrandColors.ButtonLightBg
-                        val googleBtnBorder = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBorder else GoogleBrandColors.ButtonLightBorder
-                        val googleBtnText = if (auraColors.isDark) GoogleBrandColors.ButtonDarkText else GoogleBrandColors.ButtonLightText
-                        Surface(
-                            onClick = { triggerGoogleSignIn() },
-                            enabled = !isEmailLoading && !isGoogleLoading,
-                            shape = RoundedCornerShape(14.dp),
-                            color = googleBtnBg,
-                            border = BorderStroke(1.dp, googleBtnBorder),
-                            shadowElevation = if (auraColors.isDark) 0.dp else 1.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                                .testTag("google_sign_in_button")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 16.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                if (isGoogleLoading) {
-                                    CircularProgressIndicator(
-                                        color = GoogleBrandColors.Blue,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = "Connecting Google...",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = googleBtnText
-                                    )
-                                } else {
-                                    Image(
-                                        painter = painterResource(id = R.drawable.ic_google_g),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = "Sign in with Google",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = googleBtnText
-                                    )
-                                }
-                            }
-                        }
-
-                        Text(
-                            text = "Cloud Sync: Backs up AI API keys & CC settings automatically across devices.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = auraColors.textSecondary,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            HorizontalDivider(modifier = Modifier.weight(1f), color = cardBorder)
-                            Text(
-                                text = "or use email / guest",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = auraColors.textMuted
-                            )
-                            HorizontalDivider(modifier = Modifier.weight(1f), color = cardBorder)
-                        }
-
                         // Saved Accounts Quick-Switch Strip (shown only when saved accounts exist)
                         if (savedAccounts.isNotEmpty()) {
                             Column(
@@ -506,11 +540,11 @@ fun AuthScreen(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(
-                                                    if (isSelectedEmail) auraColors.accentSoft else auraColors.surface2
+                                                    if (isSelectedEmail) auraColors.accentSoft else fieldUnfocusedBg
                                                 )
                                                 .border(
-                                                    1.dp,
-                                                    if (isSelectedEmail) auraColors.accent else cardBorder,
+                                                    0.8.dp,
+                                                    if (isSelectedEmail) GoogleBrandColors.ActionBlue else subtleDivider,
                                                     RoundedCornerShape(12.dp)
                                                 )
                                                 .clickable {
@@ -520,7 +554,7 @@ fun AuthScreen(
                                                     errorMessage = null
                                                     infoMessage = "Selected ${acct.displayName} · Enter password to continue."
                                                 }
-                                                .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                                                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
                                                 .testTag("saved_email_chip_${acct.email}"),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -529,14 +563,14 @@ fun AuthScreen(
                                                 modifier = Modifier
                                                     .size(24.dp)
                                                     .clip(CircleShape)
-                                                    .background(auraColors.accent),
+                                                    .background(GoogleBrandColors.ActionBlue),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
                                                     text = acct.displayName.take(1).uppercase(),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.ExtraBold,
-                                                    color = auraColors.onAccent
+                                                    color = Color.White
                                                 )
                                             }
                                             Column(modifier = Modifier.widthIn(max = 150.dp)) {
@@ -573,51 +607,46 @@ fun AuthScreen(
                             }
                         }
 
-                        // Segmented Sign In / Create Account Switcher
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (auraColors.isDark) auraColors.surface2 else Color(0xFFF1F5F9))
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            listOf(EmailAuthTab.SIGN_IN, EmailAuthTab.CREATE).forEach { tab ->
-                                val selected = emailTab == tab || (tab == EmailAuthTab.SIGN_IN && emailTab == EmailAuthTab.RESET)
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(
-                                            if (selected) {
-                                                if (auraColors.isDark) auraColors.surface3 else Color.White
-                                            } else {
-                                                Color.Transparent
+                        // Clean Underlined Tab Switcher (eliminates extra nested card box)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                listOf(EmailAuthTab.SIGN_IN, EmailAuthTab.CREATE).forEach { tab ->
+                                    val selected = emailTab == tab || (tab == EmailAuthTab.SIGN_IN && emailTab == EmailAuthTab.RESET)
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                emailTab = tab
+                                                errorMessage = null
+                                                infoMessage = null
                                             }
-                                        )
-                                        .then(
-                                            if (selected && !auraColors.isDark) {
-                                                Modifier.border(0.75.dp, Color(0xFFCBD5E1), RoundedCornerShape(9.dp))
-                                            } else {
-                                                Modifier
-                                            }
-                                        )
-                                        .clickable {
-                                            emailTab = tab
-                                            errorMessage = null
-                                            infoMessage = null
+                                            .testTag(if (tab == EmailAuthTab.SIGN_IN) "email_tab_sign_in" else "email_tab_create"),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = tab.label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (selected) GoogleBrandColors.ActionBlue else auraColors.textMuted
+                                            )
                                         }
-                                        .padding(vertical = 8.dp)
-                                        .testTag(if (tab == EmailAuthTab.SIGN_IN) "email_tab_sign_in" else "email_tab_create"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = tab.label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) auraColors.textPrimary else auraColors.textSecondary
-                                    )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(if (selected) 0.72f else 1f)
+                                                .height(if (selected) 2.5.dp else 1.dp)
+                                                .clip(RoundedCornerShape(50))
+                                                .background(if (selected) GoogleBrandColors.ActionBlue else subtleDivider)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -628,8 +657,7 @@ fun AuthScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(auraColors.accentSoft)
-                                    .border(0.8.dp, auraColors.accent.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -641,11 +669,11 @@ fun AuthScreen(
                                     Icon(
                                         imageVector = Icons.Default.Key,
                                         contentDescription = null,
-                                        tint = auraColors.accent,
+                                        tint = GoogleBrandColors.ActionBlue,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Text(
-                                        text = "Confirm your display name to set a new password",
+                                        text = "Confirm your name to reset password",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = auraColors.textPrimary
                                     )
@@ -659,14 +687,14 @@ fun AuthScreen(
                                             errorMessage = null
                                             infoMessage = null
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = "Back",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = auraColors.accent
+                                        color = GoogleBrandColors.ActionBlue
                                     )
                                 }
                             }
@@ -682,7 +710,7 @@ fun AuthScreen(
                                 label = {
                                     Text(
                                         if (emailTab == EmailAuthTab.RESET) "Registered Name"
-                                        else "Your Name"
+                                        else "Display Name"
                                     )
                                 },
                                 leadingIcon = {
@@ -693,7 +721,7 @@ fun AuthScreen(
                                     )
                                 },
                                 singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 colors = textFieldColors,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                 keyboardActions = KeyboardActions(
@@ -711,7 +739,7 @@ fun AuthScreen(
                                 email = it.take(200)
                                 errorMessage = null
                             },
-                            label = { Text("Email Address") },
+                            label = { Text("Email") },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Default.Email,
@@ -720,7 +748,7 @@ fun AuthScreen(
                                 )
                             },
                             singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(14.dp),
                             colors = textFieldColors,
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Email,
@@ -743,8 +771,8 @@ fun AuthScreen(
                             label = {
                                 Text(
                                     when (emailTab) {
-                                        EmailAuthTab.CREATE -> "Password (min 8 chars)"
-                                        EmailAuthTab.RESET -> "New Password (min 8 chars)"
+                                        EmailAuthTab.CREATE -> "Password (8+ chars)"
+                                        EmailAuthTab.RESET -> "New Password (8+ chars)"
                                         EmailAuthTab.SIGN_IN -> "Password"
                                     }
                                 )
@@ -774,7 +802,7 @@ fun AuthScreen(
                                 PasswordVisualTransformation()
                             },
                             singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(14.dp),
                             colors = textFieldColors,
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Password,
@@ -810,14 +838,9 @@ fun AuthScreen(
                         } else {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Device-local vault",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = auraColors.textMuted
-                                )
                                 Box(
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
@@ -866,8 +889,8 @@ fun AuthScreen(
                             }
                             Text(
                                 text = when (emailTab) {
-                                    EmailAuthTab.SIGN_IN -> "Sign In with Email"
-                                    EmailAuthTab.CREATE -> "Create Email Account"
+                                    EmailAuthTab.SIGN_IN -> "Sign In"
+                                    EmailAuthTab.CREATE -> "Create Account"
                                     EmailAuthTab.RESET -> "Update Password"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
@@ -882,7 +905,6 @@ fun AuthScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(auraColors.accentSoft)
-                                    .border(0.75.dp, auraColors.accent.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -908,7 +930,6 @@ fun AuthScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(auraColors.danger.copy(alpha = 0.10f))
-                                    .border(0.8.dp, auraColors.danger.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
                                     .padding(horizontal = 12.dp, vertical = 9.dp)
                             ) {
                                 Text(
@@ -931,7 +952,7 @@ fun AuthScreen(
                                 onClick = { triggerPhonePasskeySignIn() },
                                 enabled = !isEmailLoading,
                                 shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(1.1.dp, auraColors.accent.copy(alpha = 0.45f)),
+                                border = BorderStroke(1.dp, GoogleBrandColors.ActionBlue.copy(alpha = 0.4f)),
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     containerColor = auraColors.accentSoft,
                                     contentColor = auraColors.textPrimary
@@ -944,12 +965,12 @@ fun AuthScreen(
                                 Icon(
                                     imageVector = Icons.Default.Key,
                                     contentDescription = null,
-                                    tint = auraColors.accent,
+                                    tint = GoogleBrandColors.ActionBlue,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Unlock ${passkeyAccount.displayName} with Phone Passkey",
+                                    text = "Unlock ${passkeyAccount.displayName} with Passkey",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -957,54 +978,51 @@ fun AuthScreen(
                                 )
                             }
                         }
-
-                        // Quiet Guest Mode Entry
-                        OutlinedButton(
-                            onClick = {
-                                if (!isEmailLoading && !isGoogleLoading) {
-                                    errorMessage = null
-                                    infoMessage = null
-                                    val guestSession = accountStore.startGuestSession()
-                                    onLocalSessionStarted(guestSession)
-                                }
-                            },
-                            enabled = !isEmailLoading && !isGoogleLoading,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, cardBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.4f) else Color(0xFFF8FAFC),
-                                contentColor = auraColors.textPrimary
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("guest_sign_in_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PersonOutline,
-                                contentDescription = null,
-                                tint = auraColors.accent,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Continue as Guest",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                Text(
-                    text = "This App Created by AAA. All rights reserved.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = auraColors.textMuted,
-                    textAlign = TextAlign.Center
-                )
+                // 4. Quiet Guest Escape Hatch (unboxed ghost action below card — zero clutter)
+                TextButton(
+                    onClick = {
+                        if (!isEmailLoading && !isGoogleLoading) {
+                            errorMessage = null
+                            infoMessage = null
+                            val guestSession = accountStore.startGuestSession()
+                            onLocalSessionStarted(guestSession)
+                        }
+                    },
+                    enabled = !isEmailLoading && !isGoogleLoading,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("guest_sign_in_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PersonOutline,
+                        contentDescription = null,
+                        tint = auraColors.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Continue as Guest",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textSecondary
+                    )
+                }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Text(
+                text = "This App Created by AAA. All rights reserved.",
+                style = MaterialTheme.typography.labelSmall,
+                color = auraColors.textMuted,
+                textAlign = TextAlign.Center
+            )
         }
     }
 

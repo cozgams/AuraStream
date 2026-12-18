@@ -341,119 +341,142 @@ fun SettingsScreen(
                             onCheckedChange = { viewModel.setCcEnabled(it) }
                         )
                         if (uiState.ccEnabled) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text(
-                                    text = "Caption size",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = auraColors.textSecondary,
-                                    modifier = Modifier.padding(end = 4.dp)
-                                )
-                                CcTextSize.entries.forEach { sizeOption ->
-                                    val selected = uiState.ccTextSize == sizeOption
-                                    Surface(
-                                        onClick = { viewModel.setCcTextSize(sizeOption) },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (selected) auraColors.accentSoft else auraColors.surface2,
-                                        border = BorderStroke(
-                                            width = if (selected) 1.dp else 0.75.dp,
-                                            color = if (selected) auraColors.accent else auraColors.borderSubtle
-                                        ),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Size",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = auraColors.textSecondary,
+                                        modifier = Modifier.width(38.dp)
+                                    )
+                                    Row(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag("settings_cc_size_${sizeOption.name.lowercase()}")
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(auraColors.surface2)
+                                            .padding(3.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                text = sizeOption.label,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (selected) auraColors.accent else auraColors.textSecondary
-                                            )
+                                        CcTextSize.entries.forEach { sizeOption ->
+                                            val selected = uiState.ccTextSize == sizeOption
+                                            Surface(
+                                                onClick = { viewModel.setCcTextSize(sizeOption) },
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = if (selected) {
+                                                    if (auraColors.isDark) auraColors.accent else Color.White
+                                                } else {
+                                                    Color.Transparent
+                                                },
+                                                shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("settings_cc_size_${sizeOption.name.lowercase()}")
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = sizeOption.label,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        color = when {
+                                                            selected && auraColors.isDark -> auraColors.onAccent
+                                                            selected -> auraColors.accent
+                                                            else -> auraColors.textSecondary
+                                                        },
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Caption style",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = auraColors.textSecondary,
-                                    modifier = Modifier.padding(end = 4.dp)
-                                )
-                                CcStyle.entries.forEach { styleOption ->
-                                    val selected = uiState.ccStyle == styleOption
-                                    Surface(
-                                        onClick = { viewModel.setCcStyle(styleOption) },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (selected) auraColors.accentSoft else auraColors.surface2,
-                                        border = BorderStroke(
-                                            width = if (selected) 1.dp else 0.75.dp,
-                                            color = if (selected) auraColors.accent else auraColors.borderSubtle
-                                        ),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Style",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = auraColors.textSecondary,
+                                        modifier = Modifier.width(38.dp)
+                                    )
+                                    Row(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag("settings_cc_style_${styleOption.name.lowercase()}")
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(auraColors.surface2)
+                                            .padding(3.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                text = styleOption.label,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (selected) auraColors.accent else auraColors.textSecondary
-                                            )
+                                        CcStyle.entries.forEach { styleOption ->
+                                            val selected = uiState.ccStyle == styleOption
+                                            Surface(
+                                                onClick = { viewModel.setCcStyle(styleOption) },
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = if (selected) {
+                                                    if (auraColors.isDark) auraColors.accent else Color.White
+                                                } else {
+                                                    Color.Transparent
+                                                },
+                                                shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("settings_cc_style_${styleOption.name.lowercase()}")
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = styleOption.label,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        color = when {
+                                                            selected && auraColors.isDark -> auraColors.onAccent
+                                                            selected -> auraColors.accent
+                                                            else -> auraColors.textSecondary
+                                                        },
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            val isCustomCcPos = kotlin.math.abs(uiState.ccPosX - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X) > 0.01f ||
-                                kotlin.math.abs(uiState.ccPosY - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y) > 0.01f
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = if (isCustomCcPos) {
-                                        "Position: Custom (${(uiState.ccPosX * 100f).toInt()}%, ${(uiState.ccPosY * 100f).toInt()}%)"
-                                    } else {
-                                        "Position: Default (drag via Player > More)"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = auraColors.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (isCustomCcPos) {
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Surface(
-                                        onClick = { viewModel.resetCcPosition() },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = auraColors.surface2,
-                                        border = BorderStroke(0.75.dp, auraColors.borderSubtle),
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("settings_cc_reset_position")
-                                    ) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier.padding(horizontal = 14.dp)
+                                val isCustomCcPos = kotlin.math.abs(uiState.ccPosX - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X) > 0.01f ||
+                                    kotlin.math.abs(uiState.ccPosY - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y) > 0.01f
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isCustomCcPos) {
+                                            "Position: Custom (${(uiState.ccPosX * 100f).toInt()}%, ${(uiState.ccPosY * 100f).toInt()}%)"
+                                        } else {
+                                            "Position: Default (drag via Player > More)"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = auraColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isCustomCcPos) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        TextButton(
+                                            onClick = { viewModel.resetCcPosition() },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_reset_position")
                                         ) {
                                             Text(
                                                 text = "Reset",

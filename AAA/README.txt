@@ -1,16 +1,16 @@
-AuraStream v0.1.208 (versionCode 308) Release Bundle
+AuraStream v0.1.209 (versionCode 309) Release Bundle
 This App Created by AAA. All rights reserved.
 
 Included Artifacts (Strictly Two Release APKs):
-1. AuraStream_v0.1.208_personal_release.apk
+1. AuraStream_v0.1.209_personal_release.apk
    - Edition: Personal (Ad-Free)
    - Package ID: com.aurastream.app
-   - Size: 9,340,336 bytes
+   - Size: 9,339,716 bytes
 
-2. AuraStream_v0.1.208_public_ads_release.apk
+2. AuraStream_v0.1.209_public_ads_release.apk
    - Edition: Public Ads (Adsterra)
    - Package ID: com.aurastream.publicapp
-   - Size: 9,340,376 bytes
+   - Size: 9,339,868 bytes
 
 3. SHA256SUMS.txt
    - SHA-256 verification checksums for both release APKs.
@@ -18,8 +18,7 @@ Included Artifacts (Strictly Two Release APKs):
 4. README.txt
    - Release notes and artifact verification summary.
 
-What's New in v0.1.208:
-- Free Website CDN OTA Auto-Updates (Zero GitHub API Rate Limits): Prioritizes Cloudflare Pages Store (/release.json and /download-apk) and Cloudflare R2 CDN (/release.json and /aurastream.apk) with multi-mirror failover before falling back to GitHub release redirects and REST API.
-- Official Google Identity & Professional Phone Auth UI: Adds real Google brand palette and 4-color Google G icon across Sign-In, API key onboarding, and 1-tap Profile Google Cloud Connect, fixes NoCredentialException and Firebase UID/accountKey sync mismatches, and makes Forgot Password clearly accessible.
-- Latest Gemini & Groq API Key Formats: Supports Google AI Studio AQ. keys alongside AIza... and gsk_... keys, extracts keys directly from pasted cURL/JSON/env/URL snippets, provides targeted hints for unsupported key prefixes, and adds gemini-2.5-flash and gemini-2.5-flash-lite to the failover cascade.
-- Studio-Grade Video Closed Captions: Introduces Studio, Cinema, and High Contrast caption styles, 3-line readability with crisp 34-char wrapping, 220ms anti-flicker gap bridging, left-aligned dual-speaker formatting, and live-styled draggable caption positioning with Bottom, Middle, and Upper presets.
+What's New in v0.1.209:
+- Redesigned Phone Auth Screen: Eliminates nested borders and duplicate button outlines with an open-canvas hero, standalone Continue with Google pill, dedicated soft email card, underlined Sign In / Create Account tabs, and quiet unboxed Guest action.
+- Clean Playback Options Sheet: Replaces wrapped speed/quality chips and boxed English CC buttons with equal-width single-row segmented controls, circular tonal quick actions, non-redundant CC status copy, and a streamlined API Keys & Guide list row.
+- Unified Settings & API Key Polish: Aligns Settings caption controls to single-row segmented bars, prevents Live Test All button wrapping in API Key Manager, and tightens onboarding provider cards for narrow phone screens.

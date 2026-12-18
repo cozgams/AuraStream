@@ -281,8 +281,8 @@ fun ApiKeyOnboardingDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ProviderGuideCard(
                         provider = AiKeyProvider.GEMINI,
-                        description = "Free Google AI Studio tier (AIza... or AQ....). Great for multi-language drama captions.",
-                        buttonLabel = "Get Free Gemini Key",
+                        description = "Free Google AI Studio tier (AIza... or AQ....) for multi-language captions.",
+                        buttonLabel = "Get Key",
                         buttonTag = "onboarding_get_gemini_btn",
                         onOpenSite = {
                             runCatching {
@@ -294,8 +294,8 @@ fun ApiKeyOnboardingDialog(
                     )
                     ProviderGuideCard(
                         provider = AiKeyProvider.GROQ,
-                        description = "Free Groq Whisper Large V3 (gsk_...). Ultra-fast speech-to-English captions.",
-                        buttonLabel = "Get Free Groq Key",
+                        description = "Free Groq Whisper Large V3 (gsk_...) for fast voice-to-English captions.",
+                        buttonLabel = "Get Key",
                         buttonTag = "onboarding_get_groq_btn",
                         onOpenSite = {
                             runCatching {

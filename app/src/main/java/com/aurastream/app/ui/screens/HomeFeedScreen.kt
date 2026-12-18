@@ -6159,7 +6159,7 @@ fun DownloadAndBatchSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MoreControlsSheet(
     video: VideoCard,
@@ -6179,6 +6179,7 @@ private fun MoreControlsSheet(
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isWatchLater = uiState.watchLater.contains(video.id)
     val isReminded = uiState.episodeReminders.any { it.videoId == video.id }
     val activeSleepMin = (uiState.sleepTimerRemainingSec + 59) / 60
@@ -6191,15 +6192,13 @@ private fun MoreControlsSheet(
         )
     }
 
-    val sheetChipColors = FilterChipDefaults.filterChipColors(
-        containerColor = auraColors.surface2,
-        labelColor = auraColors.textSecondary,
-        selectedContainerColor = auraColors.accent,
-        selectedLabelColor = auraColors.onAccent
-    )
+    val sectionBg = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.65f) else Color(0xFFF6F7FA)
+    val trackBg = if (auraColors.isDark) auraColors.surface1.copy(alpha = 0.85f) else Color(0xFFE9EDF5)
+    val subtleDivider = auraColors.borderSubtle.copy(alpha = 0.45f)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
@@ -6208,10 +6207,11 @@ private fun MoreControlsSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 18.dp)
+                .padding(horizontal = 16.dp)
                 .padding(bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Sheet Title Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -6231,15 +6231,15 @@ private fun MoreControlsSheet(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Close",
                         tint = auraColors.textMuted,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
 
-            // Primary Quick Actions Row (Clean View, Watch Later, Remind, Share)
+            // 1. Circular Tonal Quick Actions Row (Clean View, Watch Later, Remind, Share)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 MoreQuickActionTile(
                     icon = if (uiState.playbackLocked) Icons.Default.Visibility else Icons.Default.VisibilityOff,
@@ -6281,18 +6281,17 @@ private fun MoreControlsSheet(
                 )
             }
 
-            // Grouped Primary Settings Card (Playback Speed, Quality, Display Aspect)
+            // 2. Unified Playback & Display Card (single-row segmented tracks — zero orphan wraps)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(auraColors.surface2.copy(alpha = 0.65f))
-                    .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
-                    .padding(13.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(sectionBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Playback Speed
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                // Playback Speed (All 6 options fit cleanly on ONE row)
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -6307,15 +6306,18 @@ private fun MoreControlsSheet(
                         Text(
                             text = "${uiState.playbackSpeed}x",
                             fontFamily = JetBrainsMono,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = auraColors.accent
                         )
                     }
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(trackBg)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { speed ->
                             val selected = uiState.playbackSpeed == speed
@@ -6324,283 +6326,275 @@ private fun MoreControlsSheet(
                                 2.0f -> "2x"
                                 else -> "${speed}x"
                             }
-                            FilterChip(
+                            MoreSegmentedOption(
+                                label = labelText,
                                 selected = selected,
+                                monospace = true,
                                 onClick = { viewModel.setPlaybackSpeed(speed) },
-                                label = {
-                                    Text(
-                                        text = labelText,
-                                        fontFamily = JetBrainsMono,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                },
-                                colors = sheetChipColors,
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    borderColor = auraColors.borderSubtle,
-                                    selectedBorderColor = auraColors.accent
-                                )
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
                 }
 
-                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
+                HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
 
-                // Streaming Quality & Display Aspect responsive sections
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                // Quality (Balanced 3-way segmented bar)
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(
                         text = "Quality",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = auraColors.textPrimary
                     )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(trackBg)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         listOf(
                             StreamQualityMode.AUTO to "Auto",
                             StreamQualityMode.HIGH to "HD",
                             StreamQualityMode.DATA_SAVER to "Saver"
                         ).forEach { (mode, label) ->
-                            val selected = uiState.streamQualityMode == mode
-                            FilterChip(
-                                selected = selected,
+                            MoreSegmentedOption(
+                                label = label,
+                                selected = uiState.streamQualityMode == mode,
                                 onClick = { viewModel.setStreamQualityMode(mode) },
-                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
-                                colors = sheetChipColors,
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    borderColor = auraColors.borderSubtle,
-                                    selectedBorderColor = auraColors.accent
-                                ),
-                                modifier = Modifier.testTag("quality_${mode.name.lowercase()}")
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("quality_${mode.name.lowercase()}")
                             )
                         }
                     }
                 }
 
-                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
+                HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
 
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                // Screen Fit (Balanced 3-way segmented bar)
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(
                         text = "Screen Fit",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = auraColors.textPrimary
                     )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(trackBg)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         listOf(
                             Triple(VideoScaleMode.SHORTS, "Shorts", "aspect_shorts_chip"),
                             Triple(VideoScaleMode.FILL, "Fill", "aspect_fill_chip"),
                             Triple(VideoScaleMode.FIT, "Fit", "aspect_fit_chip")
                         ).forEach { (mode, label, tag) ->
-                            val selected = videoScaleMode == mode
-                            FilterChip(
-                                selected = selected,
+                            MoreSegmentedOption(
+                                label = label,
+                                selected = videoScaleMode == mode,
                                 onClick = { onSetVideoScaleMode(mode) },
-                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
-                                colors = sheetChipColors,
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    borderColor = auraColors.borderSubtle,
-                                    selectedBorderColor = auraColors.accent
-                                ),
-                                modifier = Modifier.testTag(tag)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag(tag)
                             )
                         }
                     }
                 }
+            }
 
-                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.55f), thickness = 0.6.dp)
-
-                // Voice-Driven English Closed Captions (Auto Language Detection + Offline Bundle)
-                Column(
+            // 3. Dedicated English Closed Captions Card (clean segmented Size & Style + crisp utility row)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(sectionBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            Text(
+                                text = "English CC",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.textPrimary
+                            )
+                            val detectedLang = subtitleTrack?.detectedLanguage?.takeIf { it.isNotBlank() }
+                            val badgeLabel = when {
+                                detectedLang != null -> detectedLang
+                                isOfflineDownloaded && subtitleTrack?.isFromOfflineBundle == true -> "Offline"
+                                else -> "Voice Auto"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = auraColors.accentSoft
                             ) {
-                                Text(
-                                    text = "English CC",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.textPrimary
-                                )
-                                val detectedLang = subtitleTrack?.detectedLanguage?.takeIf { it.isNotBlank() }
-                                val badgeLabel = when {
-                                    detectedLang != null -> detectedLang
-                                    isOfflineDownloaded && subtitleTrack?.isFromOfflineBundle == true -> "Offline"
-                                    else -> "Voice Auto"
-                                }
                                 Text(
                                     text = badgeLabel,
                                     fontFamily = JetBrainsMono,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = auraColors.accent
+                                    color = auraColors.accent,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
-                            val ccStatusText = when {
-                                !uiState.ccEnabled -> "Off · Auto-detects spoken voice language when enabled"
-                                subtitleTrack == null -> "Waiting for audio stream..."
-                                subtitleTrack.isGenerating -> {
-                                    val chunkProgress = if (subtitleTrack.totalChunks > 0) {
-                                        " (${subtitleTrack.completedChunks}/${subtitleTrack.totalChunks})"
-                                    } else {
-                                        ""
-                                    }
-                                    val lang = subtitleTrack.detectedLanguage?.takeIf { it.isNotBlank() }
-                                    if (lang != null) {
-                                        "Detected $lang · Syncing English CC$chunkProgress..."
-                                    } else {
-                                        "Detecting voice language & translating$chunkProgress..."
-                                    }
-                                }
-                                !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
-                                    subtitleTrack.errorMessage
-                                }
-                                subtitleTrack.cues.isNotEmpty() -> {
-                                    val sourceNote = when {
-                                        subtitleTrack.isFromOfflineBundle -> "Offline bundled"
-                                        subtitleTrack.sourceLabel.startsWith("API Key") -> subtitleTrack.sourceLabel
-                                        isFullyCached -> "Full video cached"
-                                        subtitleTrack.sourceLabel.isNotBlank() -> subtitleTrack.sourceLabel
-                                        else -> "Synced to voice"
-                                    }
-                                    "${subtitleTrack.cues.size} synced cues · $sourceNote"
-                                }
-                                else -> "Ready to detect spoken language and translate"
-                            }
-                            val isCcError = !subtitleTrack?.errorMessage.isNullOrBlank() &&
-                                (subtitleTrack?.cues?.isEmpty() != false) &&
-                                subtitleTrack?.isGenerating != true
-                            Text(
-                                text = ccStatusText,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 11.5.sp,
-                                color = if (isCcError) auraColors.danger else auraColors.textSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
                         }
-                        Switch(
-                            checked = uiState.ccEnabled,
-                            onCheckedChange = { enabled -> viewModel.setCcEnabled(enabled) },
-                            modifier = Modifier.testTag("more_cc_toggle")
+                        val ccStatusText = when {
+                            !uiState.ccEnabled -> "Off · Enable to auto-translate spoken audio"
+                            subtitleTrack == null -> "Waiting for audio track..."
+                            subtitleTrack.isGenerating -> {
+                                val chunkProgress = if (subtitleTrack.totalChunks > 0) {
+                                    " (${subtitleTrack.completedChunks}/${subtitleTrack.totalChunks})"
+                                } else {
+                                    ""
+                                }
+                                if (subtitleTrack.cues.isNotEmpty()) {
+                                    "Syncing live captions$chunkProgress..."
+                                } else {
+                                    "Listening & translating voice$chunkProgress..."
+                                }
+                            }
+                            !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
+                                subtitleTrack.errorMessage
+                            }
+                            subtitleTrack.cues.isNotEmpty() -> {
+                                val sourceNote = when {
+                                    subtitleTrack.isFromOfflineBundle -> "Offline"
+                                    subtitleTrack.sourceLabel.startsWith("API Key") -> subtitleTrack.sourceLabel
+                                    isFullyCached -> "Cached"
+                                    subtitleTrack.sourceLabel.isNotBlank() -> subtitleTrack.sourceLabel
+                                    else -> "Synced"
+                                }
+                                "${subtitleTrack.cues.size} cues · $sourceNote"
+                            }
+                            else -> "Ready for auto voice translation"
+                        }
+                        val isCcError = !subtitleTrack?.errorMessage.isNullOrBlank() &&
+                            (subtitleTrack?.cues?.isEmpty() != false) &&
+                            subtitleTrack?.isGenerating != true
+                        Text(
+                            text = ccStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontSize = 11.5.sp,
+                            color = if (isCcError) auraColors.danger else auraColors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Switch(
+                        checked = uiState.ccEnabled,
+                        onCheckedChange = { enabled -> viewModel.setCcEnabled(enabled) },
+                        modifier = Modifier.testTag("more_cc_toggle")
+                    )
+                }
 
-                    if (uiState.ccEnabled) {
+                if (uiState.ccEnabled) {
+                    // Size Segmented Bar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Size",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = auraColors.textSecondary,
+                            modifier = Modifier.width(38.dp)
+                        )
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(trackBg)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             com.aurastream.app.data.CcTextSize.entries.forEach { sizeOption ->
-                                val selected = uiState.ccTextSize == sizeOption
-                                Surface(
+                                MoreSegmentedOption(
+                                    label = sizeOption.label,
+                                    selected = uiState.ccTextSize == sizeOption,
                                     onClick = { viewModel.setCcTextSize(sizeOption) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) auraColors.accentSoft else auraColors.surface1.copy(alpha = 0.75f),
-                                    border = BorderStroke(
-                                        width = if (selected) 1.dp else 0.75.dp,
-                                        color = if (selected) auraColors.accent else auraColors.borderSubtle
-                                    ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 48.dp)
                                         .testTag("more_cc_size_${sizeOption.name.lowercase()}")
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = sizeOption.label,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) auraColors.accent else auraColors.textSecondary
-                                        )
-                                    }
-                                }
+                                )
                             }
                         }
+                    }
 
+                    // Style Segmented Bar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Style",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = auraColors.textSecondary,
+                            modifier = Modifier.width(38.dp)
+                        )
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(trackBg)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             com.aurastream.app.data.CcStyle.entries.forEach { styleOption ->
-                                val selected = uiState.ccStyle == styleOption
-                                Surface(
+                                MoreSegmentedOption(
+                                    label = styleOption.label,
+                                    selected = uiState.ccStyle == styleOption,
                                     onClick = { viewModel.setCcStyle(styleOption) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) auraColors.accentSoft else auraColors.surface1.copy(alpha = 0.75f),
-                                    border = BorderStroke(
-                                        width = if (selected) 1.dp else 0.75.dp,
-                                        color = if (selected) auraColors.accent else auraColors.borderSubtle
-                                    ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 48.dp)
                                         .testTag("more_cc_style_${styleOption.name.lowercase()}")
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = styleOption.label,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) auraColors.accent else auraColors.textSecondary
-                                        )
-                                    }
-                                }
+                                )
                             }
                         }
+                    }
 
-                        val isBusy = subtitleTrack?.isGenerating == true
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    // Compact Borderless Tonal Utility Actions (Position + Regenerate)
+                    val isBusy = subtitleTrack?.isGenerating == true
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = onEditCcPosition,
+                            shape = RoundedCornerShape(12.dp),
+                            color = auraColors.surface1,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("more_cc_edit_position")
                         ) {
-                            OutlinedButton(
-                                onClick = onEditCcPosition,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(0.8.dp, auraColors.accent.copy(alpha = 0.55f)),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            Row(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("more_cc_edit_position")
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.OpenWith,
@@ -6610,93 +6604,134 @@ private fun MoreControlsSheet(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Edit Position",
+                                    text = "Position",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = auraColors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = onRetrySubtitles,
-                                enabled = !isBusy,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(0.8.dp, auraColors.borderSubtle),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("more_cc_retry")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = null,
-                                    tint = auraColors.accent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = when {
-                                        isBusy -> "Generating..."
-                                        !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
-                                        else -> "Regenerate CC"
-                                    },
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = auraColors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    maxLines = 1
                                 )
                             }
                         }
 
-                        val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
-                        val needsPublicLiveKey = apiKeyPool.isPublicEdition && apiKeyPool.verifiedLiveCount == 0
-                        OutlinedButton(
-                            onClick = onOpenApiKeys,
+                        Surface(
+                            onClick = onRetrySubtitles,
+                            enabled = !isBusy,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(
-                                0.9.dp,
-                                if (needsPublicLiveKey || uiState.authMode == AuthMode.GUEST) {
-                                    auraColors.warning.copy(alpha = 0.7f)
-                                } else {
-                                    auraColors.borderSubtle
-                                }
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            color = auraColors.surface1,
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .weight(1f)
                                 .heightIn(min = 48.dp)
-                                .testTag("more_cc_manage_api_keys")
+                                .testTag("more_cc_retry")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        color = auraColors.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = auraColors.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = when {
+                                        isBusy -> "Syncing..."
+                                        !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
+                                        else -> "Regenerate"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
+
+                    // Sleek Settings Row for AI API Keys & Guide (replaces heavy 4th box button)
+                    val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
+                    val needsPublicLiveKey = apiKeyPool.isPublicEdition && apiKeyPool.verifiedLiveCount == 0
+                    val keyNeedsAttention = needsPublicLiveKey || uiState.authMode == AuthMode.GUEST
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .then(
+                                if (keyNeedsAttention) Modifier.background(auraColors.warning.copy(alpha = 0.10f))
+                                else Modifier
+                            )
+                            .clickable(onClick = onOpenApiKeys)
+                            .padding(horizontal = 8.dp, vertical = 8.dp)
+                            .testTag("more_cc_manage_api_keys"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Key,
                                 contentDescription = null,
-                                tint = if (needsPublicLiveKey || uiState.authMode == AuthMode.GUEST) auraColors.warning else auraColors.accent,
-                                modifier = Modifier.size(16.dp)
+                                tint = if (keyNeedsAttention) auraColors.warning else auraColors.accent,
+                                modifier = Modifier.size(17.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = when {
-                                    uiState.authMode == AuthMode.GUEST -> "Sign In Required · API Keys & Guide"
-                                    needsPublicLiveKey -> "Add Live Gemini / Groq Key (Required)"
-                                    apiKeyPool.keys.isEmpty() -> "AI API Keys (Gemini / Groq) & Guide"
-                                    else -> "AI API Keys (${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready)"
+                                    uiState.authMode == AuthMode.GUEST -> "Sign in for AI Keys & Guide"
+                                    needsPublicLiveKey -> "Add Live Gemini / Groq Key"
+                                    else -> "AI API Keys & Guide"
                                 },
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = auraColors.textPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    needsPublicLiveKey -> "Required"
+                                    apiKeyPool.keys.isEmpty() -> "Setup"
+                                    else -> "${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (keyNeedsAttention) auraColors.warning else auraColors.textMuted
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = auraColors.textMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
 
-            // Collapsible Advanced Section (hides Skip Intro, Sleep Timer, Loop EP, 1-EP Mode, CDN Mirror by default)
+            // 4. Collapsible Advanced Section
             val activeSummary = remember(
                 uiState.stopAfterOneEp,
                 uiState.loopSingleEpisode,
@@ -6705,9 +6740,9 @@ private fun MoreControlsSheet(
                 activeSleepMin
             ) {
                 buildList {
-                    if (uiState.loopSingleEpisode) add("Loop EP")
+                    if (uiState.loopSingleEpisode) add("Loop")
                     if (uiState.stopAfterOneEp) add("1-EP")
-                    if (!uiState.pictureInPictureEnabled) add("PiP Off")
+                    if (!uiState.pictureInPictureEnabled) add("No PiP")
                     if (uiState.autoSkipIntroSec > 0) add("Skip ${uiState.autoSkipIntroSec}s")
                     if (activeSleepMin > 0) add("Sleep ${activeSleepMin}m")
                 }.joinToString(" · ")
@@ -6718,10 +6753,9 @@ private fun MoreControlsSheet(
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(auraColors.surface2.copy(alpha = 0.55f))
-                    .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                    .background(sectionBg)
                     .clickable { showAdvancedOptions = !showAdvancedOptions }
-                    .padding(horizontal = 14.dp, vertical = 11.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
                     .testTag("more_advanced_options_toggle"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -6770,76 +6804,67 @@ private fun MoreControlsSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(auraColors.surface2.copy(alpha = 0.50f))
-                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
-                        .padding(13.dp),
+                        .background(sectionBg)
+                        .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Sleep Timer
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+                    // Sleep Timer (Single-row segmented control)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = if (activeSleepMin > 0) "Sleep (${activeSleepMin}m)" else "Sleep Timer",
-                            style = MaterialTheme.typography.labelLarge,
+                            text = if (activeSleepMin > 0) "Sleep Timer (${activeSleepMin}m left)" else "Sleep Timer",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                             color = auraColors.textSecondary
                         )
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(trackBg)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m").forEach { (mins, label) ->
                                 val selected = (mins == 0 && uiState.sleepTimerRemainingSec == 0) || (mins > 0 && activeSleepMin == mins)
-                                FilterChip(
+                                MoreSegmentedOption(
+                                    label = label,
                                     selected = selected,
                                     onClick = { viewModel.startSleepTimer(mins) },
-                                    label = { Text(label, fontSize = 11.sp, maxLines = 1) },
-                                    colors = sheetChipColors,
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = selected,
-                                        borderColor = auraColors.borderSubtle,
-                                        selectedBorderColor = auraColors.accent
-                                    )
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
                     }
 
-                    // Skip Intro
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+                    // Skip Intro (Single-row segmented control)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = "Skip Intro",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                             color = auraColors.textSecondary
                         )
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(trackBg)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             listOf(0 to "Off", 5 to "5s", 10 to "10s", 15 to "15s", 30 to "30s").forEach { (sec, label) ->
-                                val selected = uiState.autoSkipIntroSec == sec
-                                FilterChip(
-                                    selected = selected,
+                                MoreSegmentedOption(
+                                    label = label,
+                                    selected = uiState.autoSkipIntroSec == sec,
+                                    monospace = sec > 0,
                                     onClick = { viewModel.setAutoSkipIntro(sec) },
-                                    label = { Text(label, fontFamily = JetBrainsMono, fontSize = 10.5.sp, maxLines = 1) },
-                                    colors = sheetChipColors,
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = selected,
-                                        borderColor = auraColors.borderSubtle,
-                                        selectedBorderColor = auraColors.accent
-                                    )
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
                     }
+
+                    HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
 
                     // Loop Current Episode
                     Row(
@@ -6852,7 +6877,7 @@ private fun MoreControlsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                             Text(
-                                text = "Loop Current Episode",
+                                text = "Loop Episode",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = auraColors.textPrimary
@@ -6887,7 +6912,7 @@ private fun MoreControlsSheet(
                                 color = auraColors.textPrimary
                             )
                             Text(
-                                text = "Move to next drama after 1 episode on Home",
+                                text = "Advance to next drama after 1 episode",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = auraColors.textSecondary
                             )
@@ -6916,7 +6941,7 @@ private fun MoreControlsSheet(
                                 color = auraColors.textPrimary
                             )
                             Text(
-                                text = "Float video when switching apps",
+                                text = "Float video when leaving app",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = auraColors.textSecondary
                             )
@@ -6930,6 +6955,7 @@ private fun MoreControlsSheet(
 
                     // Compact CDN Mirror Switcher (Personal Edition only — hidden from Public Edition)
                     if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+                        HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -6979,6 +7005,48 @@ private fun MoreControlsSheet(
 }
 
 @Composable
+private fun MoreSegmentedOption(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    monospace: Boolean = false
+) {
+    val auraColors = LocalAuraColors.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(9.dp),
+        color = if (selected) {
+            if (auraColors.isDark) auraColors.accent else Color.White
+        } else {
+            Color.Transparent
+        },
+        shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
+        modifier = modifier.heightIn(min = 48.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = label,
+                fontFamily = if (monospace) JetBrainsMono else MaterialTheme.typography.labelMedium.fontFamily,
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = when {
+                    selected && auraColors.isDark -> auraColors.onAccent
+                    selected -> auraColors.accent
+                    else -> auraColors.textSecondary
+                },
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip
+            )
+        }
+    }
+}
+
+@Composable
 private fun MoreQuickActionTile(
     icon: ImageVector,
     label: String,
@@ -6992,30 +7060,40 @@ private fun MoreQuickActionTile(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = modifier
-            .heightIn(min = 66.dp)
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(14.dp))
-            .background(if (highlighted) auraColors.accentSoft else auraColors.surface2)
-            .border(
-                0.75.dp,
-                if (highlighted) auraColors.accent.copy(alpha = 0.55f) else auraColors.borderSubtle,
-                RoundedCornerShape(14.dp)
-            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp)
+            .padding(vertical = 4.dp, horizontal = 2.dp)
             .testTag(testTag)
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (highlighted) auraColors.accent else auraColors.textPrimary,
-            modifier = Modifier.size(20.dp)
-        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(
+                    if (highlighted) auraColors.accentSoft
+                    else if (auraColors.isDark) auraColors.surface2 else Color(0xFFF3F5F9)
+                )
+                .then(
+                    if (highlighted) Modifier.border(1.dp, auraColors.accent.copy(alpha = 0.5f), CircleShape)
+                    else Modifier
+                )
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (highlighted) auraColors.accent else auraColors.textPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
         Spacer(modifier = Modifier.height(5.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = if (highlighted) auraColors.accent else auraColors.textPrimary,
+            fontSize = 11.sp,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
+            color = if (highlighted) auraColors.accent else auraColors.textSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
