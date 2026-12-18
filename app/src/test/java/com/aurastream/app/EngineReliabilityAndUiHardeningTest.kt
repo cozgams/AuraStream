@@ -2793,4 +2793,169 @@ class EngineReliabilityAndUiHardeningTest {
             com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
         }
     }
+
+    @Test
+    fun geminiApiKeyPool_supportsAqKeysCurlExtractionAndUnsupportedPrefixHints() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+
+            // 1. Google AI Studio AQ. key format is detected as GEMINI and added cleanly
+            val sampleAq = "AQ.Ab8RN6L_testKey_0123456789abcdefgh"
+            assertEquals(
+                com.aurastream.app.data.AiKeyProvider.GEMINI,
+                com.aurastream.app.data.GeminiApiKeyPool.detectProviderFromKey(sampleAq)
+            )
+            val redactedAq = com.aurastream.app.data.GeminiApiKeyPool.redactSecrets("Error with $sampleAq in header")
+            assertFalse(redactedAq.contains("Ab8RN6L_testKey"))
+            assertTrue(redactedAq.contains("[REDACTED_KEY]"))
+
+            // 2. Smart cURL/JSON/env extraction pulls AQ. and AIza keys out of pasted snippets
+            val curlSnippet = """
+                curl "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent" \
+                  -H "x-goog-api-key: $sampleAq" \
+                  -H "Content-Type: application/json"
+            """.trimIndent()
+            val curlRes = com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context = context,
+                rawInput = curlSnippet,
+                customLabel = "CurlAQ"
+            )
+            assertEquals(1, curlRes.addedCount)
+            assertEquals(0, curlRes.invalidFormatCount)
+
+            val envAq = "AQ.Cd9XYZ_secondKey_9876543210ijklmn"
+            val aizaKey = "AIzaSyTestMixedPasteKey00001111222233"
+            val jsonRes = com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context = context,
+                rawInput = """{"GEMINI_API_KEY": "$envAq", "backup": "$aizaKey"}"""
+            )
+            assertEquals(2, jsonRes.addedCount)
+            assertEquals(0, jsonRes.invalidFormatCount)
+
+            // 3. Unsupported key prefixes produce targeted actionable guidance
+            assertTrue(
+                com.aurastream.app.data.GeminiApiKeyPool
+                    .classifyUnsupportedKeyPrefix("sk-proj-1234567890abcdef")
+                    .orEmpty()
+                    .contains("OpenAI/Anthropic", ignoreCase = true)
+            )
+            assertTrue(
+                com.aurastream.app.data.GeminiApiKeyPool
+                    .classifyUnsupportedKeyPrefix("sk_1234567890abcdef1234")
+                    .orEmpty()
+                    .contains("ElevenLabs", ignoreCase = true)
+            )
+            assertTrue(
+                com.aurastream.app.data.GeminiApiKeyPool
+                    .classifyUnsupportedKeyPrefix("hf_abcdef1234567890")
+                    .orEmpty()
+                    .contains("HuggingFace", ignoreCase = true)
+            )
+            assertTrue(
+                com.aurastream.app.data.GeminiApiKeyPool
+                    .classifyUnsupportedKeyPrefix("ghp_abcdef1234567890")
+                    .orEmpty()
+                    .contains("GitHub", ignoreCase = true)
+            )
+            assertTrue(
+                com.aurastream.app.data.GeminiApiKeyPool
+                    .classifyUnsupportedKeyPrefix("github_pat_abcdef1234567890")
+                    .orEmpty()
+                    .contains("GitHub", ignoreCase = true)
+            )
+            assertNull(com.aurastream.app.data.GeminiApiKeyPool.classifyUnsupportedKeyPrefix(sampleAq))
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun appUpdaterWebsiteCdnConstantsAndEditionManifestRoutingAreSafe() {
+        assertEquals("https://aurastream-app-store.pages.dev/release.json", AppUpdater.OFFICIAL_STORE_RELEASE_JSON_URL)
+        assertEquals("https://aurastream-app-store.pages.dev/download-apk", AppUpdater.OFFICIAL_WEBSITE_APK_URL)
+
+        val publicOnlyManifest = """
+            {
+              "tag_name": "v9.9.9",
+              "channel": "public",
+              "asset_name": "AuraStream_v9.9.9_public_ads_release.apk",
+              "download_url": "https://aurastream-app-store.pages.dev/download-apk",
+              "size": 9500000,
+              "body": "Public release"
+            }
+        """.trimIndent()
+        // Personal Edition must reject public-channel single-APK manifest
+        assertNull(
+            AppUpdater.parseLatestReleaseJson(
+                jsonText = publicOnlyManifest,
+                currentVersion = "0.1.208",
+                isPublicEdition = false
+            )
+        )
+        // Public Edition accepts it cleanly
+        val publicParsed = AppUpdater.parseLatestReleaseJson(
+            jsonText = publicOnlyManifest,
+            currentVersion = "0.1.208",
+            isPublicEdition = true
+        )
+        assertNotNull(publicParsed)
+        assertEquals("https://aurastream-app-store.pages.dev/download-apk", publicParsed!!.downloadUrl)
+
+        val multiAssetReleaseJson = """
+            {
+              "tag_name": "v9.9.9",
+              "assets": [
+                {
+                  "name": "AuraStream_v9.9.9_personal_release.apk",
+                  "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/AuraStream_v9.9.9_personal_release.apk",
+                  "size": 9400000
+                },
+                {
+                  "name": "AuraStream_v9.9.9_public_ads_release.apk",
+                  "browser_download_url": "https://aurastream-app-store.pages.dev/download-apk",
+                  "size": 9500000
+                }
+              ]
+            }
+        """.trimIndent()
+        val personalMulti = AppUpdater.parseLatestReleaseJson(
+            jsonText = multiAssetReleaseJson,
+            currentVersion = "0.1.208",
+            isPublicEdition = false
+        )
+        assertNotNull(personalMulti)
+        assertTrue(personalMulti!!.assetName.contains("personal"))
+    }
+
+    @Test
+    fun ccStylePersistsLocallyAndSubtitlesWrapAt34CharsAndBridge220MsGaps() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, accountKey = "test_cc_style_user")
+        try {
+            repo.saveVaultState(
+                repo.loadVaultState().copy(ccStyle = com.aurastream.app.data.CcStyle.HIGH_CONTRAST.name)
+            )
+            assertEquals(com.aurastream.app.data.CcStyle.HIGH_CONTRAST.name, repo.loadVaultState().ccStyle)
+
+            val wrapped = com.aurastream.app.data.VoiceSubtitleEngine.balanceSubtitleLines(
+                "Please tell me why you hid the contract from the board.",
+                maxLineChars = 34
+            )
+            val lines = wrapped.lines()
+            assertEquals(2, lines.size)
+            assertTrue("Lines should stay balanced under ~34 chars: $lines", lines.all { it.length <= 36 })
+
+            val cues = listOf(
+                com.aurastream.app.data.SubtitleCue(startMs = 1000L, endMs = 2500L, text = "Wait for me outside."),
+                com.aurastream.app.data.SubtitleCue(startMs = 2680L, endMs = 4200L, text = "I will not leave yet.")
+            )
+            val sanitized = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(cues)
+            assertEquals(2, sanitized.size)
+            // 180ms gap <= 220ms must be bridged cleanly to nextStart - 1
+            assertEquals(2679L, sanitized[0].endMs)
+        } finally {
+            context.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
 }

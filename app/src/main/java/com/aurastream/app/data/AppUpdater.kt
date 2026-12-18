@@ -40,8 +40,9 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
 /**
- * In-App One-Tap GitHub Release APK Auto-Updater.
- * Uses the public GitHub Releases API (no token required).
+ * In-App One-Tap Website & Cloudflare CDN APK Auto-Updater.
+ * Prioritizes free Cloudflare Pages & R2 endpoints (unlimited bandwidth, zero rate limits),
+ * falling back to GitHub web redirects before touching the rate-limited GitHub REST API.
  * This App Created by AAA. All rights reserved.
  */
 data class AppUpdateInfo(
@@ -81,9 +82,12 @@ enum class InstallLaunchResult {
 object AppUpdater {
     const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/cozgams/AuraStream/releases/latest"
     const val GITHUB_RELEASES_PAGE = "https://github.com/cozgams/AuraStream/releases/latest"
+    const val GITHUB_RELEASES_LATEST_REDIRECT_URL = "https://github.com/cozgams/AuraStream/releases/latest"
     const val OFFICIAL_APP_STORE_URL = "https://aurastream-app-store.pages.dev/"
     const val OFFICIAL_DOWNLOAD_PAGE_URL = "https://aurastream-app-store.pages.dev/download/"
+    const val OFFICIAL_STORE_RELEASE_JSON_URL = "https://aurastream-app-store.pages.dev/release.json"
     const val OFFICIAL_STORE_VERSION_JSON_URL = "https://aurastream-app-store.pages.dev/version.json"
+    const val OFFICIAL_WEBSITE_APK_URL = "https://aurastream-app-store.pages.dev/download-apk"
     const val OFFICIAL_APP_ADS_TXT_URL = "https://aurastream-app-store.pages.dev/app-ads.txt"
     const val CLOUDFLARE_R2_FALLBACK_APK_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
     const val CLOUDFLARE_R2_RELEASE_JSON_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json"
@@ -445,21 +449,43 @@ object AppUpdater {
         else -> null
     }
 
-    private suspend fun fetchStoreManifestFallback(
+    private data class WebsiteManifestProbe(
+        val update: AppUpdateInfo? = null,
+        val sawValidJson: Boolean = false,
+        val latestVersionName: String? = null,
+        val releaseNotes: String = "",
+        val publishedAt: String = ""
+    )
+
+    private suspend fun probeFreeWebsiteManifests(
         currentVersion: String,
         isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
-    ): AppUpdateInfo? {
-        val fallbackUrls = if (isPublicEdition) {
-            listOf(OFFICIAL_STORE_VERSION_JSON_URL, CLOUDFLARE_R2_RELEASE_JSON_URL)
+    ): WebsiteManifestProbe {
+        val manifestUrls = if (isPublicEdition) {
+            listOf(
+                OFFICIAL_STORE_RELEASE_JSON_URL,
+                CLOUDFLARE_R2_RELEASE_JSON_URL,
+                OFFICIAL_STORE_VERSION_JSON_URL
+            )
         } else {
-            listOf(OFFICIAL_STORE_VERSION_JSON_URL)
+            listOf(
+                OFFICIAL_STORE_VERSION_JSON_URL,
+                OFFICIAL_STORE_RELEASE_JSON_URL,
+                CLOUDFLARE_R2_RELEASE_JSON_URL
+            )
         }
+        var sawValidJson = false
+        var bestVersionName: String? = null
+        var bestNotes = ""
+        var bestPublishedAt = ""
         val callerJob = currentCoroutineContext()[Job]
-        for (manifestUrl in fallbackUrls) {
+
+        for (manifestUrl in manifestUrls) {
             currentCoroutineContext().ensureActive()
             val req = Request.Builder()
                 .url(manifestUrl)
                 .header("Accept", "application/json")
+                .header("Cache-Control", "no-cache")
                 .header("User-Agent", "AuraStream-Android/$currentVersion")
                 .get()
                 .build()
@@ -467,36 +493,224 @@ object AppUpdater {
             val cancelHandle = callerJob?.invokeOnCompletion { cause ->
                 if (cause != null) call.cancel()
             }
-            val parsed = try {
+            val bodyStr = try {
                 call.execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        parseLatestReleaseJson(
-                            jsonText = resp.body?.string().orEmpty(),
-                            currentVersion = currentVersion,
-                            isPublicEdition = isPublicEdition
-                        )
-                    } else {
-                        null
-                    }
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
                 }
             } catch (ce: CancellationException) {
                 call.cancel()
                 throw ce
             } catch (_: Throwable) {
                 currentCoroutineContext().ensureActive()
-                null
+                ""
             } finally {
                 cancelHandle?.dispose()
             }
-            if (parsed != null) return parsed
+            if (bodyStr.isBlank()) continue
+            val rootObj = runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull() ?: continue
+            sawValidJson = true
+
+            val rawTag = (rootObj["tag_name"]?.jsonPrimitive?.contentOrNull
+                ?: rootObj["version"]?.jsonPrimitive?.contentOrNull)
+                ?.trim()
+                .orEmpty()
+            val normalizedTag = normalizeVersion(rawTag)
+            if (normalizedTag.isNotBlank() &&
+                (bestVersionName == null || isNewerVersion(normalizedTag, bestVersionName))
+            ) {
+                bestVersionName = normalizedTag
+                bestNotes = (rootObj["body"]?.jsonPrimitive?.contentOrNull
+                    ?: rootObj["notes"]?.jsonPrimitive?.contentOrNull).orEmpty()
+                bestPublishedAt = rootObj["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            }
+
+            val parsed = parseLatestReleaseJson(
+                jsonText = bodyStr,
+                currentVersion = currentVersion,
+                isPublicEdition = isPublicEdition
+            )
+            if (parsed != null) {
+                return WebsiteManifestProbe(
+                    update = parsed,
+                    sawValidJson = true,
+                    latestVersionName = parsed.versionName,
+                    releaseNotes = parsed.releaseNotes,
+                    publishedAt = parsed.publishedAt
+                )
+            }
+        }
+        return WebsiteManifestProbe(
+            update = null,
+            sawValidJson = sawValidJson,
+            latestVersionName = bestVersionName,
+            releaseNotes = bestNotes,
+            publishedAt = bestPublishedAt
+        )
+    }
+
+    private suspend fun verifyHeadApkContentLength(url: String, currentVersion: String): Long? {
+        val callerJob = currentCoroutineContext()[Job]
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "AuraStream-Android/$currentVersion")
+            .head()
+            .build()
+        val call = client(15L).newCall(req)
+        val cancelHandle = callerJob?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val len = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                len
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
+            null
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun resolveDirectVersionUpdate(
+        remoteVersionName: String,
+        currentVersion: String,
+        isPublicEdition: Boolean,
+        releaseNotes: String = "",
+        publishedAt: String = ""
+    ): AppUpdateInfo? {
+        val cleanRemote = normalizeVersion(remoteVersionName)
+        if (cleanRemote.isBlank() || !isNewerVersion(cleanRemote, currentVersion)) return null
+        val assetName = if (isPublicEdition) {
+            "AuraStream_v${cleanRemote}_public_ads_release.apk"
+        } else {
+            "AuraStream_v${cleanRemote}_personal_release.apk"
+        }
+        val candidateUrls = if (isPublicEdition) {
+            listOf(
+                OFFICIAL_WEBSITE_APK_URL,
+                CLOUDFLARE_R2_FALLBACK_APK_URL,
+                "https://github.com/cozgams/AuraStream/releases/download/v$cleanRemote/$assetName"
+            )
+        } else {
+            listOf(
+                "https://github.com/cozgams/AuraStream/releases/download/v$cleanRemote/$assetName"
+            )
+        }
+        for (url in candidateUrls) {
+            val len = verifyHeadApkContentLength(url, currentVersion)
+            if (len != null) {
+                return AppUpdateInfo(
+                    versionName = cleanRemote,
+                    tagName = "v$cleanRemote",
+                    title = "AuraStream v$cleanRemote",
+                    releaseNotes = sanitizeReleaseNotes(releaseNotes),
+                    downloadUrl = url,
+                    assetName = assetName,
+                    sizeBytes = len,
+                    publishedAt = publishedAt,
+                    htmlUrl = if (isPublicEdition) OFFICIAL_DOWNLOAD_PAGE_URL else "https://github.com/cozgams/AuraStream/releases/tag/v$cleanRemote"
+                )
+            }
         }
         return null
     }
 
+    private suspend fun resolveGitHubWebRedirectVersion(currentVersion: String): String? {
+        val callerJob = currentCoroutineContext()[Job]
+        val noRedirectClient = client(15L).newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val req = Request.Builder()
+            .url(GITHUB_RELEASES_LATEST_REDIRECT_URL)
+            .header("User-Agent", "AuraStream-Android/$currentVersion")
+            .head()
+            .build()
+        val call = noRedirectClient.newCall(req)
+        val cancelHandle = callerJob?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
+                val location = resp.header("Location").orEmpty()
+                val idx = location.indexOf("/releases/tag/")
+                if (idx >= 0) {
+                    location.substring(idx + "/releases/tag/".length)
+                        .substringBefore('?')
+                        .substringBefore('#')
+                        .trim()
+                        .takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
+            null
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
     suspend fun checkForUpdate(
-        currentVersion: String = BuildConfig.VERSION_NAME
+        currentVersion: String = BuildConfig.VERSION_NAME,
+        isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
     ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+
+        // 1. Check our free Cloudflare website & R2 CDN manifests FIRST (zero rate limits, free bandwidth).
+        val websiteProbe = probeFreeWebsiteManifests(currentVersion, isPublicEdition)
+        if (websiteProbe.update != null) {
+            return@withContext Result.success(websiteProbe.update)
+        }
+        if (websiteProbe.sawValidJson) {
+            val remoteVer = websiteProbe.latestVersionName
+            if (isPublicEdition) {
+                // Public Edition manifest on aurastream-app-store.pages.dev / R2 is authoritative.
+                return@withContext Result.success(null)
+            }
+            if (!remoteVer.isNullOrBlank()) {
+                if (!isNewerVersion(remoteVer, currentVersion)) {
+                    return@withContext Result.success(null)
+                }
+                val directPersonal = resolveDirectVersionUpdate(
+                    remoteVersionName = remoteVer,
+                    currentVersion = currentVersion,
+                    isPublicEdition = false,
+                    releaseNotes = websiteProbe.releaseNotes,
+                    publishedAt = websiteProbe.publishedAt
+                )
+                if (directPersonal != null) {
+                    return@withContext Result.success(directPersonal)
+                }
+            }
+        }
+
+        // 2. GitHub Web redirect lookup (bypasses api.github.com's 60 req/hr REST limit completely).
+        val redirectedTag = resolveGitHubWebRedirectVersion(currentVersion)
+        if (!redirectedTag.isNullOrBlank()) {
+            if (!isNewerVersion(redirectedTag, currentVersion)) {
+                return@withContext Result.success(null)
+            }
+            val directUpdate = resolveDirectVersionUpdate(
+                remoteVersionName = redirectedTag,
+                currentVersion = currentVersion,
+                isPublicEdition = isPublicEdition
+            )
+            if (directUpdate != null) {
+                return@withContext Result.success(directUpdate)
+            }
+        }
+
+        // 3. Final fallback: GitHub Releases REST API (only hit if both website CDN and web redirect fail).
         val request = Request.Builder()
             .url(GITHUB_LATEST_RELEASE_API)
             .header("Accept", "application/vnd.github+json")
@@ -508,18 +722,18 @@ object AppUpdater {
             if (cause != null) call.cancel()
         }
         try {
-            val primaryResult = try {
+            try {
                 call.execute().use { response ->
                     when (response.code) {
                         200 -> {
                             val body = response.body?.string().orEmpty()
-                            Result.success(parseLatestReleaseJson(body, currentVersion))
+                            Result.success(parseLatestReleaseJson(body, currentVersion, isPublicEdition))
                         }
-                        404 -> Result.success(fetchStoreManifestFallback(currentVersion))
-                        403 -> fetchStoreManifestFallback(currentVersion)?.let { Result.success(it) }
-                            ?: Result.failure(IllegalStateException("GitHub API rate limit reached. Try again in a moment."))
-                        else -> fetchStoreManifestFallback(currentVersion)?.let { Result.success(it) }
-                            ?: Result.failure(IllegalStateException("Update server returned HTTP ${response.code}"))
+                        404 -> Result.success(null)
+                        403, 429 -> Result.failure(
+                            IllegalStateException("Update check temporarily busy. Open aurastream-app-store.pages.dev to download.")
+                        )
+                        else -> Result.failure(IllegalStateException("Update server returned HTTP ${response.code}"))
                     }
                 }
             } catch (ce: CancellationException) {
@@ -527,10 +741,8 @@ object AppUpdater {
                 throw ce
             } catch (err: Throwable) {
                 currentCoroutineContext().ensureActive()
-                val fallback = fetchStoreManifestFallback(currentVersion)
-                if (fallback != null) Result.success(fallback) else Result.failure(err)
+                Result.failure(err)
             }
-            primaryResult
         } finally {
             cancelHandle?.dispose()
         }
@@ -626,176 +838,195 @@ object AppUpdater {
         }
         runCatching { tempMetaFile.writeText(expectedPartSig) }
 
-        val maxAttempts = 3
-        var attempt = 0
+        val mirrorUrls = buildList {
+            add(update.downloadUrl)
+            if (update.downloadUrl.equals(CLOUDFLARE_R2_FALLBACK_APK_URL, ignoreCase = true)) {
+                add(OFFICIAL_WEBSITE_APK_URL)
+            } else if (update.downloadUrl.equals(OFFICIAL_WEBSITE_APK_URL, ignoreCase = true)) {
+                add(CLOUDFLARE_R2_FALLBACK_APK_URL)
+            }
+        }
+
+        val maxAttemptsPerUrl = 3
         var lastError: Throwable? = null
-        var rangeResetUsed = false
         val downloadClient = client(60L)
 
-        while (attempt < maxAttempts) {
-            currentCoroutineContext().ensureActive()
-            var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
-            if (existingBytes == 0L && !tempMetaFile.exists()) {
-                runCatching { tempMetaFile.writeText(expectedPartSig) }
+        for ((urlIdx, activeDownloadUrl) in mirrorUrls.withIndex()) {
+            if (urlIdx > 0) {
+                // Switched to fallback mirror — start fresh so bytes from different sources are never mixed.
+                tempFile.delete()
+                tempMetaFile.delete()
+                runCatching { tempMetaFile.writeText("$activeDownloadUrl|${update.sizeBytes}") }
             }
-            val reqBuilder = Request.Builder()
-                .url(update.downloadUrl)
-                .header("Accept", "application/octet-stream")
-                .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
-                .get()
-            if (existingBytes > 0L) {
-                reqBuilder.header("Range", "bytes=$existingBytes-")
-            }
-            val call = downloadClient.newCall(reqBuilder.build())
-            val finished = AtomicBoolean(false)
-            var bodyCancelWatcher: Job? = null
-            try {
-                val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
-                    cont.invokeOnCancellation { call.cancel() }
-                    call.enqueue(object : okhttp3.Callback {
-                        override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                            if (cont.isActive) {
-                                cont.resumeWith(Result.failure(e))
-                            }
-                        }
+            var attempt = 0
+            var rangeResetUsed = false
 
-                        override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
-                            if (cont.isActive) {
-                                cont.resume(response) { _, value, _ ->
-                                    runCatching { value.close() }
+            while (attempt < maxAttemptsPerUrl) {
+                currentCoroutineContext().ensureActive()
+                var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
+                val activePartSig = "$activeDownloadUrl|${update.sizeBytes}"
+                if (existingBytes == 0L && !tempMetaFile.exists()) {
+                    runCatching { tempMetaFile.writeText(activePartSig) }
+                }
+                val reqBuilder = Request.Builder()
+                    .url(activeDownloadUrl)
+                    .header("Accept", "application/vnd.android.package-archive, application/octet-stream")
+                    .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+                    .get()
+                if (existingBytes > 0L) {
+                    reqBuilder.header("Range", "bytes=$existingBytes-")
+                }
+                val call = downloadClient.newCall(reqBuilder.build())
+                val finished = AtomicBoolean(false)
+                var bodyCancelWatcher: Job? = null
+                try {
+                    val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
+                        cont.invokeOnCancellation { call.cancel() }
+                        call.enqueue(object : okhttp3.Callback {
+                            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                                if (cont.isActive) {
+                                    cont.resumeWith(Result.failure(e))
                                 }
-                            } else {
-                                runCatching { response.close() }
+                            }
+
+                            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                                if (cont.isActive) {
+                                    cont.resume(response) { _, value, _ ->
+                                        runCatching { value.close() }
+                                    }
+                                } else {
+                                    runCatching { response.close() }
+                                }
+                            }
+                        })
+                    }
+                    val callerJob = currentCoroutineContext()[Job]
+                    bodyCancelWatcher = callerJob?.let { parentJob ->
+                        CoroutineScope(parentJob).launch(
+                            context = Dispatchers.Unconfined,
+                            start = CoroutineStart.UNDISPATCHED
+                        ) {
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                if (!finished.get()) {
+                                    call.cancel()
+                                }
                             }
                         }
-                    })
-                }
-                val callerJob = currentCoroutineContext()[Job]
-                bodyCancelWatcher = callerJob?.let { parentJob ->
-                    CoroutineScope(parentJob).launch(
-                        context = Dispatchers.Unconfined,
-                        start = CoroutineStart.UNDISPATCHED
-                    ) {
-                        try {
-                            awaitCancellation()
-                        } finally {
-                            if (!finished.get()) {
-                                call.cancel()
-                            }
-                        }
                     }
-                }
-                var retryImmediately = false
-                response.use { resp ->
-                    if (resp.code == 416 && existingBytes > 0L && !rangeResetUsed) {
-                        rangeResetUsed = true
-                        tempFile.delete()
-                        tempMetaFile.delete()
-                        runCatching { tempMetaFile.writeText(expectedPartSig) }
-                        existingBytes = 0L
-                        retryImmediately = true
-                        return@use
-                    }
-                    if (resp.code == 416) {
-                        tempFile.delete()
-                        tempMetaFile.delete()
-                    }
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        throw IllegalStateException("Download failed (HTTP ${resp.code})")
-                    }
-                    val body = resp.body ?: throw IllegalStateException("Empty APK response")
-                    val contentRangeHeader = resp.header("Content-Range")
-                    if (resp.code == 206 && existingBytes > 0L && !isMatchingPartialContentRange(contentRangeHeader, existingBytes)) {
-                        tempFile.delete()
-                        tempMetaFile.delete()
-                        if (!rangeResetUsed) {
+                    var retryImmediately = false
+                    response.use { resp ->
+                        if (resp.code == 416 && existingBytes > 0L && !rangeResetUsed) {
                             rangeResetUsed = true
-                            runCatching { tempMetaFile.writeText(expectedPartSig) }
+                            tempFile.delete()
+                            tempMetaFile.delete()
+                            runCatching { tempMetaFile.writeText(activePartSig) }
                             existingBytes = 0L
                             retryImmediately = true
                             return@use
                         }
-                        throw java.io.IOException("Server returned mismatched Content-Range while resuming APK download")
-                    }
-                    val isAppend = resp.code == 206 && existingBytes > 0L
-                    val remainingLen = body.contentLength()
-                    val expectedTotalBytes = when {
-                        isAppend && remainingLen > 0L -> existingBytes + remainingLen
-                        remainingLen > 0L -> remainingLen
-                        else -> update.sizeBytes
-                    }
-                    var downloaded = if (isAppend) existingBytes else 0L
-                    var lastEmitMs = (System.nanoTime() / 1_000_000L) - 150L
-                    if (isAppend && expectedTotalBytes > 0L) {
-                        val resumePct = ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
-                        onProgress(downloaded, expectedTotalBytes, resumePct)
-                        lastEmitMs = System.nanoTime() / 1_000_000L
-                    }
+                        if (resp.code == 416) {
+                            tempFile.delete()
+                            tempMetaFile.delete()
+                        }
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            throw IllegalStateException("Download failed (HTTP ${resp.code})")
+                        }
+                        val body = resp.body ?: throw IllegalStateException("Empty APK response")
+                        val contentRangeHeader = resp.header("Content-Range")
+                        if (resp.code == 206 && existingBytes > 0L && !isMatchingPartialContentRange(contentRangeHeader, existingBytes)) {
+                            tempFile.delete()
+                            tempMetaFile.delete()
+                            if (!rangeResetUsed) {
+                                rangeResetUsed = true
+                                runCatching { tempMetaFile.writeText(activePartSig) }
+                                existingBytes = 0L
+                                retryImmediately = true
+                                return@use
+                            }
+                            throw java.io.IOException("Server returned mismatched Content-Range while resuming APK download")
+                        }
+                        val isAppend = resp.code == 206 && existingBytes > 0L
+                        val remainingLen = body.contentLength()
+                        val expectedTotalBytes = when {
+                            isAppend && remainingLen > 0L -> existingBytes + remainingLen
+                            remainingLen > 0L -> remainingLen
+                            else -> update.sizeBytes
+                        }
+                        var downloaded = if (isAppend) existingBytes else 0L
+                        var lastEmitMs = (System.nanoTime() / 1_000_000L) - 150L
+                        if (isAppend && expectedTotalBytes > 0L) {
+                            val resumePct = ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
+                            onProgress(downloaded, expectedTotalBytes, resumePct)
+                            lastEmitMs = System.nanoTime() / 1_000_000L
+                        }
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile, isAppend).use { output ->
-                            val buffer = ByteArray(32 * 1024)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                if (read > 0) {
-                                    output.write(buffer, 0, read)
-                                    downloaded += read
-                                    val now = System.nanoTime() / 1_000_000L
-                                    if (now - lastEmitMs >= 150L) {
-                                        lastEmitMs = now
-                                        val pct = if (expectedTotalBytes > 0L) {
-                                            ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
-                                        } else {
-                                            0
+                        body.byteStream().use { input ->
+                            FileOutputStream(tempFile, isAppend).use { output ->
+                                val buffer = ByteArray(32 * 1024)
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    if (read > 0) {
+                                        output.write(buffer, 0, read)
+                                        downloaded += read
+                                        val now = System.nanoTime() / 1_000_000L
+                                        if (now - lastEmitMs >= 150L) {
+                                            lastEmitMs = now
+                                            val pct = if (expectedTotalBytes > 0L) {
+                                                ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
+                                            } else {
+                                                0
+                                            }
+                                            onProgress(downloaded, expectedTotalBytes, pct)
                                         }
-                                        onProgress(downloaded, expectedTotalBytes, pct)
                                     }
                                 }
+                                output.flush()
                             }
-                            output.flush()
                         }
-                    }
 
-                    if (expectedTotalBytes > 0L && downloaded < expectedTotalBytes) {
-                        throw java.io.IOException("Incomplete APK download ($downloaded / $expectedTotalBytes bytes)")
-                    }
-                    if (!verifyApkPackageMatches(context, tempFile)) {
-                        tempFile.delete()
-                        tempMetaFile.delete()
-                        throw IllegalStateException("Downloaded APK failed integrity or edition check")
-                    }
-                    if (!tempFile.renameTo(finalFile)) {
-                        if (finalFile.exists()) finalFile.delete()
-                        if (!tempFile.renameTo(finalFile)) {
-                            tempFile.copyTo(finalFile, overwrite = true)
-                            tempFile.delete()
+                        if (expectedTotalBytes > 0L && downloaded < expectedTotalBytes) {
+                            throw java.io.IOException("Incomplete APK download ($downloaded / $expectedTotalBytes bytes)")
                         }
+                        if (!verifyApkPackageMatches(context, tempFile)) {
+                            tempFile.delete()
+                            tempMetaFile.delete()
+                            throw IllegalStateException("Downloaded APK failed integrity or edition check")
+                        }
+                        if (!tempFile.renameTo(finalFile)) {
+                            if (finalFile.exists()) finalFile.delete()
+                            if (!tempFile.renameTo(finalFile)) {
+                                tempFile.copyTo(finalFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                        }
+                        tempMetaFile.delete()
+                        val finalSize = finalFile.length()
+                        onProgress(finalSize, finalSize, 100)
+                        return@withContext Result.success(finalFile)
                     }
+                    if (retryImmediately) continue
+                    attempt++
+                } catch (ce: CancellationException) {
+                    call.cancel()
+                    tempFile.delete()
                     tempMetaFile.delete()
-                    val finalSize = finalFile.length()
-                    onProgress(finalSize, finalSize, 100)
-                    return@withContext Result.success(finalFile)
+                    throw ce
+                } catch (t: Throwable) {
+                    call.cancel()
+                    currentCoroutineContext().ensureActive()
+                    lastError = t
+                    attempt++
+                    if (attempt < maxAttemptsPerUrl) {
+                        kotlinx.coroutines.delay(500L * attempt)
+                    }
+                } finally {
+                    finished.set(true)
+                    bodyCancelWatcher?.cancel()
                 }
-                if (retryImmediately) continue
-                attempt++
-            } catch (ce: CancellationException) {
-                call.cancel()
-                tempFile.delete()
-                tempMetaFile.delete()
-                throw ce
-            } catch (t: Throwable) {
-                call.cancel()
-                currentCoroutineContext().ensureActive()
-                lastError = t
-                attempt++
-                if (attempt < maxAttempts) {
-                    kotlinx.coroutines.delay(500L * attempt)
-                }
-            } finally {
-                finished.set(true)
-                bodyCancelWatcher?.cancel()
             }
         }
         if ((tempFile.exists() && tempFile.length() == 0L) ||

@@ -3,6 +3,7 @@ package com.aurastream.app.ui.components
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -31,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -40,10 +42,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.aurastream.app.R
 import com.aurastream.app.data.AiKeyProvider
 import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyPoolSnapshot
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.ui.theme.GoogleBrandColors
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 
@@ -198,57 +202,75 @@ fun ApiKeyOnboardingDialog(
                     }
                 }
 
-                // Guest sign-in CTA banner
+                // Guest sign-in CTA banner with official Google Identity styling
                 if (authMode == AuthMode.GUEST) {
+                    val googleBtnBg = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBg else GoogleBrandColors.ButtonLightBg
+                    val googleBtnBorder = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBorder else GoogleBrandColors.ButtonLightBorder
+                    val googleBtnText = if (auraColors.isDark) GoogleBrandColors.ButtonDarkText else GoogleBrandColors.ButtonLightText
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = auraColors.accentSoft,
                         border = BorderStroke(0.9.dp, auraColors.accent.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = null,
-                                tint = auraColors.accent,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Sign in required for AI CC",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = auraColors.textPrimary
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Person,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(18.dp)
                                 )
-                                Text(
-                                    text = "Google Sign-In backs up your API keys and CC settings automatically.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = auraColors.textSecondary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Sign in with Google to use AI CC",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                    Text(
+                                        text = "Auto-backs up your API keys and CC settings to the cloud.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = auraColors.textSecondary
+                                    )
+                                }
                             }
-                            Button(
+                            Surface(
                                 onClick = onSignInToUnlock,
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = auraColors.accent,
-                                    contentColor = auraColors.onAccent
-                                ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(11.dp),
+                                color = googleBtnBg,
+                                border = BorderStroke(1.dp, googleBtnBorder),
                                 modifier = Modifier
+                                    .fillMaxWidth()
                                     .heightIn(min = 48.dp)
                                     .testTag("onboarding_sign_in_btn")
                             ) {
-                                Text(
-                                    text = "Sign In",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.ic_google_g),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Connect Google Account",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = googleBtnText
+                                    )
+                                }
                             }
                         }
                     }
@@ -259,7 +281,7 @@ fun ApiKeyOnboardingDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ProviderGuideCard(
                         provider = AiKeyProvider.GEMINI,
-                        description = "Free Google AI Studio tier (AIza...). Great for multi-language drama captions.",
+                        description = "Free Google AI Studio tier (AIza... or AQ....). Great for multi-language drama captions.",
                         buttonLabel = "Get Free Gemini Key",
                         buttonTag = "onboarding_get_gemini_btn",
                         onOpenSite = {
@@ -302,7 +324,7 @@ fun ApiKeyOnboardingDialog(
                 OutlinedTextField(
                     value = rawKeyInput,
                     onValueChange = { rawKeyInput = it },
-                    label = { Text("Paste Gemini (AIza...) or Groq (gsk_...) key(s)") },
+                    label = { Text("Paste Gemini (AIza... / AQ....) or Groq (gsk_...)") },
                     minLines = 1,
                     maxLines = 3,
                     visualTransformation = if (showRawInput || rawKeyInput.contains('\n')) {
@@ -330,7 +352,7 @@ fun ApiKeyOnboardingDialog(
                 )
 
                 Text(
-                    text = "Tip: Paste multiple keys separated by spaces or new lines to enable automatic quota failover.",
+                    text = "Tip: Paste a raw key, full cURL/JSON snippet, or multiple keys for auto-failover.",
                     style = MaterialTheme.typography.labelSmall,
                     color = auraColors.textMuted
                 )

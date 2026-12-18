@@ -58,7 +58,7 @@ enum class AiKeyProvider(
     GEMINI(
         label = "Gemini",
         consoleUrl = "https://aistudio.google.com/apikey",
-        keyPrefixHint = "AIza..."
+        keyPrefixHint = "AIza... / AQ...."
     ),
     GROQ(
         label = "Groq Whisper",
@@ -231,7 +231,9 @@ object GeminiApiKeyPool {
         ModelSpec("gemini-4-hydrogen", "LOW"),
         ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
         ModelSpec("gemini-3.8-flash", "LOW"),
-        ModelSpec("gemini-flash-latest", null)
+        ModelSpec("gemini-flash-latest", null),
+        ModelSpec("gemini-2.5-flash", null),
+        ModelSpec("gemini-2.5-flash-lite", null)
     )
 
     internal data class RestCallResult(
@@ -253,7 +255,13 @@ object GeminiApiKeyPool {
         val failureCount: Int = 0
     )
 
-    private val SECRET_KEY_REGEX = Regex("""(?:AIza[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z_\-]{10,}|Bearer\s+[0-9A-Za-z._\-]{10,})""", RegexOption.IGNORE_CASE)
+    private val SECRET_KEY_REGEX = Regex(
+        """(?:AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z._\-]{12,}|gsk_[0-9A-Za-z_\-]{10,}|Bearer\s+[0-9A-Za-z._\-]{10,})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EMBEDDED_PROVIDER_KEY_REGEX = Regex(
+        """(AIza[0-9A-Za-z_\-]{16,}|AQ\.[0-9A-Za-z._\-]{16,}|gsk_[0-9A-Za-z_\-]{16,})"""
+    )
     private val SPLIT_DELIMITERS_REGEX = Regex("""[\r\n,;\s]+""")
     private val NOISE_PREFIX_TOKENS = setOf("bearer", "authorization", "authorization:", "token", "key", "apikey", "api_key")
     private val GROQ_HALLUCINATION_PHRASES = listOf(
@@ -510,8 +518,27 @@ object GeminiApiKeyPool {
         return null
     }
 
+    fun classifyUnsupportedKeyPrefix(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase(Locale.US)
+        return when {
+            lower.contains("github_pat_") || Regex("""(?:^|[\s"'])ghp_[0-9A-Za-z]{8,}""").containsMatchIn(trimmed) ->
+                "GitHub tokens are not AI keys. Use a free Gemini (AIza... / AQ....) or Groq (gsk_...) key."
+            Regex("""(?:^|[\s"'])sk-[0-9A-Za-z_\-]{8,}""").containsMatchIn(trimmed) ->
+                "OpenAI/Anthropic (sk-...) keys are not supported here. Use a free Gemini (AIza... / AQ....) or Groq (gsk_...) key."
+            Regex("""(?:^|[\s"'])sk_[0-9A-Za-z_\-]{8,}""").containsMatchIn(trimmed) ->
+                "ElevenLabs (sk_...) is voice/TTS only and is not supported for AI CC. Use Gemini (AIza... / AQ....) or Groq (gsk_...)."
+            Regex("""(?:^|[\s"'])hf_[0-9A-Za-z_\-]{8,}""").containsMatchIn(trimmed) ->
+                "HuggingFace (hf_...) keys are not supported. Use a free Gemini (AIza... / AQ....) or Groq (gsk_...) key."
+            else -> null
+        }
+    }
+
     private fun normalizeBulkKeyToken(rawToken: String): String {
-        val stripped = rawToken.trim().trim('"', '\'', '`', ' ')
+        val stripped = rawToken.trim().trim('"', '\'', '`', ' ', ',', ';')
+        val embeddedMatch = EMBEDDED_PROVIDER_KEY_REGEX.find(stripped)?.value
+        if (!embeddedMatch.isNullOrBlank()) return embeddedMatch
         val eqIdx = stripped.indexOf('=')
         if (eqIdx in 1 until (stripped.length - 1)) {
             val rhs = stripped.substring(eqIdx + 1).trim().trim('"', '\'', '`', ' ')
@@ -521,15 +548,31 @@ object GeminiApiKeyPool {
     }
 
     /**
-     * Adds one or multiple Gemini / Groq API keys into the per-account encrypted vault.
+     * Adds one or multiple Gemini (`AIza...` / `AQ....`) or Groq (`gsk_...`) API keys into
+     * the per-account encrypted vault, including smart extraction from cURL/JSON/env/URL pastes.
      */
     fun addKeys(context: Context, rawInput: String, customLabel: String = ""): AddKeysResult {
         initialize(context)
-        val tokens = SPLIT_DELIMITERS_REGEX.split(rawInput)
-            .map { normalizeBulkKeyToken(it) }
-            .filter { token ->
-                token.isNotEmpty() && token.lowercase(Locale.US) !in NOISE_PREFIX_TOKENS
-            }
+        val trimmedInput = rawInput.trim()
+        val looksLikeSnippet = trimmedInput.contains('{') ||
+            trimmedInput.contains("curl", ignoreCase = true) ||
+            trimmedInput.contains("://") ||
+            trimmedInput.contains("x-goog-api-key", ignoreCase = true) ||
+            trimmedInput.contains("?key=", ignoreCase = true)
+        val embeddedMatches = if (looksLikeSnippet) {
+            EMBEDDED_PROVIDER_KEY_REGEX.findAll(trimmedInput).map { it.value }.toList()
+        } else {
+            emptyList()
+        }
+        val tokens = if (embeddedMatches.isNotEmpty()) {
+            embeddedMatches
+        } else {
+            SPLIT_DELIMITERS_REGEX.split(rawInput)
+                .map { normalizeBulkKeyToken(it) }
+                .filter { token ->
+                    token.isNotEmpty() && token.lowercase(Locale.US) !in NOISE_PREFIX_TOKENS
+                }
+        }
 
         var added = 0
         var duplicates = 0
@@ -995,9 +1038,12 @@ object GeminiApiKeyPool {
                         "invalid_api_key" in lower ||
                         "expired" in lower
                     )) -> {
-                ApiKeyHealthStatus.INVALID to (
-                    cleanSnippet.ifBlank { "Dead or invalid API key (HTTP $code)" }
-                )
+                val fallbackMsg = if (code == 401 || code == 403) {
+                    "Key unauthorized (HTTP $code). New Google AQ. keys can take ~60s to activate."
+                } else {
+                    "Dead or invalid API key (HTTP $code)"
+                }
+                ApiKeyHealthStatus.INVALID to cleanSnippet.ifBlank { fallbackMsg }
             }
             else -> {
                 ApiKeyHealthStatus.ERROR to (

@@ -1140,7 +1140,7 @@ object VoiceSubtitleEngine {
             }
             if (nextStart != Long.MAX_VALUE) {
                 val gapMs = nextStart - endMs
-                if (gapMs in 2L..160L) {
+                if (gapMs in 2L..220L) {
                     endMs = nextStart - 1L
                 }
             }
@@ -1264,14 +1264,14 @@ object VoiceSubtitleEngine {
         }
         val joined = cleanedLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
         if (joined.isEmpty() || PURE_NON_SPEECH_LINE_REGEX.matches(joined)) return ""
-        return balanceSubtitleLines(joined, maxLineChars = 38)
+        return balanceSubtitleLines(joined, maxLineChars = 34)
     }
 
     /**
      * Wraps a single long caption into two visually balanced lines (Netflix/YouTube style),
      * preferring clause punctuation breaks and penalizing single-word orphan lines.
      */
-    internal fun balanceSubtitleLines(text: String, maxLineChars: Int = 38): String {
+    internal fun balanceSubtitleLines(text: String, maxLineChars: Int = 34): String {
         val single = text.replace(Regex("\\s+"), " ").trim()
         if (single.length <= maxLineChars) return single
         val words = single.split(' ')

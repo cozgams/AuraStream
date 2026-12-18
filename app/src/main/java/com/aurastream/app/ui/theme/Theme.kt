@@ -29,6 +29,20 @@ val JetBrainsMono = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Normal)
 )
 
+object GoogleBrandColors {
+    val Blue = Color(0xFF4285F4)
+    val ActionBlue = Color(0xFF1A73E8)
+    val Red = Color(0xFFEA4335)
+    val Yellow = Color(0xFFFBBC05)
+    val Green = Color(0xFF34A853)
+    val ButtonLightBg = Color(0xFFFFFFFF)
+    val ButtonLightBorder = Color(0xFFDADCE0)
+    val ButtonLightText = Color(0xFF1F1F1F)
+    val ButtonDarkBg = Color(0xFF131314)
+    val ButtonDarkBorder = Color(0xFF8E918F)
+    val ButtonDarkText = Color(0xFFE3E3E3)
+}
+
 @Immutable
 data class AuraExtendedColors(
     val isDark: Boolean,

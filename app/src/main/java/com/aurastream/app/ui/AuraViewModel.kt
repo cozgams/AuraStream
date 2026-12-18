@@ -189,6 +189,7 @@ data class AuraUiState(
     val pictureInPictureEnabled: Boolean = true,
     val ccEnabled: Boolean = true,
     val ccTextSize: CcTextSize = CcTextSize.MEDIUM,
+    val ccStyle: CcStyle = CcStyle.STUDIO,
     val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
     val ccPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
     val subtitleTracks: Map<String, EpisodeSubtitleTrack> = emptyMap(),
@@ -454,6 +455,7 @@ class AuraViewModel(
                 pictureInPictureEnabled = vault.pictureInPictureEnabled,
                 ccEnabled = vault.ccEnabled,
                 ccTextSize = runCatching { CcTextSize.valueOf(vault.ccTextSize) }.getOrDefault(CcTextSize.MEDIUM),
+                ccStyle = runCatching { CcStyle.valueOf(vault.ccStyle) }.getOrDefault(CcStyle.STUDIO),
                 ccPosX = VoiceSubtitleEngine.clampCcPosition(vault.ccPosX, vault.ccPosY).first,
                 ccPosY = VoiceSubtitleEngine.clampCcPosition(vault.ccPosX, vault.ccPosY).second
             )
@@ -960,6 +962,7 @@ class AuraViewModel(
             pictureInPictureEnabled = s.pictureInPictureEnabled,
             ccEnabled = s.ccEnabled,
             ccTextSize = s.ccTextSize.name,
+            ccStyle = s.ccStyle.name,
             ccPosX = s.ccPosX,
             ccPosY = s.ccPosY
         )
@@ -6181,10 +6184,16 @@ class AuraViewModel(
         val activeBatchCcJob = batchOfflineCcJob
         batchOfflineCcJob = null
         activeBatchCcJob?.cancel()
-        val offlineSnapshot = _uiState.value.offlineEpisodes
-        val offlineKeys = offlineSnapshot.map { "${it.videoId}:${it.epNum}" }.toSet()
+        val currentSnap = _uiState.value
+        val offlineSnapshot = currentSnap.offlineEpisodes
+        val offlineBundleTracks = currentSnap.subtitleTracks.values.filter { it.isFromOfflineBundle }
+        val offlineKeys = (
+            offlineSnapshot.map { "${it.videoId}:${it.epNum}" } +
+                offlineBundleTracks.map { "${it.videoId}:${it.epNum}" }
+            ).toSet()
         val cancelledCcJobs = cancelOfflineSubtitleJobs(offlineKeys)
         offlineSnapshot.forEach { ep -> VoiceSubtitleEngine.evictFromMemory(ep.videoId, ep.epNum) }
+        offlineBundleTracks.forEach { track -> VoiceSubtitleEngine.evictFromMemory(track.videoId, track.epNum) }
         pausedDownloadKeys.clear()
         pendingQualityByKey.clear()
         autoQueuedNextKeys.clear()
@@ -6382,6 +6391,12 @@ class AuraViewModel(
         scheduleCloudSettingsSync()
     }
 
+    fun setCcStyle(style: CcStyle) {
+        if (_uiState.value.ccStyle == style) return
+        _uiState.update { it.copy(ccStyle = style) }
+        saveLocalOnly()
+    }
+
     fun setCcPosition(x: Float, y: Float) {
         val (safeX, safeY) = VoiceSubtitleEngine.clampCcPosition(x, y)
         val cur = _uiState.value
@@ -6427,13 +6442,19 @@ class AuraViewModel(
                     syncAllLocalKeysToCloudIfSignedIn()
                     scheduleCloudSettingsSync()
                 }
+                val unsupportedHint = if (totalAdded == 0 && res.rejectedDeadCount == 0 && !res.capReached && res.duplicateCount == 0) {
+                    GeminiApiKeyPool.classifyUnsupportedKeyPrefix(rawInput)
+                } else {
+                    null
+                }
                 val verifyError = when {
                     totalAdded == 0 && res.rejectedDeadCount > 0 ->
                         res.lastErrorMessage?.takeIf { it.isNotBlank() }
                             ?: "Dead or invalid API key rejected. Provide a live Gemini or Groq key."
                     totalAdded == 0 && res.capReached -> "Maximum 30 API keys reached"
                     totalAdded == 0 && res.duplicateCount > 0 -> "API key already exists in your pool"
-                    totalAdded == 0 -> "Enter a valid Gemini (AIza...) or Groq (gsk_...) key (20+ chars)"
+                    !unsupportedHint.isNullOrBlank() -> unsupportedHint
+                    totalAdded == 0 -> "Enter a valid Gemini (AIza... / AQ....) or Groq (gsk_...) key (20+ chars)"
                     else -> null
                 }
                 _uiState.update { it.copy(lastApiKeyVerifyError = verifyError) }

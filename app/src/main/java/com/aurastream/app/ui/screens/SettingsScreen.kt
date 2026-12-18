@@ -380,6 +380,45 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Caption style",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = auraColors.textSecondary,
+                                    modifier = Modifier.padding(end = 4.dp)
+                                )
+                                CcStyle.entries.forEach { styleOption ->
+                                    val selected = uiState.ccStyle == styleOption
+                                    Surface(
+                                        onClick = { viewModel.setCcStyle(styleOption) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) auraColors.accentSoft else auraColors.surface2,
+                                        border = BorderStroke(
+                                            width = if (selected) 1.dp else 0.75.dp,
+                                            color = if (selected) auraColors.accent else auraColors.borderSubtle
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_cc_style_${styleOption.name.lowercase()}")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = styleOption.label,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (selected) auraColors.accent else auraColors.textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             val isCustomCcPos = kotlin.math.abs(uiState.ccPosX - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X) > 0.01f ||
                                 kotlin.math.abs(uiState.ccPosY - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y) > 0.01f
                             Row(

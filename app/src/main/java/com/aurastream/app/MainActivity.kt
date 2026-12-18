@@ -87,9 +87,12 @@ import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadForegroundService
 import com.aurastream.app.data.DramaTranslator
+import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.GoogleCredentialAuthHelper
+import com.aurastream.app.data.GoogleInteractiveOutcome
 import com.aurastream.app.data.LocalAccountStore
 import com.aurastream.app.data.LocalSession
+import com.aurastream.app.data.RestoredCloudApiKey
 import com.aurastream.app.data.ThemePreference
 import com.aurastream.app.data.WifiTurboController
 import com.aurastream.app.ui.components.ApiKeyOnboardingDialog
@@ -313,6 +316,7 @@ fun AuraStreamRoot() {
     val accountStore = remember(context) { LocalAccountStore(context) }
     val rootScope = rememberCoroutineScope()
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
+    var suppressAutoSignIn by remember { mutableStateOf(false) }
     val currentLocal = localSession
 
     when {
@@ -327,8 +331,10 @@ fun AuraStreamRoot() {
                                 "APPLICATION_KEY missing from CreationExtras"
                             }
                             val activeFirebaseUid = if (latestLocal.mode == AuthMode.GOOGLE) {
-                                runCatching { FirebaseAuth.getInstance().currentUser?.uid }
+                                runCatching { FirebaseAuth.getInstance().currentUser }
                                     .getOrNull()
+                                    ?.takeUnless { it.isAnonymous }
+                                    ?.uid
                                     ?.takeIf { it.isNotBlank() }
                             } else {
                                 null
@@ -351,20 +357,89 @@ fun AuraStreamRoot() {
                     }
                 )
                 LaunchedEffect(currentLocal.accountKey, currentLocal.mode) {
-                    if (currentLocal.mode == AuthMode.GOOGLE &&
-                        runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull().isNullOrBlank()
-                    ) {
-                        val recovered = runCatching {
-                            GoogleCredentialAuthHelper.attemptAutoSignIn(context)
-                        }.getOrNull()
-                        if (recovered != null) {
-                            vm.attachFirebaseUidIfNeeded(recovered.uid)
+                    if (currentLocal.mode == AuthMode.GOOGLE) {
+                        val currentFbUser = runCatching { FirebaseAuth.getInstance().currentUser }
+                            .getOrNull()
+                            ?.takeUnless { it.isAnonymous }
+                        val fbUid = currentFbUser?.uid?.takeIf { it.isNotBlank() }
+                        if (fbUid == null) {
+                            val recovered = runCatching {
+                                GoogleCredentialAuthHelper.attemptAutoSignIn(context)
+                            }.getOrNull()
+                            if (recovered != null) {
+                                val expectedKey = "google_${recovered.uid}"
+                                if (expectedKey != currentLocal.accountKey) {
+                                    localSession = accountStore.signInGoogleAccount(
+                                        uid = recovered.uid,
+                                        email = recovered.email,
+                                        displayName = recovered.displayName
+                                    )
+                                } else {
+                                    vm.attachFirebaseUidIfNeeded(recovered.uid)
+                                }
+                            }
+                        } else {
+                            val expectedKey = "google_$fbUid"
+                            if (expectedKey != currentLocal.accountKey) {
+                                localSession = accountStore.signInGoogleAccount(
+                                    uid = fbUid,
+                                    email = currentFbUser.email.orEmpty(),
+                                    displayName = currentFbUser.displayName.orEmpty()
+                                )
+                            } else {
+                                vm.attachFirebaseUidIfNeeded(fbUid)
+                            }
                         }
                     }
                 }
                 AuraStreamApp(
                     viewModel = vm,
+                    onConnectGoogleAccount = {
+                        rootScope.launch {
+                            when (val outcome = GoogleCredentialAuthHelper.launchInteractiveSignIn(context)) {
+                                is GoogleInteractiveOutcome.Success -> {
+                                    suppressAutoSignIn = false
+                                    val oldKey = latestLocal.accountKey
+                                    val appCtx = context.applicationContext
+                                    val keysToMigrate = withContext(Dispatchers.IO) {
+                                        GeminiApiKeyPool.exportKeysForCloudSync()
+                                    }
+                                    val googleSession = accountStore.signInGoogleAccount(
+                                        uid = outcome.identity.uid,
+                                        email = outcome.identity.email,
+                                        displayName = outcome.identity.displayName
+                                    )
+                                    withContext(Dispatchers.IO) {
+                                        AuraRepository(appCtx, accountKey = googleSession.accountKey)
+                                            .mergeFromAccount(oldKey)
+                                        if (keysToMigrate.isNotEmpty()) {
+                                            GeminiApiKeyPool.setActiveAccount(appCtx, googleSession.accountKey)
+                                            GeminiApiKeyPool.importKeysFromCloud(
+                                                appCtx,
+                                                keysToMigrate.map { k ->
+                                                    RestoredCloudApiKey(
+                                                        id = k.id,
+                                                        label = k.label,
+                                                        providerName = k.providerName,
+                                                        plainKey = k.plainKey,
+                                                        maskedPreview = k.maskedPreview,
+                                                        keyFingerprint = k.keyFingerprint,
+                                                        enabled = k.enabled,
+                                                        addedAtMs = k.addedAtMs
+                                                    )
+                                                }
+                                            )
+                                        }
+                                    }
+                                    localSession = googleSession
+                                }
+                                is GoogleInteractiveOutcome.Error -> vm.showToast(outcome.message)
+                                GoogleInteractiveOutcome.Cancelled -> Unit
+                            }
+                        }
+                    },
                     onSignOutSession = {
+                        suppressAutoSignIn = true
                         vm.prepareForSignOut()
                         rootScope.launch {
                             withContext(NonCancellable) {
@@ -389,15 +464,17 @@ fun AuraStreamRoot() {
                         controller.isAppearanceLightNavigationBars = true
                     }
                 }
-                val autoGoogleIdentity = runCatching {
-                    GoogleCredentialAuthHelper.attemptAutoSignIn(context)
-                }.getOrNull()
-                if (autoGoogleIdentity != null && localSession == null) {
-                    localSession = accountStore.signInGoogleAccount(
-                        uid = autoGoogleIdentity.uid,
-                        email = autoGoogleIdentity.email,
-                        displayName = autoGoogleIdentity.displayName
-                    )
+                if (!suppressAutoSignIn) {
+                    val autoGoogleIdentity = runCatching {
+                        GoogleCredentialAuthHelper.attemptAutoSignIn(context)
+                    }.getOrNull()
+                    if (autoGoogleIdentity != null && localSession == null) {
+                        localSession = accountStore.signInGoogleAccount(
+                            uid = autoGoogleIdentity.uid,
+                            email = autoGoogleIdentity.email,
+                            displayName = autoGoogleIdentity.displayName
+                        )
+                    }
                 }
             }
             AuraStreamTheme(
@@ -406,6 +483,7 @@ fun AuraStreamRoot() {
             ) {
                 AuthScreen(
                     onLocalSessionStarted = { session ->
+                        suppressAutoSignIn = false
                         localSession = session
                     }
                 )
@@ -417,6 +495,7 @@ fun AuraStreamRoot() {
 @Composable
 fun AuraStreamApp(
     viewModel: AuraViewModel,
+    onConnectGoogleAccount: () -> Unit = {},
     onSignOutSession: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -847,6 +926,7 @@ fun AuraStreamApp(
                                         viewModel = viewModel,
                                         initialTab = ProfileCollectionTab.FAVORITES,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
+                                        onConnectGoogleAccount = onConnectGoogleAccount,
                                         onSignOutSession = onSignOutSession
                                     )
                                 }
@@ -903,7 +983,7 @@ fun AuraStreamApp(
                     onAddAndVerifyKeys = { raw, label -> viewModel.addGeminiApiKeys(raw, label) },
                     onSignInToUnlock = {
                         viewModel.dismissApiKeyOnboarding()
-                        onSignOutSession()
+                        onConnectGoogleAccount()
                     },
                     onDismiss = { viewModel.dismissApiKeyOnboarding() }
                 )

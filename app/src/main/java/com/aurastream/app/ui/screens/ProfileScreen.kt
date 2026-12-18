@@ -64,6 +64,7 @@ import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.components.pruneUnusedAvatarFiles
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.components.savePickedAvatarToLocalFile
+import com.aurastream.app.ui.theme.GoogleBrandColors
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +155,7 @@ fun ProfileScreen(
     viewModel: AuraViewModel,
     initialTab: ProfileCollectionTab = ProfileCollectionTab.FAVORITES,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
+    onConnectGoogleAccount: () -> Unit = {},
     onSignOutSession: () -> Unit = {}
 ) {
     val auraColors = LocalAuraColors.current
@@ -1112,6 +1114,66 @@ fun ProfileScreen(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                if (uiState.authMode != AuthMode.GOOGLE) {
+                    item(key = "profile_connect_google_card") {
+                        val googleBtnBg = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBg else GoogleBrandColors.ButtonLightBg
+                        val googleBtnBorder = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBorder else GoogleBrandColors.ButtonLightBorder
+                        val googleBtnText = if (auraColors.isDark) GoogleBrandColors.ButtonDarkText else GoogleBrandColors.ButtonLightText
+                        Surface(
+                            onClick = onConnectGoogleAccount,
+                            shape = RoundedCornerShape(16.dp),
+                            color = googleBtnBg,
+                            border = BorderStroke(1.dp, googleBtnBorder),
+                            shadowElevation = if (auraColors.isDark) 0.dp else 1.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("profile_connect_google_button")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.ic_google_g),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "Connect Google Account",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = googleBtnText
+                                        )
+                                        Text(
+                                            text = "Auto-sync API keys, CC settings & watchlist",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = auraColors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Connect Google Account",
+                                    tint = GoogleBrandColors.Blue,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                         }
                     }

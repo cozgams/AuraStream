@@ -96,6 +96,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1158,6 +1159,7 @@ fun HomeFeedScreen(
             cleanViewMode = uiState.playbackLocked,
             ccEnabled = uiState.ccEnabled,
             ccTextSize = uiState.ccTextSize,
+            ccStyle = uiState.ccStyle,
             ccPosX = uiState.ccPosX,
             ccPosY = uiState.ccPosY,
             isEditingCcPosition = isEditingCcPosition,
@@ -1528,6 +1530,7 @@ fun HomeFeedScreen(
                 initialX = uiState.ccPosX,
                 initialY = uiState.ccPosY,
                 ccTextSize = uiState.ccTextSize,
+                ccStyle = uiState.ccStyle,
                 previewText = activeCuePreview,
                 bottomDockOffset = if (contextItems != null) 0.dp else 72.dp,
                 onSave = { newX, newY ->
@@ -3349,6 +3352,7 @@ private fun ActivePlayerOverlayLayer(
     cleanViewMode: Boolean,
     ccEnabled: Boolean,
     ccTextSize: com.aurastream.app.data.CcTextSize,
+    ccStyle: com.aurastream.app.data.CcStyle,
     ccPosX: Float,
     ccPosY: Float,
     isEditingCcPosition: Boolean,
@@ -3924,6 +3928,7 @@ private fun ActivePlayerOverlayLayer(
                     timelineState = timelineState,
                     cleanViewMode = isClean,
                     ccTextSize = ccTextSize,
+                    ccStyle = ccStyle,
                     modifier = Modifier.align(
                         BiasAlignment(
                             horizontalBias = (clampedCcX * 2f - 1f).coerceIn(-1f, 1f),
@@ -4148,8 +4153,10 @@ private fun YouTubeStyleSubtitleOverlay(
     timelineState: PlaybackTimelineState,
     cleanViewMode: Boolean,
     ccTextSize: com.aurastream.app.data.CcTextSize = com.aurastream.app.data.CcTextSize.MEDIUM,
+    ccStyle: com.aurastream.app.data.CcStyle = com.aurastream.app.data.CcStyle.STUDIO,
     modifier: Modifier = Modifier
 ) {
+    val auraColors = LocalAuraColors.current
     val activePosMs = if (timelineState.isScrubbing) {
         timelineState.scrubPreviewSec.toLong() * 1000L
     } else {
@@ -4164,9 +4171,9 @@ private fun YouTubeStyleSubtitleOverlay(
         subtitleTrack.isGenerating && subtitleTrack.cues.isEmpty() -> {
             val langPart = subtitleTrack.detectedLanguage.takeIf { it.isNotBlank() }
             if (langPart != null) {
-                "Detected $langPart · Translating to English CC..."
+                "Detected $langPart · Translating to English CC"
             } else {
-                "Detecting spoken language · Generating English CC..."
+                "Detecting voice language for English CC"
             }
         }
         !cleanViewMode && !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
@@ -4179,36 +4186,106 @@ private fun YouTubeStyleSubtitleOverlay(
     AnimatedContent(
         targetState = captionText to isStatusOnly,
         transitionSpec = {
-            fadeIn(animationSpec = tween(85)) togetherWith fadeOut(animationSpec = tween(70))
+            fadeIn(animationSpec = tween(90)) togetherWith fadeOut(animationSpec = tween(70))
         },
         modifier = modifier,
         label = "youtube_cc_cue_transition"
     ) { (text, statusOnly) ->
         if (!text.isNullOrBlank()) {
+            val isDialogueBlock = !statusOnly && text.lines().any { it.trimStart().startsWith("- ") }
+            val cueAlignment = if (isDialogueBlock) TextAlign.Start else TextAlign.Center
+            val pillBg = when {
+                statusOnly -> Color(0xB8090B10)
+                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> Color.Transparent
+                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
+                else -> Color(0xD6090B10)
+            }
+            val pillBorder = when {
+                statusOnly -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.16f))
+                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> null
+                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> BorderStroke(0.9.dp, Color(0x66FACC15))
+                else -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.14f))
+            }
+            val cueTextColor = when {
+                statusOnly -> Color.White.copy(alpha = 0.92f)
+                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
+                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> Color(0xFFFFFDF7)
+                else -> Color.White
+            }
+            val cueShadow = when {
+                statusOnly -> PLAYER_CINEMA_SHADOW
+                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> Shadow(
+                    color = Color(0xFA000000),
+                    offset = Offset(0f, 2f),
+                    blurRadius = 10f
+                )
+                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> null
+                else -> PLAYER_CINEMA_SHADOW
+            }
             Box(
                 modifier = Modifier
-                    .widthIn(max = 360.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (statusOnly) Color(0x9E08080A) else Color(0xD608080A))
-                    .padding(horizontal = 12.dp, vertical = if (statusOnly) 4.dp else 6.dp)
+                    .widthIn(max = 368.dp)
+                    .clip(RoundedCornerShape(if (statusOnly) 50 else 8))
+                    .background(pillBg)
+                    .then(
+                        if (pillBorder != null) {
+                            Modifier.border(pillBorder, RoundedCornerShape(if (statusOnly) 50 else 8))
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(
+                        horizontal = if (statusOnly) 11.dp else 13.dp,
+                        vertical = if (statusOnly) 5.dp else 6.dp
+                    )
                     .testTag("youtube_cc_overlay"),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = text,
-                    style = TextStyle(
-                        fontSize = if (statusOnly) 11.5.sp else ccTextSize.fontSp.sp,
-                        lineHeight = if (statusOnly) 15.sp else ccTextSize.lineHeightSp.sp,
-                        fontWeight = if (statusOnly) FontWeight.Medium else FontWeight.SemiBold,
-                        color = if (statusOnly) Color.White.copy(alpha = 0.88f) else Color.White,
-                        textAlign = TextAlign.Center,
-                        shadow = PLAYER_CINEMA_SHADOW
-                    ),
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.testTag(if (statusOnly) "youtube_cc_status_text" else "youtube_cc_cue_text")
-                )
+                if (statusOnly) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ClosedCaption,
+                            contentDescription = null,
+                            tint = if (subtitleTrack.isGenerating) auraColors.accent else auraColors.warning,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = text,
+                            style = TextStyle(
+                                fontSize = 11.5.sp,
+                                lineHeight = 14.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = cueTextColor,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                shadow = cueShadow
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("youtube_cc_status_text")
+                        )
+                    }
+                } else {
+                    Text(
+                        text = text,
+                        style = TextStyle(
+                            fontSize = ccTextSize.fontSp.sp,
+                            lineHeight = ccTextSize.lineHeightSp.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.15.sp,
+                            color = cueTextColor,
+                            textAlign = cueAlignment,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            shadow = cueShadow
+                        ),
+                        textAlign = cueAlignment,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("youtube_cc_cue_text")
+                    )
+                }
             }
         }
     }
@@ -4219,6 +4296,7 @@ private fun CcPositionEditorOverlay(
     initialX: Float,
     initialY: Float,
     ccTextSize: com.aurastream.app.data.CcTextSize,
+    ccStyle: com.aurastream.app.data.CcStyle,
     previewText: String?,
     bottomDockOffset: androidx.compose.ui.unit.Dp,
     onSave: (Float, Float) -> Unit,
@@ -4308,6 +4386,16 @@ private fun CcPositionEditorOverlay(
                     )
                 }
         ) {
+            val previewBg = when (ccStyle) {
+                com.aurastream.app.data.CcStyle.CINEMA -> Color(0x52000000)
+                com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
+                com.aurastream.app.data.CcStyle.STUDIO -> Color(0xE008080A)
+            }
+            val previewTextColor = when (ccStyle) {
+                com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
+                com.aurastream.app.data.CcStyle.CINEMA -> Color(0xFFFFFDF7)
+                com.aurastream.app.data.CcStyle.STUDIO -> Color.White
+            }
             Box(
                 modifier = Modifier
                     .align(
@@ -4317,15 +4405,15 @@ private fun CcPositionEditorOverlay(
                         )
                     )
                     .onSizeChanged { previewSize = it }
-                    .widthIn(max = 360.dp)
+                    .widthIn(max = 368.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xE008080A))
+                    .background(previewBg)
                     .border(
                         width = 1.5.dp,
                         color = if (isSnappedCenter) auraColors.accent else Color.White.copy(alpha = 0.85f),
                         shape = RoundedCornerShape(8.dp)
                     )
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .padding(horizontal = 13.dp, vertical = 7.dp)
                     .testTag("cc_pos_drag_box"),
                 contentAlignment = Alignment.Center
             ) {
@@ -4339,12 +4427,13 @@ private fun CcPositionEditorOverlay(
                             fontSize = ccTextSize.fontSp.sp,
                             lineHeight = ccTextSize.lineHeightSp.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
+                            color = previewTextColor,
                             textAlign = TextAlign.Center,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
                             shadow = PLAYER_CINEMA_SHADOW
                         ),
                         textAlign = TextAlign.Center,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
                     Row(
@@ -4369,7 +4458,7 @@ private fun CcPositionEditorOverlay(
             }
         }
 
-        // Top Floating Control Bar (Center, Reset, Done)
+        // Top Floating Control Bar (Quick Presets + Center, Reset, Done)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -4401,6 +4490,48 @@ private fun CcPositionEditorOverlay(
                     fontWeight = FontWeight.SemiBold,
                     color = auraColors.accent
                 )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf(
+                    Triple("Bottom", 0.50f, VoiceSubtitleEngine.DEFAULT_CC_POS_Y),
+                    Triple("Middle", 0.50f, 0.50f),
+                    Triple("Upper", 0.50f, 0.18f)
+                ).forEach { (presetLabel, px, py) ->
+                    val activePreset = kotlin.math.abs(draftX - px) < 0.03f && kotlin.math.abs(draftY - py) < 0.04f
+                    Surface(
+                        onClick = {
+                            rawX = px
+                            rawY = py
+                            draftX = px
+                            draftY = py
+                            wasSnappedCenter = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (activePreset) auraColors.accent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.07f),
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (activePreset) auraColors.accent else Color.White.copy(alpha = 0.16f)
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("cc_pos_preset_${presetLabel.lowercase()}")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = presetLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (activePreset) FontWeight.Bold else FontWeight.Medium,
+                                color = if (activePreset) Color.White else Color.White.copy(alpha = 0.82f)
+                            )
+                        }
+                    }
+                }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -6414,6 +6545,38 @@ private fun MoreControlsSheet(
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
                                             text = sizeOption.label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) auraColors.accent else auraColors.textSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            com.aurastream.app.data.CcStyle.entries.forEach { styleOption ->
+                                val selected = uiState.ccStyle == styleOption
+                                Surface(
+                                    onClick = { viewModel.setCcStyle(styleOption) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) auraColors.accentSoft else auraColors.surface1.copy(alpha = 0.75f),
+                                    border = BorderStroke(
+                                        width = if (selected) 1.dp else 0.75.dp,
+                                        color = if (selected) auraColors.accent else auraColors.borderSubtle
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("more_cc_style_${styleOption.name.lowercase()}")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = styleOption.label,
                                             fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                             color = if (selected) auraColors.accent else auraColors.textSecondary

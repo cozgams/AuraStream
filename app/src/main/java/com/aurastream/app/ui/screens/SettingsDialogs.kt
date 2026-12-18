@@ -636,12 +636,18 @@ internal fun SettingsUpdateDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val sourceLabel = when {
+                    dialogUpdate.downloadUrl.contains("pages.dev", ignoreCase = true) ||
+                        dialogUpdate.downloadUrl.contains("r2.dev", ignoreCase = true) -> "Official Store CDN (Free)"
+                    else -> "Official Release"
+                }
                 Text(
                     text = buildString {
                         append("Current: v${BuildConfig.VERSION_NAME}")
                         if (dialogUpdate.sizeBytes > 0L) {
-                            append(" · Size: ${formatBytes(dialogUpdate.sizeBytes)}")
+                            append(" · ${formatBytes(dialogUpdate.sizeBytes)}")
                         }
+                        append(" · $sourceLabel")
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = auraColors.textMuted

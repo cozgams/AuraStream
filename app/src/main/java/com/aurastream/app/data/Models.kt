@@ -313,6 +313,12 @@ enum class CcTextSize(val label: String, val fontSp: Float, val lineHeightSp: Fl
     LARGE("Large", 17f, 22f)
 }
 
+enum class CcStyle(val label: String) {
+    STUDIO("Studio"),
+    CINEMA("Cinema"),
+    HIGH_CONTRAST("Contrast")
+}
+
 data class NetDiagReport(
     val verdict: String,
     val summary: String,

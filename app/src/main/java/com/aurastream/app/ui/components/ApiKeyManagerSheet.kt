@@ -493,7 +493,7 @@ fun ApiKeyManagerSheet(
                 OutlinedTextField(
                     value = rawKeysInput,
                     onValueChange = { rawKeysInput = it },
-                    label = { Text("Paste Gemini (AIza...) or Groq (gsk_...) key(s)") },
+                    label = { Text("Paste Gemini (AIza... / AQ....) or Groq (gsk_...)") },
                     minLines = 1,
                     maxLines = 4,
                     visualTransformation = if (showRawInput || rawKeysInput.contains('\n')) {

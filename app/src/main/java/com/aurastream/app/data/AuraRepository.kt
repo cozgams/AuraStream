@@ -57,6 +57,7 @@ data class PersistedVaultState(
     val pictureInPictureEnabled: Boolean = true,
     val ccEnabled: Boolean = true,
     val ccTextSize: String = CcTextSize.MEDIUM.name,
+    val ccStyle: String = CcStyle.STUDIO.name,
     val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
     val ccPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
 )
@@ -506,7 +507,8 @@ class AuraRepository internal constructor(
                 .distinctBy { it.lowercase() }
                 .take(20),
             offlineEpisodes = mergedOffline,
-            episodeReminders = mergedReminders
+            episodeReminders = mergedReminders,
+            ccStyle = if (target.ccStyle == CcStyle.STUDIO.name) source.ccStyle else target.ccStyle
         )
         saveVaultState(merged)
         return merged

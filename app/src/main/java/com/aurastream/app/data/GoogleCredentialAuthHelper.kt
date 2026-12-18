@@ -117,14 +117,27 @@ object GoogleCredentialAuthHelper {
         }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: return GoogleInteractiveOutcome.Error("Google Sign-In configuration is missing from this build.")
 
+        val credentialManager = CredentialManager.create(context.applicationContext)
         val signInOption = GetSignInWithGoogleOption.Builder(clientId).build()
         val request = GetCredentialRequest.Builder()
             .addCredentialOption(signInOption)
             .build()
 
         return try {
-            val credentialManager = CredentialManager.create(context.applicationContext)
-            val response = credentialManager.getCredential(activity, request)
+            val response = try {
+                credentialManager.getCredential(activity, request)
+            } catch (noCred: NoCredentialException) {
+                Log.w(TAG, "GetSignInWithGoogleOption found no credential; retrying GetGoogleIdOption fallback", noCred)
+                val fallbackOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(clientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(fallbackOption)
+                    .build()
+                credentialManager.getCredential(activity, fallbackRequest)
+            }
             val credential = response.credential
             if (credential !is CustomCredential ||
                 credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
@@ -149,15 +162,33 @@ object GoogleCredentialAuthHelper {
             GoogleInteractiveOutcome.Cancelled
         } catch (ce: CancellationException) {
             throw ce
+        } catch (_: NoCredentialException) {
+            GoogleInteractiveOutcome.Error(
+                "No Google account found on this device. Add one in Android Settings or sign in with Email."
+            )
         } catch (e: GetCredentialException) {
             Log.e(TAG, "Google Credential Manager error", e)
-            GoogleInteractiveOutcome.Error(
-                e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
-                    ?: "Google Sign-In failed. Check Google Play Services on your device."
-            )
+            val rawMsg = e.errorMessage?.toString().orEmpty()
+            val friendly = when {
+                rawMsg.contains("10:", ignoreCase = true) || rawMsg.contains("developer_error", ignoreCase = true) ->
+                    "Google Sign-In verification failed (SHA-1/OAuth config). Try again or use Email."
+                rawMsg.contains("network", ignoreCase = true) ->
+                    "Network error while contacting Google. Check your connection and try again."
+                rawMsg.isNotBlank() -> rawMsg.take(140)
+                else -> "Google Sign-In failed. Check Google Play Services on your device."
+            }
+            GoogleInteractiveOutcome.Error(friendly)
         } catch (e: Exception) {
             Log.e(TAG, "Google sign-in failed", e)
-            GoogleInteractiveOutcome.Error(e.message?.take(120) ?: "Unable to complete Google Sign-In.")
+            val msg = e.message.orEmpty()
+            val friendly = when {
+                msg.contains("network", ignoreCase = true) ->
+                    "Network error connecting to Firebase. Check your connection."
+                msg.contains("disabled", ignoreCase = true) ->
+                    "This Google account is disabled in Firebase Authentication."
+                else -> msg.take(130).ifBlank { "Unable to complete Google Sign-In." }
+            }
+            GoogleInteractiveOutcome.Error(friendly)
         }
     }
 
