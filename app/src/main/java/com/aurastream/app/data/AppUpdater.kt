@@ -34,8 +34,10 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
@@ -54,7 +56,8 @@ data class AppUpdateInfo(
     val assetName: String,
     val sizeBytes: Long,
     val publishedAt: String,
-    val htmlUrl: String
+    val htmlUrl: String,
+    val sha256: String = ""
 )
 
 data class AppUpdateState(
@@ -101,14 +104,57 @@ object AppUpdater {
     private val X86_ABI_REGEX = Regex("""(^|[^a-z0-9])x86([^_0-9]|$)""")
     private val MULTI_WHITESPACE_REGEX = Regex("\\s+")
     private val SAFE_ASSET_NAME_REGEX = Regex("[^A-Za-z0-9._-]")
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 
     private fun client(timeoutSeconds: Long = 35L): OkHttpClient = AuraApiClient.buildHttpClient(timeoutSeconds)
 
     internal data class SelectedApkAsset(
         val name: String,
         val downloadUrl: String,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val sha256: String = ""
     )
+
+    internal fun normalizeSha256(raw: String?): String {
+        val cleaned = raw?.trim()
+            ?.removePrefix("sha256:")
+            ?.removePrefix("SHA256:")
+            ?.trim()
+            ?.lowercase()
+            .orEmpty()
+        return cleaned.takeIf { SHA256_HEX_REGEX.matches(it) }.orEmpty()
+    }
+
+    internal fun computeFileSha256(file: File): String? {
+        if (!file.exists() || !file.isFile) return null
+        return runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            }
+            val bytes = digest.digest()
+            val chars = CharArray(bytes.size * 2)
+            val hex = "0123456789abcdef"
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                chars[i * 2] = hex[v ushr 4]
+                chars[i * 2 + 1] = hex[v and 0x0F]
+            }
+            String(chars)
+        }.getOrNull()
+    }
+
+    internal fun verifyApkSha256(file: File, expectedSha256: String): Boolean {
+        val normalizedExpected = normalizeSha256(expectedSha256)
+        if (normalizedExpected.isEmpty()) return true
+        val actual = computeFileSha256(file) ?: return false
+        return actual.equals(normalizedExpected, ignoreCase = true)
+    }
 
     fun normalizeVersion(raw: String): String {
         val trimmed = raw.trim().removePrefix("v").removePrefix("V")
@@ -170,6 +216,10 @@ object AppUpdater {
             val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val url = obj["browser_download_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
+            val assetSha256 = normalizeSha256(
+                obj["sha256"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["digest"]?.jsonPrimitive?.contentOrNull
+            )
             if (!name.endsWith(".apk", ignoreCase = true) || !url.startsWith("https://", ignoreCase = true)) {
                 continue
             }
@@ -214,7 +264,12 @@ object AppUpdater {
             val score = baseScore + editionAdjustment + abiAdjustment
             if (score > bestScore) {
                 bestScore = score
-                bestAsset = SelectedApkAsset(name = name, downloadUrl = url, sizeBytes = size)
+                bestAsset = SelectedApkAsset(
+                    name = name,
+                    downloadUrl = url,
+                    sizeBytes = size,
+                    sha256 = assetSha256
+                )
             }
         }
         return bestAsset
@@ -318,7 +373,19 @@ object AppUpdater {
                 val sizeBytes = root["size"]?.jsonPrimitive?.longOrNull
                     ?: root["size_bytes"]?.jsonPrimitive?.longOrNull
                     ?: 0L
-                SelectedApkAsset(name = assetName, downloadUrl = directUrl, sizeBytes = sizeBytes)
+                val editionSha256Key = if (isPublicEdition) "sha256_public" else "sha256_personal"
+                val rootSha256 = normalizeSha256(
+                    root[editionSha256Key]?.jsonPrimitive?.contentOrNull
+                        ?: root["sha256"]?.jsonPrimitive?.contentOrNull
+                        ?: root["apk_sha256"]?.jsonPrimitive?.contentOrNull
+                        ?: root["digest"]?.jsonPrimitive?.contentOrNull
+                )
+                SelectedApkAsset(
+                    name = assetName,
+                    downloadUrl = directUrl,
+                    sizeBytes = sizeBytes,
+                    sha256 = rootSha256
+                )
             } else {
                 null
             }
@@ -345,7 +412,8 @@ object AppUpdater {
             assetName = selected.name,
             sizeBytes = selected.sizeBytes,
             publishedAt = publishedAt,
-            htmlUrl = htmlUrl
+            htmlUrl = htmlUrl,
+            sha256 = selected.sha256
         )
     }
 
@@ -805,7 +873,10 @@ object AppUpdater {
         val finalFile = targetApkFile(context, update)
 
         val cachedSizeMatches = update.sizeBytes <= 0L || finalFile.length() == update.sizeBytes
-        if (cachedSizeMatches && verifyApkPackageMatches(context, finalFile)) {
+        if (cachedSizeMatches &&
+            verifyApkPackageMatches(context, finalFile) &&
+            verifyApkSha256(finalFile, update.sha256)
+        ) {
             val len = finalFile.length()
             onProgress(len, len, 100)
             return@withContext Result.success(finalFile)
@@ -816,7 +887,8 @@ object AppUpdater {
 
         val tempFile = File(updatesDir, "${finalFile.name}.part")
         val tempMetaFile = File(updatesDir, "${finalFile.name}.part.meta")
-        val expectedPartSig = "${update.downloadUrl}|${update.sizeBytes}"
+        val expectedSha = normalizeSha256(update.sha256)
+        val expectedPartSig = "${update.downloadUrl}|${update.sizeBytes}|$expectedSha"
         val canResumeExistingPart = tempFile.exists() &&
             tempFile.length() > 0L &&
             runCatching { tempMetaFile.readText() == expectedPartSig }.getOrDefault(false) &&
@@ -857,7 +929,7 @@ object AppUpdater {
                 // Switched to fallback mirror — start fresh so bytes from different sources are never mixed.
                 tempFile.delete()
                 tempMetaFile.delete()
-                runCatching { tempMetaFile.writeText("$activeDownloadUrl|${update.sizeBytes}") }
+                runCatching { tempMetaFile.writeText("$activeDownloadUrl|${update.sizeBytes}|$expectedSha") }
             }
             var attempt = 0
             var rangeResetUsed = false
@@ -865,7 +937,7 @@ object AppUpdater {
             while (attempt < maxAttemptsPerUrl) {
                 currentCoroutineContext().ensureActive()
                 var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
-                val activePartSig = "$activeDownloadUrl|${update.sizeBytes}"
+                val activePartSig = "$activeDownloadUrl|${update.sizeBytes}|$expectedSha"
                 if (existingBytes == 0L && !tempMetaFile.exists()) {
                     runCatching { tempMetaFile.writeText(activePartSig) }
                 }
@@ -996,6 +1068,11 @@ object AppUpdater {
                             tempFile.delete()
                             tempMetaFile.delete()
                             throw IllegalStateException("Downloaded APK failed integrity or edition check")
+                        }
+                        if (!verifyApkSha256(tempFile, expectedSha)) {
+                            tempFile.delete()
+                            tempMetaFile.delete()
+                            throw SecurityException("Downloaded APK SHA-256 checksum mismatch")
                         }
                         if (!tempFile.renameTo(finalFile)) {
                             if (finalFile.exists()) finalFile.delete()

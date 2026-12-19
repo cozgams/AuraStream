@@ -38,7 +38,7 @@ service cloud.firestore {
     function isValidUserSyncProfile(userId) {
       return incoming().keys().hasOnly([
         'uid', 'email', 'displayName', 'routingMode',
-        'ccEnabled', 'ccTextSize', 'ccPosX', 'ccPosY',
+        'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY',
         'playbackSpeed', 'streamQualityMode', 'downloadQuality',
         'themePreference', 'accentColor', 'autoSkipIntroSec',
         'fullEpisodePreCache', 'nextEpisodePreload',
@@ -53,6 +53,7 @@ service cloud.firestore {
       incoming().routingMode in ['AUTO', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
       incoming().ccEnabled is bool &&
       incoming().ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
+      (!('ccStyle' in incoming()) || incoming().ccStyle in ['STUDIO', 'CINEMA', 'HIGH_CONTRAST']) &&
       incoming().ccPosX is number && incoming().ccPosX >= 0.0 && incoming().ccPosX <= 1.0 &&
       incoming().ccPosY is number && incoming().ccPosY >= 0.0 && incoming().ccPosY <= 1.0 &&
       incoming().playbackSpeed is number && incoming().playbackSpeed >= 0.5 && incoming().playbackSpeed <= 3.0 &&

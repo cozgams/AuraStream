@@ -47,6 +47,7 @@ data class CloudUserSettings(
     val routingMode: String = ApiKeyRoutingMode.AUTO.name,
     val ccEnabled: Boolean = true,
     val ccTextSize: String = CcTextSize.MEDIUM.name,
+    val ccStyle: String = CcStyle.STUDIO.name,
     val ccPosX: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_X.toDouble(),
     val ccPosY: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_Y.toDouble(),
     val playbackSpeed: Double = 1.0,
@@ -143,7 +144,7 @@ class CloudUserSyncRepository(
                     "authInfo",
                     JSONObject().apply {
                         put("userId", currentUser?.uid.orEmpty())
-                        put("email", currentUser?.email.orEmpty())
+                        put("hasEmail", !currentUser?.email.isNullOrBlank())
                     }
                 )
             }.toString()
@@ -377,6 +378,11 @@ class CloudUserSyncRepository(
             } else {
                 CcTextSize.MEDIUM.name
             }
+            val validCcStyle = if (raw.ccStyle in setOf("STUDIO", "CINEMA", "HIGH_CONTRAST")) {
+                raw.ccStyle
+            } else {
+                CcStyle.STUDIO.name
+            }
             val (clampedX, clampedY) = VoiceSubtitleEngine.clampCcPosition(
                 raw.ccPosX.toFloat(),
                 raw.ccPosY.toFloat()
@@ -387,6 +393,7 @@ class CloudUserSyncRepository(
                 displayName = raw.displayName.trim().take(80),
                 routingMode = validRouting,
                 ccTextSize = validTextSize,
+                ccStyle = validCcStyle,
                 ccPosX = clampedX.toDouble(),
                 ccPosY = clampedY.toDouble(),
                 playbackSpeed = raw.playbackSpeed.coerceIn(0.5, 3.0),
@@ -406,6 +413,7 @@ class CloudUserSyncRepository(
             "routingMode" to s.routingMode,
             "ccEnabled" to s.ccEnabled,
             "ccTextSize" to s.ccTextSize,
+            "ccStyle" to s.ccStyle,
             "ccPosX" to s.ccPosX,
             "ccPosY" to s.ccPosY,
             "playbackSpeed" to s.playbackSpeed,
@@ -435,6 +443,7 @@ class CloudUserSyncRepository(
             "routingMode" to s.routingMode,
             "ccEnabled" to s.ccEnabled,
             "ccTextSize" to s.ccTextSize,
+            "ccStyle" to s.ccStyle,
             "ccPosX" to s.ccPosX,
             "ccPosY" to s.ccPosY,
             "playbackSpeed" to s.playbackSpeed,

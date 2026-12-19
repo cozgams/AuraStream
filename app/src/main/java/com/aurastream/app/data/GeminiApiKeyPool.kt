@@ -362,20 +362,43 @@ object GeminiApiKeyPool {
         }
     }
 
+    private fun vaultKeyForAccount(accountKey: String): String =
+        "${KEY_VAULT_JSON}_${normalizeAccountKey(accountKey)}"
+
     private fun loadFromDiskLocked(context: Context, accountKey: String) {
         synchronized(stateLock) {
-            val prefsName = prefsNameForAccount(accountKey)
-            val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            var raw = prefs.getString(KEY_VAULT_JSON, null)
+            // Store every account vault inside LEGACY_PREFS_NAME (aurastream_ai_keys_vault.xml),
+            // which is explicitly excluded in backup_rules.xml and data_extraction_rules.xml
+            // (Android backup rules do not support wildcard filenames).
+            val vaultPrefs = context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            val scopedKey = vaultKeyForAccount(accountKey)
+            var raw = vaultPrefs.getString(scopedKey, null)
 
-            // One-time migration from legacy unscoped vault into first non-guest account (or guest fallback)
+            // One-time migration from legacy per-account prefs file into the backup-excluded file
             if (raw.isNullOrBlank()) {
-                val legacyPrefs = context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
-                val alreadyMigrated = legacyPrefs.getBoolean(KEY_LEGACY_MIGRATED, false)
-                val legacyRaw = if (!alreadyMigrated) legacyPrefs.getString(KEY_VAULT_JSON, null) else null
+                val oldScopedName = prefsNameForAccount(accountKey)
+                val oldScopedPrefs = context.getSharedPreferences(oldScopedName, Context.MODE_PRIVATE)
+                val oldScopedRaw = oldScopedPrefs.getString(KEY_VAULT_JSON, null)
+                if (!oldScopedRaw.isNullOrBlank()) {
+                    vaultPrefs.edit().putString(scopedKey, oldScopedRaw).apply()
+                    oldScopedPrefs.edit().clear().apply()
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                        runCatching { context.deleteSharedPreferences(oldScopedName) }
+                    }
+                    raw = oldScopedRaw
+                }
+            }
+
+            // One-time migration from legacy unscoped vault into first non-guest account
+            if (raw.isNullOrBlank()) {
+                val alreadyMigrated = vaultPrefs.getBoolean(KEY_LEGACY_MIGRATED, false)
+                val legacyRaw = if (!alreadyMigrated) vaultPrefs.getString(KEY_VAULT_JSON, null) else null
                 if (!legacyRaw.isNullOrBlank() && accountKey != LocalAccountStore.GUEST_ACCOUNT_KEY) {
-                    prefs.edit().putString(KEY_VAULT_JSON, legacyRaw).apply()
-                    legacyPrefs.edit().putBoolean(KEY_LEGACY_MIGRATED, true).apply()
+                    vaultPrefs.edit()
+                        .putString(scopedKey, legacyRaw)
+                        .putBoolean(KEY_LEGACY_MIGRATED, true)
+                        .remove(KEY_VAULT_JSON)
+                        .apply()
                     raw = legacyRaw
                 }
             }
@@ -399,9 +422,9 @@ object GeminiApiKeyPool {
             records = cachedRecords
         )
         val encoded = runCatching { json.encodeToString(vault) }.getOrNull() ?: return
-        ctx.getSharedPreferences(prefsNameForAccount(currentAccountKey), Context.MODE_PRIVATE)
+        ctx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_VAULT_JSON, encoded)
+            .putString(vaultKeyForAccount(currentAccountKey), encoded)
             .apply()
     }
 
@@ -1078,7 +1101,14 @@ object GeminiApiKeyPool {
     private fun isModelNotFound(code: Int, errorBody: String): Boolean {
         if (code == 404) return true
         val lower = errorBody.lowercase(Locale.US)
-        return code == 400 && ("not found" in lower || "not supported for generatecontent" in lower)
+        return code == 400 && (
+            "not found" in lower ||
+                "not supported for generatecontent" in lower ||
+                "thinkingconfig" in lower ||
+                "thinking_config" in lower ||
+                "thinking level" in lower ||
+                "unknown name \"thinking" in lower
+            )
     }
 
     private suspend fun invokeGeminiSubtitleModelAttempt(
@@ -1201,7 +1231,8 @@ object GeminiApiKeyPool {
         if (segments != null && segments.length() > 0) {
             for (i in 0 until segments.length()) {
                 val seg = segments.optJSONObject(i) ?: continue
-                val segText = seg.optString("text", "").trim()
+                val segTextRaw = seg.optString("text", "").trim()
+                val segText = VoiceSubtitleEngine.stripOrDropForeignScript(segTextRaw)
                 if (segText.isEmpty()) continue
                 val noSpeechProb = seg.optDouble("no_speech_prob", -1.0)
                 val compressionRatio = seg.optDouble("compression_ratio", -1.0)
@@ -1225,7 +1256,8 @@ object GeminiApiKeyPool {
                 )
             }
         } else {
-            val fullText = obj.optString("text", "").trim()
+            val fullTextRaw = obj.optString("text", "").trim()
+            val fullText = VoiceSubtitleEngine.stripOrDropForeignScript(fullTextRaw)
             if (fullText.isNotEmpty()) {
                 cuesArr.put(
                     JSONObject().apply {
@@ -1364,14 +1396,19 @@ object GeminiApiKeyPool {
                 val (status, friendlyErr) = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
                 lastFailureMessage = "${record.label}: $friendlyErr"
 
-                val cooldownDurationMs = resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
+                val isClientTimeoutOrNet = result.httpCode == 408 || result.httpCode == 0
+                val cooldownDurationMs = if (isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
+                }
                 val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
 
                 updateKeyHealth(record.id) {
                     it.copy(
                         status = status,
                         lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
-                        lastError = friendlyErr,
+                        lastError = if (result.httpCode == 408) "Request timed out — retrying automatically" else friendlyErr,
                         cooldownUntilMs = cooldownUntil,
                         failureCount = it.failureCount + 1
                     )
@@ -1713,12 +1750,6 @@ object GeminiApiKeyPool {
             .addFormDataPart("model", GROQ_WHISPER_MODEL)
             .addFormDataPart("response_format", "verbose_json")
             .addFormDataPart("temperature", "0")
-            .apply {
-                val cleanPrompt = promptText.trim().take(220)
-                if (cleanPrompt.isNotEmpty()) {
-                    addFormDataPart("prompt", cleanPrompt)
-                }
-            }
             .build()
 
         val req = Request.Builder()
@@ -1770,7 +1801,7 @@ object GeminiApiKeyPool {
             put(
                 "generationConfig",
                 JSONObject().apply {
-                    put("maxOutputTokens", 16)
+                    put("maxOutputTokens", 64)
                     if (spec.thinkingLevel != null) {
                         put("thinkingConfig", JSONObject().put("thinkingLevel", spec.thinkingLevel))
                     }

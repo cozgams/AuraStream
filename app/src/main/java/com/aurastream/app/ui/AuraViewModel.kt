@@ -286,6 +286,7 @@ class AuraViewModel(
     private var lastRandomDiscoveryPage = 1
     private val sessionRng = kotlin.random.Random(System.currentTimeMillis())
     private var cloudSyncRepo: CloudUserSyncRepository? = null
+    private var cloudSyncInitJob: Job? = null
     private var cloudSettingsJob: Job? = null
     private var cloudApiKeysJob: Job? = null
     private var cloudSettingsUploadJob: Job? = null
@@ -829,7 +830,7 @@ class AuraViewModel(
         loadDiscoveryMetadata()
         val isLoopback = api.currentBase.contains("127.0.0.1") || api.currentBase.contains("localhost")
         if (!isLoopback) {
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
                 launch { api.discoverMirrors() }
                 delay(2000)
                 if (repository.isNetworkAvailable()) {
@@ -843,6 +844,8 @@ class AuraViewModel(
     }
 
     fun prepareForSignOut() {
+        cloudSyncInitJob?.cancel()
+        cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
         cloudSettingsJob = null
         cloudApiKeysJob?.cancel()
@@ -857,6 +860,8 @@ class AuraViewModel(
     override fun onCleared() {
         super.onCleared()
         hasActiveOrQueuedDownloads.set(false)
+        cloudSyncInitJob?.cancel()
+        cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
         cloudSettingsJob = null
         cloudApiKeysJob?.cancel()
@@ -1020,6 +1025,7 @@ class AuraViewModel(
             routingMode = routing,
             ccEnabled = st.ccEnabled,
             ccTextSize = st.ccTextSize.name,
+            ccStyle = st.ccStyle.name,
             ccPosX = st.ccPosX.toDouble(),
             ccPosY = st.ccPosY.toDouble(),
             playbackSpeed = st.playbackSpeed.toDouble(),
@@ -1082,6 +1088,8 @@ class AuraViewModel(
                     .getOrDefault(st.videoScaleMode)
                 val resolvedCcSize = runCatching { CcTextSize.valueOf(cloud.ccTextSize) }
                     .getOrDefault(st.ccTextSize)
+                val resolvedCcStyle = runCatching { CcStyle.valueOf(cloud.ccStyle) }
+                    .getOrDefault(st.ccStyle)
                 val resolvedTheme = runCatching { ThemePreference.valueOf(cloud.themePreference) }
                     .getOrDefault(st.themePreference)
                 val resolvedAccent = runCatching { AccentColor.valueOf(cloud.accentColor) }
@@ -1099,6 +1107,7 @@ class AuraViewModel(
                 st.copy(
                     ccEnabled = cloud.ccEnabled,
                     ccTextSize = resolvedCcSize,
+                    ccStyle = resolvedCcStyle,
                     ccPosX = safeX,
                     ccPosY = safeY,
                     playbackSpeed = resolvedSpeed,
@@ -1128,16 +1137,24 @@ class AuraViewModel(
     }
 
     private fun startCloudSyncIfAuthenticated(appCtx: Context, uid: String) {
-        val repo = runCatching { CloudUserSyncRepository(appCtx) }.getOrNull() ?: return
-        cloudSyncRepo = repo
-        _uiState.update { it.copy(isCloudSyncActive = true) }
-
-        var cloudReportedOnboardingDone = false
+        cloudSyncInitJob?.cancel()
         cloudSettingsJob?.cancel()
-        cloudSettingsJob = viewModelScope.launch {
+        cloudApiKeysJob?.cancel()
+        cloudSyncInitJob = viewModelScope.launch(Dispatchers.IO) {
+            val repo = runCatching { CloudUserSyncRepository(appCtx) }.getOrNull() ?: return@launch
+            if (activeFirebaseUid != uid || authMode != AuthMode.GOOGLE) return@launch
+            cloudSyncRepo = repo
+            _uiState.update { it.copy(isCloudSyncActive = true) }
+
+            var cloudReportedOnboardingDone = false
+            cloudSettingsJob?.cancel()
+            cloudSettingsJob = viewModelScope.launch {
             var seededInitial = false
             repo.observeUserSettings(uid).collect { result ->
                 result.onSuccess { cloud ->
+                    if (!_uiState.value.isCloudSyncActive) {
+                        _uiState.update { it.copy(isCloudSyncActive = true) }
+                    }
                     if (cloud == null) {
                         if (!seededInitial) {
                             seededInitial = true
@@ -1147,6 +1164,13 @@ class AuraViewModel(
                         seededInitial = true
                         cloudReportedOnboardingDone = cloud.onboardingCompleted
                         applyCloudUserSettings(appCtx, cloud)
+                    }
+                }.onFailure { err ->
+                    val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
+                    if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                        code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED
+                    ) {
+                        _uiState.update { it.copy(isCloudSyncActive = false) }
                     }
                 }
             }
@@ -1191,6 +1215,7 @@ class AuraViewModel(
                     }
                 }
             }
+        }
         }
     }
 
@@ -1532,16 +1557,21 @@ class AuraViewModel(
                 )
             }
             try {
-                var rawItems = fetchHomePageItems(filter, page = 1, forceRefresh = userInitiatedRefresh)
-                if (rawItems.isEmpty() && repository.isNetworkAvailable()) {
-                    if (api.lastNetworkError != null) {
-                        delay(450)
+                val isColdStart = !isPullRefresh && _uiState.value.homeCatalog.isEmpty()
+                val primaryTimeoutMs = if (isColdStart) 16_000L else 28_000L
+                var rawItems = withTimeoutOrNull(primaryTimeoutMs) {
+                    var fetched = fetchHomePageItems(filter, page = 1, forceRefresh = userInitiatedRefresh)
+                    if (fetched.isEmpty() && repository.isNetworkAvailable()) {
+                        if (api.lastNetworkError != null) {
+                            delay(450)
+                        }
+                        fetched = fetchHomePageItems(filter, page = 1, forceRefresh = true)
                     }
-                    rawItems = fetchHomePageItems(filter, page = 1, forceRefresh = true)
-                }
-                if (rawItems.isEmpty() && repository.isNetworkAvailable()) {
-                    rawItems = fetchFallbackHomeDiscovery(filter, emptySet())
-                }
+                    if (fetched.isEmpty() && repository.isNetworkAvailable()) {
+                        fetched = fetchFallbackHomeDiscovery(filter, emptySet())
+                    }
+                    fetched
+                }.orEmpty()
                 if (rawItems.isEmpty()) {
                     val existingFallback = _uiState.value
                     rawItems = (existingFallback.shortDramas + existingFallback.animeDramas + existingFallback.knownVideos.values)
@@ -1552,33 +1582,36 @@ class AuraViewModel(
                 val candidatePool = ArrayList<VideoCard>(maxOf(rawItems.size * 2, 16))
                 candidatePool.addAll(rawItems)
 
-                // Opportunistically blend a varied discovery page on boot/pull-to-refresh so Home stays fresh & randomized
+                // Opportunistically blend a varied discovery page on boot/pull-to-refresh without stalling startup preloader
                 if (randomized && rawItems.isNotEmpty() && repository.isNetworkAvailable()) {
                     val previousError = api.lastNetworkError
                     val pageChoices = (2..6).filter { it != lastRandomDiscoveryPage }
                     val randomPage = pageChoices.randomOrNull(sessionRng) ?: 2
                     lastRandomDiscoveryPage = randomPage
-                    coroutineScope {
-                        val extraDeferred = async {
-                            runCatching {
-                                fetchHomePageItems(filter, page = randomPage, forceRefresh = userInitiatedRefresh)
-                            }.getOrDefault(emptyList())
-                        }
-                        val bonusDeferred = async {
-                            if (filter == HomeFeedFilter.RECOMMEND && rawItems.size >= 10) {
-                                val altCate = if (sessionRng.nextBoolean()) "ai-duanju" else "ai-manju"
-                                val altPage = sessionRng.nextInt(1, 4)
-                                runCatching {
-                                    api.fetchCategory(altCate, sort = if (sessionRng.nextBoolean()) "hot" else "latest", page = altPage)
+                    val blendTimeoutMs = if (isColdStart) 3_000L else 4_500L
+                    withTimeoutOrNull(blendTimeoutMs) {
+                        coroutineScope {
+                            val extraDeferred = async {
+                                runSuspendCatching {
+                                    fetchHomePageItems(filter, page = randomPage, forceRefresh = userInitiatedRefresh)
                                 }.getOrDefault(emptyList())
-                            } else {
-                                emptyList()
                             }
+                            val bonusDeferred = async {
+                                if (filter == HomeFeedFilter.RECOMMEND && rawItems.size >= 10) {
+                                    val altCate = if (sessionRng.nextBoolean()) "ai-duanju" else "ai-manju"
+                                    val altPage = sessionRng.nextInt(1, 4)
+                                    runSuspendCatching {
+                                        api.fetchCategory(altCate, sort = if (sessionRng.nextBoolean()) "hot" else "latest", page = altPage)
+                                    }.getOrDefault(emptyList())
+                                } else {
+                                    emptyList()
+                                }
+                            }
+                            val extraItems = extraDeferred.await()
+                            val bonusItems = bonusDeferred.await()
+                            if (extraItems.isNotEmpty()) candidatePool.addAll(extraItems)
+                            if (bonusItems.isNotEmpty()) candidatePool.addAll(bonusItems)
                         }
-                        val extraItems = extraDeferred.await()
-                        val bonusItems = bonusDeferred.await()
-                        if (extraItems.isNotEmpty()) candidatePool.addAll(extraItems)
-                        if (bonusItems.isNotEmpty()) candidatePool.addAll(bonusItems)
                     }
                     if (candidatePool.isNotEmpty() && previousError == null) {
                         api.clearLastNetworkError()
@@ -1694,7 +1727,7 @@ class AuraViewModel(
         repeat(2) {
             val probe = probes[homeFallbackCursor % probes.size]
             homeFallbackCursor++
-            val batch = runCatching { probe() }.getOrDefault(emptyList())
+            val batch = runSuspendCatching { probe() }.getOrDefault(emptyList())
             val fresh = batch.filterNot { existingIds.contains(it.id) }
             if (fresh.isNotEmpty()) return fresh
         }
@@ -2417,6 +2450,20 @@ class AuraViewModel(
                 playInfo.videoUrl.ifBlank { playInfo.videoUrlHevc }
             }
             if (streamUrl.isBlank() || streamUrl.startsWith("file://")) return@launch
+            if (state.ccEnabled && state.subtitleTracks[playKey] == null) {
+                val cachedSub = VoiceSubtitleEngine.loadCachedSubtitles(
+                    context = appCtx,
+                    videoId = targetVideoId,
+                    epNum = targetEp,
+                    offlineEpisodeDir = resolveOfflineEpisodeDir(targetVideoId, targetEp, null)
+                )
+                if (cachedSub != null && cachedSub.cues.isNotEmpty()) {
+                    _uiState.update { cur ->
+                        if (cur.subtitleTracks[playKey] != null) cur
+                        else cur.copy(subtitleTracks = boundedMapPut(cur.subtitleTracks, playKey, cachedSub, 24))
+                    }
+                }
+            }
             EpisodePrebufferManager.prebufferEpisode(
                 context = appCtx,
                 streamUrl = streamUrl,
@@ -3361,7 +3408,7 @@ class AuraViewModel(
                     candidates.map { rem ->
                         async(Dispatchers.IO) {
                             semaphore.withPermit {
-                                val detail = runCatching {
+                                val detail = runSuspendCatching {
                                     api.fetchDetail(rem.videoId, forceRefresh = manual)
                                 }.getOrNull()
                                 rem.videoId to detail
@@ -3622,8 +3669,8 @@ class AuraViewModel(
 
         creatorLoadJob = viewModelScope.launch {
             try {
-                val remoteVideosDeferred = async { runCatching { api.searchVideos(cleanName) }.getOrDefault(emptyList()) }
-                val remotePostsDeferred = async { runCatching { api.searchPosts(cleanName) }.getOrDefault(emptyList()) }
+                val remoteVideosDeferred = async { runSuspendCatching { api.searchVideos(cleanName) }.getOrDefault(emptyList()) }
+                val remotePostsDeferred = async { runSuspendCatching { api.searchPosts(cleanName) }.getOrDefault(emptyList()) }
                 val remoteVideos = remoteVideosDeferred.await()
                 val remotePosts = remotePostsDeferred.await()
                 val matchingRemoteVideos = remoteVideos.filter { card ->
@@ -4494,7 +4541,7 @@ class AuraViewModel(
     fun loadPostDetail(post: PostItem) {
         if (post.id <= 0) return
         viewModelScope.launch {
-            val remote = runCatching { api.fetchPostDetail(post.id) }.getOrNull()
+            val remote = runSuspendCatching { api.fetchPostDetail(post.id) }.getOrNull()
             val merged = if (remote != null) mergePostDetails(post, remote) else post
             _uiState.update { state ->
                 state.copy(postDetailCache = state.postDetailCache + (post.id to merged))
@@ -4509,7 +4556,7 @@ class AuraViewModel(
         val cached = _uiState.value.postDetailCache[post.id] ?: post
         var resolved = cached
         if (resolved.videoUrl.isBlank() && resolved.videoId <= 0) {
-            val remote = runCatching { api.fetchPostDetail(post.id) }.getOrNull()
+            val remote = runSuspendCatching { api.fetchPostDetail(post.id) }.getOrNull()
             if (remote != null) {
                 resolved = mergePostDetails(resolved, remote)
                 _uiState.update { state ->
@@ -4540,7 +4587,7 @@ class AuraViewModel(
         val cleanTitle = resolved.title.trim()
         if (cleanTitle.length >= 2) {
             val normalizedTarget = cleanTitle.lowercase()
-            val candidates = runCatching { api.searchVideos(cleanTitle) }.getOrDefault(emptyList())
+            val candidates = runSuspendCatching { api.searchVideos(cleanTitle) }.getOrDefault(emptyList())
             val matched = candidates.firstOrNull { candidate ->
                 val candidateNorm = candidate.title.trim().lowercase()
                 candidateNorm == normalizedTarget ||
@@ -5067,7 +5114,7 @@ class AuraViewModel(
                         return@launch
                     }
                     val forceRefresh = existingCached != null
-                    val fetched = runCatching {
+                    val fetched = runSuspendCatching {
                         api.fetchPlayInfo(nextItem.videoId, nextItem.epNum, forceRefresh = forceRefresh)
                     }.getOrNull()
                     if (fetched != null) {
@@ -6654,7 +6701,8 @@ class AuraViewModel(
         epNum: Int,
         mediaUrl: String,
         headers: Map<String, String> = emptyMap(),
-        forceRegenerate: Boolean = false
+        forceRegenerate: Boolean = false,
+        retryMissingOnly: Boolean = false
     ) {
         val appCtx = repository.appContext ?: return
         val cleanUrl = mediaUrl.trim()
@@ -6662,11 +6710,18 @@ class AuraViewModel(
         val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
         val offlineDir = resolveOfflineEpisodeDir(videoId, epNum, if (cleanUrl.startsWith("file://")) cleanUrl else null)
 
-        // 1. Instant path: check offline subtitles_en.vtt or online VTT cache first
+        // 1. Instant non-blocking path: reuse complete in-state or memory-cached track
         if (!forceRegenerate) {
             val existingState = _uiState.value.subtitleTracks[key]
-            if (existingState != null && existingState.cues.isNotEmpty() && !existingState.isGenerating) {
-                if (offlineDir != null && !existingState.isFromOfflineBundle) {
+            val hasSufficientPartialCues = existingState != null &&
+                existingState.isPartial &&
+                existingState.cues.isNotEmpty() &&
+                existingState.totalChunks > 0 &&
+                existingState.completedChunks * 2 >= existingState.totalChunks
+            if (existingState != null && existingState.cues.isNotEmpty() && !existingState.isGenerating &&
+                (!existingState.isPartial || hasSufficientPartialCues)
+            ) {
+                if (offlineDir != null && !existingState.isFromOfflineBundle && !existingState.isPartial) {
                     viewModelScope.launch(Dispatchers.IO) {
                         val copied = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineDir)
                         if (copied) {
@@ -6676,23 +6731,14 @@ class AuraViewModel(
                 }
                 return
             }
-            val cachedTrack = VoiceSubtitleEngine.loadCachedSubtitles(
-                context = appCtx,
+            val memTrack = VoiceSubtitleEngine.loadCachedSubtitlesFromMemory(
                 videoId = videoId,
                 epNum = epNum,
-                offlineEpisodeDir = offlineDir
+                requireOfflineBacked = offlineDir != null
             )
-            if (cachedTrack != null && cachedTrack.cues.isNotEmpty()) {
-                if (offlineDir != null && !cachedTrack.isFromOfflineBundle) {
-                    viewModelScope.launch(Dispatchers.IO) {
-                        val copied = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineDir)
-                        if (copied) {
-                            markOfflineEpisodeHasSubtitles(videoId, epNum)
-                        }
-                    }
-                }
+            if (memTrack != null) {
                 _uiState.update { st ->
-                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, memTrack, 24))
                 }
                 return
             }
@@ -6709,23 +6755,44 @@ class AuraViewModel(
             activeJob.cancel()
         }
 
-        // 3. Offline without bundled CC and no internet: show clear message instead of hanging
-        if (!repository.isNetworkAvailable()) {
-            val offlineErr = EpisodeSubtitleTrack(
-                videoId = videoId,
-                epNum = epNum,
-                isGenerating = false,
-                errorMessage = "Connect to internet to generate English CC for this episode."
-            )
-            _uiState.update { st ->
-                st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
-            }
-            return
-        }
-
+        // 3. Avoid blocking main thread: check disk VTT cache on Dispatchers.IO before checking network
         var jobRef: Job? = null
         val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
+                // Check disk VTT cache off the main thread before invoking AI/network
+                if (!forceRegenerate) {
+                    val cachedTrack = VoiceSubtitleEngine.loadCachedSubtitles(
+                        context = appCtx,
+                        videoId = videoId,
+                        epNum = epNum,
+                        offlineEpisodeDir = offlineDir
+                    )
+                    if (cachedTrack != null && cachedTrack.cues.isNotEmpty()) {
+                        if (offlineDir != null && !cachedTrack.isFromOfflineBundle) {
+                            val copied = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineDir)
+                            if (copied) {
+                                markOfflineEpisodeHasSubtitles(videoId, epNum)
+                            }
+                        }
+                        _uiState.update { st ->
+                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
+                        }
+                        return@launch
+                    }
+                }
+                // Offline without bundled CC and no internet: show clear message instead of hanging
+                if (!repository.isNetworkAvailable()) {
+                    val offlineErr = EpisodeSubtitleTrack(
+                        videoId = videoId,
+                        epNum = epNum,
+                        isGenerating = false,
+                        errorMessage = "Connect to internet to generate English CC for this episode."
+                    )
+                    _uiState.update { st ->
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
+                    }
+                    return@launch
+                }
                 // 3b. Public Edition Live-Key Gate: strictly requires a live verified Gemini or Groq key.
                 if (GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
                     if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
@@ -6756,7 +6823,8 @@ class AuraViewModel(
                     mediaUrl = cleanUrl,
                     headers = headers,
                     offlineEpisodeDir = offlineDir,
-                    forceRegenerate = forceRegenerate
+                    forceRegenerate = forceRegenerate,
+                    retryMissingOnly = retryMissingOnly
                 ) { progressTrack ->
                     _uiState.update { st ->
                         st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
@@ -6781,7 +6849,7 @@ class AuraViewModel(
                 _uiState.update { st ->
                     val existing = st.subtitleTracks[key]
                     val merged = if (existing != null && existing.cues.isNotEmpty()) {
-                        existing.copy(isGenerating = false, isPartial = false)
+                        existing.copy(isGenerating = false, isPartial = true)
                     } else {
                         errTrack
                     }
@@ -6800,7 +6868,7 @@ class AuraViewModel(
                                 subtitleTracks = boundedMapPut(
                                     st.subtitleTracks,
                                     key,
-                                    cur.copy(isGenerating = false, isPartial = false),
+                                    cur.copy(isGenerating = false, isPartial = true),
                                     24
                                 )
                             )

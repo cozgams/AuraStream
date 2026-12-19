@@ -258,6 +258,7 @@ object EpisodeAudioExtractor {
             var basePtsOffsetUs = -1L
             var chunkStartUs = -1L
             var chunkLastUs = 0L
+            var lastWrittenPtsUs = -1L
             var chunkSamples = 0
 
             suspend fun finishCurrentChunk() {
@@ -267,7 +268,7 @@ object EpisodeAudioExtractor {
                 chunkFile = null
                 muxTrack = -1
                 if (activeMuxer != null) {
-                    runCatching { activeMuxer.stop() }
+                    if (chunkSamples > 0) runCatching { activeMuxer.stop() }
                     runCatching { activeMuxer.release() }
                 }
                 if (activeFile != null && activeFile.exists()) {
@@ -295,6 +296,7 @@ object EpisodeAudioExtractor {
                 }
                 chunkStartUs = -1L
                 chunkLastUs = 0L
+                lastWrittenPtsUs = -1L
                 chunkSamples = 0
             }
 
@@ -347,11 +349,18 @@ object EpisodeAudioExtractor {
                         }
                     }
 
+                    val relPtsUs = (sampleTimeUs - chunkStartUs).coerceAtLeast(0L)
+                    val safePtsUs = if (lastWrittenPtsUs >= 0L && relPtsUs <= lastWrittenPtsUs) {
+                        lastWrittenPtsUs + 1L
+                    } else {
+                        relPtsUs
+                    }
                     bufferInfo.offset = 0
                     bufferInfo.size = sampleSize
-                    bufferInfo.presentationTimeUs = (sampleTimeUs - chunkStartUs).coerceAtLeast(0L)
+                    bufferInfo.presentationTimeUs = safePtsUs
                     bufferInfo.flags = extractor.sampleFlags
                     muxer?.writeSampleData(muxTrack, sampleBuf, bufferInfo)
+                    lastWrittenPtsUs = safePtsUs
                     chunkLastUs = sampleTimeUs
                     chunkSamples++
                     extractor.advance()
@@ -663,6 +672,7 @@ object EpisodeAudioExtractor {
             var buf = ByteBuffer.allocate(512 * 1024)
             val info = MediaCodec.BufferInfo()
             var baseUs = -1L
+            var lastPtsUs = -1L
             var samples = 0
             while (true) {
                 buf.clear()
@@ -683,15 +693,18 @@ object EpisodeAudioExtractor {
                     continue
                 }
                 if (baseUs < 0L) baseUs = pts
+                val relPts = (pts - baseUs).coerceAtLeast(0L)
+                val safePts = if (lastPtsUs >= 0L && relPts <= lastPtsUs) lastPtsUs + 1L else relPts
                 info.offset = 0
                 info.size = size
-                info.presentationTimeUs = (pts - baseUs).coerceAtLeast(0L)
+                info.presentationTimeUs = safePts
                 info.flags = extractor.sampleFlags
                 muxer.writeSampleData(trackId, buf, info)
+                lastPtsUs = safePts
                 samples++
                 extractor.advance()
             }
-            muxer.stop()
+            if (samples > 0) muxer.stop()
             muxer.release()
             muxer = null
             if (samples > 0 && outFile.exists() && outFile.length() > 512L) outFile.readBytes() else null

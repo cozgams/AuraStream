@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * AuraStream Intelligent Drama Title, Genre & Dialogue Translator.
@@ -535,6 +536,42 @@ object DramaTranslator {
     )
 
     private val CJK_REGEX = Regex("[\\u4E00-\\u9FFF]")
+    private const val MAX_FALLBACK_MEMO_ENTRIES = 1000
+    private val fallbackTitleMemo = ConcurrentHashMap<String, String>()
+    private val fallbackTagMemo = ConcurrentHashMap<String, String>()
+    private val fallbackAuthorMemo = ConcurrentHashMap<String, String>()
+    private val fallbackDescMemo = ConcurrentHashMap<String, String>()
+    private val fallbackCommentMemo = ConcurrentHashMap<String, String>()
+
+    private fun memoPut(cache: ConcurrentHashMap<String, String>, key: String, value: String) {
+        if (cache.size >= MAX_FALLBACK_MEMO_ENTRIES) {
+            cache.clear()
+        }
+        cache[key] = value
+    }
+
+    fun trimMemoryCache(maxEntriesPerMap: Int = 0) {
+        val caches = arrayOf(
+            fallbackTitleMemo,
+            fallbackTagMemo,
+            fallbackAuthorMemo,
+            fallbackDescMemo,
+            fallbackCommentMemo
+        )
+        if (maxEntriesPerMap <= 0) {
+            caches.forEach { it.clear() }
+            return
+        }
+        caches.forEach { cache ->
+            if (cache.size > maxEntriesPerMap) {
+                val iter = cache.keys.iterator()
+                while (iter.hasNext() && cache.size > maxEntriesPerMap) {
+                    iter.next()
+                    iter.remove()
+                }
+            }
+        }
+    }
 
     fun formatDramaTitle(rawTitle: String?): String {
         if (rawTitle.isNullOrBlank()) return ""
@@ -549,8 +586,10 @@ object DramaTranslator {
         // Tier 1: Curated glossary
         KNOWN_DRAMAS[title]?.let { return it }
 
+        fallbackTitleMemo[title]?.let { return it }
         // Tier 4: Instant semantic English fallback (prioritizing meaning over Pinyin) while queueing Tier 2+3 async translation
         val fallback = buildInstantTitleFallback(title)
+        memoPut(fallbackTitleMemo, title, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, title, fallback)
         return fallback
     }
@@ -564,7 +603,9 @@ object DramaTranslator {
         HybridDramaTranslator.getCached(TranslationFieldKind.TAG, tag)?.let { return it }
         KNOWN_TAGS[tag]?.let { return it }
 
+        fallbackTagMemo[tag]?.let { return it }
         val fallback = buildInstantTagFallback(tag)
+        memoPut(fallbackTagMemo, tag, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.TAG, tag, fallback)
         return fallback
     }
@@ -578,7 +619,9 @@ object DramaTranslator {
         HybridDramaTranslator.getCached(TranslationFieldKind.AUTHOR, author)?.let { return it }
         KNOWN_AUTHORS[author]?.let { return it }
 
+        fallbackAuthorMemo[author]?.let { return it }
         val base = buildInstantAuthorFallback(author)
+        memoPut(fallbackAuthorMemo, author, base)
         HybridDramaTranslator.enqueue(TranslationFieldKind.AUTHOR, author, base)
         return base
     }
@@ -592,6 +635,7 @@ object DramaTranslator {
         HybridDramaTranslator.getCached(TranslationFieldKind.DESC, desc)?.let { return it }
         KNOWN_DRAMAS[desc]?.let { return it }
 
+        fallbackDescMemo[desc]?.let { return it }
         var translated = desc
         for ((pattern, replacement) in KEYWORD_MAP) {
             translated = pattern.replace(translated, replacement)
@@ -602,10 +646,11 @@ object DramaTranslator {
         val remainingCjk = CJK_REGEX.findAll(translated).count()
         val totalCjk = CJK_REGEX.findAll(desc).count().coerceAtLeast(1)
         val fallback = if (remainingCjk.toFloat() / totalCjk.toFloat() > 0.55f) {
-            buildInstantTitleFallback(translated)
+            buildInstantTitleFallback(translated, alreadyKeywordMapped = true)
         } else {
             cleanPunctuation(CJK_REGEX.replace(translated, " "))
         }
+        memoPut(fallbackDescMemo, desc, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, desc, fallback)
         return fallback
     }
@@ -619,7 +664,9 @@ object DramaTranslator {
         HybridDramaTranslator.getCached(TranslationFieldKind.COMMENT, text)?.let { return it }
         COMMON_COMMENTS[text]?.let { return it }
 
+        fallbackCommentMemo[text]?.let { return it }
         val fallback = buildInstantCommentFallback(text)
+        memoPut(fallbackCommentMemo, text, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.COMMENT, text, fallback)
         return fallback
     }
@@ -699,11 +746,13 @@ object DramaTranslator {
             rawTitle.trim() != "短剧" && rawTitle.trim() != "剧"
     }
 
-    private fun buildInstantTitleFallback(title: String): String {
+    private fun buildInstantTitleFallback(title: String, alreadyKeywordMapped: Boolean = false): String {
         val totalCjk = CJK_REGEX.findAll(title).count().coerceAtLeast(1)
         var phrasePass = title
-        for ((pattern, replacement) in KEYWORD_MAP) {
-            phrasePass = pattern.replace(phrasePass, replacement)
+        if (!alreadyKeywordMapped) {
+            for ((pattern, replacement) in KEYWORD_MAP) {
+                phrasePass = pattern.replace(phrasePass, replacement)
+            }
         }
         var matchedChars = totalCjk - CJK_REGEX.findAll(phrasePass).count()
         val mappedPass = CJK_REGEX.replace(phrasePass) { matchResult ->
@@ -848,6 +897,21 @@ object DramaTranslator {
 
     fun stripEmojis(text: String): String {
         if (text.isEmpty()) return ""
+        var needsStrip = false
+        for (ch in text) {
+            val code = ch.code
+            if (ch.isSurrogate() ||
+                code in 0x2300..0x23FF ||
+                code in 0x2600..0x27BF ||
+                code in 0x2B00..0x2BFF ||
+                code == 0xFE0F ||
+                code == 0x200D
+            ) {
+                needsStrip = true
+                break
+            }
+        }
+        if (!needsStrip) return text.trim()
         return buildString(text.length) {
             for (ch in text) {
                 val code = ch.code

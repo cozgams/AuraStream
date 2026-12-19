@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -311,7 +312,7 @@ fun ProfileScreen(
                     start = 16.dp,
                     end = 16.dp,
                     top = 8.dp,
-                    bottom = navBottomPadding + 104.dp
+                    bottom = navBottomPadding + 136.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
@@ -711,11 +712,11 @@ fun ProfileScreen(
                         activeList.isNotEmpty() && uiState.isDownloadQueuePaused ->
                             "Queue paused · ${activeList.size} pending"
                         activeList.isNotEmpty() ->
-                            "${activeList.size} queued in download manager"
+                            "${activeList.size} queued for download"
                         downloadsCount > 0 ->
                             "$downloadsCount ${if (downloadsCount == 1) "episode" else "episodes"} offline · ${formatBytes(totalOfflineBytes)}"
                         else ->
-                            "Zero-data offline viewing · Batch downloads"
+                            "Offline viewing · Batch downloads"
                     }
                     val vaultCtaLabel = when {
                         hasOnlyFailed -> "Retry"
@@ -821,7 +822,7 @@ fun ProfileScreen(
                                         text = vaultSubtitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.White.copy(alpha = 0.90f),
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -999,7 +1000,7 @@ fun ProfileScreen(
                                         )
                                     }
                                     Icon(
-                                        imageVector = Icons.Default.ChevronRight,
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                         contentDescription = null,
                                         tint = auraColors.textMuted,
                                         modifier = Modifier.size(18.dp)
@@ -1160,7 +1161,7 @@ fun ProfileScreen(
                                             color = googleBtnText
                                         )
                                         Text(
-                                            text = "Auto-sync API keys, CC settings & watchlist",
+                                            text = "Sync API keys, CC & watchlist",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = auraColors.textSecondary,
                                             maxLines = 1,
@@ -1169,7 +1170,7 @@ fun ProfileScreen(
                                     }
                                 }
                                 Icon(
-                                    imageVector = Icons.Default.ChevronRight,
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                     contentDescription = "Connect Google Account",
                                     tint = GoogleBrandColors.Blue,
                                     modifier = Modifier.size(18.dp)
@@ -1287,7 +1288,7 @@ fun ProfileScreen(
                                         }
                                     } else {
                                         Icon(
-                                            imageVector = Icons.Default.ChevronRight,
+                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                             contentDescription = null,
                                             tint = auraColors.textMuted,
                                             modifier = Modifier.size(18.dp)
@@ -1431,7 +1432,7 @@ fun ProfileScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 6.dp, bottom = 4.dp),
+                            .padding(top = 8.dp, bottom = 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
@@ -1470,13 +1471,13 @@ fun ProfileScreen(
         val initialAvatarColor = ProfileAvatarColorPreset.fromHex(uiState.userProfile?.avatarColor).hex
 
         val accountKey = uiState.accountEmail ?: uiState.authMode.name
-        var nickname by remember(showAccountSheet) { mutableStateOf(currentName) }
-        var bioText by remember(showAccountSheet) { mutableStateOf(initialBioText) }
-        var selectedAvatar by remember(showAccountSheet) { mutableStateOf(initialAvatarSpec) }
-        var selectedAvatarColor by remember(showAccountSheet) { mutableStateOf(initialAvatarColor) }
-        var isPickingPhoto by remember(showAccountSheet) { mutableStateOf(false) }
-        var isSigningOut by remember { mutableStateOf(false) }
-        var isAccountSheetActive by remember(showAccountSheet) { mutableStateOf(true) }
+        var nickname by remember(showAccountSheet, accountKey) { mutableStateOf(currentName) }
+        var bioText by remember(showAccountSheet, accountKey) { mutableStateOf(initialBioText) }
+        var selectedAvatar by remember(showAccountSheet, accountKey) { mutableStateOf(initialAvatarSpec) }
+        var selectedAvatarColor by remember(showAccountSheet, accountKey) { mutableStateOf(initialAvatarColor) }
+        var isPickingPhoto by remember(showAccountSheet, accountKey) { mutableStateOf(false) }
+        var isSigningOut by remember(showAccountSheet, accountKey) { mutableStateOf(false) }
+        var isAccountSheetActive by remember(showAccountSheet, accountKey) { mutableStateOf(true) }
 
         DisposableEffect(showAccountSheet, uiState.accountEmail, uiState.authMode) {
             isAccountSheetActive = true
@@ -2021,7 +2022,7 @@ private fun YouTubeLibraryRow(
         }
         Spacer(modifier = Modifier.width(6.dp))
         Icon(
-            imageVector = Icons.Default.ChevronRight,
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
             tint = auraColors.textMuted,
             modifier = Modifier.size(18.dp)

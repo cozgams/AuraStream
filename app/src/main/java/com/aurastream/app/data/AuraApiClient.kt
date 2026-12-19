@@ -181,7 +181,7 @@ object AuraApiClient {
         block: suspend () -> T
     ): T {
         if (forceRefresh) {
-            return block()
+            return withContext(Dispatchers.IO) { block() }
         }
         while (true) {
             val existing = inFlightRequests[key]
@@ -347,17 +347,12 @@ object AuraApiClient {
             turbo -> 32
             else -> 20
         }
-        val poolIdle = when {
-            isLowRam -> 12
-            turbo -> 32
-            else -> 20
-        }
         val builder = OkHttpClient.Builder()
             .dispatcher(Dispatcher().apply {
                 maxRequests = maxReqs
                 maxRequestsPerHost = maxPerHost
             })
-            .connectionPool(ConnectionPool(poolIdle, 90L, TimeUnit.SECONDS))
+            .connectionPool(sharedBaseClient.connectionPool)
             .connectTimeout(12L, TimeUnit.SECONDS)
             .readTimeout(30L, TimeUnit.SECONDS)
             .writeTimeout(20L, TimeUnit.SECONDS)
@@ -693,6 +688,8 @@ object AuraApiClient {
                             }
                         }
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (_: Exception) {
                     // Continue with remaining sources
                 }
@@ -1141,7 +1138,7 @@ object AuraApiClient {
 
             // If all initial candidates failed on real upstream nodes and mirror discovery has not run yet, discover mirrors once and try any new ones
             if (lineEpoch.get() == startEpoch && !isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
-                val discovered = runCatching { discoverMirrors(force = true) }.getOrNull().orEmpty()
+                val discovered = runSuspendCatching { discoverMirrors(force = true) }.getOrNull().orEmpty()
                 val newMirrors = discovered.map { it.url }.filterNot { it in candidates }
                 for (base in newMirrors) {
                     if (lineEpoch.get() != startEpoch) break
@@ -1527,7 +1524,7 @@ object AuraApiClient {
 
             val baseTitle = extractSeasonBaseTitle(seriesTitle)
             val seasonMatches = if (!baseTitle.isNullOrBlank() && baseTitle.length >= 2) {
-                val searched = runCatching { searchVideos(baseTitle) }.getOrDefault(emptyList())
+                val searched = runSuspendCatching { searchVideos(baseTitle) }.getOrDefault(emptyList())
                 val normalizedBase = baseTitle.lowercase()
                 searched.filter { candidate ->
                     candidate.id != videoId &&
@@ -1838,13 +1835,13 @@ object AuraApiClient {
         }
     }
 
-    suspend fun fetchTopicVideos(slug: String): List<VideoCard> {
+    suspend fun fetchTopicVideos(slug: String): List<VideoCard> = withContext(Dispatchers.IO) {
         val enc = URLEncoder.encode(slug, "UTF-8")
         val direct = parseVideoCards(requestUpstream("GET", "/api/topics/$enc"))
-        if (direct.isNotEmpty()) return direct
+        if (direct.isNotEmpty()) return@withContext direct
         val byQuery = parseVideoCards(requestUpstream("GET", "/api/topics?slug=$enc"))
-        if (byQuery.isNotEmpty()) return byQuery
-        return parseVideoCards(requestUpstream("GET", "/api/videos?topic=$enc"))
+        if (byQuery.isNotEmpty()) return@withContext byQuery
+        parseVideoCards(requestUpstream("GET", "/api/videos?topic=$enc"))
     }
 
     suspend fun fetchTagGroups(): List<TagGroup> {
@@ -1915,11 +1912,11 @@ object AuraApiClient {
         }
     }
 
-    suspend fun fetchTagVideos(tagSlug: String, page: Int = 1): List<VideoCard> {
+    suspend fun fetchTagVideos(tagSlug: String, page: Int = 1): List<VideoCard> = withContext(Dispatchers.IO) {
         val enc = URLEncoder.encode(tagSlug, "UTF-8")
         val remote = requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24")
             ?: requestUpstream("GET", "/api/tags/$enc?page=$page&size=24")
-        return parseVideoCards(remote)
+        parseVideoCards(remote)
     }
 
     private fun parsePostItemJson(item: JSONObject): PostItem? {
@@ -1999,7 +1996,7 @@ object AuraApiClient {
         }
     }
 
-    suspend fun fetchHotSearches(): List<HotSearchVideo> {
+    suspend fun fetchHotSearches(): List<HotSearchVideo> = withContext(Dispatchers.IO) {
         val rankRemote = requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
         val rankArr = extractVideoArray(rankRemote) ?: extractArray(rankRemote)
         val out = mutableListOf<HotSearchVideo>()
@@ -2027,7 +2024,7 @@ object AuraApiClient {
         }
         if (out.isEmpty()) {
             val remote = requestUpstream("GET", "/api/search/hot")
-            val arr = extractArray(remote) ?: return emptyList()
+            val arr = extractArray(remote) ?: return@withContext emptyList()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val vid = item.optInt(
@@ -2049,35 +2046,35 @@ object AuraApiClient {
                 )
             }
         }
-        return out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase()}" }
+        out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase()}" }
     }
 
-    suspend fun searchVideos(query: String, page: Int = 1): List<VideoCard> {
+    suspend fun searchVideos(query: String, page: Int = 1): List<VideoCard> = withContext(Dispatchers.IO) {
         val q = query.trim()
-        if (q.isEmpty()) return emptyList()
+        if (q.isEmpty()) return@withContext emptyList()
         val enc = URLEncoder.encode(q, "UTF-8")
         val remote = requestUpstream("GET", "/api/search?q=$enc&page=$page&size=24&type=video")
             ?: requestUpstream("GET", "/api/videos?q=$enc&page=$page&size=24")
-        return parseVideoCards(remote)
+        parseVideoCards(remote)
     }
 
-    suspend fun searchPosts(query: String, page: Int = 1): List<PostItem> {
+    suspend fun searchPosts(query: String, page: Int = 1): List<PostItem> = withContext(Dispatchers.IO) {
         val q = query.trim()
-        if (q.isEmpty()) return emptyList()
+        if (q.isEmpty()) return@withContext emptyList()
         val enc = URLEncoder.encode(q, "UTF-8")
         val remote = requestUpstream("GET", "/api/search?q=$enc&page=$page&size=20&type=post")
-        val arr = extractArray(remote) ?: return emptyList()
+        val arr = extractArray(remote) ?: return@withContext emptyList()
         val out = mutableListOf<PostItem>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             parsePostItemJson(item)?.let { out.add(it) }
         }
-        return out.distinctBy { it.id }
+        out.distinctBy { it.id }
     }
 
-    suspend fun fetchComments(videoId: Int, epNum: Int = 1): List<CommentItem> {
+    suspend fun fetchComments(videoId: Int, epNum: Int = 1): List<CommentItem> = withContext(Dispatchers.IO) {
         val remote = requestUpstream("GET", "/api/videos/$videoId/comments?ep=$epNum&page=1&size=20")
-        val arr = extractArray(remote) ?: return emptyList()
+        val arr = extractArray(remote) ?: return@withContext emptyList()
         val out = mutableListOf<CommentItem>()
         val seenIds = HashSet<Int>(arr.length().coerceAtLeast(4))
         for (i in 0 until arr.length()) {
@@ -2116,7 +2113,7 @@ object AuraApiClient {
                 )
             )
         }
-        return out
+        out
     }
 
     class DownloadSlotYieldedException : Exception("Download slot yielded while item paused")
@@ -3375,7 +3372,7 @@ object AuraApiClient {
                         continue
                     }
                     val mediaFile = File(targetDir, "media_${audioMediaCount++}.bin")
-                    val auxRes = runCatching {
+                    val auxRes = runSuspendCatching {
                         streamToFileWithRetry(mediaUrl, mediaFile, "aux media $audioMediaCount")
                     }.getOrNull()
                     if (auxRes != null) {

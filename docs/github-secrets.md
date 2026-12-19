@@ -55,6 +55,22 @@ Never wire or fall back to these legacy secret names in any workflow:
 
 If you release with a custom permanent keystore in `AURASTREAM_KEYSTORE_BASE64`, its SHA-1 and SHA-256 fingerprints will differ from the project `debug.keystore` above and MUST also be registered in Firebase Console for both Android apps.
 
+## `AURASTREAM_KEYSTORE_BASE64` Alignment Options
+
+Always remember there are only two valid configurations for `AURASTREAM_KEYSTORE_BASE64`:
+
+1. **Option A — Instant Firebase Match (Project Keystore)**
+   - Set `AURASTREAM_KEYSTORE_BASE64` to the exact contents of the repository's existing `debug.keystore.base64` file (do NOT print it in logs or chat).
+   - Both `com.aurastream.app` and `com.aurastream.publicapp` in Firebase project `gen-lang-client-0344533483` already match this keystore's SHA-1 (`DB:D4:D8:DC:C5:94:0A:95:71:1D:D1:F6:DB:FD:B0:C3:E1:7D:25:3D`) and SHA-256 (`8B:70:CA:41:0A:14:AE:4F:39:42:AC:59:F0:10:BE:7D:80:C8:B2:51:5D:24:E9:48:77:D9:E1:E7:71:CA:A0:A1`).
+   - `.github/workflows/release.yml` automatically detects and unlocks this keystore with the default project alias (`androiddebugkey`) if custom passwords do not apply, and sets `AURASTREAM_KEYSTORE_PASS` / `AURASTREAM_KEY_ALIAS` / `AURASTREAM_KEY_PASS` accordingly.
+   - Note: Only switch to Option A if users can reinstall or already have APKs signed with the project keystore (Android blocks in-place updates between different signing certificates).
+
+2. **Option B — Custom Permanent Release Keystore**
+   - Keep your custom `.keystore` (stored outside the repo with `0600` permissions) base64-encoded in `AURASTREAM_KEYSTORE_BASE64`, with matching `AURASTREAM_KEYSTORE_PASS`, `AURASTREAM_KEY_ALIAS`, and `AURASTREAM_KEY_PASS`.
+   - Register that custom keystore's public SHA-1 and SHA-256 on BOTH `com.aurastream.app` and `com.aurastream.publicapp` in Firebase Console (`gen-lang-client-0344533483`).
+   - Re-download `google-services.json` and update `GOOGLE_SERVICES_JSON` (raw JSON) in GitHub Secrets.
+   - Note: `.github/workflows/release.yml` passes `-PaurastreamReleaseCertSha256` automatically in custom mode.
+
 ## Why Firebase Breaks Even When App Version Matches
 
 Most recurring Firebase/Auth failures happen because of one of these mismatches:

@@ -97,6 +97,7 @@ import com.aurastream.app.data.ThemePreference
 import com.aurastream.app.data.WifiTurboController
 import com.aurastream.app.ui.components.ApiKeyOnboardingDialog
 import com.aurastream.app.ui.components.AppLockOverlay
+import com.aurastream.app.ui.components.AuraForcedAdBreakOverlay
 import com.aurastream.app.ui.components.AuraScrollStateStore
 import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.data.AccentColor
@@ -162,16 +163,17 @@ class MainActivity : FragmentActivity() {
         val appCtx = applicationContext
         runCatching {
             AuraAdsManager.attachActivity(this)
-            AuraAdsManager.initialize(appCtx)
         }
         runCatching {
             val budget = DeviceMemoryProfile.detect(appCtx)
             AesImageDecryptor.configureForMemory(budget, cacheRootDir = appCtx.cacheDir)
         }
         enableEdgeToEdge()
-        lifecycleScope.launch(Dispatchers.Default) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { AuraAdsManager.initialize(appCtx) }
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
             runCatching { DramaTranslator.init(appCtx) }
+            runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
         }
         setContent {
@@ -209,6 +211,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // Never shrink into PiP while launching an external forced ad tab on Android 8-11
+        if (AuraAdsManager.isExternalAdLaunchActive) return
         // Android 12+ (API 31+) enters PiP seamlessly via setAutoEnterEnabled(true) in syncPipParams.
         if (isVideoOrAdEligibleForPip &&
             !isFinishing &&
@@ -238,7 +242,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        AuraAdsManager.attachActivity(this)
+        AuraAdsManager.onHostActivityResumed(this)
     }
 
     override fun onDestroy() {
@@ -288,11 +292,13 @@ class MainActivity : FragmentActivity() {
             TrimMemoryAction.FULL_CLEAR -> {
                 AesImageDecryptor.clearMemoryCache()
                 AuraApiClient.clearApiCache(preserveActiveSessions = keepDownloadsAlive)
+                DramaTranslator.trimMemoryCache(0)
                 com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(0)
             }
             TrimMemoryAction.GENTLE_TRIM -> {
                 AesImageDecryptor.trimCache(0.4f)
                 AuraApiClient.trimMemoryCache(12)
+                DramaTranslator.trimMemoryCache(200)
                 com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(12)
             }
             TrimMemoryAction.NONE -> Unit
@@ -306,6 +312,7 @@ class MainActivity : FragmentActivity() {
             AuraViewModel.hasActiveOrQueuedDownloads.get()
         AesImageDecryptor.clearMemoryCache()
         AuraApiClient.clearApiCache(preserveActiveSessions = keepDownloadsAlive)
+        DramaTranslator.trimMemoryCache(0)
         com.aurastream.app.data.VoiceSubtitleEngine.trimMemoryCache(0)
     }
 }
@@ -363,7 +370,7 @@ fun AuraStreamRoot() {
                             ?.takeUnless { it.isAnonymous }
                         val fbUid = currentFbUser?.uid?.takeIf { it.isNotBlank() }
                         if (fbUid == null) {
-                            val recovered = runCatching {
+                            val recovered = com.aurastream.app.data.runSuspendCatching {
                                 GoogleCredentialAuthHelper.attemptAutoSignIn(context)
                             }.getOrNull()
                             if (recovered != null) {
@@ -465,7 +472,7 @@ fun AuraStreamRoot() {
                     }
                 }
                 if (!suppressAutoSignIn) {
-                    val autoGoogleIdentity = runCatching {
+                    val autoGoogleIdentity = com.aurastream.app.data.runSuspendCatching {
                         GoogleCredentialAuthHelper.attemptAutoSignIn(context)
                     }.getOrNull()
                     if (autoGoogleIdentity != null && localSession == null) {
@@ -476,6 +483,9 @@ fun AuraStreamRoot() {
                         )
                     }
                 }
+            }
+            LaunchedEffect(Unit) {
+                com.aurastream.app.data.StartupWarmupManager.startWarmupInBackground(context)
             }
             AuraStreamTheme(
                 themePreference = ThemePreference.LIGHT,
@@ -521,8 +531,10 @@ fun AuraStreamApp(
     var isExternalAuthActive by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
+    val activeForcedAd by AuraAdsManager.forcedAdBreakFlow.collectAsStateWithLifecycle()
 
     val latestIsExternalAuthActive by rememberUpdatedState(isExternalAuthActive)
+    val latestIsAppLocked by rememberUpdatedState(isAppLocked)
     DisposableEffect(lifecycleOwner, viewModel, appLockManager, hostActivity) {
         val observer = LifecycleEventObserver { _, event ->
             val pipActiveNow = AuraAdsManager.isInPipModeFlow.value ||
@@ -536,15 +548,29 @@ fun AuraStreamApp(
                         AuraAdsManager.setPipModeState(false)
                     }
                     // ON_STOP only fires once the activity is completely off-screen (including after dismissing PiP).
-                    if (!latestIsExternalAuthActive) {
+                    // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab.
+                    if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
                         appLockManager.onAppBackgrounded()
+                        AuraAdsManager.onAppBackgrounded()
                     }
                 }
                 Lifecycle.Event.ON_START -> {
                     viewModel.onAppReturnedToForeground()
-                    if (!latestIsExternalAuthActive && appLockManager.shouldLockOnForegroundResume(isInPip = pipActiveNow)) {
+                    val lockedNow = if (!latestIsExternalAuthActive &&
+                        !AuraAdsManager.isExternalAdLaunchActive &&
+                        appLockManager.shouldLockOnForegroundResume(isInPip = pipActiveNow)
+                    ) {
                         isAppLocked = true
                         lockSessionNonce++
+                        true
+                    } else {
+                        latestIsAppLocked
+                    }
+                    if (!lockedNow && !pipActiveNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
+                        AuraAdsManager.onAppForegroundResume(
+                            activity = hostActivity,
+                            isAppLocked = false
+                        )
                     }
                 }
                 else -> Unit
@@ -652,8 +678,12 @@ fun AuraStreamApp(
             }
         }
 
-        LaunchedEffect(hostActivity, isOverVideo, uiState.pictureInPictureEnabled, isAppLocked) {
-            hostActivity?.syncPipParams(isOverVideo && uiState.pictureInPictureEnabled && !isAppLocked)
+        LaunchedEffect(hostActivity, isOverVideo, activeForcedAd, uiState.pictureInPictureEnabled, isAppLocked) {
+            hostActivity?.syncPipParams(
+                (isOverVideo || activeForcedAd != null) &&
+                    uiState.pictureInPictureEnabled &&
+                    !isAppLocked
+            )
         }
         DisposableEffect(hostActivity) {
             onDispose {
@@ -666,7 +696,7 @@ fun AuraStreamApp(
             val isVideoSceneHidden = isInPipMode || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
-            val useDarkVideoBars = isOverVideo && !isAppLocked
+            val useDarkVideoBars = isOverVideo && !isAppLocked && activeForcedAd == null
             LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window
@@ -986,6 +1016,14 @@ fun AuraStreamApp(
                         onConnectGoogleAccount()
                     },
                     onDismiss = { viewModel.dismissApiKeyOnboarding() }
+                )
+            }
+
+            val currentForcedAd = activeForcedAd
+            if (currentForcedAd != null && !isAppLocked) {
+                AuraForcedAdBreakOverlay(
+                    state = currentForcedAd,
+                    isInPipMode = isInPipMode
                 )
             }
 

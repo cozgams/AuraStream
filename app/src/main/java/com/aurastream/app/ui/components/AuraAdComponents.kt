@@ -39,6 +39,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,11 +59,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -107,6 +114,7 @@ import com.aurastream.app.R
 import com.aurastream.app.data.AdProvider
 import com.aurastream.app.data.AuraAdMobBridge
 import com.aurastream.app.data.AuraAdsManager
+import com.aurastream.app.data.ForcedAdBreakState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.delay
@@ -260,7 +268,8 @@ fun AuraCinemaStartupPreloader(
         listOf(
             "Loading trending dramas for you...",
             "Preparing HD artwork & episode guide...",
-            "Warming up instant playback..."
+            "Warming up instant playback...",
+            "Still connecting to streaming nodes..."
         )
     }
 
@@ -637,8 +646,8 @@ private fun AdsterraWebBannerCard(
     }
 
     var webRuntimeReady by remember(placementKey, provider) { mutableStateOf(false) }
-    var adReady by remember(placementKey, provider) { mutableStateOf(false) }
-    var adFailed by remember(placementKey, provider) { mutableStateOf(false) }
+    var adReady by remember(placementKey, provider, htmlPayload) { mutableStateOf(false) }
+    var adFailed by remember(placementKey, provider, htmlPayload) { mutableStateOf(false) }
     val webViewDisposed = remember(placementKey, provider, htmlPayload) { AtomicBoolean(false) }
     val trackedPopups = remember(placementKey, provider, htmlPayload) { mutableListOf<WebView>() }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -862,6 +871,17 @@ private fun AdsterraWebBannerCard(
                         detail: RenderProcessGoneDetail?
                     ): Boolean {
                         webViewDisposed.set(true)
+                        mainHandler.removeCallbacksAndMessages(null)
+                        val popupsToClean = synchronized(trackedPopups) {
+                            trackedPopups.toList().also { trackedPopups.clear() }
+                        }
+                        popupsToClean.forEach { popup ->
+                            runCatching {
+                                popup.stopLoading()
+                                (popup.parent as? ViewGroup)?.removeView(popup)
+                                popup.destroy()
+                            }
+                        }
                         runCatching {
                             (view?.parent as? ViewGroup)?.removeView(view)
                             view?.destroy()
@@ -938,8 +958,12 @@ private fun AdsterraWebBannerCard(
                 }
             }
             runCatching {
+                webView.onPause()
+                webView.webChromeClient = null
+                webView.webViewClient = WebViewClient()
                 webView.stopLoading()
                 webView.loadUrl("about:blank")
+                webView.removeAllViews()
                 (webView.parent as? ViewGroup)?.removeView(webView)
                 webView.destroy()
             }
@@ -1088,4 +1112,288 @@ private fun isWebViewRuntimeAvailable(context: Context): Boolean {
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_WEBVIEW)
         }
     }.getOrDefault(false)
+}
+
+/**
+ * Clean, non-dismissable Forced Ad Break Overlay for Public Edition (`com.aurastream.publicapp`).
+ *
+ * Shown only when a viewer closes the external Adsterra Smartlink too early before the sponsor
+ * impression finishes, or when no external browser is available. Keeps ticking down smoothly
+ * inside Picture-in-Picture mode and automatically resumes drama playback at 0s.
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+@Composable
+fun AuraForcedAdBreakOverlay(
+    state: ForcedAdBreakState,
+    isInPipMode: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (!AuraAdsManager.isAdsEnabled) return
+
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestIsInPip by rememberUpdatedState(isInPipMode)
+    val auraColors = LocalAuraColors.current
+    val isDark = auraColors.isDark
+
+    // Block hardware Back bypass until the forced break reaches 0s
+    BackHandler(enabled = true) { }
+
+    // Countdown ticks only while visibly on-screen (foreground OR floating Picture-in-Picture);
+    // pauses if the user hides the app completely in the background without PiP.
+    LaunchedEffect(state.sessionId) {
+        while (true) {
+            delay(1_000L)
+            val isVisiblyOnScreen = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                latestIsInPip
+            if (!isVisiblyOnScreen) continue
+            val completed = AuraAdsManager.tickForcedAdBreak(state.sessionId)
+            if (completed) break
+        }
+    }
+
+    val progress = remember(state.remainingSeconds, state.totalSeconds) {
+        val total = state.totalSeconds.coerceAtLeast(1)
+        ((total - state.remainingSeconds).toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    }
+
+    val backdropColor = if (isDark) Color(0xEB070A12) else Color(0xF2F4F7FC)
+
+    if (isInPipMode) {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(Color(0xFF0A0F1D))
+                .padding(12.dp)
+                .testTag("aura_forced_ad_pip_overlay"),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier.size(46.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier.fillMaxSize(),
+                        color = auraColors.accent,
+                        trackColor = Color.White.copy(alpha = 0.16f),
+                        strokeWidth = 3.5.dp
+                    )
+                    Text(
+                        text = "${state.remainingSeconds}s",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+                Text(
+                    text = "SPONSORED BREAK",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    color = auraColors.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Resuming in ${state.remainingSeconds}s",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        return
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(backdropColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { }
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 24.dp)
+            .testTag("aura_forced_ad_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = if (isDark) auraColors.surface1 else Color.White,
+            shadowElevation = if (isDark) 8.dp else 14.dp,
+            border = BorderStroke(1.dp, auraColors.accent.copy(alpha = if (isDark) 0.30f else 0.20f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 420.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = auraColors.accent.copy(alpha = if (isDark) 0.18f else 0.11f),
+                        border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.25f))
+                    ) {
+                        Text(
+                            text = "SPONSORED BREAK",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            color = auraColors.accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.size(30.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxSize(),
+                                color = auraColors.accent,
+                                trackColor = auraColors.accent.copy(alpha = 0.16f),
+                                strokeWidth = 2.6.dp
+                            )
+                            Text(
+                                text = "${state.remainingSeconds}",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.textPrimary
+                            )
+                        }
+                        Text(
+                            text = "${state.remainingSeconds}s",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.textSecondary,
+                            modifier = Modifier.testTag("forced_ad_countdown_label")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = if (state.returnedEarly) {
+                        "Complete Sponsor Break"
+                    } else {
+                        state.trigger.title
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.textPrimary,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = if (state.returnedEarly) {
+                        "Wait ${state.remainingSeconds}s to continue watching free HD dramas, or reopen the sponsor offer below."
+                    } else {
+                        "This brief sponsor break keeps AuraStream Public free. Playback resumes automatically at 0s."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = auraColors.textSecondary,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 18.sp
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = auraColors.accent,
+                    trackColor = auraColors.accent.copy(alpha = 0.14f)
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                AuraBannerAd(
+                    placementKey = "forced_break",
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Button(
+                    onClick = {
+                        AuraAdsManager.reopenSponsorOfferFromGate(context = context)
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = auraColors.accent,
+                        contentColor = auraColors.onAccent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .testTag("forced_ad_open_offer_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Open Sponsor Offer",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Schedule,
+                        contentDescription = null,
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Unlocking automatically in ${state.remainingSeconds}s",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textMuted
+                    )
+                }
+            }
+        }
+    }
 }

@@ -185,7 +185,7 @@ object GoogleCredentialAuthHelper {
                 msg.contains("api key not valid", ignoreCase = true) ||
                     msg.contains("api_key_invalid", ignoreCase = true) ||
                     (msg.contains("internal error", ignoreCase = true) && msg.contains("api key", ignoreCase = true)) ->
-                    "Firebase API key is invalid or restricted in this build. Update GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets and rebuild, or use Email."
+                    "Firebase API key is invalid or restricted in this build. Update GOOGLE_SERVICES_JSON in GitHub Secrets and rebuild, or use Email."
                 msg.contains("network", ignoreCase = true) ->
                     "Network error connecting to Firebase. Check your connection."
                 msg.contains("disabled", ignoreCase = true) ->

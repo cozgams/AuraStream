@@ -1,33 +1,27 @@
-AuraStream v0.1.211 Release Bundle (versionCode 311)
+AuraStream v0.1.222 Android Release Bundle
+=====================================
 
 This App Created by AAA. All rights reserved.
 
-Included Signed Release APKs (Strictly Two):
-1. AuraStream_v0.1.211_personal_release.apk
+Included APKs (Strictly Two Release APKs):
+1. AuraStream_v0.1.222_personal_release.apk
    - Edition: Personal Edition (Ad-Free)
-   - Package: com.aurastream.app
-   - Size: 9,341,212 bytes
-   - SHA-256: c7e4534bcf83d9fc2bbe74e46231bbc0458c59153930efa2f79d5cdf8afe54f5
+   - Package ID: com.aurastream.app
+   - Exact Size: 9,377,800 bytes
+   - SHA-256: 17056edff613fc40e5018e595f276d246615d6407d2b903594bdbb309fdd3775
 
-2. AuraStream_v0.1.211_public_ads_release.apk
-   - Edition: Public Edition (Adsterra)
-   - Package: com.aurastream.publicapp
-   - Size: 9,341,232 bytes
-   - SHA-256: 4cd5803e5dcc2c5edb8ebe6cdefd4210c8705af915191ca5924f85c7a358af5e
+2. AuraStream_v0.1.222_public_ads_release.apk
+   - Edition: Public Edition (Adsterra Ads)
+   - Package ID: com.aurastream.publicapp
+   - Exact Size: 9,377,828 bytes
+   - SHA-256: e42e25199e0ef920cdf45dd39748b30f06549acda073382ffd275b9ac2f45783
 
-Checksums:
-- SHA256SUMS.txt
+Release Highlights (v0.1.222):
+- Full Structured Concurrency Cleanup: replaced all remaining runCatching blocks wrapping suspend calls (mirror discovery, HLS auxiliary media downloads, opportunistic discovery blending, and TextureView letterbox frame scanning) with runSuspendCatching so CancellationException always propagates cleanly.
+- Public Edition Ad & Custom Tabs Hardening: exempted external banner Smartlink launches from triggering App Lock or Welcome-Back Ads on return, added onBindingDied and onNullBinding recovery to the Chrome Custom Tabs service connection, added an offline network guard to reopenSponsorOfferFromGate(), and made external ad launch timing deterministic.
+- UI & Compiler Polish: eliminated the remaining VoiceSubtitleEngine Kotlin compiler warning, fixed Light Mode status and navigation bar icon contrast during the Forced Ad Break overlay, removed the stray backdrop ripple flash on the Forced Ad Break click-blocker, and keyed Account Editor sheet state cleanly by active account.
 
-Official Public Download Mirror:
-https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
+Official GitHub Release:
+https://github.com/cozgams/AuraStream/releases/tag/v0.1.222
 
-GitHub Release:
-https://github.com/cozgams/AuraStream/releases/tag/v0.1.211
-
-Summary of Changes in v0.1.211:
-- Standardized GitHub Actions workflows (release.yml and ci.yml) to use raw GOOGLE_SERVICES_JSON secret directly (removed deprecated GOOGLE_SERVICES_JSON_BASE64).
-- Added non-printing Firebase SHA-1, Web OAuth client, and live API key verification in release.yml.
-- Added permanent secret-free reference documentation in docs/github-secrets.md and updated docs/release-automation.md and GEMINI.md Rule 9.
-- Refined AI CC onboarding copy and API key manager guidance for Personal and Public editions.
-- Polished Episodes sheet 2-tab switcher to segmented pills and RTL-safe navigation chevron.
-- Added strict no-cache headers for in-app update metadata checks.
+This App Created by AAA. All rights reserved.

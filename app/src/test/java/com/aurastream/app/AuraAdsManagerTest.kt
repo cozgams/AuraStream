@@ -572,4 +572,127 @@ class AuraAdsManagerTest {
             assertTrue(copy.cta.isNotBlank())
         }
     }
+
+    @Test
+    fun publicEditionForcedAdEnforcesAntiBypassEarlyReturnAndAutoUnlocksAtZero() {
+        AuraAdsManager.testAdsEnabledOverride = true
+        val launchedUrls = mutableListOf<String>()
+        AuraAdsManager.testExternalBrowserLauncherOverride = { url ->
+            launchedUrls.add(url)
+            true
+        }
+
+        val t0 = 2_000_000L
+        assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = t0))
+        assertEquals(1, launchedUrls.size)
+
+        // Viewer immediately slams Back after 1 second (< 5s required view time) -> activates anti-bypass gate
+        AuraAdsManager.onHostActivityResumed(activity = null, nowMs = t0 + 1_000L)
+        val gate = AuraAdsManager.forcedAdBreakFlow.value
+        assertTrue("Early return from external ad must activate forced ad break gate", gate != null)
+        assertTrue(gate!!.returnedEarly)
+        assertTrue(AuraAdsManager.isPlaybackPausedByAdFlow.value)
+        assertEquals(4, gate.remainingSeconds)
+
+        // Ticking countdown to 0s automatically clears gate and resumes playback
+        assertFalse(AuraAdsManager.tickForcedAdBreak(gate.sessionId))
+        assertEquals(3, AuraAdsManager.forcedAdBreakFlow.value?.remainingSeconds)
+        assertFalse(AuraAdsManager.tickForcedAdBreak(gate.sessionId))
+        assertFalse(AuraAdsManager.tickForcedAdBreak(gate.sessionId))
+        assertTrue(AuraAdsManager.tickForcedAdBreak(gate.sessionId))
+        assertEquals(null, AuraAdsManager.forcedAdBreakFlow.value)
+        assertFalse(AuraAdsManager.isPlaybackPausedByAdFlow.value)
+
+        // Next episode break where viewer stays >= 5s unlocks immediately with zero gate
+        val tNext = t0 + AuraAdsManager.INTERSTITIAL_COOLDOWN_MS + 5_000L
+        assertTrue(AuraAdsManager.onEpisodeTransition(nowMs = tNext))
+        AuraAdsManager.onHostActivityResumed(activity = null, nowMs = tNext + 6_000L)
+        assertEquals(null, AuraAdsManager.forcedAdBreakFlow.value)
+        assertFalse(AuraAdsManager.isPlaybackPausedByAdFlow.value)
+        assertTrue(AuraAdsManager.adMobDiagnosticsSummary().contains("2 Completed"))
+    }
+
+    @Test
+    fun publicEditionForcedAdSupportsWelcomeBackResumeOfflineGuardAndReopenFromGate() {
+        AuraAdsManager.testAdsEnabledOverride = true
+        val launchedUrls = mutableListOf<String>()
+        AuraAdsManager.testExternalBrowserLauncherOverride = { url ->
+            launchedUrls.add(url)
+            true
+        }
+
+        // Offline network guard suppresses broken external browser launches
+        AuraAdsManager.testNetworkConnectedOverride = false
+        assertFalse(AuraAdsManager.onVideoWatchRequested(nowMs = 3_000_000L))
+        assertFalse(AuraAdsManager.onEpisodeTransition(nowMs = 3_000_000L))
+        assertFalse(AuraAdsManager.onDownloadTriggered(nowMs = 3_000_000L))
+        assertTrue("Offline device must not open external browser ad URLs", launchedUrls.isEmpty())
+
+        // Restore online connectivity and test welcome-back background-return forced ad
+        AuraAdsManager.testNetworkConnectedOverride = true
+        val bgAt = 4_000_000L
+        AuraAdsManager.onAppBackgrounded(nowMs = bgAt)
+        assertFalse(
+            "Short background (< 60s) must not trigger welcome-back forced ad",
+            AuraAdsManager.onAppForegroundResume(nowMs = bgAt + 30_000L)
+        )
+
+        AuraAdsManager.onAppBackgrounded(nowMs = bgAt)
+        assertTrue(
+            "Returning after >= 60s in background must trigger welcome-back forced ad on Public Edition",
+            AuraAdsManager.onAppForegroundResume(nowMs = bgAt + AuraAdsManager.APP_RESUME_AD_THRESHOLD_MS)
+        )
+        assertEquals(1, launchedUrls.size)
+
+        // Early return activates gate; tapping Open Sponsor Offer re-opens rotated Smartlink
+        val resumeAt = bgAt + AuraAdsManager.APP_RESUME_AD_THRESHOLD_MS + 500L
+        AuraAdsManager.onHostActivityResumed(activity = null, nowMs = resumeAt)
+        assertTrue(AuraAdsManager.forcedAdBreakFlow.value != null)
+        assertTrue(AuraAdsManager.reopenSponsorOfferFromGate(nowMs = resumeAt + 1_000L))
+        assertEquals(2, launchedUrls.size)
+
+        // Personal Edition never triggers welcome-back forced ads or in-app gates
+        AuraAdsManager.resetForTesting()
+        AuraAdsManager.testAdsEnabledOverride = false
+        AuraAdsManager.testExternalBrowserLauncherOverride = { url -> launchedUrls.add(url); true }
+        AuraAdsManager.onAppBackgrounded(nowMs = bgAt)
+        assertFalse(AuraAdsManager.onAppForegroundResume(nowMs = bgAt + AuraAdsManager.APP_RESUME_AD_THRESHOLD_MS + 5_000L))
+        assertEquals(null, AuraAdsManager.forcedAdBreakFlow.value)
+    }
+
+    @Test
+    fun bannerTapExemptsExternalLaunchFromBackgroundLockAndGateReopenRespectsOfflineGuard() {
+        AuraAdsManager.testAdsEnabledOverride = true
+        var shouldSucceed = false
+        AuraAdsManager.testExternalBrowserLauncherOverride = { shouldSucceed }
+
+        val t0 = 5_000_000L
+        // Failed launch rolls back external-launch grace so normal backgrounding still works
+        assertFalse(AuraAdsManager.openNextSmartlinkWithFailover(nowMs = t0))
+        assertFalse(AuraAdsManager.isExternalAdLaunchActiveAt(t0 + 1_000L))
+
+        // Successful banner tap marks external launch active so ON_STOP does not arm App Lock or Welcome-Back Ad
+        shouldSucceed = true
+        assertTrue(AuraAdsManager.openNextSmartlinkWithFailover(nowMs = t0 + 2_000L))
+        assertTrue(AuraAdsManager.isExternalAdLaunchActiveAt(t0 + 3_000L))
+        AuraAdsManager.onAppBackgrounded(nowMs = t0 + 3_000L)
+        // Even after grace window expires, welcome-back ad must not trigger because leaving was due to a banner tap
+        assertFalse(
+            AuraAdsManager.onAppForegroundResume(
+                nowMs = t0 + 3_000L + AuraAdsManager.EXTERNAL_AD_LAUNCH_GRACE_MS + AuraAdsManager.APP_RESUME_AD_THRESHOLD_MS
+            )
+        )
+
+        // Forced ad gate reopen must not launch broken Chrome Custom Tab while offline
+        AuraAdsManager.activateForcedAdGate(
+            trigger = com.aurastream.app.data.ForcedAdTrigger.EPISODE_TRANSITION,
+            smartlinkUrl = "https://auctionr.org/4/a31294850c38d8989496b84e96560174",
+            totalSeconds = 6,
+            nowMs = t0 + 10_000L
+        )
+        AuraAdsManager.testNetworkConnectedOverride = false
+        assertFalse(AuraAdsManager.reopenSponsorOfferFromGate(nowMs = t0 + 12_000L))
+    }
 }
+
+

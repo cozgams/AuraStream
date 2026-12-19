@@ -453,7 +453,7 @@ class AuraRepository internal constructor(
     @Synchronized
     fun mergeFromAccount(sourceAccountKey: String): PersistedVaultState? {
         if (sourceAccountKey.isBlank() || sourceAccountKey == accountKey) return null
-        val sourcePrimaryKeyName = "vault_json_v3_$sourceAccountKey"
+        val sourcePrimaryKeyName = if (sourceAccountKey == "default") "vault_json_v3" else "vault_json_v3_$sourceAccountKey"
         val sourceBackupKeyName = "${sourcePrimaryKeyName}_backup"
         val source = listOfNotNull(
             prefs.getString(sourcePrimaryKeyName, null),
@@ -495,6 +495,12 @@ class AuraRepository internal constructor(
                     .thenByDescending { it.addedAt }
             )
             .take(80)
+        val completedOfflineKeys = mergedOffline.map { "${it.videoId}:${it.epNum}" }.toSet()
+        val mergedPendingDownloads = (target.pendingDownloads + source.pendingDownloads)
+            .distinctBy { "${it.videoId}:${it.epNum}" }
+            .filterNot { "${it.videoId}:${it.epNum}" in completedOfflineKeys }
+        val targetUsesDefaultCcPos = target.ccPosX == VoiceSubtitleEngine.DEFAULT_CC_POS_X &&
+            target.ccPosY == VoiceSubtitleEngine.DEFAULT_CC_POS_Y
         val merged = target.copy(
             likes = target.likes + source.likes,
             favs = target.favs + source.favs,
@@ -507,8 +513,13 @@ class AuraRepository internal constructor(
                 .distinctBy { it.lowercase() }
                 .take(20),
             offlineEpisodes = mergedOffline,
+            pendingDownloads = mergedPendingDownloads,
             episodeReminders = mergedReminders,
-            ccStyle = if (target.ccStyle == CcStyle.STUDIO.name) source.ccStyle else target.ccStyle
+            ccEnabled = target.ccEnabled || source.ccEnabled,
+            ccStyle = if (target.ccStyle == CcStyle.STUDIO.name) source.ccStyle else target.ccStyle,
+            ccTextSize = if (target.ccTextSize == CcTextSize.MEDIUM.name) source.ccTextSize else target.ccTextSize,
+            ccPosX = if (targetUsesDefaultCcPos) source.ccPosX else target.ccPosX,
+            ccPosY = if (targetUsesDefaultCcPos) source.ccPosY else target.ccPosY
         )
         saveVaultState(merged)
         return merged

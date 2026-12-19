@@ -11,6 +11,7 @@
         "routingMode": { "type": "string", "enum": ["AUTO", "API_KEYS_FIRST", "FIREBASE_FIRST"] },
         "ccEnabled": { "type": "boolean" },
         "ccTextSize": { "type": "string", "enum": ["SMALL", "MEDIUM", "LARGE"] },
+        "ccStyle": { "type": "string", "enum": ["STUDIO", "CINEMA", "HIGH_CONTRAST"] },
         "ccPosX": { "type": "number" },
         "ccPosY": { "type": "number" },
         "playbackSpeed": { "type": "number" },

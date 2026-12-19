@@ -1,20 +1,56 @@
-# Mandatory GitHub APK Release Rule
+# Mandatory GitHub APK Release & Signing Rule
 
-Whenever updates, improvements, bug fixes, or UI changes are made to AuraStream:
-1. Bump version: `node scripts/set-version.mjs <new_version>`
-2. Test and verify: `pnpm tsc --noEmit && pnpm tsc --project tsconfig.tests.json && pnpm test`
-3. Commit and Tag: `git tag v<version>` and push `git push origin main --tags`
-4. Publish GitHub Release with downloadable APK assets attached
-5. Surface the clickable GitHub Release URL (`https://github.com/cozgams/AuraStream/releases/tag/v<version>`) to the user.
+This App Created by AAA. All rights reserved.
+
+Whenever ANY app code, UI, feature, or bug-fix change is made to AuraStream:
+1. **Version Bump**: Increment `versionCode` (+1) and `versionName` in `app/build.gradle.kts`.
+2. **Verify Build & Tests**: Verify compilation (`compile_applet`) and both unit test suites:
+   - `./gradlew :app:testDebugUnitTest` (Personal Edition)
+   - `./gradlew :app:testDebugUnitTest -PaurastreamEdition=public` (Public Ads Edition)
+3. **Strictly Two Release APKs Only**:
+   - `AuraStream_v<VERSION>_personal_release.apk` (`com.aurastream.app`, Ad-Free)
+   - `AuraStream_v<VERSION>_public_ads_release.apk` (`com.aurastream.publicapp`, Adsterra)
+   - Never publish debug APKs or duplicate alias filenames.
+4. **GitHub Release & Cloudflare R2 (`.github/workflows/release.yml`)**:
+   - Publish only the two release APKs and `SHA256SUMS.txt` to the GitHub Release.
+   - Upload `AuraStream_v<VERSION>_public_ads_release.apk` (`POST /upload/apk`) and `release.json` (`POST /upload/release-json`) through `https://aurastream-release-ingest.aaateam2.workers.dev` using `R2_UPLOAD_TOKEN`.
+   - Surface the clickable link: `https://github.com/cozgams/AuraStream/releases/tag/v<VERSION>`.
+
+# Permanent GitHub Actions Secrets Reminder (Exact 9)
+
+See `docs/github-secrets.md` for full details and troubleshooting.
+
+- Signing (`release.yml`):
+  - `AURASTREAM_KEYSTORE_BASE64` (permanent Android release keystore, base64-encoded)
+  - `AURASTREAM_KEYSTORE_PASS`
+  - `AURASTREAM_KEY_ALIAS`
+  - `AURASTREAM_KEY_PASS`
+- Firebase (`release.yml`, `ci.yml`):
+  - `GOOGLE_SERVICES_JSON` (raw JSON content, NOT base64)
+- Cloudflare R2 Worker (`release.yml`):
+  - `R2_UPLOAD_TOKEN`
+- External Website Automation (documented only, NOT wired into `release.yml`):
+  - `CLOUDFLARE_ACCOUNT_ID`
+  - `CLOUDFLARE_API_KEY`
+  - `CLOUDFLARE_EMAIL`
+
+Deprecated secrets (do NOT add or reference):
+- `GOOGLE_SERVICES_JSON_BASE64`
+- `ANDROID_KEY_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`
+
+Keystore and Firebase Alignment Rule:
+- Project `debug.keystore` / `debug.keystore.base64` public fingerprints match `app/google-services.json` (`gen-lang-client-0344533483`):
+  - SHA-1: `DB:D4:D8:DC:C5:94:0A:95:71:1D:D1:F6:DB:FD:B0:C3:E1:7D:25:3D`
+  - SHA-256: `8B:70:CA:41:0A:14:AE:4F:39:42:AC:59:F0:10:BE:7D:80:C8:B2:51:5D:24:E9:48:77:D9:E1:E7:71:CA:A0:A1`
+- If `AURASTREAM_KEYSTORE_BASE64` uses a different custom keystore, its public SHA-1 and SHA-256 MUST also be added to BOTH `com.aurastream.app` and `com.aurastream.publicapp` in Firebase Console, and `GOOGLE_SERVICES_JSON` must be refreshed with the updated raw JSON.
 
 # Mandatory Public Repo & Secret Hygiene Rule
 
-Never commit or push GitHub tokens, API keys, Android signing keystores (`*.keystore`/`*.jks`), keystore passwords, or `.env` files into tracked files or git history. Always keep signing keystores outside the repository and pass credentials via environment variables or GitHub Actions Secrets.
+Never commit, hardcode, or print GitHub tokens, API keys, raw keystore contents, keystore passwords, `google-services.json`, or `.env` files in tracked files, logs, or chat.
 
 # Mandatory AAA Folder APK & ZIP Bundle Rule
 
-Whenever ANY code, UI, feature, or bug-fix change is completed for the AuraStream Android app:
-1. Run `gradle :app:testDebugUnitTest` and verify compilation.
-2. Build the signed release APK (`gradle :app:assembleRelease`) and name it `AuraStream_v<versionName>_release.apk` matching `versionName` in `app/build.gradle.kts`.
-3. Generate `SHA256SUMS.txt` and `README.txt` (exact byte count, `"This App Created by AAA. All rights reserved."`, zero emojis).
-4. Package `AuraStream_v<versionName>_release.apk`, `SHA256SUMS.txt`, and `README.txt` into `AAA/AuraStream_v<versionName>_release.zip`, update `AAA/SHA256SUMS.txt` and `AAA/README.txt`, and verify with `unzip -t`.
+Whenever ANY app code, UI, feature, or bug-fix change is completed:
+1. Build both signed release APKs (`AuraStream_v<VERSION>_personal_release.apk` and `AuraStream_v<VERSION>_public_ads_release.apk`).
+2. Generate `AAA/SHA256SUMS.txt` and `AAA/README.txt` (exact comma-formatted byte sizes, `"This App Created by AAA. All rights reserved."`, zero emojis).
+3. Bundle those two APKs, `SHA256SUMS.txt`, and `README.txt` into `AAA/AuraStream_v<VERSION>_release.zip`, remove stale previous-version ZIPs, and verify with `unzip -t`.

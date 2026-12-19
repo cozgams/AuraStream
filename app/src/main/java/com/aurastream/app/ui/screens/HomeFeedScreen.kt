@@ -15,6 +15,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import com.aurastream.app.data.runSuspendCatching
+import com.aurastream.app.ui.components.CcPositionEditorOverlay
+import com.aurastream.app.ui.components.YouTubeStyleSubtitleOverlay
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
@@ -766,11 +769,14 @@ fun HomeFeedScreen(
             wasPlayingBeforeBackground = false
         }
     }
-    val latestIsAppLocked by rememberUpdatedState(isAppLocked)
+    val isPausedByForcedAd by com.aurastream.app.data.AuraAdsManager.isPlaybackPausedByAdFlow.collectAsStateWithLifecycle()
+    val isPlaybackBlocked = isAppLocked || isPausedByForcedAd
+    val latestIsAppLocked by rememberUpdatedState(isPlaybackBlocked)
     var isLifecycleActive by remember { mutableStateOf(true) }
-    val isHostForeground = isLifecycleActive || (isInPipMode && !isAppLocked)
-    LaunchedEffect(isAppLocked, sharedExoPlayer) {
-        if (isAppLocked) {
+    val isHostForeground = isLifecycleActive || (isInPipMode && !isPlaybackBlocked)
+    val latestIsHostForeground by rememberUpdatedState(isHostForeground)
+    LaunchedEffect(isPlaybackBlocked, sharedExoPlayer) {
+        if (isPlaybackBlocked) {
             runCatching {
                 if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
                     wasPlayingBeforeBackground = true
@@ -791,8 +797,8 @@ fun HomeFeedScreen(
             }
         }
     }
-    LaunchedEffect(isInPipMode, sharedExoPlayer, isAppLocked) {
-        if (isInPipMode && wasPlayingBeforeBackground && !isAppLocked) {
+    LaunchedEffect(isInPipMode, sharedExoPlayer, isPlaybackBlocked) {
+        if (isInPipMode && wasPlayingBeforeBackground && !isPlaybackBlocked) {
             wasPlayingBeforeBackground = false
             runCatching {
                 if (latestActiveBridge.isPlayingState.value &&
@@ -925,7 +931,8 @@ fun HomeFeedScreen(
                 } else if (!scrolling && pausedBySwipe) {
                     pausedBySwipe = false
                     runCatching {
-                        if (!latestIsAppLocked &&
+                        if (latestIsHostForeground &&
+                            !latestIsAppLocked &&
                             latestActiveBridge.isPlayingState.value &&
                             sharedExoPlayer.playbackState != Player.STATE_IDLE &&
                             !sharedExoPlayer.playWhenReady
@@ -1057,7 +1064,7 @@ fun HomeFeedScreen(
                 uiState.fullEpisodePreCache,
                 pageSubtitleTrack,
                 pageIsFullyCached,
-                isAppLocked,
+                isPlaybackBlocked,
                 isHostForeground
             ) {
                 DramaPlayerPageState(
@@ -1086,7 +1093,7 @@ fun HomeFeedScreen(
                     fullEpisodePreCache = uiState.fullEpisodePreCache,
                     subtitleTrack = pageSubtitleTrack,
                     isFullyCached = pageIsFullyCached,
-                    isAppLocked = isAppLocked,
+                    isAppLocked = isPlaybackBlocked,
                     isHostForeground = isHostForeground
                 )
             }
@@ -1531,6 +1538,7 @@ fun HomeFeedScreen(
                 initialY = uiState.ccPosY,
                 ccTextSize = uiState.ccTextSize,
                 ccStyle = uiState.ccStyle,
+                cinemaShadow = PLAYER_CINEMA_SHADOW,
                 previewText = activeCuePreview,
                 bottomDockOffset = if (contextItems != null) 0.dp else 72.dp,
                 onSave = { newX, newY ->
@@ -1666,12 +1674,15 @@ fun HomeFeedScreen(
                         val streamUrl = activeBridge.activeStreamUrl ?: currentVerifiedOfflineUrl
                         if (!streamUrl.isNullOrBlank()) {
                             viewModel.setCcEnabled(true)
+                            val retryMissing = currentSubtitleTrack?.isPartial == true &&
+                                currentSubtitleTrack.missingChunkIndices.isNotEmpty()
                             viewModel.ensureEpisodeSubtitles(
                                 videoId = currentVideo.id,
                                 epNum = currentEp,
                                 mediaUrl = streamUrl,
                                 headers = activeBridge.activeStreamHeaders,
-                                forceRegenerate = true
+                                forceRegenerate = true,
+                                retryMissingOnly = retryMissing
                             )
                         } else {
                             viewModel.showToast("Wait for episode playback to load before generating CC")
@@ -3009,7 +3020,7 @@ private fun DramaPlayerPage(
                 var zeroBarStreak = 0
                 for ((idx, waitMs) in scanDelays.withIndex()) {
                     delay(waitMs)
-                    val detected = runCatching {
+                    val detected = runSuspendCatching {
                         if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
                             val sample = tv.getBitmap(48, 96)
                             if (sample != null) {
@@ -3923,10 +3934,16 @@ private fun ActivePlayerOverlayLayer(
                         bottom = bottomDockOffset + 12.dp
                     )
             ) {
+                val activeSubPosMs = if (timelineState.isScrubbing) {
+                    timelineState.scrubPreviewSec.toLong() * 1000L
+                } else {
+                    timelineState.positionMs
+                }
                 YouTubeStyleSubtitleOverlay(
                     subtitleTrack = subtitleTrack,
-                    timelineState = timelineState,
+                    activePosMs = activeSubPosMs,
                     cleanViewMode = isClean,
+                    cinemaShadow = PLAYER_CINEMA_SHADOW,
                     ccTextSize = ccTextSize,
                     ccStyle = ccStyle,
                     modifier = Modifier.align(
@@ -4143,476 +4160,6 @@ private fun ActivePlayerOverlayLayer(
                             .graphicsLayer { alpha = pagerOverlayAlpha }
                     )
                 }
-        }
-    }
-}
-
-@Composable
-private fun YouTubeStyleSubtitleOverlay(
-    subtitleTrack: EpisodeSubtitleTrack,
-    timelineState: PlaybackTimelineState,
-    cleanViewMode: Boolean,
-    ccTextSize: com.aurastream.app.data.CcTextSize = com.aurastream.app.data.CcTextSize.MEDIUM,
-    ccStyle: com.aurastream.app.data.CcStyle = com.aurastream.app.data.CcStyle.STUDIO,
-    modifier: Modifier = Modifier
-) {
-    val auraColors = LocalAuraColors.current
-    val activePosMs = if (timelineState.isScrubbing) {
-        timelineState.scrubPreviewSec.toLong() * 1000L
-    } else {
-        timelineState.positionMs
-    }
-    val activeCue = remember(subtitleTrack.cues, activePosMs) {
-        VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
-    }
-
-    val captionText: String? = when {
-        activeCue != null -> activeCue.text
-        subtitleTrack.isGenerating && subtitleTrack.cues.isEmpty() -> {
-            val langPart = subtitleTrack.detectedLanguage.takeIf { it.isNotBlank() }
-            if (langPart != null) {
-                "Detected $langPart · Translating to English CC"
-            } else {
-                "Detecting voice language for English CC"
-            }
-        }
-        !cleanViewMode && !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
-            subtitleTrack.errorMessage
-        }
-        else -> null
-    }
-    val isStatusOnly = activeCue == null
-
-    AnimatedContent(
-        targetState = captionText to isStatusOnly,
-        transitionSpec = {
-            fadeIn(animationSpec = tween(90)) togetherWith fadeOut(animationSpec = tween(70))
-        },
-        modifier = modifier,
-        label = "youtube_cc_cue_transition"
-    ) { (text, statusOnly) ->
-        if (!text.isNullOrBlank()) {
-            val isDialogueBlock = !statusOnly && text.lines().any { it.trimStart().startsWith("- ") }
-            val cueAlignment = if (isDialogueBlock) TextAlign.Start else TextAlign.Center
-            val pillBg = when {
-                statusOnly -> Color(0xB8090B10)
-                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> Color.Transparent
-                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
-                else -> Color(0xD6090B10)
-            }
-            val pillBorder = when {
-                statusOnly -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.16f))
-                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> null
-                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> BorderStroke(0.9.dp, Color(0x66FACC15))
-                else -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.14f))
-            }
-            val cueTextColor = when {
-                statusOnly -> Color.White.copy(alpha = 0.92f)
-                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
-                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> Color(0xFFFFFDF7)
-                else -> Color.White
-            }
-            val cueShadow = when {
-                statusOnly -> PLAYER_CINEMA_SHADOW
-                ccStyle == com.aurastream.app.data.CcStyle.CINEMA -> Shadow(
-                    color = Color(0xFA000000),
-                    offset = Offset(0f, 2f),
-                    blurRadius = 10f
-                )
-                ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> null
-                else -> PLAYER_CINEMA_SHADOW
-            }
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 368.dp)
-                    .clip(RoundedCornerShape(if (statusOnly) 50 else 8))
-                    .background(pillBg)
-                    .then(
-                        if (pillBorder != null) {
-                            Modifier.border(pillBorder, RoundedCornerShape(if (statusOnly) 50 else 8))
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .padding(
-                        horizontal = if (statusOnly) 11.dp else 13.dp,
-                        vertical = if (statusOnly) 5.dp else 6.dp
-                    )
-                    .testTag("youtube_cc_overlay"),
-                contentAlignment = Alignment.Center
-            ) {
-                if (statusOnly) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ClosedCaption,
-                            contentDescription = null,
-                            tint = if (subtitleTrack.isGenerating) auraColors.accent else auraColors.warning,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = text,
-                            style = TextStyle(
-                                fontSize = 11.5.sp,
-                                lineHeight = 14.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = cueTextColor,
-                                platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                shadow = cueShadow
-                            ),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("youtube_cc_status_text")
-                        )
-                    }
-                } else {
-                    Text(
-                        text = text,
-                        style = TextStyle(
-                            fontSize = ccTextSize.fontSp.sp,
-                            lineHeight = ccTextSize.lineHeightSp.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.15.sp,
-                            color = cueTextColor,
-                            textAlign = cueAlignment,
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            shadow = cueShadow
-                        ),
-                        textAlign = cueAlignment,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("youtube_cc_cue_text")
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CcPositionEditorOverlay(
-    initialX: Float,
-    initialY: Float,
-    ccTextSize: com.aurastream.app.data.CcTextSize,
-    ccStyle: com.aurastream.app.data.CcStyle,
-    previewText: String?,
-    bottomDockOffset: androidx.compose.ui.unit.Dp,
-    onSave: (Float, Float) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val auraColors = LocalAuraColors.current
-    val haptic = LocalHapticFeedback.current
-    val (clampedInitX, clampedInitY) = remember(initialX, initialY) {
-        VoiceSubtitleEngine.clampCcPosition(initialX, initialY)
-    }
-    var rawX by remember(clampedInitX) { mutableFloatStateOf(clampedInitX) }
-    var rawY by remember(clampedInitY) { mutableFloatStateOf(clampedInitY) }
-    var draftX by remember(clampedInitX) { mutableFloatStateOf(clampedInitX) }
-    var draftY by remember(clampedInitY) { mutableFloatStateOf(clampedInitY) }
-    var wasSnappedCenter by remember { mutableStateOf(kotlin.math.abs(clampedInitX - 0.50f) < 0.005f) }
-    var previewSize by remember { mutableStateOf(IntSize.Zero) }
-
-    BackHandler {
-        onSave(draftX, draftY)
-    }
-
-    val isSnappedCenter = kotlin.math.abs(draftX - 0.50f) < 0.005f
-    val sampleCaption = previewText?.takeIf { it.isNotBlank() }
-        ?: "Drag anywhere to move captions\nRelease to place your English CC"
-
-    Box(
-        modifier = modifier
-            .background(Color(0x66060912))
-            .testTag("cc_pos_editor_overlay")
-    ) {
-        // Subtle alignment guide crosshair so users can center captions cleanly
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val midX = size.width * 0.5f
-            val midY = size.height * 0.5f
-            val vColor = if (isSnappedCenter) auraColors.accent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f)
-            val vWidth = if (isSnappedCenter) 2.dp.toPx() else 1.dp.toPx()
-            drawLine(
-                color = vColor,
-                start = Offset(midX, 0f),
-                end = Offset(midX, size.height),
-                strokeWidth = vWidth
-            )
-            drawLine(
-                color = Color.White.copy(alpha = 0.14f),
-                start = Offset(0f, midY),
-                end = Offset(size.width, midY),
-                strokeWidth = 1.dp.toPx()
-            )
-        }
-
-        // Safe-area interactive drag canvas matching ActivePlayerOverlayLayer's exact caption bounds
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(
-                    start = 14.dp,
-                    end = 14.dp,
-                    top = 12.dp,
-                    bottom = bottomDockOffset + 12.dp
-                )
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = {
-                            rawX = draftX
-                            rawY = draftY
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val availW = (size.width - previewSize.width).coerceAtLeast(1).toFloat()
-                            val availH = (size.height - previewSize.height).coerceAtLeast(1).toFloat()
-                            val (nextRawX, nextRawY) = VoiceSubtitleEngine.clampCcPosition(
-                                rawX + dragAmount.x / availW,
-                                rawY + dragAmount.y / availH
-                            )
-                            rawX = nextRawX
-                            rawY = nextRawY
-                            val snapped = kotlin.math.abs(nextRawX - 0.50f) < 0.025f
-                            if (snapped && !wasSnappedCenter) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                            wasSnappedCenter = snapped
-                            draftX = if (snapped) 0.50f else nextRawX
-                            draftY = nextRawY
-                        }
-                    )
-                }
-        ) {
-            val previewBg = when (ccStyle) {
-                com.aurastream.app.data.CcStyle.CINEMA -> Color(0x52000000)
-                com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
-                com.aurastream.app.data.CcStyle.STUDIO -> Color(0xE008080A)
-            }
-            val previewTextColor = when (ccStyle) {
-                com.aurastream.app.data.CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
-                com.aurastream.app.data.CcStyle.CINEMA -> Color(0xFFFFFDF7)
-                com.aurastream.app.data.CcStyle.STUDIO -> Color.White
-            }
-            Box(
-                modifier = Modifier
-                    .align(
-                        BiasAlignment(
-                            horizontalBias = (draftX * 2f - 1f).coerceIn(-1f, 1f),
-                            verticalBias = (draftY * 2f - 1f).coerceIn(-1f, 1f)
-                        )
-                    )
-                    .onSizeChanged { previewSize = it }
-                    .widthIn(max = 368.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(previewBg)
-                    .border(
-                        width = 1.5.dp,
-                        color = if (isSnappedCenter) auraColors.accent else Color.White.copy(alpha = 0.85f),
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                    .padding(horizontal = 13.dp, vertical = 7.dp)
-                    .testTag("cc_pos_drag_box"),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Text(
-                        text = sampleCaption,
-                        style = TextStyle(
-                            fontSize = ccTextSize.fontSp.sp,
-                            lineHeight = ccTextSize.lineHeightSp.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = previewTextColor,
-                            textAlign = TextAlign.Center,
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            shadow = if (ccStyle == com.aurastream.app.data.CcStyle.HIGH_CONTRAST) null else PLAYER_CINEMA_SHADOW
-                        ),
-                        textAlign = TextAlign.Center,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.OpenWith,
-                            contentDescription = null,
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Text(
-                            text = if (isSnappedCenter) "Centered · Drag to move" else "Drag to move",
-                            fontFamily = JetBrainsMono,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White.copy(alpha = 0.78f)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Top Floating Control Bar (Quick Presets + Center, Reset, Done)
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 12.dp, start = 14.dp, end = 14.dp)
-                .widthIn(max = 420.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xEB0B0F19))
-                .border(0.9.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Caption Position",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
-                Text(
-                    text = "X ${(draftX * 100f).toInt()}% · Y ${(draftY * 100f).toInt()}%",
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = auraColors.accent
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                listOf(
-                    Triple("Bottom", 0.50f, VoiceSubtitleEngine.DEFAULT_CC_POS_Y),
-                    Triple("Middle", 0.50f, 0.50f),
-                    Triple("Upper", 0.50f, 0.18f)
-                ).forEach { (presetLabel, px, py) ->
-                    val activePreset = kotlin.math.abs(draftX - px) < 0.03f && kotlin.math.abs(draftY - py) < 0.04f
-                    Surface(
-                        onClick = {
-                            rawX = px
-                            rawY = py
-                            draftX = px
-                            draftY = py
-                            wasSnappedCenter = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (activePreset) auraColors.accent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.07f),
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (activePreset) auraColors.accent else Color.White.copy(alpha = 0.16f)
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("cc_pos_preset_${presetLabel.lowercase()}")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = presetLabel,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (activePreset) FontWeight.Bold else FontWeight.Medium,
-                                color = if (activePreset) Color.White else Color.White.copy(alpha = 0.82f)
-                            )
-                        }
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        rawX = 0.50f
-                        draftX = 0.50f
-                        wasSnappedCenter = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_pos_center_btn")
-                ) {
-                    Text(
-                        text = "Center",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
-                OutlinedButton(
-                    onClick = {
-                        rawX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
-                        rawY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
-                        draftX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
-                        draftY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
-                        wasSnappedCenter = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_pos_reset_btn")
-                ) {
-                    Text(
-                        text = "Reset",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
-                Button(
-                    onClick = { onSave(draftX, draftY) },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = auraColors.accent,
-                        contentColor = auraColors.onAccent
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_pos_done_btn")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "Done",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                }
-            }
         }
     }
 }
@@ -6660,6 +6207,8 @@ private fun MoreControlsSheet(
                                 Text(
                                     text = when {
                                         isBusy -> "Syncing..."
+                                        subtitleTrack?.isPartial == true &&
+                                            subtitleTrack.missingChunkIndices.isNotEmpty() -> "Retry Missing"
                                         !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
                                         else -> "Regenerate"
                                     },

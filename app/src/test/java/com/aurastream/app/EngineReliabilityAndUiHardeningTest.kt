@@ -2992,4 +2992,477 @@ class EngineReliabilityAndUiHardeningTest {
             context.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE).edit().clear().commit()
         }
     }
+
+    @Test
+    fun ccHardeningAndBackupExcludedVaultMigrationWorkCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        // 1. CC fallback timestamp keys (start_ms/end_ms and start/end) + quote & double-hyphen cleanup + majority offset
+        val json = """
+            {
+              "detectedLanguage": "id",
+              "cues": [
+                {"start_ms": 13000, "end_ms": 14500, "text": "\"Opening line.\""},
+                {"start": 15200, "end": 17000, "text": "- - Wait for me!"},
+                {"start": 17200, "end": 18900, "text": "Wait for me."},
+                {"startMs": 19500, "endMs": 21200, "text": "I am right here."}
+              ]
+            }
+        """.trimIndent()
+        val (lang, rawCues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = json,
+            chunkOffsetMs = 15_000L,
+            chunkDurationMs = 30_000L
+        )
+        assertEquals("id", lang)
+        val merged = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(rawCues)
+        // Cue 0 had 13000 relative to offset 15000 -> clamped cleanly near chunk start; 3/4 matched absolute window
+        assertEquals("Opening line.", merged.first().text)
+        assertEquals(15_000L, merged.first().startMs)
+        // Punctuation-echoed "Wait for me." must dedupe against "- Wait for me!" only if identical after trim;
+        // verify double-hyphen collapsed cleanly.
+        assertTrue(merged.any { it.text == "- Wait for me!" })
+        assertTrue(merged.any { it.text == "I am right here." })
+
+        // 2. Punctuation-only boundary echo dedup
+        val echoDedup = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(
+            listOf(
+                com.aurastream.app.data.SubtitleCue(1000L, 2500L, "Stop right there!"),
+                com.aurastream.app.data.SubtitleCue(3000L, 4200L, "stop right there.")
+            )
+        )
+        assertEquals(1, echoDedup.size)
+
+        // 3. DramaTranslator.trimMemoryCache executes cleanly
+        com.aurastream.app.data.DramaTranslator.trimMemoryCache(0)
+
+        // 4. Legacy per-account key vault migrates into backup-excluded aurastream_ai_keys_vault prefs
+        val accountKey = "test_vault_mig_user"
+        val oldPrefsName = "aurastream_ai_keys_vault_$accountKey"
+        val excludedPrefsName = "aurastream_ai_keys_vault"
+        val sampleVaultJson = """{"routingMode":"AUTO","records":[]}"""
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+            context.getSharedPreferences(oldPrefsName, Context.MODE_PRIVATE)
+                .edit().putString("vault_json_v1", sampleVaultJson).commit()
+            com.aurastream.app.data.GeminiApiKeyPool.setActiveAccount(context, accountKey)
+            val migrated = context.getSharedPreferences(excludedPrefsName, Context.MODE_PRIVATE)
+                .getString("vault_json_v1_$accountKey", null)
+            assertEquals(sampleVaultJson, migrated)
+            val oldCleared = context.getSharedPreferences(oldPrefsName, Context.MODE_PRIVATE)
+                .getString("vault_json_v1", null)
+            assertNull(oldCleared)
+        } finally {
+            context.getSharedPreferences(oldPrefsName, Context.MODE_PRIVATE).edit().clear().commit()
+            context.getSharedPreferences(excludedPrefsName, Context.MODE_PRIVATE).edit().clear().commit()
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun englishOnlyCcFilterAndStartupWarmupResetWorkCleanly() {
+        // Pure Chinese / Japanese / Korean lines must be dropped completely
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("你好世界"))
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("わかりました"))
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("안녕하세요"))
+
+        // Mixed lines must strip leaked foreign-script tokens and tidy stray punctuation
+        assertEquals("Wait!", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("Wait, 哥哥!"))
+        assertEquals("Okay", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("Okay, はい"))
+        assertEquals("We need to leave now.", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("We need to leave now."))
+
+        // Groq verbose response with leaked CJK/Japanese segments must drop pure foreign lines and clean mixed ones
+        val groqJson = """
+            {
+              "language": "chinese",
+              "segments": [
+                {"start": 0.0, "end": 1.8, "text": "不要走", "no_speech_prob": 0.1},
+                {"start": 2.0, "end": 4.2, "text": "Wait, 哥哥!", "no_speech_prob": 0.1},
+                {"start": 4.5, "end": 6.0, "text": "I promise I will return.", "no_speech_prob": 0.1}
+              ]
+            }
+        """.trimIndent()
+        val normalized = org.json.JSONObject(
+            com.aurastream.app.data.GeminiApiKeyPool.normalizeGroqVerboseResponseToCueJson(groqJson)
+        )
+        val cues = normalized.getJSONArray("cues")
+        assertEquals(2, cues.length())
+        assertEquals("Wait!", cues.getJSONObject(0).getString("text"))
+        assertEquals("I promise I will return.", cues.getJSONObject(1).getString("text"))
+
+        // Groq fallback response without segments must also drop pure foreign script
+        val groqFallback = org.json.JSONObject(
+            com.aurastream.app.data.GeminiApiKeyPool.normalizeGroqVerboseResponseToCueJson(
+                """{"language":"japanese","text":"わかりました"}"""
+            )
+        )
+        assertEquals(0, groqFallback.getJSONArray("cues").length())
+
+        // StartupWarmupManager reset and connectivity/loopback guard checks
+        assertFalse(com.aurastream.app.data.StartupWarmupManager.canStartWarmup(isLoopback = true, isConnected = true))
+        assertFalse(com.aurastream.app.data.StartupWarmupManager.canStartWarmup(isLoopback = false, isConnected = false))
+        assertTrue(com.aurastream.app.data.StartupWarmupManager.canStartWarmup(isLoopback = false, isConnected = true))
+        com.aurastream.app.data.StartupWarmupManager.resetForTesting()
+
+        // Two-speaker dialogue turns must NOT bypass foreign-script filtering
+        assertEquals(
+            "Wait!",
+            com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("- Wait, 哥哥!\n- 不要走!")
+        )
+        assertEquals(
+            "",
+            com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("- 不要走!\n- わかりました!")
+        )
+        assertEquals(
+            "- Wait!\n- Fine?",
+            com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText("- Wait，哥哥！\n- 「Fine？」")
+        )
+
+        // Fullwidth CJK punctuation, halfwidth Katakana, and Bopomofo must be normalized/dropped
+        assertEquals(
+            "Are you ready?",
+            com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("「Are you ready？」")
+        )
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("ｱｲｳｴｵ"))
+        assertEquals("", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("ㄅㄆㄇ"))
+
+        // Short mixed English cues with a foreign name/honorific must keep their English text
+        assertEquals("No!", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("No, 哥哥!"))
+        assertEquals("Stop!", com.aurastream.app.data.VoiceSubtitleEngine.stripOrDropForeignScript("Stop, 林总!"))
+
+        // Normal clip-relative Chunk 1 cues with mostly second-half dialogue must NOT falsely shift back by 15s
+        val clipRelativeChunk1 = """
+            {
+              "detectedLanguage": "Mandarin Chinese",
+              "cues": [
+                {"startMs": 2000, "endMs": 4000, "text": "Listen to me."},
+                {"startMs": 5000, "endMs": 7000, "text": "I know the truth."},
+                {"startMs": 16000, "endMs": 18000, "text": "Show me the proof."},
+                {"startMs": 19000, "endMs": 21000, "text": "It is right here."},
+                {"startMs": 22000, "endMs": 24000, "text": "Do not open it."},
+                {"startMs": 25000, "endMs": 27000, "text": "Too late now."}
+              ]
+            }
+        """.trimIndent()
+        val (_, chunk1Cues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = clipRelativeChunk1,
+            chunkOffsetMs = 15_000L,
+            chunkDurationMs = 30_000L
+        )
+        assertEquals(6, chunk1Cues.size)
+        assertEquals(17_000L, chunk1Cues[0].startMs)
+        assertEquals(20_000L, chunk1Cues[1].startMs)
+        assertEquals(31_000L, chunk1Cues[2].startMs)
+        assertEquals(40_000L, chunk1Cues[5].startMs)
+    }
+
+    @Test
+    fun mergeFromAccountAndSafeSubtitleWriteWorkCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("merge_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val guestRepo = AuraRepository(context = null, prefs = prefs, accountKey = "guest_src")
+        val googleRepo = AuraRepository(context = null, prefs = prefs, accountKey = "google_dst")
+
+        guestRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                pendingDownloads = listOf(
+                    com.aurastream.app.data.PendingDownloadTask(
+                        videoId = 501,
+                        epNum = 2,
+                        title = "Test Drama",
+                        cover = "",
+                        qualityName = "AUTO"
+                    ),
+                    com.aurastream.app.data.PendingDownloadTask(
+                        videoId = 502,
+                        epNum = 1,
+                        title = "Dup Drama",
+                        cover = "",
+                        qualityName = "AUTO"
+                    )
+                ),
+                ccEnabled = true,
+                ccStyle = com.aurastream.app.data.CcStyle.HIGH_CONTRAST.name,
+                ccTextSize = com.aurastream.app.data.CcTextSize.LARGE.name,
+                ccPosX = 0.25f,
+                ccPosY = 0.72f
+            )
+        )
+        googleRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                pendingDownloads = listOf(
+                    com.aurastream.app.data.PendingDownloadTask(
+                        videoId = 502,
+                        epNum = 1,
+                        title = "Dup Drama",
+                        cover = "",
+                        qualityName = "AUTO"
+                    )
+                )
+            )
+        )
+
+        val merged = googleRepo.mergeFromAccount("guest_src")
+        assertNotNull(merged)
+        assertEquals(2, merged!!.pendingDownloads.size)
+        assertTrue(merged.ccEnabled)
+        assertEquals(com.aurastream.app.data.CcStyle.HIGH_CONTRAST.name, merged.ccStyle)
+        assertEquals(com.aurastream.app.data.CcTextSize.LARGE.name, merged.ccTextSize)
+        assertEquals(0.25f, merged.ccPosX, 0.001f)
+        assertEquals(0.72f, merged.ccPosY, 0.001f)
+
+        // Bare relative File with null parent must safely return false instead of writing to cwd
+        assertFalse(
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = File("relative_orphan.vtt"),
+                detectedLanguage = "Chinese",
+                cues = listOf(com.aurastream.app.data.SubtitleCue(0L, 1500L, "Hello there."))
+            )
+        )
+    }
+
+    @Test
+    fun ccStyleSyncsInCloudSettingsAndSanitizesUnknownValues() {
+        val rawValid = com.aurastream.app.data.CloudUserSettings(
+            uid = "u_123",
+            ccStyle = com.aurastream.app.data.CcStyle.HIGH_CONTRAST.name
+        )
+        val sanitizedValid = com.aurastream.app.data.CloudUserSyncRepository.sanitizeSettings("u_123", rawValid)
+        assertEquals("HIGH_CONTRAST", sanitizedValid.ccStyle)
+        assertEquals("HIGH_CONTRAST", com.aurastream.app.data.CloudUserSyncRepository.toCreateSettingsMap(sanitizedValid)["ccStyle"])
+        assertEquals("HIGH_CONTRAST", com.aurastream.app.data.CloudUserSyncRepository.toUpdateSettingsMap(sanitizedValid)["ccStyle"])
+
+        val rawInvalid = com.aurastream.app.data.CloudUserSettings(uid = "u_123", ccStyle = "INVALID_STYLE")
+        val sanitizedInvalid = com.aurastream.app.data.CloudUserSyncRepository.sanitizeSettings("u_123", rawInvalid)
+        assertEquals("STUDIO", sanitizedInvalid.ccStyle)
+    }
+
+    @Test
+    fun appUpdaterParsesAndVerifiesApkSha256Digest() {
+        val tempFile = File.createTempFile("aurastream_sha_test", ".bin")
+        try {
+            tempFile.writeText("AuraStream SHA256 payload check", Charsets.UTF_8)
+            val actualHash = com.aurastream.app.data.AppUpdater.computeFileSha256(tempFile)
+            assertNotNull(actualHash)
+            assertEquals(64, actualHash!!.length)
+            assertTrue(com.aurastream.app.data.AppUpdater.verifyApkSha256(tempFile, actualHash))
+            assertTrue(com.aurastream.app.data.AppUpdater.verifyApkSha256(tempFile, "sha256:${actualHash.uppercase()}"))
+            assertTrue(com.aurastream.app.data.AppUpdater.verifyApkSha256(tempFile, ""))
+            assertFalse(com.aurastream.app.data.AppUpdater.verifyApkSha256(tempFile, "0".repeat(64)))
+
+            val releaseJson = """
+                {
+                  "tag_name": "v9.9.9",
+                  "assets": [
+                    {
+                      "name": "AuraStream_v9.9.9_personal_release.apk",
+                      "browser_download_url": "https://example.com/AuraStream_v9.9.9_personal_release.apk",
+                      "size": 1234567,
+                      "digest": "sha256:${actualHash.uppercase()}"
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val parsed = com.aurastream.app.data.AppUpdater.parseLatestReleaseJson(
+                jsonText = releaseJson,
+                currentVersion = "0.1.219",
+                isPublicEdition = false
+            )
+            assertNotNull(parsed)
+            assertEquals(actualHash, parsed!!.sha256)
+
+            val r2Manifest = """
+                {
+                  "version": "9.9.9",
+                  "channel": "public",
+                  "filename": "AuraStream_v9.9.9_public_ads_release.apk",
+                  "download_url": "https://example.com/public.apk",
+                  "sha256_public": "$actualHash"
+                }
+            """.trimIndent()
+            val parsedPublic = com.aurastream.app.data.AppUpdater.parseLatestReleaseJson(
+                jsonText = r2Manifest,
+                currentVersion = "0.1.219",
+                isPublicEdition = true
+            )
+            assertNotNull(parsedPublic)
+            assertEquals(actualHash, parsedPublic!!.sha256)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun downloadHttpClientSharesConnectionPoolWithDedicatedDispatcher() {
+        val base = com.aurastream.app.data.AuraApiClient.buildHttpClient()
+        val download = com.aurastream.app.data.AuraApiClient.downloadHttpClient()
+        assertTrue(base.connectionPool === download.connectionPool)
+        assertTrue(base.dispatcher !== download.dispatcher)
+    }
+
+    @Test
+    fun subtitleTrackExposesMissingChunkIndicesDefaultEmpty() {
+        val track = com.aurastream.app.data.EpisodeSubtitleTrack(videoId = 42, epNum = 1)
+        assertTrue(track.missingChunkIndices.isEmpty())
+        assertTrue(com.aurastream.app.data.VoiceSubtitleEngine.getPartialCheckpointMissingChunks(42, 1).isEmpty())
+    }
+
+    @Test
+    fun runSuspendCatching_rethrowsCancellationAndWrapsStandardFailures() {
+        runBlocking {
+            val ok = com.aurastream.app.data.runSuspendCatching { 42 }
+            assertTrue(ok.isSuccess)
+            assertEquals(42, ok.getOrNull())
+
+            val err = com.aurastream.app.data.runSuspendCatching {
+                throw IllegalStateException("network boom")
+            }
+            assertTrue(err.isFailure)
+            assertEquals("network boom", err.exceptionOrNull()?.message)
+
+            var caughtCancellation = false
+            try {
+                com.aurastream.app.data.runSuspendCatching {
+                    throw CancellationException("caller cancelled")
+                }
+            } catch (ce: CancellationException) {
+                caughtCancellation = ce.message == "caller cancelled"
+            }
+            assertTrue("runSuspendCatching must rethrow CancellationException", caughtCancellation)
+        }
+    }
+
+    @Test
+    fun appLockManagerLoadConfig_clampsFutureLockoutOnBackwardClockJump() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("applock_clock_jump_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val manager = AppLockManager(context = context, prefs = prefs)
+
+        // Simulate a 4-hour future lockout caused by a backward system clock jump
+        val nowBefore = System.currentTimeMillis()
+        val farFuture = nowBefore + 4 * 60 * 60 * 1000L
+        prefs.edit().putLong("lockout_until_ms", farFuture).commit()
+
+        val config = manager.loadConfig()
+        val nowAfter = System.currentTimeMillis()
+        assertTrue("Active lockout must remain non-zero", config.lockoutUntilMs > 0L)
+        assertTrue(
+            "Lockout must be clamped to at most COOLDOWN_DURATION_MS (30s) in the future",
+            config.lockoutUntilMs <= nowAfter + 30_000L + 500L
+        )
+        assertEquals(
+            "Clamped lockout should be persisted back to preferences",
+            config.lockoutUntilMs,
+            prefs.getLong("lockout_until_ms", 0L)
+        )
+
+        // Expired lockout should self-heal to 0L
+        prefs.edit().putLong("lockout_until_ms", nowBefore - 5_000L).commit()
+        val healed = manager.loadConfig()
+        assertEquals(0L, healed.lockoutUntilMs)
+        assertEquals(0L, prefs.getLong("lockout_until_ms", -1L))
+    }
+
+    @Test
+    fun auraRepositoryMergeFromAccount_supportsLegacyDefaultAccountKey() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("merge_default_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val legacyDefaultRepo = AuraRepository(context = null, prefs = prefs, accountKey = "default")
+        val googleRepo = AuraRepository(context = null, prefs = prefs, accountKey = "google_uid_default_merge")
+
+        legacyDefaultRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                favs = setOf(101, 202),
+                likes = setOf(303),
+                watchLater = setOf(404)
+            )
+        )
+        googleRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                favs = setOf(202, 505)
+            )
+        )
+
+        val merged = googleRepo.mergeFromAccount("default")
+        assertNotNull("Merging from legacy default account key must succeed", merged)
+        assertTrue(merged!!.favs.containsAll(listOf(101, 202, 505)))
+        assertTrue(merged.likes.contains(303))
+        assertTrue(merged.watchLater.contains(404))
+    }
+
+    @Test
+    fun voiceSubtitleEngineForceRegenerate_cancelsPriorInFlightGeneration() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val testVideoId = 987654
+        val testEpNum = 1
+        val firstStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val firstWasCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val callCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = {
+            listOf(
+                com.aurastream.app.data.ExtractedAudioChunk(
+                    index = 0,
+                    totalChunks = 1,
+                    offsetMs = 0L,
+                    durationMs = 5_000L,
+                    mimeType = "audio/mp4",
+                    bytes = ByteArray(1024) { 1 }
+                )
+            )
+        }
+        com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { _ ->
+            val attempt = callCount.incrementAndGet()
+            if (attempt == 1) {
+                firstStarted.complete(Unit)
+                try {
+                    kotlinx.coroutines.delay(30_000L)
+                } catch (ce: CancellationException) {
+                    firstWasCancelled.set(true)
+                    throw ce
+                }
+                "Chinese" to listOf(com.aurastream.app.data.SubtitleCue(0L, 1_500L, "Stale run"))
+            } else {
+                "Chinese" to listOf(com.aurastream.app.data.SubtitleCue(0L, 1_500L, "Fresh forced run"))
+            }
+        }
+
+        try {
+            runBlocking {
+                val firstJob = async {
+                    com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                        context = context,
+                        videoId = testVideoId,
+                        epNum = testEpNum,
+                        mediaUrl = "https://example.invalid/ep1.m3u8"
+                    )
+                }
+                firstStarted.await()
+
+                val forcedResult = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = context,
+                    videoId = testVideoId,
+                    epNum = testEpNum,
+                    mediaUrl = "https://example.invalid/ep1.m3u8",
+                    forceRegenerate = true
+                )
+
+                var firstThrewCancellation = false
+                try {
+                    firstJob.await()
+                } catch (_: CancellationException) {
+                    firstThrewCancellation = true
+                }
+
+                assertTrue("Prior in-flight subtitle job must be cancelled on forceRegenerate", firstThrewCancellation)
+                assertTrue("Prior transcriber coroutine must observe cancellation", firstWasCancelled.get())
+                assertEquals("Fresh forced run", forcedResult.cues.firstOrNull()?.text)
+            }
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(context, testVideoId, testEpNum).delete()
+        }
+    }
 }
+
+

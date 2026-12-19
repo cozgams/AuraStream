@@ -608,7 +608,8 @@ object AesImageDecryptor {
                 body.byteStream().use { ins ->
                     while (true) {
                         val n = ins.read(buf)
-                        if (n <= 0) break
+                        if (n < 0) break
+                        if (n == 0) continue
                         total += n
                         if (total > maxCoverBytes) return null
                         out.write(buf, 0, n)

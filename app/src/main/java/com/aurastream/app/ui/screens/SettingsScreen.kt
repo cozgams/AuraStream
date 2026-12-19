@@ -363,6 +363,82 @@ fun SettingsScreen(
                                     .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                // Live caption preview so users immediately see Size + Style changes
+                                val previewBg = when (uiState.ccStyle) {
+                                    CcStyle.CINEMA -> Color.Transparent
+                                    CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
+                                    CcStyle.STUDIO -> Color(0xD6090B10)
+                                }
+                                val previewBorder = when (uiState.ccStyle) {
+                                    CcStyle.CINEMA -> null
+                                    CcStyle.HIGH_CONTRAST -> BorderStroke(0.9.dp, Color(0x66FACC15))
+                                    CcStyle.STUDIO -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.14f))
+                                }
+                                val previewTextColor = when (uiState.ccStyle) {
+                                    CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
+                                    CcStyle.CINEMA -> Color(0xFFFFFDF7)
+                                    CcStyle.STUDIO -> Color.White
+                                }
+                                val previewShadow = when (uiState.ccStyle) {
+                                    CcStyle.CINEMA -> androidx.compose.ui.graphics.Shadow(
+                                        color = Color(0xFA000000),
+                                        offset = androidx.compose.ui.geometry.Offset(0f, 2f),
+                                        blurRadius = 10f
+                                    )
+                                    CcStyle.HIGH_CONTRAST -> null
+                                    CcStyle.STUDIO -> androidx.compose.ui.graphics.Shadow(
+                                        color = Color(0xB3000000),
+                                        offset = androidx.compose.ui.geometry.Offset(0f, 1.5f),
+                                        blurRadius = 5f
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(0xFF121826), Color(0xFF1E293B), Color(0xFF0F172A))
+                                            )
+                                        )
+                                        .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 14.dp, vertical = 14.dp)
+                                        .testTag("settings_cc_live_preview"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val pillShape = RoundedCornerShape(10.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(pillShape)
+                                            .background(previewBg)
+                                            .then(
+                                                if (previewBorder != null) {
+                                                    Modifier.border(previewBorder, pillShape)
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                            .padding(horizontal = 13.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Stay right here. I will be back soon.",
+                                            style = androidx.compose.ui.text.TextStyle(
+                                                fontSize = uiState.ccTextSize.fontSp.sp,
+                                                lineHeight = uiState.ccTextSize.lineHeightSp.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                letterSpacing = 0.15.sp,
+                                                color = previewTextColor,
+                                                textAlign = TextAlign.Center,
+                                                platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
+                                                shadow = previewShadow
+                                            ),
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,

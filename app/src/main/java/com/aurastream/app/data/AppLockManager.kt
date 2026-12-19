@@ -96,8 +96,22 @@ class AppLockManager internal constructor(
         val pinLen = prefs.getInt(KEY_PIN_LENGTH, 4).coerceIn(4, 6)
         val hasPin = salt.isNotBlank() && hash.isNotBlank()
         val passkeyFp = prefs.getString(KEY_PASSKEY_FINGERPRINT, "").orEmpty()
+        val now = System.currentTimeMillis()
         val rawLockoutUntil = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L).coerceAtLeast(0L)
-        val effectiveLockoutUntil = if (rawLockoutUntil > System.currentTimeMillis()) rawLockoutUntil else 0L
+        val effectiveLockoutUntil = when {
+            rawLockoutUntil <= now -> {
+                if (rawLockoutUntil > 0L) {
+                    prefs.edit { putLong(KEY_LOCKOUT_UNTIL_MS, 0L) }
+                }
+                0L
+            }
+            rawLockoutUntil - now > COOLDOWN_DURATION_MS -> {
+                val clamped = now + COOLDOWN_DURATION_MS
+                prefs.edit { putLong(KEY_LOCKOUT_UNTIL_MS, clamped) }
+                clamped
+            }
+            else -> rawLockoutUntil
+        }
         return AppLockConfig(
             isEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false),
             syncWithPhoneLock = prefs.getBoolean(KEY_SYNC_PHONE_LOCK, true),
@@ -374,6 +388,7 @@ class AppLockManager internal constructor(
     }
 
     fun shouldLockOnLaunch(): Boolean {
+        if (!prefs.getBoolean(KEY_LOCK_ENABLED, false)) return false
         val cfg = loadConfig()
         if (!cfg.isEnabled) return false
         return cfg.canUnlockWithPhoneOrPin(sensePhoneSecurityStatus())
@@ -395,10 +410,10 @@ class AppLockManager internal constructor(
     ): Boolean {
         val bgAt = lastBackgroundedAtMs
         lastBackgroundedAtMs = 0L
-        if (isInPip) return false
+        if (isInPip || bgAt <= 0L) return false
+        if (!prefs.getBoolean(KEY_LOCK_ENABLED, false)) return false
         val cfg = loadConfig()
         if (!cfg.isEnabled || !cfg.canUnlockWithPhoneOrPin(sensePhoneSecurityStatus())) return false
-        if (bgAt <= 0L) return false
         // Backward system clock jump while backgrounded must never defeat auto-lock
         if (nowMs < bgAt) return true
         return (nowMs - bgAt) >= cfg.lockTimeout.delayMs

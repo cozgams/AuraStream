@@ -1,14 +1,23 @@
 package com.aurastream.app.data
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.browser.customtabs.CustomTabsCallback
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.browser.customtabs.CustomTabsService
+import androidx.browser.customtabs.CustomTabsServiceConnection
+import androidx.browser.customtabs.CustomTabsSession
 import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
 import androidx.core.net.toUri
@@ -19,6 +28,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AdProvider {
     NONE,
@@ -29,6 +40,36 @@ enum class AdProvider {
     ADSTERRA_NATIVE,
     ADSTERRA_SMARTLINK
 }
+
+enum class ForcedAdTrigger(
+    val title: String,
+    val requiredViewSeconds: Int,
+    val fallbackCountdownSeconds: Int
+) {
+    EPISODE_TRANSITION("Next Episode Unlock", requiredViewSeconds = 5, fallbackCountdownSeconds = 10),
+    VIDEO_WATCH("Drama Stream Unlock", requiredViewSeconds = 5, fallbackCountdownSeconds = 10),
+    DOWNLOAD("Offline Download Unlock", requiredViewSeconds = 5, fallbackCountdownSeconds = 10),
+    APP_RESUME("Welcome Back Break", requiredViewSeconds = 4, fallbackCountdownSeconds = 8),
+    BROWSE_ACTION("Sponsored Offer", requiredViewSeconds = 4, fallbackCountdownSeconds = 8)
+}
+
+data class ForcedAdBreakState(
+    val sessionId: Long,
+    val trigger: ForcedAdTrigger,
+    val smartlinkUrl: String,
+    val totalSeconds: Int,
+    val remainingSeconds: Int,
+    val externalBrowserOpened: Boolean,
+    val returnedEarly: Boolean = false,
+    val startedAtMs: Long
+)
+
+private data class PendingExternalAdSession(
+    val trigger: ForcedAdTrigger,
+    val smartlinkUrl: String,
+    val launchedAtMs: Long,
+    @Volatile var pageLoadedConfirmed: Boolean = false
+)
 
 data class DirectLinkBannerCopy(
     val badge: String,
@@ -56,9 +97,12 @@ object AuraAdsManager {
     const val EPISODES_PER_AD_BREAK: Int = 1
     const val INTERSTITIAL_COOLDOWN_MS: Long = 12_000L
     const val VIDEO_WATCH_AD_COOLDOWN_MS: Long = 8_000L
+    const val APP_RESUME_AD_THRESHOLD_MS: Long = 60_000L
+    const val EXTERNAL_AD_LAUNCH_GRACE_MS: Long = 90_000L
     const val MIN_TRANSITIONS_BEFORE_INTERSTITIAL: Int = 1
     const val PROVIDER_FAILURE_COOLDOWN_MS: Long = 90_000L
     const val SMARTLINK_CLICK_DEBOUNCE_MS: Long = 800L
+    private const val SAME_FRAME_DEDUP_MS: Long = 1_000L
 
     private const val PREFS_NAME = "aurastream_ad_pacing_prefs"
     private const val KEY_EPISODE_COUNTER = "episode_transition_counter"
@@ -77,7 +121,9 @@ object AuraAdsManager {
     private val initialized = AtomicBoolean(false)
     private val pacingLock = Any()
     private val providerFailureTimestamps = ConcurrentHashMap<AdProvider, Long>()
-    private val smartlinkRotationCursor = java.util.concurrent.atomic.AtomicInteger(0)
+    private val smartlinkRotationCursor = AtomicInteger(0)
+    private val forcedAdSessionSeq = AtomicLong(1L)
+    private val completedForcedAdsCount = AtomicInteger(0)
 
     @Volatile
     private var appContext: Context? = null
@@ -88,8 +134,37 @@ object AuraAdsManager {
     @Volatile
     private var pacingPrefs: SharedPreferences? = null
 
+    @Volatile
+    private var customTabsClient: CustomTabsClient? = null
+
+    @Volatile
+    private var customTabsSession: CustomTabsSession? = null
+
+    @Volatile
+    private var customTabsBoundPackage: String? = null
+
+    @Volatile
+    private var customTabsConnection: CustomTabsServiceConnection? = null
+
+    private val customTabsBindingInFlight = AtomicBoolean(false)
+
     private val _isInPipModeFlow = MutableStateFlow(false)
     val isInPipModeFlow: StateFlow<Boolean> = _isInPipModeFlow.asStateFlow()
+
+    private val _forcedAdBreakFlow = MutableStateFlow<ForcedAdBreakState?>(null)
+    val forcedAdBreakFlow: StateFlow<ForcedAdBreakState?> = _forcedAdBreakFlow.asStateFlow()
+
+    private val _isPlaybackPausedByAdFlow = MutableStateFlow(false)
+    val isPlaybackPausedByAdFlow: StateFlow<Boolean> = _isPlaybackPausedByAdFlow.asStateFlow()
+
+    @Volatile
+    private var pendingExternalAdSession: PendingExternalAdSession? = null
+
+    @Volatile
+    private var externalAdLaunchStartedAtMs: Long = 0L
+
+    @Volatile
+    private var lastAppBackgroundedAtMs: Long = 0L
 
     @Volatile
     private var lastShownAtMs: Long = 0L
@@ -138,6 +213,22 @@ object AuraAdsManager {
 
     @Volatile
     internal var testExternalBrowserLauncherOverride: ((String) -> Boolean)? = null
+
+    @Volatile
+    internal var testNetworkConnectedOverride: Boolean? = null
+
+    val isExternalAdLaunchActive: Boolean
+        get() = isExternalAdLaunchActiveAt(System.currentTimeMillis())
+
+    internal fun isExternalAdLaunchActiveAt(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val startedAt = externalAdLaunchStartedAtMs
+        if (startedAt <= 0L) return false
+        val elapsed = nowMs - startedAt
+        return elapsed in 0L until EXTERNAL_AD_LAUNCH_GRACE_MS
+    }
+
+    val isCustomTabsWarmedUp: Boolean
+        get() = customTabsSession != null
 
     val isAdsEnabled: Boolean
         get() = testAdsEnabledOverride ?: BuildConfig.ADS_ENABLED
@@ -397,6 +488,12 @@ object AuraAdsManager {
                 title = "Support Free Streaming via Our Sponsored Partner",
                 subtitle = "Check out exclusive partner rewards & apps",
                 cta = "Open"
+            )
+            "forced_break" -> DirectLinkBannerCopy(
+                badge = partnerTag,
+                title = "Featured Sponsor Offer · Keeps AuraStream Free",
+                subtitle = "Tap to view offer in Chrome and unlock right away",
+                cta = "View"
             )
             else -> DirectLinkBannerCopy(
                 badge = partnerTag,
@@ -699,13 +796,16 @@ object AuraAdsManager {
             return false
         }
         var previousClickAtMs = 0L
+        var previousLaunchStartedAtMs = 0L
         val allowedToOpen = synchronized(pacingLock) {
             val prevClick = lastExternalAdClickAtMs
             previousClickAtMs = prevClick
+            previousLaunchStartedAtMs = externalAdLaunchStartedAtMs
             if (prevClick > 0L && (nowMs - prevClick) in 0 until SMARTLINK_CLICK_DEBOUNCE_MS) {
                 false
             } else {
                 lastExternalAdClickAtMs = nowMs
+                externalAdLaunchStartedAtMs = nowMs
                 true
             }
         }
@@ -717,6 +817,9 @@ object AuraAdsManager {
             synchronized(pacingLock) {
                 if (lastExternalAdClickAtMs == nowMs) {
                     lastExternalAdClickAtMs = previousClickAtMs
+                }
+                if (externalAdLaunchStartedAtMs == nowMs) {
+                    externalAdLaunchStartedAtMs = previousLaunchStartedAtMs
                 }
             }
         }
@@ -734,61 +837,84 @@ object AuraAdsManager {
         }
         val needsNewTaskFlag = liveActivity == null
         val uri = resolved.toUri()
-        val browserPackage = resolveExternalBrowserPackage(launchContext, uri)
-        if (browserPackage.isNullOrBlank()) {
+        val browserCandidates = resolveExternalBrowserCandidates(launchContext, uri)
+        if (browserCandidates.isEmpty()) {
             // Never launch an unresolved VIEW intent that pops up an empty Android "Open with" chooser
             rollbackDebounceIfStillCurrent()
             return false
         }
-        val launchedCustomTab = runCatching {
-            val lightParams = CustomTabColorSchemeParams.Builder()
-                .setToolbarColor("#FFFFFF".toColorInt())
-                .setNavigationBarColor("#FFFFFF".toColorInt())
-                .build()
-            val darkParams = CustomTabColorSchemeParams.Builder()
-                .setToolbarColor("#0F172A".toColorInt())
-                .setNavigationBarColor("#0F172A".toColorInt())
-                .build()
-            val customTabsIntent = CustomTabsIntent.Builder()
-                .setColorScheme(CustomTabsIntent.COLOR_SCHEME_SYSTEM)
-                .setDefaultColorSchemeParams(lightParams)
-                .setColorSchemeParams(CustomTabsIntent.COLOR_SCHEME_DARK, darkParams)
-                .setShowTitle(true)
-                .setUrlBarHidingEnabled(true)
-                .setShareState(CustomTabsIntent.SHARE_STATE_ON)
-                .build()
-            customTabsIntent.intent.setPackage(browserPackage)
-            if (needsNewTaskFlag) {
-                customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            customTabsIntent.launchUrl(launchContext, uri)
-            true
-        }.getOrDefault(false)
-        if (launchedCustomTab) return true
 
-        val launchedFallback = runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                setPackage(browserPackage)
-                if (needsNewTaskFlag) {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val activeSession = customTabsSession
+        val boundPkg = customTabsBoundPackage
+        val lightParams = CustomTabColorSchemeParams.Builder()
+            .setToolbarColor("#FFFFFF".toColorInt())
+            .setNavigationBarColor("#FFFFFF".toColorInt())
+            .build()
+        val darkParams = CustomTabColorSchemeParams.Builder()
+            .setToolbarColor("#0F172A".toColorInt())
+            .setNavigationBarColor("#0F172A".toColorInt())
+            .build()
+
+        for (browserPackage in browserCandidates) {
+            val launchedCustomTab = runCatching {
+                val builder = if (activeSession != null && browserPackage == boundPkg) {
+                    CustomTabsIntent.Builder(activeSession)
+                } else {
+                    CustomTabsIntent.Builder()
                 }
+                val customTabsIntent = builder
+                    .setColorScheme(CustomTabsIntent.COLOR_SCHEME_SYSTEM)
+                    .setDefaultColorSchemeParams(lightParams)
+                    .setColorSchemeParams(CustomTabsIntent.COLOR_SCHEME_DARK, darkParams)
+                    .setShowTitle(true)
+                    .setUrlBarHidingEnabled(true)
+                    .setShareState(CustomTabsIntent.SHARE_STATE_ON)
+                    .build()
+                customTabsIntent.intent.setPackage(browserPackage)
+                if (needsNewTaskFlag) {
+                    customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                customTabsIntent.launchUrl(launchContext, uri)
+                true
+            }.getOrDefault(false)
+            if (launchedCustomTab) {
+                prewarmNextSmartlinkUrl()
+                return true
             }
-            launchContext.startActivity(intent)
-            true
-        }.getOrDefault(false)
-        if (!launchedFallback) {
-            rollbackDebounceIfStillCurrent()
+
+            val launchedFallback = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage(browserPackage)
+                    if (needsNewTaskFlag) {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                }
+                launchContext.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launchedFallback) {
+                return true
+            }
         }
-        return launchedFallback
+
+        rollbackDebounceIfStillCurrent()
+        return false
     }
 
-    internal fun resolveExternalBrowserPackage(context: Context, uri: Uri): String? {
+    internal fun resolveExternalBrowserCandidates(context: Context, uri: Uri): List<String> {
         val ownPkg = context.packageName
         val pm = context.packageManager
-        val customTabsPkg = runCatching {
+        val ordered = LinkedHashSet<String>()
+
+        customTabsBoundPackage
+            ?.takeIf { it.isNotBlank() && it != ownPkg && it != "android" }
+            ?.let { ordered.add(it) }
+
+        runCatching {
             CustomTabsClient.getPackageName(context, emptyList())
-        }.getOrNull()?.takeIf { it.isNotBlank() && it != ownPkg && it != "android" }
-        if (customTabsPkg != null) return customTabsPkg
+        }.getOrNull()
+            ?.takeIf { it.isNotBlank() && it != ownPkg && it != "android" }
+            ?.let { ordered.add(it) }
 
         val probeUri = if (uri.scheme.equals("http", ignoreCase = true)) {
             uri.buildUpon().scheme("https").build()
@@ -798,12 +924,11 @@ object AuraAdsManager {
         val probeIntent = Intent(Intent.ACTION_VIEW, probeUri).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
         }
-        val defaultResolved = runCatching {
+        runCatching {
             pm.resolveActivity(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
         }.getOrNull()?.activityInfo?.packageName
-        if (!defaultResolved.isNullOrBlank() && defaultResolved != ownPkg && defaultResolved != "android") {
-            return defaultResolved
-        }
+            ?.takeIf { it.isNotBlank() && it != ownPkg && it != "android" }
+            ?.let { ordered.add(it) }
 
         val candidates = runCatching {
             pm.queryIntentActivities(probeIntent, PackageManager.MATCH_ALL)
@@ -819,7 +944,139 @@ object AuraAdsManager {
             "com.brave.browser",
             "com.opera.browser"
         )
-        return preferredOrder.firstOrNull { it in candidates } ?: candidates.firstOrNull()
+        preferredOrder.filter { it in candidates }.forEach { ordered.add(it) }
+        candidates.forEach { ordered.add(it) }
+        return ordered.toList()
+    }
+
+    internal fun resolveExternalBrowserPackage(context: Context, uri: Uri): String? =
+        resolveExternalBrowserCandidates(context, uri).firstOrNull()
+
+    /**
+     * Pre-warms Chrome Custom Tabs + pre-resolves the rotated Adsterra Smartlink URLs so
+     * forced ads open nearly instantaneously with dramatically higher viewability.
+     */
+    fun warmUpCustomTabs(context: Context? = appContext) {
+        if (!isAdsEnabled || !isAdsterraSmartlinkConfigured) return
+        val ctx = (context ?: appContext)?.applicationContext ?: return
+        if (customTabsSession != null) {
+            prewarmNextSmartlinkUrl()
+            return
+        }
+        if (!customTabsBindingInFlight.compareAndSet(false, true)) return
+        val pkg = runCatching {
+            CustomTabsClient.getPackageName(
+                ctx,
+                listOf(
+                    "com.android.chrome",
+                    "com.sec.android.app.sbrowser",
+                    "com.microsoft.emmx",
+                    "com.brave.browser",
+                    "org.mozilla.firefox"
+                )
+            )
+        }.getOrNull()?.takeIf { it.isNotBlank() && it != ctx.packageName }
+        if (pkg == null) {
+            customTabsBindingInFlight.set(false)
+            return
+        }
+        val connection = object : CustomTabsServiceConnection() {
+            override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
+                customTabsBindingInFlight.set(false)
+                customTabsClient = client
+                customTabsBoundPackage = pkg
+                runCatching { client.warmup(0L) }
+                val session = runCatching {
+                    client.newSession(object : CustomTabsCallback() {
+                        override fun onNavigationEvent(navigationEvent: Int, extras: Bundle?) {
+                            when (navigationEvent) {
+                                NAVIGATION_FINISHED -> {
+                                    pendingExternalAdSession?.pageLoadedConfirmed = true
+                                }
+                                TAB_HIDDEN -> {
+                                    val now = System.currentTimeMillis()
+                                    if (pendingExternalAdSession != null) {
+                                        onHostActivityResumed(activity = null, nowMs = now)
+                                    }
+                                }
+                            }
+                        }
+                    })
+                }.getOrNull()
+                customTabsSession = session
+                prewarmNextSmartlinkUrl()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName) {
+                clearCustomTabsBindingState()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                val activeConn = customTabsConnection
+                clearCustomTabsBindingState()
+                if (activeConn != null) {
+                    runCatching { ctx.unbindService(activeConn) }
+                }
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                val activeConn = customTabsConnection
+                clearCustomTabsBindingState()
+                if (activeConn != null) {
+                    runCatching { ctx.unbindService(activeConn) }
+                }
+            }
+        }
+        val bound = runCatching {
+            CustomTabsClient.bindCustomTabsService(ctx, pkg, connection)
+        }.getOrDefault(false)
+        if (bound) {
+            customTabsConnection = connection
+        } else {
+            customTabsBindingInFlight.set(false)
+        }
+    }
+
+    private fun clearCustomTabsBindingState() {
+        customTabsBindingInFlight.set(false)
+        customTabsClient = null
+        customTabsSession = null
+        customTabsBoundPackage = null
+        customTabsConnection = null
+    }
+
+    private fun prewarmNextSmartlinkUrl() {
+        val session = customTabsSession ?: return
+        val pool = activeSmartlinkUrls()
+        if (pool.isEmpty()) return
+        val nextIdx = (smartlinkRotationCursor.get() and Int.MAX_VALUE) % pool.size
+        val primaryUri = runCatching { pool[nextIdx].toUri() }.getOrNull() ?: return
+        val extras = pool.filterIndexed { idx, _ -> idx != nextIdx }.mapNotNull { url ->
+            runCatching {
+                Bundle().apply { putParcelable(CustomTabsService.KEY_URL, url.toUri()) }
+            }.getOrNull()
+        }
+        runCatching {
+            session.mayLaunchUrl(primaryUri, null, extras.ifEmpty { null })
+        }
+    }
+
+    private fun isNetworkAvailableForAd(context: Context?): Boolean {
+        testNetworkConnectedOverride?.let { return it }
+        if (testExternalBrowserLauncherOverride != null) return true
+        val ctx = (context ?: appContext)?.applicationContext ?: return true
+        return runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val active = cm.activeNetwork ?: return@runCatching false
+                val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            } else {
+                @Suppress("DEPRECATION")
+                cm.activeNetworkInfo?.isConnected == true
+            }
+        }.getOrDefault(true)
     }
 
     fun setPipModeState(inPip: Boolean) {
@@ -854,6 +1111,175 @@ object AuraAdsManager {
         if (isAdMobAppConfigured) {
             AuraAdMobBridge.initialize(ctx, admobAppId)
         }
+        warmUpCustomTabs(ctx)
+    }
+
+    /**
+     * Records when the user intentionally leaves AuraStream (not because of our own external ad launch)
+     * so returning after `APP_RESUME_AD_THRESHOLD_MS` triggers a welcome-back forced ad on Public Edition.
+     */
+    fun onAppBackgrounded(nowMs: Long = System.currentTimeMillis()) {
+        if (!isAdsEnabled) return
+        synchronized(pacingLock) {
+            if (!isExternalAdLaunchActiveAt(nowMs)) {
+                lastAppBackgroundedAtMs = nowMs
+            }
+        }
+    }
+
+    /**
+     * Triggers a warm Adsterra forced ad on Public Edition when returning after a long background absence
+     * (`>= APP_RESUME_AD_THRESHOLD_MS`), respecting cooldown, PiP, and network availability.
+     */
+    fun onAppForegroundResume(
+        activity: Activity? = null,
+        isAppLocked: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = synchronized(pacingLock) {
+        if (!isAdsEnabled || _isInPipModeFlow.value || isAppLocked || !isAdsterraSmartlinkConfigured) {
+            return@synchronized false
+        }
+        if (isExternalAdLaunchActiveAt(nowMs) || _forcedAdBreakFlow.value != null) {
+            return@synchronized false
+        }
+        val bgAt = lastAppBackgroundedAtMs
+        lastAppBackgroundedAtMs = 0L
+        if (bgAt <= 0L || (nowMs - bgAt) < APP_RESUME_AD_THRESHOLD_MS) {
+            return@synchronized false
+        }
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
+            return@synchronized false
+        }
+        val launchCtx = resolveActiveActivity(activity) ?: appContext
+        if (!isNetworkAvailableForAd(launchCtx)) {
+            return@synchronized false
+        }
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
+            lastShownAtMs = nowMs
+            recordPendingExternalForcedAdLocked(ForcedAdTrigger.APP_RESUME, launchedUrl, nowMs)
+            true
+        } else {
+            false
+        }
+    }
+
+    /**
+     * Called when `MainActivity` resumes (or Custom Tab closes). Enforces anti-bypass minimum view time:
+     * - If the viewer stayed in the sponsor offer for at least `requiredViewSeconds`, unlocks immediately.
+     * - If the viewer backed out early before the Adsterra offer completed loading, activates the sleek
+     *   in-app Forced Ad Break countdown gate for the remaining seconds so Public Edition stays monetized.
+     */
+    fun onHostActivityResumed(
+        activity: Activity? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (activity != null) {
+            attachActivity(activity)
+        }
+        if (!isAdsEnabled) return
+        val activeSession = synchronized(pacingLock) {
+            if (activity != null) {
+                externalAdLaunchStartedAtMs = 0L
+            }
+            pendingExternalAdSession.also { pendingExternalAdSession = null }
+        }
+        if (activeSession != null) {
+            val elapsedMs = (nowMs - activeSession.launchedAtMs).coerceAtLeast(0L)
+            val requiredMs = activeSession.trigger.requiredViewSeconds * 1000L
+            if (elapsedMs >= requiredMs) {
+                completedForcedAdsCount.incrementAndGet()
+                clearForcedAdGate()
+            } else {
+                val remainingSec = (activeSession.trigger.requiredViewSeconds - (elapsedMs / 1000L).toInt())
+                    .coerceIn(3, activeSession.trigger.requiredViewSeconds)
+                activateForcedAdGate(
+                    trigger = activeSession.trigger,
+                    smartlinkUrl = activeSession.smartlinkUrl,
+                    totalSeconds = remainingSec,
+                    externalBrowserOpened = true,
+                    returnedEarly = true,
+                    nowMs = nowMs
+                )
+            }
+        }
+        warmUpCustomTabs(activity ?: appContext)
+    }
+
+    internal fun activateForcedAdGate(
+        trigger: ForcedAdTrigger,
+        smartlinkUrl: String,
+        totalSeconds: Int = trigger.fallbackCountdownSeconds,
+        externalBrowserOpened: Boolean = false,
+        returnedEarly: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): ForcedAdBreakState? {
+        if (!isAdsEnabled) return null
+        val safeSeconds = totalSeconds.coerceIn(1, 30)
+        val state = ForcedAdBreakState(
+            sessionId = forcedAdSessionSeq.incrementAndGet(),
+            trigger = trigger,
+            smartlinkUrl = smartlinkUrl.ifBlank { nextAdsterraSmartlinkUrl() },
+            totalSeconds = safeSeconds,
+            remainingSeconds = safeSeconds,
+            externalBrowserOpened = externalBrowserOpened,
+            returnedEarly = returnedEarly,
+            startedAtMs = nowMs
+        )
+        _forcedAdBreakFlow.value = state
+        _isPlaybackPausedByAdFlow.value = true
+        return state
+    }
+
+    fun tickForcedAdBreak(sessionId: Long): Boolean {
+        val current = _forcedAdBreakFlow.value ?: return false
+        if (current.sessionId != sessionId) return false
+        val nextRemaining = (current.remainingSeconds - 1).coerceAtLeast(0)
+        return if (nextRemaining <= 0) {
+            completedForcedAdsCount.incrementAndGet()
+            clearForcedAdGate()
+            true
+        } else {
+            _forcedAdBreakFlow.value = current.copy(remainingSeconds = nextRemaining)
+            false
+        }
+    }
+
+    fun reopenSponsorOfferFromGate(
+        context: Context? = appContext,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!isAdsEnabled) return false
+        val currentGate = _forcedAdBreakFlow.value ?: return false
+        val targetCtx = resolveActiveActivity(context) ?: context ?: appContext
+        if (!isNetworkAvailableForAd(targetCtx)) return false
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = targetCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
+            synchronized(pacingLock) {
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(currentGate.trigger, launchedUrl, nowMs)
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun clearForcedAdGate() {
+        _forcedAdBreakFlow.value = null
+        _isPlaybackPausedByAdFlow.value = false
+    }
+
+    private fun recordPendingExternalForcedAdLocked(
+        trigger: ForcedAdTrigger,
+        launchedUrl: String,
+        nowMs: Long
+    ) {
+        externalAdLaunchStartedAtMs = nowMs
+        pendingExternalAdSession = PendingExternalAdSession(
+            trigger = trigger,
+            smartlinkUrl = launchedUrl,
+            launchedAtMs = nowMs
+        )
     }
 
     fun shouldShowInterstitial(
@@ -874,34 +1300,38 @@ object AuraAdsManager {
     fun openNextSmartlinkWithFailover(
         context: Context? = appContext,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = launchRotatedSmartlinkWithFailover(context = context, nowMs = nowMs)
+    ): Boolean = launchRotatedSmartlinkWithFailoverUrl(context = context, nowMs = nowMs) != null
 
-    private fun launchRotatedSmartlinkWithFailover(
+    private fun launchRotatedSmartlinkWithFailoverUrl(
         context: Context?,
         nowMs: Long
-    ): Boolean {
+    ): String? {
         val primaryCandidate = nextAdsterraSmartlinkUrl()
         if (openExternalAdUrl(context = context, rawUrl = primaryCandidate, nowMs = nowMs)) {
-            return true
+            return primaryCandidate
         }
         val backups = activeSmartlinkUrls().filterNot { it.equals(primaryCandidate, ignoreCase = true) }
         for (backupUrl in backups) {
             if (openExternalAdUrl(context = context, rawUrl = backupUrl, nowMs = nowMs)) {
-                return true
+                return backupUrl
             }
         }
-        return false
+        return null
     }
 
     /**
      * Triggers Adsterra Smartlink (rotating primary `auctionr.org` and backup `ardance.org`)
-     * when a Public Edition viewer selects a drama/episode to watch, respecting `VIDEO_WATCH_AD_COOLDOWN_MS`.
+     * when a Public Edition viewer selects a drama/episode to watch, respecting `VIDEO_WATCH_AD_COOLDOWN_MS`
+     * and falling back to the in-app Sponsored Break gate if no external browser can launch.
      */
     fun onVideoWatchRequested(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(pacingLock) {
         if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
+            return@synchronized false
+        }
+        if (_forcedAdBreakFlow.value != null) {
             return@synchronized false
         }
         if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
@@ -911,26 +1341,35 @@ object AuraAdsManager {
             return@synchronized false
         }
         val activeActivity = resolveActiveActivity(context)
-        val canLaunch = testExternalBrowserLauncherOverride != null ||
-            activeActivity != null ||
-            context != null ||
-            appContext != null
-        if (!canLaunch) return@synchronized false
+        val launchCtx = activeActivity ?: context ?: appContext
+        val canLaunch = testExternalBrowserLauncherOverride != null || launchCtx != null
+        if (!canLaunch || !isNetworkAvailableForAd(launchCtx)) return@synchronized false
 
-        val launched = launchRotatedSmartlinkWithFailover(
-            context = activeActivity ?: context ?: appContext,
-            nowMs = nowMs
-        )
-        if (launched) {
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
             lastVideoWatchAdAtMs = nowMs
             lastShownAtMs = nowMs
+            recordPendingExternalForcedAdLocked(ForcedAdTrigger.VIDEO_WATCH, launchedUrl, nowMs)
+            true
+        } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+            lastVideoWatchAdAtMs = nowMs
+            lastShownAtMs = nowMs
+            activateForcedAdGate(
+                trigger = ForcedAdTrigger.VIDEO_WATCH,
+                smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                externalBrowserOpened = false,
+                returnedEarly = false,
+                nowMs = nowMs
+            ) != null
+        } else {
+            false
         }
-        launched
     }
 
     /**
-     * Triggers Adsterra Smartlink normally in the external system browser every `EPISODES_PER_AD_BREAK`
-     * episodes on Public Edition, rotating primary & backup Smartlinks and respecting cooldown pacing.
+     * Triggers Adsterra Smartlink normally in the warmed Custom Tab / external browser every `EPISODES_PER_AD_BREAK`
+     * episodes on Public Edition, rotating primary & backup Smartlinks, enforcing anti-bypass return check,
+     * and falling back to the in-app Sponsored Break gate if no browser can launch.
      */
     fun onEpisodeTransition(
         context: Context? = null,
@@ -943,23 +1382,37 @@ object AuraAdsManager {
         episodeTransitionsSinceLastAd = nextCount
         pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, nextCount) }
 
-        if (_isInPipModeFlow.value) return@synchronized false
+        if (_isInPipModeFlow.value || _forcedAdBreakFlow.value != null) return@synchronized false
         if (nextCount < EPISODES_PER_AD_BREAK) return@synchronized false
         if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
             return@synchronized false
         }
 
         val activeActivity = resolveActiveActivity(context)
-        val launched = launchRotatedSmartlinkWithFailover(
-            context = activeActivity ?: context ?: appContext,
-            nowMs = nowMs
-        )
-        if (launched) {
+        val launchCtx = activeActivity ?: context ?: appContext
+        if (!isNetworkAvailableForAd(launchCtx)) return@synchronized false
+
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
             episodeTransitionsSinceLastAd = 0
             pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
             lastShownAtMs = nowMs
+            recordPendingExternalForcedAdLocked(ForcedAdTrigger.EPISODE_TRANSITION, launchedUrl, nowMs)
+            true
+        } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+            episodeTransitionsSinceLastAd = 0
+            pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
+            lastShownAtMs = nowMs
+            activateForcedAdGate(
+                trigger = ForcedAdTrigger.EPISODE_TRANSITION,
+                smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                externalBrowserOpened = false,
+                returnedEarly = false,
+                nowMs = nowMs
+            ) != null
+        } else {
+            false
         }
-        launched
     }
 
     /**
@@ -970,7 +1423,9 @@ object AuraAdsManager {
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
+        if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
+            (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
+        ) {
             return@synchronized false
         }
         if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
@@ -978,14 +1433,26 @@ object AuraAdsManager {
         }
 
         val activeActivity = resolveActiveActivity(context)
-        val launched = launchRotatedSmartlinkWithFailover(
-            context = activeActivity ?: context ?: appContext,
-            nowMs = nowMs
-        )
-        if (launched) {
+        val launchCtx = activeActivity ?: context ?: appContext
+        if (!isNetworkAvailableForAd(launchCtx)) return@synchronized false
+
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
             lastShownAtMs = nowMs
+            recordPendingExternalForcedAdLocked(ForcedAdTrigger.DOWNLOAD, launchedUrl, nowMs)
+            true
+        } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+            lastShownAtMs = nowMs
+            activateForcedAdGate(
+                trigger = ForcedAdTrigger.DOWNLOAD,
+                smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                externalBrowserOpened = false,
+                returnedEarly = false,
+                nowMs = nowMs
+            ) != null
+        } else {
+            false
         }
-        launched
     }
 
     /**
@@ -995,21 +1462,24 @@ object AuraAdsManager {
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
+        if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null || !isAdsterraSmartlinkConfigured) {
             return@synchronized false
         }
         if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
             return@synchronized false
         }
         val activeActivity = resolveActiveActivity(context)
-        val launched = launchRotatedSmartlinkWithFailover(
-            context = activeActivity ?: context ?: appContext,
-            nowMs = nowMs
-        )
-        if (launched) {
+        val launchCtx = activeActivity ?: context ?: appContext
+        if (!isNetworkAvailableForAd(launchCtx)) return@synchronized false
+
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
             lastShownAtMs = nowMs
+            recordPendingExternalForcedAdLocked(ForcedAdTrigger.BROWSE_ACTION, launchedUrl, nowMs)
+            true
+        } else {
+            false
         }
-        launched
     }
 
     /**
@@ -1022,10 +1492,17 @@ object AuraAdsManager {
         isCleanViewOrLocked: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
+        if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
+            (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
+        ) {
             return@synchronized false
         }
         if (isVideoScreen || isCleanViewOrLocked) return@synchronized false
+
+        // Deduplicate same-frame pushSubScreen + sceneKey navigation fires without burning transition counter
+        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until SAME_FRAME_DEDUP_MS) {
+            return@synchronized false
+        }
 
         val nextCount = transitionsSinceLastAd + 1
         transitionsSinceLastAd = nextCount
@@ -1041,25 +1518,30 @@ object AuraAdsManager {
         if (!eligible) return@synchronized false
 
         val resolvedActivity = resolveActiveActivity(activity)
-        val canLaunch = testExternalBrowserLauncherOverride != null ||
-            resolvedActivity != null ||
-            appContext != null
-        if (!canLaunch) return@synchronized false
+        val launchCtx = resolvedActivity ?: appContext
+        val canLaunch = testExternalBrowserLauncherOverride != null || launchCtx != null
+        if (!canLaunch || !isNetworkAvailableForAd(launchCtx)) return@synchronized false
 
-        val launched = launchRotatedSmartlinkWithFailover(
-            context = resolvedActivity ?: appContext,
-            nowMs = nowMs
-        )
-        if (launched) {
+        val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
+        if (launchedUrl != null) {
             transitionsSinceLastAd = 0
             lastShownAtMs = nowMs
+            recordPendingExternalForcedAdLocked(ForcedAdTrigger.BROWSE_ACTION, launchedUrl, nowMs)
+            true
+        } else {
+            false
         }
-        launched
     }
 
     fun adMobDiagnosticsSummary(): String {
         if (!isAdsEnabled) return "Ad-Free Personal Edition"
-        return "Adsterra Active (${activeSmartlinkUrls().size} Smartlinks Ready)"
+        val warmLabel = if (isCustomTabsWarmedUp) "Custom Tabs Warm" else "Browser Ready"
+        val completed = completedForcedAdsCount.get()
+        return if (completed > 0) {
+            "Adsterra Active (${activeSmartlinkUrls().size} Smartlinks · $warmLabel · $completed Completed)"
+        } else {
+            "Adsterra Active (${activeSmartlinkUrls().size} Smartlinks · $warmLabel)"
+        }
     }
 
     internal fun resetForTesting() {
@@ -1074,11 +1556,23 @@ object AuraAdsManager {
         testAdsterraBackupSmartlinkUrlOverride = null
         testAdsterraPlacementIdOverride = null
         testExternalBrowserLauncherOverride = null
+        testNetworkConnectedOverride = null
         providerFailureTimestamps.clear()
         smartlinkRotationCursor.set(0)
+        completedForcedAdsCount.set(0)
         currentActivityRef = null
+        customTabsClient = null
+        customTabsSession = null
+        customTabsBoundPackage = null
+        customTabsConnection = null
+        customTabsBindingInFlight.set(false)
         pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
         _isInPipModeFlow.value = false
+        _forcedAdBreakFlow.value = null
+        _isPlaybackPausedByAdFlow.value = false
+        pendingExternalAdSession = null
+        externalAdLaunchStartedAtMs = 0L
+        lastAppBackgroundedAtMs = 0L
         initialized.set(false)
         lastShownAtMs = 0L
         lastVideoWatchAdAtMs = 0L

@@ -25,6 +25,7 @@ function validUserProfile(uid, ts = new Date(Date.now() - 10000)) {
     routingMode: "AUTO",
     ccEnabled: true,
     ccTextSize: "MEDIUM",
+    ccStyle: "STUDIO",
     ccPosX: 0.5,
     ccPosY: 0.78,
     playbackSpeed: 1.0,
