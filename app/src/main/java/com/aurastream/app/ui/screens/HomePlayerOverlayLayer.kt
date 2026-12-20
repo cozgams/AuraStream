@@ -1,0 +1,947 @@
+package com.aurastream.app.ui.screens
+
+import android.content.res.Configuration
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Comment
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.BrightnessHigh
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Downloading
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FolderOff
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aurastream.app.data.ActiveDownload
+import com.aurastream.app.data.AuraApiClient.formatCount
+import com.aurastream.app.data.CcStyle
+import com.aurastream.app.data.Detail
+import com.aurastream.app.data.EpisodeSubtitleTrack
+import com.aurastream.app.data.VideoCard
+import com.aurastream.app.ui.AuraViewModel
+import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.components.InteractiveSubtitleOverlay
+import com.aurastream.app.ui.theme.JetBrainsMono
+import com.aurastream.app.ui.theme.LocalAuraColors
+
+/**
+ * Minimalist cinema overlay layer for the active drama player (scrims, HUD indicators,
+ * double-tap seek feedback, right action rail, interactive CC, editorial footer, and scrubber).
+ * Extracted from HomeFeedScreen for modularity and maintainability.
+ * This App Created by AAA. All rights reserved.
+ */
+private val PLAYER_CINEMA_SHADOW = Shadow(
+    color = Color(0xB3000000),
+    offset = Offset(0f, 1.5f),
+    blurRadius = 5f
+)
+
+internal val PLAYER_TIME_SHADOW = Shadow(
+    color = Color(0xAA000000),
+    offset = Offset(0f, 1f),
+    blurRadius = 4f
+)
+
+internal val PLAYER_TOP_SCRIM_BRUSH = Brush.verticalGradient(
+    0.0f to Color.Black.copy(alpha = 0.54f),
+    0.52f to Color.Black.copy(alpha = 0.20f),
+    1.0f to Color.Transparent
+)
+
+private val PLAYER_BOTTOM_SCRIM_BRUSH = Brush.verticalGradient(
+    0.0f to Color.Transparent,
+    0.38f to Color.Black.copy(alpha = 0.14f),
+    0.72f to Color.Black.copy(alpha = 0.44f),
+    1.0f to Color.Black.copy(alpha = 0.74f)
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ActivePlayerOverlayLayer(
+    video: VideoCard,
+    epNum: Int,
+    totalEpisodes: Int,
+    detail: Detail?,
+    verifiedOfflineUrl: String?,
+    isFav: Boolean,
+    commentsCount: Int,
+    activeEpisodeDownload: ActiveDownload?,
+    isDownloadQueuePaused: Boolean,
+    hasAnyOfflineEpisodes: Boolean,
+    isProbingLines: Boolean,
+    isContextFeed: Boolean,
+    playbackLocked: Boolean,
+    cleanViewMode: Boolean,
+    ccEnabled: Boolean,
+    ccTextScale: Float,
+    ccStyle: CcStyle,
+    ccBgOpacity: Float = DEFAULT_CC_BG_OPACITY,
+    ccPosX: Float,
+    ccPosY: Float,
+    subtitleTrack: EpisodeSubtitleTrack?,
+    isInPipMode: Boolean,
+    pagerOverlayAlpha: Float,
+    bridge: ActivePlayerBridge,
+    viewModel: AuraViewModel,
+    onOpenEpisodes: () -> Unit,
+    onOpenComments: () -> Unit,
+    onOpenDownload: () -> Unit,
+    onOpenMore: () -> Unit,
+    onSelectEpisode: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    val haptic = LocalHapticFeedback.current
+    val isInPreviewOrRobolectric = LocalInspectionMode.current
+
+    val timelineState = bridge.timelineState
+    val isPlaying by bridge.isPlayingState
+    val isBuffering by bridge.isBufferingState
+    val showBufferingSpinner by bridge.showBufferingSpinnerState
+    val isHolding2x by bridge.isHolding2xState
+    var descExpanded by bridge.descExpandedState
+    val isOverlayAutoDimmed by bridge.isOverlayAutoDimmedState
+    val episodeSwitchBanner by bridge.episodeSwitchBannerState
+    val brightnessHudValue by bridge.brightnessHudValueState
+    val volumeHudValue by bridge.volumeHudValueState
+    val seekStepFeedback by bridge.seekStepFeedbackState
+    val seekStepTimeRange by bridge.seekStepTimeRangeState
+    val seekStepSide by bridge.seekStepSideState
+
+    val hasFatalStreamError = bridge.hasFatalStreamError
+    val offlineEpisodeMissing = bridge.offlineEpisodeMissing
+    val isPlayingOfflineFile = bridge.isPlayingOfflineFile
+    val fallbackOfflineEp = bridge.fallbackOfflineEp
+    val playKey = "${video.id}:$epNum"
+    val videoDescription = remember(detail?.description, video.description) {
+        (detail?.description?.takeIf { it.isNotBlank() } ?: video.description).trim()
+    }
+
+    val overlayPillBg = Color(0x6B090D16)
+    val overlayPillBorder = Color.White.copy(alpha = 0.18f)
+    val overlayFg = Color.White
+    val overlaySubFg = Color.White.copy(alpha = 0.80f)
+    val cinemaShadow = PLAYER_CINEMA_SHADOW
+
+    Box(modifier = modifier) {
+        // Feathered multi-stop cinema scrims keep text razor-sharp without darkening the center scene
+        if (!isInPipMode && !cleanViewMode && !playbackLocked) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(132.dp)
+                    .align(Alignment.TopCenter)
+                    .background(PLAYER_TOP_SCRIM_BRUSH)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(236.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(PLAYER_BOTTOM_SCRIM_BRUSH)
+            )
+        }
+
+        // Floating Brightness HUD Pill
+        AnimatedVisibility(
+            visible = !isInPipMode && brightnessHudValue != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp)
+        ) {
+            val pct = ((brightnessHudValue ?: 0.5f) * 100f).toInt().coerceIn(5, 100)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(overlayPillBg)
+                    .border(0.8.dp, overlayPillBorder, RoundedCornerShape(50))
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.BrightnessHigh,
+                    contentDescription = "Brightness",
+                    tint = auraColors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Brightness $pct%",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = overlayFg
+                )
+            }
+        }
+
+        // Floating Volume HUD Pill
+        AnimatedVisibility(
+            visible = !isInPipMode && volumeHudValue != null && brightnessHudValue == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp)
+        ) {
+            val pct = ((volumeHudValue ?: 0.5f) * 100f).toInt().coerceIn(0, 100)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(overlayPillBg)
+                    .border(0.8.dp, overlayPillBorder, RoundedCornerShape(50))
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = if (pct == 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = "Volume",
+                    tint = if (pct == 0) auraColors.danger else auraColors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Volume $pct%",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = overlayFg
+                )
+            }
+        }
+
+        // 2.0x Hold-to-Speed Pill
+        AnimatedVisibility(
+            visible = !isInPipMode && isHolding2x,
+            enter = fadeIn() + scaleIn(initialScale = 0.92f),
+            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(overlayPillBg)
+                    .border(0.8.dp, auraColors.accent.copy(alpha = 0.7f), RoundedCornerShape(50))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FastForward,
+                    contentDescription = null,
+                    tint = auraColors.accent,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "2.0x Speed",
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = overlayFg
+                )
+            }
+        }
+
+        // Animated Curved Side-Arc Double-Tap Seek Feedback with Triple-Chevron Ripples & Live Timecode Preview
+        AnimatedVisibility(
+            visible = !isInPipMode && seekStepFeedback != null && seekStepSide != 0,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            val isLeftSeek = seekStepSide < 0
+            val rippleTransition = rememberInfiniteTransition(label = "seek_arc_ripple")
+            val waveProgress by rippleTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 560),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "seek_wave_progress"
+            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(0.45f)
+                        .align(if (isLeftSeek) Alignment.CenterStart else Alignment.CenterEnd)
+                ) {
+                    val centerX = if (isLeftSeek) -size.width * 0.24f else size.width * 1.24f
+                    val baseRadius = size.height * 0.40f
+                    val expandedRadius = baseRadius * (0.94f + 0.12f * waveProgress)
+                    if (expandedRadius <= 0f) return@Canvas
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.20f * (1f - waveProgress * 0.45f)),
+                                Color.White.copy(alpha = 0.08f),
+                                Color.Transparent
+                            ),
+                            center = Offset(centerX, size.height * 0.5f),
+                            radius = expandedRadius
+                        ),
+                        radius = expandedRadius,
+                        center = Offset(centerX, size.height * 0.5f)
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.14f * (1f - waveProgress)),
+                        radius = baseRadius * (0.76f + 0.26f * waveProgress),
+                        center = Offset(centerX, size.height * 0.5f)
+                    )
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .align(if (isLeftSeek) Alignment.CenterStart else Alignment.CenterEnd)
+                        .padding(horizontal = 32.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy((-6).dp)
+                    ) {
+                        val chevronIndices = if (isLeftSeek) listOf(2, 1, 0) else listOf(0, 1, 2)
+                        chevronIndices.forEach { idx ->
+                            val phase = ((waveProgress * 3f) - idx).coerceIn(0f, 1f)
+                            val alpha = 0.30f + 0.70f * kotlin.math.sin(phase * Math.PI).toFloat()
+                            Icon(
+                                imageVector = if (isLeftSeek) {
+                                    Icons.AutoMirrored.Filled.KeyboardArrowLeft
+                                } else {
+                                    Icons.AutoMirrored.Filled.KeyboardArrowRight
+                                },
+                                contentDescription = null,
+                                tint = overlayFg.copy(alpha = alpha.coerceIn(0.28f, 1f)),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = seekStepFeedback.orEmpty(),
+                        style = TextStyle(
+                            fontFamily = JetBrainsMono,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = overlayFg,
+                            shadow = cinemaShadow
+                        )
+                    )
+                    if (!seekStepTimeRange.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0x99090D16))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50))
+                                .padding(horizontal = 9.dp, vertical = 2.5.dp)
+                        ) {
+                            Text(
+                                text = seekStepTimeRange.orEmpty(),
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = overlayFg.copy(alpha = 0.92f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Center Stream Retry, Smooth Buffering Ring, or Single Centered Play Icon (when paused)
+        if (!isInPipMode && hasFatalStreamError) {
+            val isOfflineNow = offlineEpisodeMissing || !viewModel.isNetworkAvailable()
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .widthIn(max = 290.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(overlayPillBg)
+                    .border(0.9.dp, overlayPillBorder, RoundedCornerShape(22.dp))
+                    .then(
+                        if (!offlineEpisodeMissing) {
+                            Modifier.clickable { bridge.onRetryStream() }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(horizontal = 22.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(auraColors.accentSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = when {
+                            offlineEpisodeMissing -> Icons.Default.FolderOff
+                            isOfflineNow -> Icons.Default.WifiOff
+                            else -> Icons.Default.Refresh
+                        },
+                        contentDescription = if (offlineEpisodeMissing) "Offline episode unavailable" else "Retry stream",
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = when {
+                        offlineEpisodeMissing -> "Episode $epNum removed or unavailable"
+                        isPlayingOfflineFile -> "Offline file could not play"
+                        isOfflineNow -> "Episode $epNum not downloaded"
+                        else -> "Stream unavailable"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = overlayFg,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = when {
+                        offlineEpisodeMissing -> "Play another saved episode or return to Download Folder."
+                        isOfflineNow -> "Connect to the internet or play another saved episode."
+                        else -> "Tap to reconnect stream"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = overlaySubFg,
+                    textAlign = TextAlign.Center
+                )
+                if (fallbackOfflineEp != null || hasAnyOfflineEpisodes || offlineEpisodeMissing || (!isOfflineNow && !isPlayingOfflineFile)) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (!isOfflineNow && !isPlayingOfflineFile && !offlineEpisodeMissing) {
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(auraColors.accent)
+                                    .clickable { bridge.onSwitchMirror() }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("player_switch_mirror_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (isProbingLines) "Switching..." else "Switch Mirror",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.onAccent
+                                )
+                            }
+                        }
+                        if (fallbackOfflineEp != null) {
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(auraColors.accent)
+                                    .clickable { onSelectEpisode(fallbackOfflineEp) }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("player_fallback_offline_ep_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Play Ep $fallbackOfflineEp",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.onAccent
+                                )
+                            }
+                        }
+                        if (hasAnyOfflineEpisodes || offlineEpisodeMissing) {
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .border(0.75.dp, overlayPillBorder, RoundedCornerShape(50))
+                                    .clickable { viewModel.pushSubScreen(SubScreen.Downloads(0)) }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("player_download_folder_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Download Folder",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = overlayFg
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = !hasFatalStreamError && showBufferingSpinner && isBuffering && isPlaying,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(54.dp)
+                    .clip(CircleShape)
+                    .background(overlayPillBg)
+                    .border(0.8.dp, overlayPillBorder, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.18f),
+                    strokeWidth = 2.4.dp,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = !isInPipMode && !hasFatalStreamError && !isPlaying && !isInPreviewOrRobolectric,
+            enter = fadeIn(tween(140)) + scaleIn(
+                initialScale = 0.86f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 500f)
+            ),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.90f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            PausedTransportOverlay(
+                onResume = { bridge.onResume() }
+            )
+        }
+
+        val railBottomPadding = if (isContextFeed) 62.dp else 114.dp
+        val bottomDockOffset = if (isContextFeed || playbackLocked || cleanViewMode) 8.dp else 60.dp
+        val isActivelyScrubbing = timelineState.isScrubbing
+        val chromeIdleAlpha by animateFloatAsState(
+            targetValue = when {
+                isActivelyScrubbing -> 0.10f
+                isOverlayAutoDimmed && isPlaying -> 0.38f
+                else -> 1f
+            },
+            animationSpec = tween(durationMillis = if (isActivelyScrubbing) 140 else 380),
+            label = "player_chrome_idle_alpha"
+        )
+        val effectiveChromeAlpha = (chromeIdleAlpha * pagerOverlayAlpha).coerceIn(0f, 1f)
+
+        if (!isInPipMode && !playbackLocked && !cleanViewMode) {
+            // Minimal Borderless Right Action Rail (Fav, Comments, Download, More)
+            val isOfflineSaved = verifiedOfflineUrl != null
+            val baseCollect = maxOf(video.collectCount, detail?.collectCount ?: 0)
+            val baseLikes = maxOf(video.likeCount, detail?.likeCount ?: 0)
+            val favCountVal = baseCollect + baseLikes + if (isFav) 1 else 0
+            val commentCountVal = maxOf(commentsCount, detail?.commentCount ?: 0, video.commentCount)
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 10.dp, bottom = railBottomPadding)
+                    .graphicsLayer { alpha = effectiveChromeAlpha },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                CleanRailAction(
+                    icon = if (isFav) Icons.Default.Star else Icons.Outlined.StarBorder,
+                    label = if (favCountVal > 0) formatCount(favCountVal) else if (isFav) "Saved" else "Fav",
+                    tint = if (isFav) Color(0xFFFBBF24) else overlayFg,
+                    bounceKey = isFav,
+                    testTag = "rail_save_button",
+                    onClick = {
+                        bridge.userInteractionTickState.intValue++
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleFavorite(video)
+                    }
+                )
+
+                CleanRailAction(
+                    icon = Icons.AutoMirrored.Filled.Comment,
+                    label = if (commentCountVal > 0) formatCount(commentCountVal) else "Comment",
+                    tint = overlayFg,
+                    testTag = "rail_comments_button",
+                    onClick = {
+                        bridge.userInteractionTickState.intValue++
+                        onOpenComments()
+                    }
+                )
+
+                val isDownloadFailed = !isOfflineSaved && activeEpisodeDownload?.failedReason != null
+                val dlIcon = when {
+                    isOfflineSaved -> Icons.Default.DownloadDone
+                    isDownloadFailed -> Icons.Default.Refresh
+                    activeEpisodeDownload?.paused == true || (activeEpisodeDownload != null && isDownloadQueuePaused) -> Icons.Default.PauseCircle
+                    activeEpisodeDownload != null -> Icons.Default.Downloading
+                    else -> Icons.Default.Download
+                }
+                val dlLabel = when {
+                    isOfflineSaved -> "Saved"
+                    isDownloadFailed -> "Retry"
+                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || isDownloadQueuePaused) -> "Paused"
+                    activeEpisodeDownload != null && activeEpisodeDownload.progressPercent <= 0 && !activeEpisodeDownload.isActivelyDownloading -> "Queued"
+                    activeEpisodeDownload != null -> "${activeEpisodeDownload.progressPercent}%"
+                    else -> "Save"
+                }
+                val dlTint = when {
+                    isOfflineSaved -> Color(0xFF34D399)
+                    isDownloadFailed -> auraColors.danger
+                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || isDownloadQueuePaused) -> auraColors.warning
+                    activeEpisodeDownload != null -> auraColors.accent
+                    else -> overlayFg
+                }
+                CleanRailAction(
+                    icon = dlIcon,
+                    label = dlLabel,
+                    tint = dlTint,
+                    testTag = "rail_download_button",
+                    onClick = {
+                        bridge.userInteractionTickState.intValue++
+                        if (isDownloadFailed) {
+                            viewModel.retryDownload(playKey)
+                        } else {
+                            onOpenDownload()
+                        }
+                    }
+                )
+
+                CleanRailAction(
+                    icon = Icons.Default.MoreHoriz,
+                    label = "More",
+                    tint = overlayFg,
+                    testTag = "top_more_button",
+                    onClick = {
+                        bridge.userInteractionTickState.intValue++
+                        onOpenMore()
+                    }
+                )
+            }
+        }
+
+        // Direct-touch English CC overlay: pinch to resize, drag to reposition, double-tap to reset (works in Clean View too)
+        if (!isInPipMode && ccEnabled && subtitleTrack != null) {
+            val isClean = cleanViewMode || playbackLocked
+            val activeSubPosMs = if (timelineState.isScrubbing) {
+                timelineState.scrubPreviewSec.toLong() * 1000L
+            } else {
+                timelineState.positionMs
+            }
+            val isLandscapeNow = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+            InteractiveSubtitleOverlay(
+                subtitleTrack = subtitleTrack,
+                activePosMs = activeSubPosMs,
+                cleanViewMode = isClean,
+                cinemaShadow = PLAYER_CINEMA_SHADOW,
+                ccTextScale = ccTextScale,
+                ccStyle = ccStyle,
+                ccBgOpacity = ccBgOpacity,
+                ccPosX = ccPosX,
+                ccPosY = ccPosY,
+                bottomDockOffset = bottomDockOffset,
+                onGestureActiveChanged = { active ->
+                    bridge.isInteractingWithCcState.value = active
+                },
+                onCommitTransform = { x, y, scale ->
+                    if (isLandscapeNow) {
+                        viewModel.setCcLandscapeTransform(x, y, scale)
+                    } else {
+                        viewModel.setCcTransform(x, y, scale, persist = true)
+                    }
+                },
+                onResetTransform = {
+                    viewModel.resetCcOrientationTransform(isLandscape = isLandscapeNow, showFeedback = false)
+                }
+            )
+        }
+
+        // Clean Bottom Editorial Metadata (hidden in Clean View & Lock) + Hairline Scrubber (always active)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = bottomDockOffset)
+        ) {
+            // Seamless Bottom-Left Episode Up-Next Indicator (1.5s transition toast)
+            AnimatedVisibility(
+                visible = !isInPipMode && episodeSwitchBanner != null && !isActivelyScrubbing,
+                enter = fadeIn(tween(160)) + slideInVertically(initialOffsetY = { it / 3 }),
+                exit = fadeOut(tween(220)),
+                modifier = Modifier.padding(start = 14.dp, bottom = 6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xAA090D16))
+                        .border(0.7.dp, auraColors.accent.copy(alpha = 0.55f), RoundedCornerShape(50))
+                        .padding(horizontal = 11.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = episodeSwitchBanner.orEmpty(),
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            if (!isInPipMode && !playbackLocked && !cleanViewMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 72.dp)
+                        .graphicsLayer { alpha = effectiveChromeAlpha }
+                ) {
+                    val resolvedAuthor = remember(video.author, detail?.author) {
+                        val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
+                        base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    bridge.userInteractionTickState.intValue++
+                                    val resolvedId = viewModel.resolveAuthorId(resolvedAuthor)
+                                    viewModel.pushSubScreen(
+                                        SubScreen.CreatorProfile(resolvedAuthor.copy(id = resolvedId))
+                                    )
+                                }
+                                .testTag("player_creator_pill")
+                        ) {
+                            Text(
+                                text = "@${resolvedAuthor.name}",
+                                style = TextStyle(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = overlayFg.copy(alpha = 0.90f),
+                                    shadow = cinemaShadow
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (isPlayingOfflineFile) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0x52090D16))
+                                    .border(0.7.dp, Color(0x8834D399), RoundedCornerShape(50))
+                                    .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.OfflinePin,
+                                    contentDescription = "Offline video",
+                                    tint = Color(0xFF34D399),
+                                    modifier = Modifier.size(10.dp)
+                                )
+                                Text(
+                                    text = "OFFLINE",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = overlayFg
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = video.title,
+                        style = TextStyle(
+                            fontSize = 16.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = overlayFg,
+                            shadow = cinemaShadow
+                        ),
+                        maxLines = if (descExpanded) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable(enabled = videoDescription.isNotBlank()) {
+                            bridge.userInteractionTickState.intValue++
+                            descExpanded = !descExpanded
+                        }
+                    )
+
+                    if (videoDescription.isNotBlank() && descExpanded) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = videoDescription,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                color = overlaySubFg,
+                                shadow = cinemaShadow
+                            ),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable {
+                                bridge.userInteractionTickState.intValue++
+                                descExpanded = false
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Single Clean Episodes Entry Pill with >=48dp accessible hit target
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clickable {
+                                bridge.userInteractionTickState.intValue++
+                                onOpenEpisodes()
+                            }
+                            .testTag("open_episodes_bar")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x52090D16))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                contentDescription = null,
+                                tint = overlayFg.copy(alpha = 0.92f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "EP $epNum / $totalEpisodes · Episodes",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = overlayFg
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = "Open episodes",
+                                tint = overlaySubFg,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!isInPipMode) {
+                PlayerTimelineOverlay(
+                    timelineState = timelineState,
+                    isPaused = !isPlaying,
+                    isBuffering = isBuffering,
+                    interactive = true,
+                    accentColor = auraColors.accent,
+                    onSeekTo = { targetSec -> bridge.onSeekTo(targetSec) },
+                    modifier = Modifier
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer { alpha = pagerOverlayAlpha }
+                )
+            }
+        }
+    }
+}

@@ -553,19 +553,28 @@ object EpisodePrebufferManager {
             if (!ctx.isActive) throw CancellationException("Cache copy cancelled")
             ds.open(spec)
             var total = 0L
+            var exceededCap = false
             destFile.outputStream().buffered(64 * 1024).use { fos ->
                 while (ctx.isActive) {
                     val n = ds.read(buf, 0, buf.size)
                     if (n == C.RESULT_END_OF_INPUT || n < 0) break
                     if (n > 0) {
                         total += n
-                        if (total > maxBytes) break
+                        if (total > maxBytes) {
+                            exceededCap = true
+                            break
+                        }
                         fos.write(buf, 0, n)
                     }
                 }
             }
             if (!ctx.isActive) throw CancellationException("Cache copy cancelled")
-            total > 4096L
+            if (exceededCap || total <= 4096L) {
+                runCatching { destFile.delete() }
+                false
+            } else {
+                true
+            }
         } catch (ce: CancellationException) {
             runCatching { destFile.delete() }
             throw ce
@@ -705,12 +714,14 @@ object EpisodePrebufferManager {
         headers: Map<String, String>,
         readOnlyCache: Boolean = false
     ): PrebufferDataSourceBundle {
-        val props = HashMap<String, String>(headers.size + 3).apply {
-            put("Referer", "${AuraApiClient.currentBase}/")
-            put("Origin", AuraApiClient.currentBase)
-            put("Accept", "*/*")
-            putAll(headers)
-        }
+        val props = AuraOkHttpDataSource.mergeHeadersCaseInsensitive(
+            linkedMapOf(
+                "Referer" to "${AuraApiClient.currentBase}/",
+                "Origin" to AuraApiClient.currentBase,
+                "Accept" to "*/*"
+            ),
+            headers
+        )
         val upstreamDataSource = AuraOkHttpDataSource.Factory { AuraApiClient.mediaStreamingHttpClient() }
             .setUserAgent(DEFAULT_USER_AGENT)
             .setDefaultRequestProperties(props)

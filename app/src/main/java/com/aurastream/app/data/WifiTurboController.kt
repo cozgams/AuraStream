@@ -46,6 +46,10 @@ object WifiTurboController {
         }
     }
 
+    fun shouldReleaseOnActivityDestroy(isChangingConfigurations: Boolean): Boolean {
+        return !isChangingConfigurations
+    }
+
     fun release() {
         synchronized(lock) {
             releaseLocked()

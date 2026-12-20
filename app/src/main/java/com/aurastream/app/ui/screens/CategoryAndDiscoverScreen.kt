@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
 import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.Author
@@ -2139,7 +2140,7 @@ fun PostDetailScreen(
                                 .heightIn(min = 48.dp)
                                 .testTag("post_follow_author_button")
                         ) {
-                            Text("Following")
+                            Text(stringResource(R.string.action_following))
                         }
                     } else {
                         Button(
@@ -2149,7 +2150,7 @@ fun PostDetailScreen(
                                 .heightIn(min = 48.dp)
                                 .testTag("post_follow_author_button")
                         ) {
-                            Text("Follow", color = Color.White)
+                            Text(stringResource(R.string.action_follow), color = Color.White)
                         }
                     }
                 }
@@ -2258,7 +2259,7 @@ fun PostDetailScreen(
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) {
-                                Text("Watch")
+                                Text(stringResource(R.string.action_watch))
                             }
                         }
                     }
@@ -2387,7 +2388,7 @@ fun CreatorProfileScreen(
                                     .heightIn(min = 48.dp)
                                     .testTag("creator_follow_button")
                             ) {
-                                Text("Following")
+                                Text(stringResource(R.string.action_following))
                             }
                         } else {
                             Button(
@@ -2397,7 +2398,7 @@ fun CreatorProfileScreen(
                                     .heightIn(min = 48.dp)
                                     .testTag("creator_follow_button")
                             ) {
-                                Text("Follow", color = Color.White)
+                                Text(stringResource(R.string.action_follow), color = Color.White)
                             }
                         }
                     }

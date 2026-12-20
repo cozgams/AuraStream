@@ -38,7 +38,8 @@ service cloud.firestore {
     function isValidUserSyncProfile(userId) {
       return incoming().keys().hasOnly([
         'uid', 'email', 'displayName', 'routingMode',
-        'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY',
+        'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
+        'ccBgOpacity', 'ccPosXLandscape', 'ccPosYLandscape',
         'playbackSpeed', 'streamQualityMode', 'downloadQuality',
         'themePreference', 'accentColor', 'autoSkipIntroSec',
         'fullEpisodePreCache', 'nextEpisodePreload',
@@ -54,6 +55,10 @@ service cloud.firestore {
       incoming().ccEnabled is bool &&
       incoming().ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
       (!('ccStyle' in incoming()) || incoming().ccStyle in ['STUDIO', 'CINEMA', 'HIGH_CONTRAST']) &&
+      (!('ccTextScale' in incoming()) || (incoming().ccTextScale is number && incoming().ccTextScale >= 0.65 && incoming().ccTextScale <= 2.00)) &&
+      (!('ccBgOpacity' in incoming()) || (incoming().ccBgOpacity is number && incoming().ccBgOpacity >= 0.0 && incoming().ccBgOpacity <= 1.0)) &&
+      (!('ccPosXLandscape' in incoming()) || (incoming().ccPosXLandscape is number && incoming().ccPosXLandscape >= 0.0 && incoming().ccPosXLandscape <= 1.0)) &&
+      (!('ccPosYLandscape' in incoming()) || (incoming().ccPosYLandscape is number && incoming().ccPosYLandscape >= 0.0 && incoming().ccPosYLandscape <= 1.0)) &&
       incoming().ccPosX is number && incoming().ccPosX >= 0.0 && incoming().ccPosX <= 1.0 &&
       incoming().ccPosY is number && incoming().ccPosY >= 0.0 && incoming().ccPosY <= 1.0 &&
       incoming().playbackSpeed is number && incoming().playbackSpeed >= 0.5 && incoming().playbackSpeed <= 3.0 &&

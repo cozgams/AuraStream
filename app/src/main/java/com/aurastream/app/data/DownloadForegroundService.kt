@@ -213,6 +213,15 @@ class DownloadForegroundService : Service() {
                             pendingForegroundStart = false
                             pendingForegroundStartAtMs = 0L
                             isServiceRunning = promoted
+                            if (promoted) {
+                                lastForegroundStartFailureMs = 0L
+                            } else {
+                                lastForegroundStartFailureMs = monotonicNowMs()
+                            }
+                        }
+                        if (!promoted) {
+                            releaseLocks()
+                            stopSelf(startId)
                         }
                     }
                     return START_NOT_STICKY
@@ -359,9 +368,16 @@ class DownloadForegroundService : Service() {
             pendingForegroundStartAtMs = 0L
             shouldStopAfterForeground = false
             isServiceRunning = false
+            lastHoldLocksState = null
+            lastHoldWifiState = null
+            lastNotification = null
         }
         releaseLocks()
         stopForegroundCompat()
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIFICATION_ID)
+        }
         stopSelf(startId)
     }
 

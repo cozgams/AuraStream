@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -363,35 +364,7 @@ fun SettingsScreen(
                                     .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // Live caption preview so users immediately see Size + Style changes
-                                val previewBg = when (uiState.ccStyle) {
-                                    CcStyle.CINEMA -> Color.Transparent
-                                    CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
-                                    CcStyle.STUDIO -> Color(0xD6090B10)
-                                }
-                                val previewBorder = when (uiState.ccStyle) {
-                                    CcStyle.CINEMA -> null
-                                    CcStyle.HIGH_CONTRAST -> BorderStroke(0.9.dp, Color(0x66FACC15))
-                                    CcStyle.STUDIO -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.14f))
-                                }
-                                val previewTextColor = when (uiState.ccStyle) {
-                                    CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
-                                    CcStyle.CINEMA -> Color(0xFFFFFDF7)
-                                    CcStyle.STUDIO -> Color.White
-                                }
-                                val previewShadow = when (uiState.ccStyle) {
-                                    CcStyle.CINEMA -> androidx.compose.ui.graphics.Shadow(
-                                        color = Color(0xFA000000),
-                                        offset = androidx.compose.ui.geometry.Offset(0f, 2f),
-                                        blurRadius = 10f
-                                    )
-                                    CcStyle.HIGH_CONTRAST -> null
-                                    CcStyle.STUDIO -> androidx.compose.ui.graphics.Shadow(
-                                        color = Color(0xB3000000),
-                                        offset = androidx.compose.ui.geometry.Offset(0f, 1.5f),
-                                        blurRadius = 5f
-                                    )
-                                }
+                                // Live caption preview matching the exact broadcast player renderer (tap to open CC Layout Studio)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -402,94 +375,23 @@ fun SettingsScreen(
                                             )
                                         )
                                         .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                                        .clickable { viewModel.openCcLayoutEditor() }
                                         .padding(horizontal = 14.dp, vertical = 14.dp)
                                         .testTag("settings_cc_live_preview"),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    val pillShape = RoundedCornerShape(10.dp)
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(pillShape)
-                                            .background(previewBg)
-                                            .then(
-                                                if (previewBorder != null) {
-                                                    Modifier.border(previewBorder, pillShape)
-                                                } else {
-                                                    Modifier
-                                                }
-                                            )
-                                            .padding(horizontal = 13.dp, vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Stay right here. I will be back soon.",
-                                            style = androidx.compose.ui.text.TextStyle(
-                                                fontSize = uiState.ccTextSize.fontSp.sp,
-                                                lineHeight = uiState.ccTextSize.lineHeightSp.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                letterSpacing = 0.15.sp,
-                                                color = previewTextColor,
-                                                textAlign = TextAlign.Center,
-                                                platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
-                                                shadow = previewShadow
-                                            ),
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Text(
-                                        text = "Size",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = auraColors.textSecondary,
-                                        modifier = Modifier.width(38.dp)
+                                    com.aurastream.app.ui.components.SubtitleCueSurface(
+                                        text = "Stay right here.\nI will be back soon.",
+                                        ccTextScale = uiState.ccTextScale,
+                                        ccStyle = uiState.ccStyle,
+                                        ccBgOpacity = uiState.ccBgOpacity,
+                                        cinemaShadow = androidx.compose.ui.graphics.Shadow(
+                                            color = Color(0xCC000000),
+                                            offset = androidx.compose.ui.geometry.Offset(0f, 1.5f),
+                                            blurRadius = 5f
+                                        ),
+                                        maxLines = 2
                                     )
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(auraColors.surface2)
-                                            .padding(3.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                    ) {
-                                        CcTextSize.entries.forEach { sizeOption ->
-                                            val selected = uiState.ccTextSize == sizeOption
-                                            Surface(
-                                                onClick = { viewModel.setCcTextSize(sizeOption) },
-                                                shape = RoundedCornerShape(9.dp),
-                                                color = if (selected) {
-                                                    if (auraColors.isDark) auraColors.accent else Color.White
-                                                } else {
-                                                    Color.Transparent
-                                                },
-                                                shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("settings_cc_size_${sizeOption.name.lowercase()}")
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Text(
-                                                        text = sizeOption.label,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = when {
-                                                            selected && auraColors.isDark -> auraColors.onAccent
-                                                            selected -> auraColors.accent
-                                                            else -> auraColors.textSecondary
-                                                        },
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -543,39 +445,86 @@ fun SettingsScreen(
                                         }
                                     }
                                 }
-                                val isCustomCcPos = kotlin.math.abs(uiState.ccPosX - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X) > 0.01f ||
-                                    kotlin.math.abs(uiState.ccPosY - com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y) > 0.01f
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                val isCustomCcLayout = com.aurastream.app.ui.AuraCcAndPlaybackSupport.isCustomCcLayout(uiState)
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = auraColors.accentSoft,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        0.8.dp,
+                                        auraColors.accent.copy(alpha = 0.35f)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 52.dp)
                                 ) {
-                                    Text(
-                                        text = if (isCustomCcPos) {
-                                            "Position: Custom (${(uiState.ccPosX * 100f).toInt()}%, ${(uiState.ccPosY * 100f).toInt()}%)"
-                                        } else {
-                                            "Position: Default (drag via Player > More)"
-                                        },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = auraColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (isCustomCcPos) {
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        TextButton(
-                                            onClick = { viewModel.resetCcPosition() },
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = if (isCustomCcLayout) 4.dp else 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
                                             modifier = Modifier
-                                                .heightIn(min = 48.dp)
-                                                .testTag("settings_cc_reset_position")
+                                                .weight(1f)
+                                                .heightIn(min = 52.dp)
+                                                .clickable { viewModel.openCcLayoutEditor() }
+                                                .padding(vertical = 10.dp)
+                                                .testTag("settings_cc_edit_layout"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Text(
-                                                text = "Reset",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = auraColors.accent
+                                            Icon(
+                                                imageVector = Icons.Default.Tune,
+                                                contentDescription = androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.cc_edit_layout),
+                                                tint = auraColors.accent,
+                                                modifier = Modifier.size(20.dp)
                                             )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.cc_edit_layout),
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = if (isCustomCcLayout) {
+                                                        com.aurastream.app.ui.AuraCcAndPlaybackSupport.formatCcSummary(uiState, includeCoords = true)
+                                                    } else {
+                                                        androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.cc_edit_layout_subtitle)
+                                                    },
+                                                    fontSize = 11.5.sp,
+                                                    color = auraColors.textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (!isCustomCcLayout) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                                    contentDescription = null,
+                                                    tint = auraColors.accent,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                        if (isCustomCcLayout) {
+                                            TextButton(
+                                                onClick = { viewModel.resetCcTransform() },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("settings_cc_reset_position")
+                                            ) {
+                                                Text(
+                                                    text = androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.action_reset),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.accent,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1416,7 +1365,7 @@ fun SettingsScreen(
                     enabled = !uiState.isRunningSystemHealthCheck,
                     modifier = Modifier.testTag("rerun_system_health_button")
                 ) {
-                    Text("Re-test", color = auraColors.accent, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.action_retest), color = auraColors.accent, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -1424,7 +1373,7 @@ fun SettingsScreen(
                     onClick = { showHealthDialog = false },
                     modifier = Modifier.testTag("close_system_health_button")
                 ) {
-                    Text("Close", color = auraColors.textSecondary)
+                    Text(stringResource(R.string.action_close), color = auraColors.textSecondary)
                 }
             }
         )
@@ -1768,7 +1717,7 @@ private fun SettingsAppPinDialog(
                         newPin = raw.filter { it.isDigit() }.take(targetLen)
                         errorText = null
                     },
-                    label = { Text("New $targetLen-digit PIN") },
+                    label = { Text(stringResource(R.string.pin_new_label, targetLen)) },
                     singleLine = true,
                     visualTransformation = if (pinVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -1791,7 +1740,7 @@ private fun SettingsAppPinDialog(
                         confirmPin = raw.filter { it.isDigit() }.take(targetLen)
                         errorText = null
                     },
-                    label = { Text("Confirm PIN") },
+                    label = { Text(stringResource(R.string.pin_confirm_label)) },
                     singleLine = true,
                     visualTransformation = if (pinVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -1876,7 +1825,7 @@ private fun SettingsAppPinDialog(
         },
         dismissButton = {
             TextButton(enabled = !isBusy, onClick = onDismiss) {
-                Text("Cancel", color = auraColors.textSecondary)
+                Text(stringResource(R.string.action_cancel), color = auraColors.textSecondary)
             }
         }
     )

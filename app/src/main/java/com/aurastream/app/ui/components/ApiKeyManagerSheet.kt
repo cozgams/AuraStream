@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -29,6 +30,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aurastream.app.R
 import com.aurastream.app.data.AiKeyProvider
 import com.aurastream.app.data.ApiKeyEntry
 import com.aurastream.app.data.ApiKeyHealthStatus
@@ -494,7 +496,7 @@ fun ApiKeyManagerSheet(
                 OutlinedTextField(
                     value = labelInput,
                     onValueChange = { labelInput = it.take(28) },
-                    label = { Text("Label (optional, e.g. Project 1)") },
+                    label = { Text(stringResource(R.string.label_apikey_optional_project)) },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -505,7 +507,7 @@ fun ApiKeyManagerSheet(
                 OutlinedTextField(
                     value = rawKeysInput,
                     onValueChange = { rawKeysInput = it },
-                    label = { Text("Paste Gemini (AIza... / AQ....) or Groq (gsk_...)") },
+                    label = { Text(stringResource(R.string.label_apikey_paste_prompt)) },
                     minLines = 1,
                     maxLines = 4,
                     visualTransformation = if (showRawInput || rawKeysInput.contains('\n')) {
@@ -688,7 +690,7 @@ fun ApiKeyManagerSheet(
                     OutlinedTextField(
                         value = renameDraft,
                         onValueChange = { renameDraft = it.take(28) },
-                        label = { Text("Key Label") },
+                        label = { Text(stringResource(R.string.label_key_label)) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -706,12 +708,12 @@ fun ApiKeyManagerSheet(
                     },
                     modifier = Modifier.testTag("apikey_rename_confirm")
                 ) {
-                    Text("Save", fontWeight = FontWeight.Bold, color = auraColors.accent)
+                    Text(stringResource(R.string.action_save), fontWeight = FontWeight.Bold, color = auraColors.accent)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { renamingEntry = null }) {
-                    Text("Cancel", color = auraColors.textSecondary)
+                    Text(stringResource(R.string.action_cancel), color = auraColors.textSecondary)
                 }
             }
         )

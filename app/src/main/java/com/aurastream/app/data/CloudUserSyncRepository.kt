@@ -50,6 +50,10 @@ data class CloudUserSettings(
     val ccStyle: String = CcStyle.STUDIO.name,
     val ccPosX: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_X.toDouble(),
     val ccPosY: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_Y.toDouble(),
+    val ccTextScale: Double? = null,
+    val ccBgOpacity: Double? = null,
+    val ccPosXLandscape: Double? = null,
+    val ccPosYLandscape: Double? = null,
     val playbackSpeed: Double = 1.0,
     val streamQualityMode: String = StreamQualityMode.AUTO.name,
     val downloadQuality: String = DownloadQuality.AUTO.name,
@@ -383,10 +387,34 @@ class CloudUserSyncRepository(
             } else {
                 CcStyle.STUDIO.name
             }
-            val (clampedX, clampedY) = VoiceSubtitleEngine.clampCcPosition(
-                raw.ccPosX.toFloat(),
-                raw.ccPosY.toFloat()
-            )
+            val validStreamQuality = StreamQualityMode.entries
+                .firstOrNull { it.name == raw.streamQualityMode.trim() }
+                ?.name
+                ?: StreamQualityMode.AUTO.name
+            val validDownloadQuality = DownloadQuality.entries
+                .firstOrNull { it.name == raw.downloadQuality.trim() }
+                ?.name
+                ?: DownloadQuality.AUTO.name
+            val validTheme = ThemePreference.entries
+                .firstOrNull { it.name == raw.themePreference.trim() }
+                ?.name
+                ?: ThemePreference.LIGHT.name
+            val validAccent = AccentColor.entries
+                .firstOrNull { it.name == raw.accentColor.trim() }
+                ?.name
+                ?: AccentColor.BLUE.name
+            val validScaleMode = VideoScaleMode.entries
+                .firstOrNull { it.name == raw.videoScaleMode.trim() }
+                ?.name
+                ?: VideoScaleMode.SHORTS.name
+            val safePosX = if (raw.ccPosX.isFinite()) raw.ccPosX.toFloat() else VoiceSubtitleEngine.DEFAULT_CC_POS_X
+            val safePosY = if (raw.ccPosY.isFinite()) raw.ccPosY.toFloat() else VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+            val (clampedX, clampedY) = VoiceSubtitleEngine.clampCcPosition(safePosX, safePosY)
+            val safePlaybackSpeed = if (raw.playbackSpeed.isFinite()) {
+                raw.playbackSpeed.coerceIn(0.5, 3.0)
+            } else {
+                1.0
+            }
             return raw.copy(
                 uid = uid,
                 email = raw.email.trim().take(200),
@@ -396,13 +424,25 @@ class CloudUserSyncRepository(
                 ccStyle = validCcStyle,
                 ccPosX = clampedX.toDouble(),
                 ccPosY = clampedY.toDouble(),
-                playbackSpeed = raw.playbackSpeed.coerceIn(0.5, 3.0),
-                streamQualityMode = raw.streamQualityMode.trim().take(32),
-                downloadQuality = raw.downloadQuality.trim().take(32),
-                themePreference = raw.themePreference.trim().take(24),
-                accentColor = raw.accentColor.trim().take(24),
+                ccTextScale = raw.ccTextScale?.takeIf { it.isFinite() }?.let {
+                    VoiceSubtitleEngine.clampCcTextScale(it.toFloat()).toDouble()
+                },
+                ccBgOpacity = raw.ccBgOpacity?.takeIf { it.isFinite() }?.let {
+                    com.aurastream.app.ui.screens.clampCcBgOpacity(it.toFloat()).toDouble()
+                },
+                ccPosXLandscape = raw.ccPosXLandscape?.takeIf { it.isFinite() }?.let {
+                    VoiceSubtitleEngine.clampCcPosition(it.toFloat(), VoiceSubtitleEngine.DEFAULT_CC_POS_Y).first.toDouble()
+                },
+                ccPosYLandscape = raw.ccPosYLandscape?.takeIf { it.isFinite() }?.let {
+                    VoiceSubtitleEngine.clampCcPosition(VoiceSubtitleEngine.DEFAULT_CC_POS_X, it.toFloat()).second.toDouble()
+                },
+                playbackSpeed = safePlaybackSpeed,
+                streamQualityMode = validStreamQuality,
+                downloadQuality = validDownloadQuality,
+                themePreference = validTheme,
+                accentColor = validAccent,
                 autoSkipIntroSec = raw.autoSkipIntroSec.coerceIn(0, 180),
-                videoScaleMode = raw.videoScaleMode.trim().take(24)
+                videoScaleMode = validScaleMode
             )
         }
 

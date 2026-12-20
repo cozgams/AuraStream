@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -739,7 +740,7 @@ fun AuthScreen(
                                 email = it.take(200)
                                 errorMessage = null
                             },
-                            label = { Text("Email") },
+                            label = { Text(stringResource(R.string.label_email)) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Default.Email,
@@ -1069,7 +1070,7 @@ fun AuthScreen(
                     ),
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text("Remove", fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.action_remove), fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -1077,7 +1078,7 @@ fun AuthScreen(
                     onClick = { pendingRemoveAccount = null },
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text("Cancel", color = auraColors.textSecondary)
+                    Text(stringResource(R.string.action_cancel), color = auraColors.textSecondary)
                 }
             }
         )

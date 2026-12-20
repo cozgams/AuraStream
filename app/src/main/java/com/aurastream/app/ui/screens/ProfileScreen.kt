@@ -644,7 +644,7 @@ fun ProfileScreen(
                                             .heightIn(min = 48.dp)
                                             .testTag("profile_update_cancel_button")
                                     ) {
-                                        Text("Cancel Download", fontWeight = FontWeight.SemiBold)
+                                        Text(stringResource(R.string.action_cancel_download), fontWeight = FontWeight.SemiBold)
                                     }
                                 } else {
                                     Button(
@@ -1364,7 +1364,7 @@ fun ProfileScreen(
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             YouTubeSectionHeader(
-                                title = "Following",
+                                title = stringResource(R.string.action_following),
                                 actionLabel = "Community",
                                 onAction = { viewModel.pushSubScreen(SubScreen.CommunityPosts) }
                             )
@@ -1752,7 +1752,7 @@ fun ProfileScreen(
                 OutlinedTextField(
                     value = nickname,
                     onValueChange = { nickname = it.take(60) },
-                    label = { Text("Display Name") },
+                    label = { Text(stringResource(R.string.label_display_name)) },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -1763,8 +1763,8 @@ fun ProfileScreen(
                 OutlinedTextField(
                     value = bioText,
                     onValueChange = { bioText = it.take(80) },
-                    label = { Text("Profile Tagline (Optional)") },
-                    placeholder = { Text("Favorite drama genre or note") },
+                    label = { Text(stringResource(R.string.label_profile_tagline_optional)) },
+                    placeholder = { Text(stringResource(R.string.placeholder_profile_tagline)) },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -1794,13 +1794,13 @@ fun ProfileScreen(
                             .testTag("sign_out_button")
                     ) {
                         Text(
-                            text = if (isSigningOut) {
-                                "Signing Out..."
-                            } else if (uiState.authMode == AuthMode.GUEST) {
-                                "Switch Account"
-                            } else {
-                                "Sign Out"
-                            },
+                            text = stringResource(
+                                when {
+                                    isSigningOut -> R.string.action_signing_out
+                                    uiState.authMode == AuthMode.GUEST -> R.string.action_switch_account
+                                    else -> R.string.action_sign_out
+                                }
+                            ),
                             color = auraColors.danger,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -1833,7 +1833,7 @@ fun ProfileScreen(
                             .heightIn(min = 48.dp)
                             .testTag("confirm_login_button")
                     ) {
-                        Text("Save", fontWeight = FontWeight.Bold)
+                        Text(stringResource(R.string.action_save), fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -2125,16 +2125,16 @@ fun ProfileCollectionDetailScreen(
             when (section) {
                 "favorites" -> if (favoriteCards.isNotEmpty()) {
                     TextButton(onClick = { confirmClearSection = "favorites" }) {
-                        Text("Clear", color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 "watch_later" -> if (watchLaterCards.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { viewModel.downloadAllWatchLater() }) {
-                            Text("Download All", color = auraColors.accent, fontWeight = FontWeight.Bold)
+                            Text(stringResource(R.string.action_download_all), color = auraColors.accent, fontWeight = FontWeight.Bold)
                         }
                         TextButton(onClick = { confirmClearSection = "watch_later" }) {
-                            Text("Clear", color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -2145,7 +2145,7 @@ fun ProfileCollectionDetailScreen(
                                 onClick = { viewModel.markAllReminderEpisodesSeen() },
                                 modifier = Modifier.testTag("reminders_mark_all_seen_button")
                             ) {
-                                Text("Mark Seen", color = auraColors.accent, fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.action_mark_seen), color = auraColors.accent, fontWeight = FontWeight.Bold)
                             }
                         } else {
                             TextButton(
@@ -2161,13 +2161,13 @@ fun ProfileCollectionDetailScreen(
                             }
                         }
                         TextButton(onClick = { confirmClearSection = "reminders" }) {
-                            Text("Clear", color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
                 else -> if (uiState.history.isNotEmpty()) {
                     TextButton(onClick = { confirmClearSection = "history" }) {
-                        Text("Clear", color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -2560,12 +2560,12 @@ fun ProfileCollectionDetailScreen(
                         confirmClearSection = null
                     }
                 ) {
-                    Text("Clear", color = Color.White)
+                    Text(stringResource(R.string.action_clear), color = Color.White)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmClearSection = null }) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )

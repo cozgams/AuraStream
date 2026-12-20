@@ -1,0 +1,439 @@
+package com.aurastream.app.data
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * JSON envelope, catalog card, playback, subtitle, and community post parsers
+ * extracted from AuraApiClient for modularity and faster incremental builds.
+ * This App Created by AAA. All rights reserved.
+ */
+private val playbackJsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
+
+internal fun JSONObject?.cleanStr(vararg keys: String): String {
+    if (this == null) return ""
+    for (key in keys) {
+        if (!has(key) || isNull(key)) continue
+        val value = opt(key)
+        if (value == null || value === JSONObject.NULL || value is JSONObject || value is JSONArray) continue
+        val raw = value.toString().trim()
+        if (raw.isNotEmpty() && !raw.equals("null", ignoreCase = true) && !raw.equals("undefined", ignoreCase = true)) {
+            return raw
+        }
+    }
+    return ""
+}
+
+internal fun JsonObject?.cleanJsonStr(vararg keys: String): String {
+    if (this == null) return ""
+    for (key in keys) {
+        val elem = this[key] ?: continue
+        if (elem is JsonNull || elem !is JsonPrimitive) continue
+        val raw = elem.content.trim()
+        if (raw.isNotEmpty() && !raw.equals("null", ignoreCase = true) && !raw.equals("undefined", ignoreCase = true)) {
+            return raw
+        }
+    }
+    return ""
+}
+
+internal fun JsonObject?.cleanJsonInt(vararg keys: String, default: Int = 0): Int {
+    if (this == null) return default
+    for (key in keys) {
+        val elem = this[key] as? JsonPrimitive ?: continue
+        if (elem is JsonNull) continue
+        elem.intOrNull?.let { return it }
+        elem.doubleOrNull
+            ?.takeIf { it.isFinite() && it >= Int.MIN_VALUE.toDouble() && it <= Int.MAX_VALUE.toDouble() }
+            ?.toInt()
+            ?.let { return it }
+    }
+    return default
+}
+
+internal fun JsonObject?.cleanJsonDouble(vararg keys: String, default: Double = 0.0): Double {
+    if (this == null) return default
+    for (key in keys) {
+        val elem = this[key] as? JsonPrimitive ?: continue
+        if (elem is JsonNull) continue
+        elem.doubleOrNull?.takeIf { it.isFinite() }?.let { return it }
+    }
+    return default
+}
+
+internal fun parseEnvelopeData(rawText: String): Any? {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return null
+    return try {
+        when {
+            trimmed.startsWith("[") -> JSONArray(trimmed)
+            trimmed.startsWith("{") -> {
+                val obj = JSONObject(trimmed)
+                if (obj.has("status")) {
+                    val status = obj.optInt("status", -1)
+                    val msg = obj.optString("msg", "")
+                    val dataVal = obj.opt("data")
+                    val isSuccess = status == 1 ||
+                        (status == 0 && (msg.equals("success", ignoreCase = true) || msg.isBlank()) &&
+                            dataVal != null && dataVal != JSONObject.NULL)
+                    if (isSuccess) {
+                        if (dataVal != null && dataVal != JSONObject.NULL) dataVal else obj
+                    } else {
+                        null
+                    }
+                } else if (obj.has("code")) {
+                    val code = obj.optInt("code", -1)
+                    if (code == 0 || code == 200 || code == 1) {
+                        obj.opt("data")?.takeIf { it != JSONObject.NULL } ?: obj
+                    } else {
+                        null
+                    }
+                } else {
+                    obj
+                }
+            }
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+internal fun extractArray(payload: Any?): JSONArray? {
+    if (payload == null) return null
+    if (payload is JSONArray) return payload
+    if (payload is JSONObject) {
+        for (key in listOf("items", "list", "videos", "records", "rows", "ranks", "topics", "tags", "categories", "groups", "posts", "comments", "hot")) {
+            val arr = payload.optJSONArray(key)
+            if (arr != null) return arr
+        }
+        val nested = payload.opt("data")
+        if (nested is JSONArray) return nested
+        if (nested is JSONObject) return extractArray(nested)
+    }
+    return null
+}
+
+internal fun extractVideoArray(payload: Any?): JSONArray? {
+    if (payload == null) return null
+    if (payload is JSONArray) return payload
+    if (payload is JSONObject) {
+        for (key in listOf("videos", "items", "list", "records", "rows", "ranks")) {
+            val arr = payload.optJSONArray(key)
+            if (arr != null) return arr
+        }
+        val nested = payload.opt("data")
+        if (nested is JSONArray) return nested
+        if (nested is JSONObject) return extractVideoArray(nested)
+        val topicObj = payload.optJSONObject("topic") ?: payload.optJSONObject("tag")
+        if (topicObj != null) return extractVideoArray(topicObj)
+    }
+    return null
+}
+
+internal fun resolveVideoEntityId(item: JSONObject): Int {
+    val explicitVid = item.optInt("video_id", item.optInt("drama_id", item.optInt("vid", 0)))
+    if (explicitVid > 0) return explicitVid
+    val nestedVid = item.optJSONObject("video")?.optInt("id", 0) ?: 0
+    if (nestedVid > 0) return nestedVid
+    return item.optInt("id", 0)
+}
+
+internal fun isNonVideoMetadataObject(item: JSONObject): Boolean {
+    val hasVideoSignals = item.has("video_id") ||
+        item.has("drama_id") ||
+        item.has("episode_count") ||
+        item.has("episodes_count") ||
+        item.has("total_episodes") ||
+        item.has("video_url") ||
+        item.has("play_url") ||
+        item.has("cate") ||
+        item.has("category_slug") ||
+        item.has("is_finished") ||
+        item.has("video")
+    if (hasVideoSignals) return false
+    return item.has("video_count") || item.has("hot_score") || item.has("tags") && item.optJSONArray("tags")?.optJSONObject(0)?.has("slug") == true
+}
+
+internal fun parseTags(item: JSONObject): List<String> {
+    val out = mutableListOf<String>()
+    val tagsArr = item.optJSONArray("tags") ?: item.optJSONArray("tag_list")
+    if (tagsArr != null) {
+        for (i in 0 until tagsArr.length()) {
+            val raw = tagsArr.opt(i)
+            val name = when (raw) {
+                is JSONObject -> raw.cleanStr("name", "title")
+                is String -> raw.trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
+                else -> ""
+            }
+            if (name.isNotBlank()) out.add(DramaTranslator.formatDramaTag(name))
+        }
+    } else {
+        val tagStr = item.cleanStr("tags")
+        if (tagStr.isNotBlank()) {
+            tagStr.split(",", "，", "/", " ").map { it.trim() }.filter { it.isNotBlank() }.forEach {
+                out.add(DramaTranslator.formatDramaTag(it))
+            }
+        }
+    }
+    return out.map { it.trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+}
+
+internal fun AuraApiClient.parseAuthor(item: JSONObject): Author {
+    val authorObj = item.optJSONObject("author") ?: item.optJSONObject("user")
+    val rawName = authorObj.cleanStr("name", "nickname")
+        .ifBlank { item.cleanStr("author_name", "creator_name") }
+    return Author(
+        id = authorObj?.optInt("id", item.optInt("author_id", 0)) ?: item.optInt("author_id", 0),
+        name = DramaTranslator.formatDramaAuthor(rawName.ifBlank { "Creator" }),
+        avatar = resolveMediaUrl(authorObj.cleanStr("avatar", "avatar_url", "head_img")),
+        followers = authorObj?.optInt("followers", authorObj.optInt("fans_count", 0)) ?: 0
+    )
+}
+
+internal fun AuraApiClient.extractCoverUrl(item: JSONObject): String {
+    val flatRaw = item.cleanStr(
+        "cover",
+        "cover_url",
+        "vertical_cover",
+        "poster",
+        "poster_url",
+        "thumb",
+        "thumb_url",
+        "thumbnail",
+        "cover_img",
+        "cover_path",
+        "thumb_img",
+        "pic",
+        "pic_url",
+        "vod_pic",
+        "litpic",
+        "img",
+        "img_url",
+        "image",
+        "image_url",
+        "horizontal_cover",
+        "banner"
+    )
+    val raw = if (flatRaw.isNotBlank()) {
+        flatRaw
+    } else {
+        item.optJSONObject("cover")?.cleanStr("url", "src", "path", "img").orEmpty()
+            .ifBlank { item.optJSONObject("poster")?.cleanStr("url", "src", "path", "img").orEmpty() }
+            .ifBlank { item.optJSONObject("thumb")?.cleanStr("url", "src", "path", "img").orEmpty() }
+    }
+    return resolveMediaUrl(raw)
+}
+
+internal fun AuraApiClient.parseVideoCards(payload: Any?, fallbackCate: String = "ai-duanju"): List<VideoCard> {
+    val items = extractVideoArray(payload) ?: return emptyList()
+    val out = mutableListOf<VideoCard>()
+    for (i in 0 until items.length()) {
+        val rawItem = items.optJSONObject(i) ?: continue
+        if (isNonVideoMetadataObject(rawItem)) continue
+        val item = rawItem.optJSONObject("video") ?: rawItem
+        val id = resolveVideoEntityId(rawItem)
+        val rawTitle = item.cleanStr("title", "name").ifBlank { rawItem.cleanStr("title", "name") }
+        if (id <= 0 || rawTitle.isBlank()) continue
+        val tags = parseTags(item).ifEmpty { parseTags(rawItem) }
+        val epCount = item.optInt(
+            "episode_count",
+            item.optInt("episodes_count", item.optInt("total_episodes", rawItem.optInt("episode_count", 1)))
+        ).coerceAtLeast(1)
+        val totalEp = item.optInt("total_episodes", epCount).coerceAtLeast(epCount)
+        val scoreVal = item.optDouble("score", item.optDouble("rating", rawItem.optDouble("score", 0.0)))
+            .let { if (it.isNaN() || it <= 0.0) 0.0 else it }
+        val cateVal = item.cleanStr("cate", "category_slug", "category")
+            .ifBlank { rawItem.cleanStr("cate", "category_slug", "category") }
+            .ifBlank { fallbackCate }
+        val coverUrl = extractCoverUrl(item).ifBlank { extractCoverUrl(rawItem) }
+        val titleText = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+        out.add(
+            VideoCard(
+                id = id,
+                title = titleText,
+                cover = coverUrl,
+                description = DramaTranslator.formatDramaDesc(
+                    item.cleanStr("description", "intro", "desc", "summary")
+                        .ifBlank { rawItem.cleanStr("description", "intro", "desc", "summary") }
+                ),
+                tags = tags,
+                score = scoreVal,
+                episodeCount = epCount,
+                totalEpisodes = totalEp,
+                duration = item.cleanStr("duration"),
+                hot = item.optInt("hot", item.optInt("views", item.optInt("play_count", rawItem.optInt("hot", 0)))),
+                likeCount = item.optInt("like_count", item.optInt("likes", rawItem.optInt("like_count", 0))),
+                collectCount = item.optInt("collect_count", item.optInt("fav_count", rawItem.optInt("collect_count", 0))),
+                commentCount = item.optInt("comment_count", item.optInt("comments", rawItem.optInt("comment_count", 0))),
+                isFinished = item.optBoolean("is_finished", item.optInt("is_finished", 1) == 1),
+                isOriginal = item.optInt("is_original", rawItem.optInt("is_original", 0)),
+                cate = cateVal,
+                author = parseAuthor(item)
+            )
+        )
+    }
+    return out.distinctBy { it.id }
+}
+
+private fun parseSubtitlesJson(obj: JsonObject): List<SubtitleCue> {
+    val arr = (obj["subtitles"] as? JsonArray) ?: (obj["captions"] as? JsonArray) ?: return emptyList()
+    val out = mutableListOf<SubtitleCue>()
+    for (elem in arr) {
+        val cue = elem as? JsonObject ?: continue
+        val rawText = cue.cleanJsonStr("text", "content", "caption", "line")
+        if (rawText.isBlank()) continue
+        val text = DramaTranslator.formatCommentText(rawText)
+            .ifBlank { DramaTranslator.stripEmojis(rawText).trim() }
+        if (text.isBlank()) continue
+        val rawStartSec = cue.cleanJsonDouble("start", "startSec", "start_sec", default = -1.0)
+        val start = if (rawStartSec >= 0.0) {
+            rawStartSec
+        } else {
+            (cue.cleanJsonDouble("startMs", "start_ms", default = 0.0) / 1000.0).coerceAtLeast(0.0)
+        }
+        val rawEndSec = cue.cleanJsonDouble("end", "endSec", "end_sec", default = -1.0)
+        val rawEnd = if (rawEndSec >= 0.0) {
+            rawEndSec
+        } else {
+            val rawEndMs = cue.cleanJsonDouble("endMs", "end_ms", default = -1.0)
+            if (rawEndMs >= 0.0) rawEndMs / 1000.0 else start + 3.0
+        }
+        val end = maxOf(rawEnd, start + 0.6)
+        out.add(SubtitleCue(startSec = start, endSec = end, text = text))
+    }
+    return out
+}
+
+internal fun AuraApiClient.parsePlaybackJsonImpl(id: Int, epNum: Int, rawJson: String): PlayInfo? {
+    val rootObj = runCatching { playbackJsonParser.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+        ?: return null
+    val obj = (rootObj["playback"] as? JsonObject)
+        ?: (rootObj["episode"] as? JsonObject)
+        ?: rootObj
+    val streams = obj["streams"] as? JsonObject
+    var mainStream = resolveMediaUrl(
+        streams.cleanJsonStr("main", "hls", "m3u8", "default", "hd", "sd", "play_url", "video_url", "url", "mp4")
+            .ifBlank { obj.cleanJsonStr("video_url", "play_url", "hls", "m3u8", "url", "src", "mp4") }
+    )
+    var hevcStream = resolveMediaUrl(
+        streams.cleanJsonStr("hevc", "hls_hevc", "h265", "video_url_hevc")
+            .ifBlank { obj.cleanJsonStr("video_url_hevc", "hevc_url", "hevc", "h265") }
+    )
+
+    // Support array-shaped streams/sources/urls payloads
+    if (mainStream.isBlank() || hevcStream.isBlank()) {
+        val arr = (obj["streams"] as? JsonArray)
+            ?: (obj["sources"] as? JsonArray)
+            ?: (obj["urls"] as? JsonArray)
+        if (arr != null) {
+            for (entry in arr) {
+                when (entry) {
+                    is JsonPrimitive -> {
+                        if (entry is JsonNull) continue
+                        val resolved = resolveMediaUrl(entry.content)
+                        if (mainStream.isBlank() && resolved.startsWith("http")) mainStream = resolved
+                    }
+                    is JsonObject -> {
+                        val resolved = resolveMediaUrl(entry.cleanJsonStr("url", "src", "play_url", "hls", "video_url"))
+                        if (!resolved.startsWith("http")) continue
+                        val codec = entry.cleanJsonStr("codec", "format", "name", "type").lowercase()
+                        if ((codec.contains("hevc") || codec.contains("265")) && hevcStream.isBlank()) {
+                            hevcStream = resolved
+                        } else if (mainStream.isBlank()) {
+                            mainStream = resolved
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    val chosen = if (preferHevc && hevcStream.startsWith("http")) {
+        hevcStream
+    } else {
+        mainStream.ifBlank { hevcStream }
+    }
+    if (!chosen.startsWith("http")) return null
+
+    val headers = mutableMapOf<String, String>()
+    val cdn = (obj["cdn"] as? JsonObject) ?: (rootObj["cdn"] as? JsonObject)
+    if (cdn != null) {
+        val authKey = cdn.cleanJsonStr("authKey", "auth_key")
+        val authValue = cdn.cleanJsonStr("authValue", "auth_value", "token")
+        if (authKey.isNotBlank() && authValue.isNotBlank()) {
+            headers[authKey] = authValue
+        }
+    }
+    for (headerObj in listOfNotNull(
+        cdn?.get("headers") as? JsonObject,
+        obj["headers"] as? JsonObject,
+        rootObj["headers"] as? JsonObject
+    )) {
+        for (k in headerObj.keys) {
+            val v = headerObj.cleanJsonStr(k)
+            if (v.isNotBlank()) headers[k] = v
+        }
+    }
+    val fallbackStream = when {
+        chosen == hevcStream && mainStream.startsWith("http") && mainStream != hevcStream -> mainStream
+        chosen == mainStream && hevcStream.startsWith("http") && hevcStream != mainStream -> hevcStream
+        else -> ""
+    }
+    val title = DramaTranslator.formatDramaTitle(obj.cleanJsonStr("title", "name").ifBlank { "Episode $epNum" })
+    return PlayInfo(
+        id = id,
+        epNum = obj.cleanJsonInt("ep_num", default = epNum).coerceAtLeast(1),
+        duration = obj.cleanJsonInt("duration", "declaredDuration", default = 0).coerceAtLeast(0),
+        title = title,
+        videoUrl = chosen,
+        videoUrlHevc = hevcStream,
+        fallbackVideoUrl = fallbackStream,
+        subtitles = parseSubtitlesJson(obj),
+        headers = headers
+    )
+}
+
+internal fun AuraApiClient.parsePostItemJson(item: JSONObject): PostItem? {
+    val id = item.optInt("id", 0)
+    val rawTitle = item.cleanStr("title", "name")
+    val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+    if (id <= 0 || title.isBlank()) return null
+    val nestedVideo = item.optJSONObject("video") ?: item.optJSONObject("media")
+    val nestedArrayVideo = item.optJSONArray("videos")?.optJSONObject(0)
+        ?: item.optJSONArray("attachments")?.optJSONObject(0)
+        ?: item.optJSONArray("media_list")?.optJSONObject(0)
+    val rawVideoUrl = item.cleanStr(
+        "video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "media_url", "video_src", "video_url_hevc"
+    )
+        .ifBlank { nestedVideo?.cleanStr("video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "src", "url").orEmpty() }
+        .ifBlank { nestedArrayVideo?.cleanStr("video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "src", "url").orEmpty() }
+    val resolvedVideoId = item.optInt(
+        "video_id",
+        item.optInt("drama_id", item.optInt("vid", nestedVideo?.optInt("id", nestedArrayVideo?.optInt("id", 0) ?: 0) ?: 0))
+    )
+    return PostItem(
+        id = id,
+        title = title,
+        desc = DramaTranslator.formatDramaDesc(item.cleanStr("desc", "summary")),
+        content = DramaTranslator.formatDramaDesc(item.cleanStr("content", "desc", "summary")),
+        cover = extractCoverUrl(item).ifBlank { nestedVideo?.let { extractCoverUrl(it) }.orEmpty() },
+        tags = parseTags(item),
+        hot = item.optInt("hot", item.optInt("views", 0)),
+        videoUrl = resolveMediaUrl(rawVideoUrl),
+        videoId = resolvedVideoId,
+        author = parseAuthor(item),
+        likeCount = item.optInt("like_count", item.optInt("likes", 0)),
+        commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
+        collectCount = item.optInt("collect_count", 0),
+        createdAt = DramaTranslator.formatRelativeTime(item.cleanStr("created_at"))
+    )
+}

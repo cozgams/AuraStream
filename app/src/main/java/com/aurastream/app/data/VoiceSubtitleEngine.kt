@@ -75,13 +75,90 @@ object VoiceSubtitleEngine {
     private const val FALLBACK_TIMEOUT_MS = 32_000L
     private const val PARALLEL_TRANSCRIPTION_WORKERS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
+    internal const val MAX_LINE_CHARS = 34
+    internal const val MAX_CUE_CHARS = 54
+    private const val MULTI_SENTENCE_SPLIT_THRESHOLD = 40
+    private const val MIN_READABLE_CUE_MS = 1_200L
+    private const val TARGET_MS_PER_CHAR = 62L
+    private const val BASE_READ_OVERHEAD_MS = 380L
+    private const val MAX_READABLE_FLOOR_MS = 4_200L
+    private const val MAX_SINGLE_CUE_DURATION_MS = 6_500L
+    private val WEAK_LINE_END_WORDS = setOf(
+        "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "from", "by", "as",
+        "is", "are", "was", "were", "be", "my", "your", "his", "her", "our", "their", "its",
+        "this", "that", "and", "or", "but", "if", "so", "i", "we", "he", "she", "they", "you"
+    )
+    private val CLAUSE_STARTER_WORDS = setOf(
+        "and", "but", "or", "so", "because", "when", "while", "if", "that", "then",
+        "before", "after", "until", "though", "although", "since", "yet", "who", "where",
+        "unless", "once"
+    )
+    private val ABBREVIATION_ENDINGS = setOf(
+        "mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "prof.", "vs.", "etc."
+    )
     const val DEFAULT_CC_POS_X = 0.50f
     const val DEFAULT_CC_POS_Y = 0.78f
+    const val DEFAULT_CC_TEXT_SCALE = 1.00f
+    const val MIN_CC_TEXT_SCALE = 0.65f
+    const val MAX_CC_TEXT_SCALE = 2.00f
+    const val BASE_CC_FONT_SP = 14.5f
+    const val BASE_CC_LINE_HEIGHT_RATIO = 1.31f
 
     fun clampCcPosition(x: Float, y: Float): Pair<Float, Float> {
         val safeX = if (x.isFinite()) x.coerceIn(0.06f, 0.94f) else DEFAULT_CC_POS_X
         val safeY = if (y.isFinite()) y.coerceIn(0.08f, 0.92f) else DEFAULT_CC_POS_Y
         return safeX to safeY
+    }
+
+    fun clampCcTextScale(scale: Float): Float {
+        return if (scale.isFinite() && scale > 0f) {
+            scale.coerceIn(MIN_CC_TEXT_SCALE, MAX_CC_TEXT_SCALE)
+        } else {
+            DEFAULT_CC_TEXT_SCALE
+        }
+    }
+
+    fun ccTextScaleFromLegacySize(size: CcTextSize): Float = when (size) {
+        CcTextSize.SMALL -> 0.86f
+        CcTextSize.MEDIUM -> DEFAULT_CC_TEXT_SCALE
+        CcTextSize.LARGE -> 1.17f
+    }
+
+    fun nearestCcTextSize(scale: Float): CcTextSize {
+        val safe = clampCcTextScale(scale)
+        return when {
+            safe < 0.92f -> CcTextSize.SMALL
+            safe > 1.10f -> CcTextSize.LARGE
+            else -> CcTextSize.MEDIUM
+        }
+    }
+
+    fun computeCcFontMetrics(scale: Float): Pair<Float, Float> {
+        val fontSp = BASE_CC_FONT_SP * clampCcTextScale(scale)
+        val lineHeightSp = fontSp * BASE_CC_LINE_HEIGHT_RATIO
+        return fontSp to lineHeightSp
+    }
+
+    fun snapCcAxis(rawValue: Float, target: Float, threshold: Float = 0.028f): Pair<Float, Boolean> {
+        if (!rawValue.isFinite()) return target to true
+        return if (kotlin.math.abs(rawValue - target) <= threshold) {
+            target to true
+        } else {
+            rawValue to false
+        }
+    }
+
+    fun snapCcScaleWithDetent(
+        rawScale: Float,
+        target: Float = DEFAULT_CC_TEXT_SCALE,
+        threshold: Float = 0.032f
+    ): Pair<Float, Boolean> {
+        val clamped = clampCcTextScale(rawScale)
+        return if (kotlin.math.abs(clamped - target) <= threshold) {
+            target to true
+        } else {
+            clamped to false
+        }
     }
 
     private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
@@ -144,7 +221,7 @@ object VoiceSubtitleEngine {
                             description = "End time in milliseconds from the beginning of this audio clip (must be > startMs)."
                         ),
                         "text" to Schema.string(
-                            description = "Natural, idiomatic English subtitle text translating what is spoken (concise, 1 to 2 short lines, no timestamps or non-speech tags)."
+                            description = "Concise, natural English subtitle phrase translating a single spoken beat (ideally 3 to 8 words, max ~50 chars, 1 to 2 short lines, never multiple long sentences at once, no timestamps or non-speech tags)."
                         )
                     )
                 )
@@ -154,14 +231,14 @@ object VoiceSubtitleEngine {
 
     // Shared broadcast-grade system instruction mirrored identically on Firebase AI Logic and API Key Pool models.
     private const val SUBTITLE_SYSTEM_INSTRUCTION_TEXT =
-        "You are a senior Netflix and YouTube drama subtitle translator and timer. " +
+        "You are a senior Netflix and DramaBox mobile drama subtitle translator and timer. " +
             "Your job is to listen to the voice audio track, accurately identify the spoken language(s), " +
-            "and produce studio-grade, tightly synchronized English closed captions in JSON.\n" +
+            "and produce studio-grade, comfortably paced, tightly synchronized English closed captions in JSON.\n" +
             "Strict quality rules:\n" +
             "1. Language accuracy: Detect the real spoken language from the voice track (Mandarin Chinese, Cantonese, Korean, Japanese, Thai, Spanish, Vietnamese, Hindi, Indonesian, English, or Mixed). Never guess English unless English is actually spoken.\n" +
-            "2. Natural idiomatic English: Translate meaning, emotion, urgency, sarcasm, and relationships into natural conversational English—never robotic literal translations. Preserve character names, titles, and pronoun continuity.\n" +
+            "2. Natural idiomatic English: Translate meaning, emotion, urgency, sarcasm, and relationships into tight, punchy conversational English—never wordy or robotic literal translations. Preserve character names, titles, and pronoun continuity.\n" +
             "3. Tight millisecond sync: Anchor startMs strictly to voice onset and endMs to when the speaker finishes within 0..clipDurationMs. Never bunch cues together or drift timestamps.\n" +
-            "4. Mobile readability: Break long speeches into crisp 1 to 2 line cues (roughly 3 to 12 words per cue, splitting cleanly at natural clauses or sentence boundaries). When two speakers talk back-to-back inside one cue, put each turn on its own line prefixed with '- '.\n" +
+            "4. Broadcast mobile pacing (NEVER crowd the screen): Keep every cue crisp and effortless to read—ideally 3 to 8 words (target 22 to 48 characters total, strictly under 54 characters, 1 to 2 short balanced lines of ~24–28 chars each). NEVER pack two full sentences or a long speech into one cue; split cleanly at natural pauses, commas, clauses, or sentence boundaries into separate sequential cues synced to each spoken phrase. Aim for a comfortable ~15 characters/sec reading pace (at least 1.2s per cue when speech permits) by keeping phrasing concise. Prefer separate sequential cues for consecutive speakers; use '- ' two-line turns ONLY for simultaneous or instant sub-second exchanges.\n" +
             "5. Zero hallucinations or clutter: NEVER output timestamps in text, HTML tags, generic speaker labels ('Man:', 'Woman:', 'Speaker 1:'), or sound/music descriptors ('[Music]', '(Silence)', '(Laughs)', '[Applause]', '♪'). Never invent words during BGM, silence, or noise; return an empty cues array if no human speech occurs.\n" +
             "6. Strictly English Latin alphabet only: Every cue's text MUST be 100% translated into natural English using Latin letters only. NEVER output Chinese (Hanzi/Kanji), Japanese (Hiragana/Katakana), or Korean (Hangul) characters anywhere in text—translate names, honorifics, exclamations, and titles into English."
 
@@ -653,15 +730,19 @@ object VoiceSubtitleEngine {
                                     continue
                                 }
                                 Log.e(TAG, "Chunk ${firstChunk.index} voice CC generation failed", t)
-                                synchronized(stateLock) {
+                                val clearedStalePartial = synchronized(stateLock) {
                                     failedChunkIndices.add(firstChunk.index)
                                     lastChunkError = formatUserFacingError(t)
+                                    cuesByChunk.remove(firstChunk.index) != null
                                 }
                                 // Surface fatal configuration / auth / App Check / runtime errors immediately on first chunk
                                 if (!isTransient) {
                                     producerJob.cancel()
                                     chunkChannel.cancel()
                                     throw t
+                                }
+                                if (clearedStalePartial) {
+                                    publishProgressSnapshot(isGeneratingNow = true)
                                 }
                                 break
                             }
@@ -899,6 +980,7 @@ object VoiceSubtitleEngine {
                 append(openingContext)
                 append("\". ")
             }
+            append("Break long speeches into short, easy-to-read sequential cues (3 to 8 words per cue, under 50 characters each—never pack multiple sentences into one cue). ")
             append("Return 100% natural English Latin-alphabet dialogue only—no Chinese, Japanese, or Korean characters, no music, silence, or non-speech tags.")
         }
 
@@ -1129,16 +1211,26 @@ object VoiceSubtitleEngine {
         if (drafts.isEmpty()) return emptyList()
         val maxLocalMs = (chunkDurationMs + 1_500L).coerceAtLeast(2_000L)
         val chunkSecCeil = (chunkDurationMs / 1000.0) + 4.0
+        val episodeAbsSecCeil = ((chunkOffsetMs + chunkDurationMs) / 1000.0) + 6.0
 
         val maxEndVal = drafts.maxOf { maxOf(it.startVal, if (it.endVal.isFinite() && it.endVal > 0.0) it.endVal else it.startVal) }
-        val looksLikeSeconds = chunkDurationMs >= 3_000L &&
+        val hasSecondScaleCueSpan = drafts.any { d ->
+            val span = d.endVal - d.startVal
+            d.endVal.isFinite() && span in 0.15..35.0
+        }
+        val allSpansLookSeconds = drafts.all { d ->
+            !d.endVal.isFinite() || d.endVal <= d.startVal || (d.endVal - d.startVal) <= 45.0
+        }
+        val looksLikeChunkSeconds = chunkDurationMs >= 3_000L &&
             maxEndVal > 0.0 &&
             maxEndVal <= minOf(chunkSecCeil, 120.0) &&
-            drafts.any { d ->
-                val span = d.endVal - d.startVal
-                (d.endVal.isFinite() && span in 0.15..30.0) || d.startVal in 0.1..chunkSecCeil
-            }
-        val scale = if (looksLikeSeconds) 1000.0 else 1.0
+            (hasSecondScaleCueSpan || drafts.any { it.startVal in 0.1..chunkSecCeil })
+        val looksLikeEpisodeAbsSeconds = chunkOffsetMs >= 5_000L &&
+            maxEndVal > chunkSecCeil &&
+            maxEndVal <= minOf(episodeAbsSecCeil, 1_500.0) &&
+            hasSecondScaleCueSpan &&
+            allSpansLookSeconds
+        val scale = if (looksLikeChunkSeconds || looksLikeEpisodeAbsSeconds) 1000.0 else 1.0
 
         val scaled = drafts.map { d ->
             val s = kotlin.math.round(d.startVal * scale).toLong()
@@ -1322,15 +1414,17 @@ object VoiceSubtitleEngine {
 
     internal fun sanitizeAndSortCues(rawCues: List<SubtitleCue>): List<SubtitleCue> {
         if (rawCues.isEmpty()) return emptyList()
-        val sorted = rawCues
-            .mapNotNull { cue ->
-                val clean = cleanCueText(cue.text)
-                if (clean.isBlank()) return@mapNotNull null
-                val start = cue.startMs.coerceAtLeast(0L)
-                val end = cue.endMs.coerceAtLeast(start + 350L)
-                SubtitleCue(startMs = start, endMs = end, text = clean)
-            }
-            .sortedWith(compareBy<SubtitleCue> { it.startMs }.thenBy { it.endMs })
+        val expanded = ArrayList<SubtitleCue>(rawCues.size + 4)
+        for (cue in rawCues) {
+            val clean = cleanCueText(cue.text)
+            if (clean.isBlank()) continue
+            val start = cue.startMs.coerceAtLeast(0L)
+            val end = cue.endMs.coerceAtLeast(start + 350L)
+            expanded.addAll(splitOversizedCueIfNeeded(SubtitleCue(startMs = start, endMs = end, text = clean)))
+        }
+        if (expanded.isEmpty()) return emptyList()
+
+        val sorted = expanded.sortedWith(compareBy<SubtitleCue> { it.startMs }.thenBy { it.endMs })
 
         val merged = mutableListOf<SubtitleCue>()
         for (cue in sorted) {
@@ -1344,7 +1438,7 @@ object VoiceSubtitleEngine {
                 }
                 // Prevent overlapping cues from flickering on screen
                 if (cue.startMs < prev.endMs) {
-                    val trimmedPrevEnd = maxOf(prev.startMs + 250L, cue.startMs - 1L)
+                    val trimmedPrevEnd = maxOf(prev.startMs + 300L, cue.startMs - 1L)
                     merged[merged.lastIndex] = SubtitleCue(
                         startMs = prev.startMs,
                         endMs = trimmedPrevEnd,
@@ -1353,22 +1447,45 @@ object VoiceSubtitleEngine {
                 }
             }
             val safeStart = merged.lastOrNull()?.endMs?.let { maxOf(cue.startMs, it + 1L) } ?: cue.startMs
-            val safeEnd = maxOf(cue.endMs, safeStart + 350L).coerceAtMost(safeStart + 9_000L)
+            val safeEnd = maxOf(cue.endMs, safeStart + 350L).coerceAtMost(safeStart + MAX_SINGLE_CUE_DURATION_MS)
             merged.add(SubtitleCue(startMs = safeStart, endMs = safeEnd, text = cue.text))
         }
 
-        // Second pass: ensure comfortable reading duration in silence & bridge sub-160ms anti-flicker micro-gaps
+        // Second pass: broadcast reading-speed pacing (~16 CPS), gentle anti-rush slack borrowing,
+        // and sub-220ms anti-flicker gap bridging.
         for (i in merged.indices) {
             val cue = merged[i]
-            val nextStart = if (i + 1 < merged.size) merged[i + 1].startMs else Long.MAX_VALUE
+            val nextCue = if (i + 1 < merged.size) merged[i + 1] else null
+            var nextStart = nextCue?.startMs ?: Long.MAX_VALUE
             var endMs = cue.endMs
-            val minReadableMs = (cue.text.length * 44L).coerceIn(900L, 2_100L)
+            val minReadableMs = computeComfortableDurationMs(cue.text)
             if (endMs - cue.startMs < minReadableMs) {
-                val targetEnd = (cue.startMs + minReadableMs).coerceAtMost(cue.startMs + 9_000L)
+                val targetEnd = (cue.startMs + minReadableMs).coerceAtMost(cue.startMs + MAX_SINGLE_CUE_DURATION_MS)
                 endMs = if (nextStart != Long.MAX_VALUE) {
                     minOf(targetEnd, nextStart - 1L).coerceAtLeast(endMs)
                 } else {
                     targetEnd
+                }
+            }
+            // If this cue is still rushed (< 1.05s) and the next cue has generous surplus time,
+            // borrow a small slice (<= 350ms) from the next cue's start so fast dialogue stays readable.
+            if (nextCue != null && (endMs - cue.startMs) < 1_050L) {
+                val nextNeedMs = computeComfortableDurationMs(nextCue.text)
+                val nextDurMs = nextCue.endMs - nextCue.startMs
+                val nextSurplusMs = nextDurMs - nextNeedMs
+                if (nextSurplusMs >= 450L) {
+                    val deficitMs = 1_050L - (endMs - cue.startMs)
+                    val borrowMs = minOf(deficitMs, 350L, nextSurplusMs / 2L)
+                    if (borrowMs > 0L) {
+                        val shiftedNextStart = nextCue.startMs + borrowMs
+                        merged[i + 1] = SubtitleCue(
+                            startMs = shiftedNextStart,
+                            endMs = nextCue.endMs,
+                            text = nextCue.text
+                        )
+                        nextStart = shiftedNextStart
+                        endMs = maxOf(endMs, shiftedNextStart - 1L)
+                    }
                 }
             }
             if (nextStart != Long.MAX_VALUE) {
@@ -1382,6 +1499,222 @@ object VoiceSubtitleEngine {
             }
         }
         return merged
+    }
+
+    private fun computeComfortableDurationMs(text: String): Long {
+        val charCount = text.replace('\n', ' ').trim().length
+        return (charCount * TARGET_MS_PER_CHAR + BASE_READ_OVERHEAD_MS)
+            .coerceIn(MIN_READABLE_CUE_MS, MAX_READABLE_FLOOR_MS)
+    }
+
+    /**
+     * Splits oversized or multi-sentence captions into sequential, balanced portrait-mobile beats
+     * (max 2 short lines / <= 54 chars each) and distributes timestamps proportionally by reading weight.
+     */
+    internal fun splitOversizedCueIfNeeded(
+        cue: SubtitleCue,
+        maxCueChars: Int = MAX_CUE_CHARS,
+        maxLineChars: Int = MAX_LINE_CHARS
+    ): List<SubtitleCue> {
+        val rawLines = cue.text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (rawLines.isEmpty()) return emptyList()
+
+        val isDialogueBlock = rawLines.size >= 2 && rawLines.any { it.startsWith("- ") }
+        if (isDialogueBlock) {
+            val totalLen = rawLines.sumOf { it.length }
+            val fitsCompactly = rawLines.size == 2 &&
+                rawLines.all { it.length <= maxLineChars + 6 } &&
+                totalLen <= maxCueChars + 4
+            if (fitsCompactly) {
+                return listOf(cue)
+            }
+            // Long two-speaker cue: split each turn into sequential single-speaker beats
+            val beats = rawLines.flatMap { turn ->
+                val cleanTurn = turn.removePrefix("- ").trim()
+                splitTextIntoSubtitleBeats(cleanTurn, maxCueChars = maxCueChars)
+            }
+            return distributeCueBeatsOverTime(cue.startMs, cue.endMs, beats, maxLineChars)
+        }
+
+        val single = rawLines.joinToString(" ").replace(MULTI_SPACE_REGEX, " ").trim()
+        val beats = splitTextIntoSubtitleBeats(single, maxCueChars = maxCueChars)
+        if (beats.size <= 1) {
+            val formatted = balanceSubtitleLines(single, maxLineChars = maxLineChars)
+            return listOf(SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = formatted))
+        }
+        return distributeCueBeatsOverTime(cue.startMs, cue.endMs, beats, maxLineChars)
+    }
+
+    private fun distributeCueBeatsOverTime(
+        startMs: Long,
+        endMs: Long,
+        beats: List<String>,
+        maxLineChars: Int
+    ): List<SubtitleCue> {
+        if (beats.isEmpty()) return emptyList()
+        if (beats.size == 1) {
+            return listOf(
+                SubtitleCue(
+                    startMs = startMs,
+                    endMs = maxOf(endMs, startMs + 350L),
+                    text = balanceSubtitleLines(beats.first(), maxLineChars = maxLineChars)
+                )
+            )
+        }
+        val weights = beats.map { beat ->
+            val trimmed = beat.trim()
+            val pauseBonus = when (trimmed.lastOrNull()) {
+                '.', '!', '?', '…' -> 7
+                ',', ';', ':', '—', '–' -> 3
+                else -> 0
+            }
+            (trimmed.length + pauseBonus + 5).coerceAtLeast(8)
+        }
+        val totalWeight = weights.sum().coerceAtLeast(1)
+        val rawSpanMs = (endMs - startMs).coerceAtLeast(0L)
+        val totalSpanMs = maxOf(rawSpanMs, beats.size * 380L)
+        val minBeatMs = minOf(500L, (totalSpanMs / beats.size).coerceAtLeast(350L))
+        val out = ArrayList<SubtitleCue>(beats.size)
+        var cursorStart = startMs
+        var cumulativeWeight = 0
+        for (idx in beats.indices) {
+            cumulativeWeight += weights[idx]
+            val targetEnd = if (idx == beats.lastIndex) {
+                startMs + totalSpanMs
+            } else {
+                val proportionalEnd = startMs + (totalSpanMs * cumulativeWeight) / totalWeight
+                val minEnd = cursorStart + minBeatMs
+                val remainingBeats = beats.lastIndex - idx
+                val maxEnd = (startMs + totalSpanMs) - remainingBeats * minBeatMs
+                proportionalEnd.coerceIn(minEnd, maxOf(minEnd, maxEnd))
+            }
+            val safeEnd = maxOf(targetEnd, cursorStart + 350L)
+            out.add(
+                SubtitleCue(
+                    startMs = cursorStart,
+                    endMs = safeEnd,
+                    text = balanceSubtitleLines(beats[idx], maxLineChars = maxLineChars)
+                )
+            )
+            cursorStart = safeEnd + 1L
+        }
+        return out
+    }
+
+    private fun isSentenceBoundaryWord(word: String): Boolean {
+        val trimmed = word.trim()
+        if (trimmed.isEmpty()) return false
+        val unquoted = trimmed.trimEnd('"', '\'', '\u201D', '\u2019', ')', ']')
+        if (unquoted.isEmpty()) return false
+        val last = unquoted.last()
+        if (last != '.' && last != '!' && last != '?' && last != '…') return false
+        if (last == '.' && unquoted.lowercase(Locale.US) in ABBREVIATION_ENDINGS) return false
+        return true
+    }
+
+    private fun hasInternalSentenceBreak(single: String): Boolean {
+        val words = single.split(' ').filter { it.isNotEmpty() }
+        if (words.size < 4) return false
+        for (i in 0 until words.lastIndex) {
+            if (isSentenceBoundaryWord(words[i])) return true
+        }
+        return false
+    }
+
+    /**
+     * Breaks a long or multi-sentence line into balanced, broadcast-length subtitle beats
+     * preferring sentence boundaries, clauses, and conjunctions while avoiding orphan words.
+     */
+    internal fun splitTextIntoSubtitleBeats(
+        singleText: String,
+        maxCueChars: Int = MAX_CUE_CHARS
+    ): List<String> {
+        val single = singleText.replace(MULTI_SPACE_REGEX, " ").trim()
+        if (single.isEmpty()) return emptyList()
+        val needsMultiSentenceSplit = single.length > MULTI_SENTENCE_SPLIT_THRESHOLD &&
+            hasInternalSentenceBreak(single)
+        if (single.length <= maxCueChars && !needsMultiSentenceSplit) {
+            return listOf(single)
+        }
+        val allWords = single.split(' ').filter { it.isNotEmpty() }
+        if (allWords.size <= 2) return listOf(single)
+
+        val estimatedParts = maxOf(
+            2,
+            kotlin.math.ceil(single.length.toDouble() / (maxCueChars - 10).coerceAtLeast(24)).toInt()
+        ).coerceAtMost(8)
+
+        val beats = mutableListOf<String>()
+        var startIdx = 0
+        var partsLeft = estimatedParts
+
+        while (startIdx < allWords.size) {
+            val remWords = allWords.subList(startIdx, allWords.size)
+            val remText = remWords.joinToString(" ")
+            val remNeedsSentenceSplit = remText.length > MULTI_SENTENCE_SPLIT_THRESHOLD &&
+                hasInternalSentenceBreak(remText)
+            if (remWords.size <= 2 || (remText.length <= maxCueChars && !remNeedsSentenceSplit)) {
+                beats.add(remText)
+                break
+            }
+            val effectiveParts = maxOf(
+                partsLeft,
+                kotlin.math.ceil(remText.length.toDouble() / maxCueChars.toDouble()).toInt()
+            ).coerceAtLeast(2)
+            val targetLen = (remText.length / effectiveParts).coerceIn(14, maxCueChars)
+
+            var bestK = -1
+            var bestScore = Int.MAX_VALUE
+            var leftLen = 0
+            for (k in 1 until remWords.size) {
+                leftLen += remWords[k - 1].length + if (k > 1) 1 else 0
+                val rightLen = remText.length - leftLen - 1
+                if (leftLen > maxCueChars && bestK != -1) break
+
+                var score = abs(leftLen - targetLen) * 2
+                if (leftLen > maxCueChars) score += (leftLen - maxCueChars) * 14
+                if (effectiveParts == 2 && rightLen > maxCueChars) {
+                    score += (rightLen - maxCueChars) * 10
+                }
+                val leftWord = remWords[k - 1]
+                val nextWordLower = remWords[k].trimStart('"', '\'', '(', '[').lowercase(Locale.US)
+                val leftWordBare = leftWord.trimEnd('.', '!', '?', ',', ';', ':', '"', '\'').lowercase(Locale.US)
+                val isSentenceEnd = isSentenceBoundaryWord(leftWord)
+                val leftLastCh = leftWord.lastOrNull()
+                val isClausePunct = !isSentenceEnd &&
+                    (leftLastCh == ',' || leftLastCh == ';' || leftLastCh == ':' || leftLastCh == '—' || leftLastCh == '–')
+
+                when {
+                    isSentenceEnd -> score -= 42
+                    isClausePunct -> score -= 22
+                    nextWordLower in CLAUSE_STARTER_WORDS -> score -= 12
+                }
+                if (!isSentenceEnd && !isClausePunct && leftWordBare in WEAK_LINE_END_WORDS) {
+                    score += 28
+                }
+                if (k == 1 && !isSentenceEnd) {
+                    score += 32
+                }
+                if (k == remWords.size - 1 && !isSentenceBoundaryWord(remWords[k])) {
+                    score += 32
+                }
+                if (leftLen < 10 && !isSentenceEnd) {
+                    score += 18
+                }
+                if (score < bestScore) {
+                    bestScore = score
+                    bestK = k
+                }
+            }
+            if (bestK <= 0) {
+                beats.add(remText)
+                break
+            }
+            beats.add(remWords.subList(0, bestK).joinToString(" "))
+            startIdx += bestK
+            partsLeft = (partsLeft - 1).coerceAtLeast(1)
+        }
+        return beats.filter { it.isNotBlank() }
     }
 
     /**
@@ -1508,7 +1841,7 @@ object VoiceSubtitleEngine {
                 .take(2)
             return when (filteredTurns.size) {
                 0 -> ""
-                1 -> balanceSubtitleLines(filteredTurns.first().second, maxLineChars = 34)
+                1 -> balanceSubtitleLines(filteredTurns.first().second, maxLineChars = MAX_LINE_CHARS)
                 else -> filteredTurns.joinToString("\n") { (hasDash, body) ->
                     if (hasDash) "- $body" else body
                 }
@@ -1522,7 +1855,7 @@ object VoiceSubtitleEngine {
         }
         joined = stripOrDropForeignScript(joined)
         if (joined.isEmpty() || PURE_NON_SPEECH_LINE_REGEX.matches(joined)) return ""
-        return balanceSubtitleLines(joined, maxLineChars = 34)
+        return balanceSubtitleLines(joined, maxLineChars = MAX_LINE_CHARS)
     }
 
     private fun normalizeFullwidthCjkPunctuation(input: String): String {
@@ -1609,10 +1942,10 @@ object VoiceSubtitleEngine {
             ch in '\uFF65'..'\uFF9F'
 
     /**
-     * Wraps a single long caption into two visually balanced lines (Netflix/YouTube style),
-     * preferring clause punctuation breaks and penalizing single-word orphan lines.
+     * Wraps a single caption into two visually balanced cinema lines (Netflix / DramaBox pyramid style),
+     * preferring clause punctuation and conjunction breaks while avoiding weak endings or single-word orphans.
      */
-    internal fun balanceSubtitleLines(text: String, maxLineChars: Int = 34): String {
+    internal fun balanceSubtitleLines(text: String, maxLineChars: Int = MAX_LINE_CHARS): String {
         val single = text.replace(Regex("\\s+"), " ").trim()
         if (single.length <= maxLineChars) return single
         val words = single.split(' ')
@@ -1624,13 +1957,22 @@ object VoiceSubtitleEngine {
             val leftLen = words.subList(0, k).sumOf { it.length } + (k - 1)
             val rightLen = words.subList(k, words.size).sumOf { it.length } + (words.size - k - 1)
             var score = abs(leftLen - rightLen)
-            if (leftLen > maxLineChars) score += (leftLen - maxLineChars) * 6
-            if (rightLen > maxLineChars) score += (rightLen - maxLineChars) * 6
-            if (k == 1 || k == words.size - 1) score += 18
-            val leftLastChar = words[k - 1].lastOrNull()
+            if (leftLen > maxLineChars) score += (leftLen - maxLineChars) * 7
+            if (rightLen > maxLineChars) score += (rightLen - maxLineChars) * 7
+            // Slight bottom-heavy pyramid preference (broadcast subtitle standard)
+            if (leftLen > rightLen + 4) score += 4
+            if (k == 1 || k == words.size - 1) score += 22
+            val leftWord = words[k - 1]
+            val leftLastChar = leftWord.lastOrNull()
+            val leftBare = leftWord.trimEnd('.', '!', '?', ',', ';', ':', '"', '\'').lowercase(Locale.US)
+            val nextWordLower = words[k].trimStart('"', '\'', '(', '[').lowercase(Locale.US)
             when (leftLastChar) {
-                '.', '?', '!', ';', '—' -> score -= 14
-                ',', ':' -> score -= 9
+                '.', '?', '!', ';', '—' -> score -= 16
+                ',', ':' -> score -= 10
+                else -> {
+                    if (nextWordLower in CLAUSE_STARTER_WORDS) score -= 6
+                    if (leftBare in WEAK_LINE_END_WORDS) score += 16
+                }
             }
             if (score < bestScore) {
                 bestScore = score
@@ -1769,7 +2111,9 @@ object VoiceSubtitleEngine {
         memoryCache.clear()
         partialCheckpoints.clear()
         inFlightGenerations.clear()
+        inFlightJobs.clear()
         testChunkTranscriberOverride = null
         testFirebaseStreamOverride = null
+        testAudioChunksOverride = null
     }
 }

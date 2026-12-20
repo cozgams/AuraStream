@@ -738,7 +738,7 @@ private fun AdsterraWebBannerCard(
                         isUserGesture: Boolean,
                         resultMsg: Message?
                     ): Boolean {
-                        if (webViewDisposed.get()) return false
+                        if (webViewDisposed.get() || !isUserGesture) return false
                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                         val popupDestroyed = AtomicBoolean(false)
                         fun destroyPopupOnce(popup: WebView?) {
@@ -835,7 +835,9 @@ private fun AdsterraWebBannerCard(
                         val isHttpScheme = lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://")
                         val resolved = AuraAdsManager.resolveNonHttpOfferUrl(targetUrl) ?: targetUrl
                         if (request?.isForMainFrame == true || !isHttpScheme) {
-                            AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
+                            if (request?.hasGesture() == true) {
+                                AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
+                            }
                             return true
                         }
                         return false
@@ -870,7 +872,7 @@ private fun AdsterraWebBannerCard(
                         view: WebView?,
                         detail: RenderProcessGoneDetail?
                     ): Boolean {
-                        webViewDisposed.set(true)
+                        val shouldDestroyMain = webViewDisposed.compareAndSet(false, true)
                         mainHandler.removeCallbacksAndMessages(null)
                         val popupsToClean = synchronized(trackedPopups) {
                             trackedPopups.toList().also { trackedPopups.clear() }
@@ -882,9 +884,11 @@ private fun AdsterraWebBannerCard(
                                 popup.destroy()
                             }
                         }
-                        runCatching {
-                            (view?.parent as? ViewGroup)?.removeView(view)
-                            view?.destroy()
+                        if (shouldDestroyMain) {
+                            runCatching {
+                                (view?.parent as? ViewGroup)?.removeView(view)
+                                view?.destroy()
+                            }
                         }
                         if (!adFailed) {
                             adFailed = true
@@ -944,7 +948,7 @@ private fun AdsterraWebBannerCard(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            webViewDisposed.set(true)
+            val wasAlreadyDisposed = webViewDisposed.getAndSet(true)
             mainHandler.removeCallbacksAndMessages(null)
             lifecycleOwner.lifecycle.removeObserver(observer)
             val popupsToClean = synchronized(trackedPopups) {
@@ -957,15 +961,17 @@ private fun AdsterraWebBannerCard(
                     popup.destroy()
                 }
             }
-            runCatching {
-                webView.onPause()
-                webView.webChromeClient = null
-                webView.webViewClient = WebViewClient()
-                webView.stopLoading()
-                webView.loadUrl("about:blank")
-                webView.removeAllViews()
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                webView.destroy()
+            if (!wasAlreadyDisposed) {
+                runCatching {
+                    webView.onPause()
+                    webView.webChromeClient = null
+                    webView.webViewClient = WebViewClient()
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.removeAllViews()
+                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    webView.destroy()
+                }
             }
         }
     }
@@ -1147,7 +1153,7 @@ fun AuraForcedAdBreakOverlay(
             delay(1_000L)
             val isVisiblyOnScreen = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
                 latestIsInPip
-            if (!isVisiblyOnScreen) continue
+            if (!isVisiblyOnScreen || AuraAdsManager.isExternalAdLaunchActive) continue
             val completed = AuraAdsManager.tickForcedAdBreak(state.sessionId)
             if (completed) break
         }

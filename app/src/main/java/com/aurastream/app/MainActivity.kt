@@ -146,6 +146,7 @@ class MainActivity : FragmentActivity() {
 
     internal var onMediaKeyAction: ((Int) -> Unit)? = null
     internal var isVideoOrAdEligibleForPip: Boolean = false
+    internal var isExternalAuthOrSignInActive: Boolean = false
     internal val pendingReminderVideoIdFlow = MutableStateFlow<Int?>(null)
 
     private fun handleReminderLaunchIntent(intent: Intent?) {
@@ -188,7 +189,10 @@ class MainActivity : FragmentActivity() {
     }
 
     internal fun syncPipParams(eligible: Boolean) {
-        isVideoOrAdEligibleForPip = eligible
+        val effectiveEligible = eligible &&
+            !isExternalAuthOrSignInActive &&
+            !AuraAdsManager.isExternalAdLaunchActive
+        isVideoOrAdEligibleForPip = effectiveEligible
         if (isFinishing || isDestroyed) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -197,7 +201,7 @@ class MainActivity : FragmentActivity() {
                 val builder = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(9, 16))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    builder.setAutoEnterEnabled(eligible)
+                    builder.setAutoEnterEnabled(effectiveEligible)
                     builder.setSeamlessResizeEnabled(true)
                     val rect = android.graphics.Rect()
                     if (window?.decorView?.getGlobalVisibleRect(rect) == true && rect.width() > 0 && rect.height() > 0) {
@@ -211,8 +215,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Never shrink into PiP while launching an external forced ad tab on Android 8-11
-        if (AuraAdsManager.isExternalAdLaunchActive) return
+        // Never shrink into PiP while launching an external forced ad tab or Google Sign-In on Android 8-11
+        if (AuraAdsManager.isExternalAdLaunchActive || isExternalAuthOrSignInActive) return
         // Android 12+ (API 31+) enters PiP seamlessly via setAutoEnterEnabled(true) in syncPipParams.
         if (isVideoOrAdEligibleForPip &&
             !isFinishing &&
@@ -247,9 +251,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         onMediaKeyAction = null
-        WifiTurboController.release()
+        if (WifiTurboController.shouldReleaseOnActivityDestroy(isChangingConfigurations)) {
+            WifiTurboController.release()
+        }
         AuraAdsManager.detachActivity(this)
-        AuraAdsManager.setPipModeState(false)
         super.onDestroy()
     }
 
@@ -324,6 +329,8 @@ fun AuraStreamRoot() {
     val rootScope = rememberCoroutineScope()
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
     var suppressAutoSignIn by remember { mutableStateOf(false) }
+    var isGoogleAuthInFlight by remember { mutableStateOf(false) }
+    var isSignOutInFlight by remember { mutableStateOf(false) }
     val currentLocal = localSession
 
     when {
@@ -374,7 +381,7 @@ fun AuraStreamRoot() {
                                 GoogleCredentialAuthHelper.attemptAutoSignIn(context)
                             }.getOrNull()
                             if (recovered != null) {
-                                val expectedKey = "google_${recovered.uid}"
+                                val expectedKey = LocalAccountStore.computeGoogleAccountKey(recovered.uid)
                                 if (expectedKey != currentLocal.accountKey) {
                                     localSession = accountStore.signInGoogleAccount(
                                         uid = recovered.uid,
@@ -386,7 +393,7 @@ fun AuraStreamRoot() {
                                 }
                             }
                         } else {
-                            val expectedKey = "google_$fbUid"
+                            val expectedKey = LocalAccountStore.computeGoogleAccountKey(fbUid)
                             if (expectedKey != currentLocal.accountKey) {
                                 localSession = accountStore.signInGoogleAccount(
                                     uid = fbUid,
@@ -401,59 +408,72 @@ fun AuraStreamRoot() {
                 }
                 AuraStreamApp(
                     viewModel = vm,
+                    isGoogleSignInActive = isGoogleAuthInFlight,
                     onConnectGoogleAccount = {
+                        if (isGoogleAuthInFlight || isSignOutInFlight) return@AuraStreamApp
+                        isGoogleAuthInFlight = true
                         rootScope.launch {
-                            when (val outcome = GoogleCredentialAuthHelper.launchInteractiveSignIn(context)) {
-                                is GoogleInteractiveOutcome.Success -> {
-                                    suppressAutoSignIn = false
-                                    val oldKey = latestLocal.accountKey
-                                    val appCtx = context.applicationContext
-                                    val keysToMigrate = withContext(Dispatchers.IO) {
-                                        GeminiApiKeyPool.exportKeysForCloudSync()
-                                    }
-                                    val googleSession = accountStore.signInGoogleAccount(
-                                        uid = outcome.identity.uid,
-                                        email = outcome.identity.email,
-                                        displayName = outcome.identity.displayName
-                                    )
-                                    withContext(Dispatchers.IO) {
-                                        AuraRepository(appCtx, accountKey = googleSession.accountKey)
-                                            .mergeFromAccount(oldKey)
-                                        if (keysToMigrate.isNotEmpty()) {
-                                            GeminiApiKeyPool.setActiveAccount(appCtx, googleSession.accountKey)
-                                            GeminiApiKeyPool.importKeysFromCloud(
-                                                appCtx,
-                                                keysToMigrate.map { k ->
-                                                    RestoredCloudApiKey(
-                                                        id = k.id,
-                                                        label = k.label,
-                                                        providerName = k.providerName,
-                                                        plainKey = k.plainKey,
-                                                        maskedPreview = k.maskedPreview,
-                                                        keyFingerprint = k.keyFingerprint,
-                                                        enabled = k.enabled,
-                                                        addedAtMs = k.addedAtMs
-                                                    )
-                                                }
-                                            )
+                            try {
+                                when (val outcome = GoogleCredentialAuthHelper.launchInteractiveSignIn(context)) {
+                                    is GoogleInteractiveOutcome.Success -> {
+                                        suppressAutoSignIn = false
+                                        val oldKey = latestLocal.accountKey
+                                        val appCtx = context.applicationContext
+                                        val keysToMigrate = withContext(Dispatchers.IO) {
+                                            GeminiApiKeyPool.exportKeysForCloudSync()
                                         }
+                                        val googleSession = accountStore.signInGoogleAccount(
+                                            uid = outcome.identity.uid,
+                                            email = outcome.identity.email,
+                                            displayName = outcome.identity.displayName
+                                        )
+                                        withContext(Dispatchers.IO) {
+                                            AuraRepository(appCtx, accountKey = googleSession.accountKey)
+                                                .mergeFromAccount(oldKey)
+                                            if (keysToMigrate.isNotEmpty()) {
+                                                GeminiApiKeyPool.setActiveAccount(appCtx, googleSession.accountKey)
+                                                GeminiApiKeyPool.importKeysFromCloud(
+                                                    appCtx,
+                                                    keysToMigrate.map { k ->
+                                                        RestoredCloudApiKey(
+                                                            id = k.id,
+                                                            label = k.label,
+                                                            providerName = k.providerName,
+                                                            plainKey = k.plainKey,
+                                                            maskedPreview = k.maskedPreview,
+                                                            keyFingerprint = k.keyFingerprint,
+                                                            enabled = k.enabled,
+                                                            addedAtMs = k.addedAtMs
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                        localSession = googleSession
                                     }
-                                    localSession = googleSession
+                                    is GoogleInteractiveOutcome.Error -> vm.showToast(outcome.message)
+                                    GoogleInteractiveOutcome.Cancelled -> Unit
                                 }
-                                is GoogleInteractiveOutcome.Error -> vm.showToast(outcome.message)
-                                GoogleInteractiveOutcome.Cancelled -> Unit
+                            } finally {
+                                isGoogleAuthInFlight = false
                             }
                         }
                     },
                     onSignOutSession = {
+                        if (isSignOutInFlight || isGoogleAuthInFlight) return@AuraStreamApp
+                        isSignOutInFlight = true
                         suppressAutoSignIn = true
                         vm.prepareForSignOut()
                         rootScope.launch {
-                            withContext(NonCancellable) {
-                                GoogleCredentialAuthHelper.signOutGoogleSafely(context)
+                            try {
+                                withContext(NonCancellable) {
+                                    GoogleCredentialAuthHelper.signOutGoogleSafely(context)
+                                }
+                                accountStore.clearActiveSession()
+                                localSession = null
+                            } finally {
+                                isSignOutInFlight = false
                             }
-                            accountStore.clearActiveSession()
-                            localSession = null
                         }
                     }
                 )
@@ -505,6 +525,7 @@ fun AuraStreamRoot() {
 @Composable
 fun AuraStreamApp(
     viewModel: AuraViewModel,
+    isGoogleSignInActive: Boolean = false,
     onConnectGoogleAccount: () -> Unit = {},
     onSignOutSession: () -> Unit = {}
 ) {
@@ -532,8 +553,9 @@ fun AuraStreamApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
     val activeForcedAd by AuraAdsManager.forcedAdBreakFlow.collectAsStateWithLifecycle()
+    val isExternalAdLaunchActive by AuraAdsManager.isExternalAdLaunchActiveFlow.collectAsStateWithLifecycle()
 
-    val latestIsExternalAuthActive by rememberUpdatedState(isExternalAuthActive)
+    val latestIsExternalAuthActive by rememberUpdatedState(isExternalAuthActive || isGoogleSignInActive)
     val latestIsAppLocked by rememberUpdatedState(isAppLocked)
     DisposableEffect(lifecycleOwner, viewModel, appLockManager, hostActivity) {
         val observer = LifecycleEventObserver { _, event ->
@@ -548,7 +570,7 @@ fun AuraStreamApp(
                         AuraAdsManager.setPipModeState(false)
                     }
                     // ON_STOP only fires once the activity is completely off-screen (including after dismissing PiP).
-                    // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab.
+                    // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab or auth sheet.
                     if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
                         appLockManager.onAppBackgrounded()
                         AuraAdsManager.onAppBackgrounded()
@@ -678,25 +700,39 @@ fun AuraStreamApp(
             }
         }
 
-        LaunchedEffect(hostActivity, isOverVideo, activeForcedAd, uiState.pictureInPictureEnabled, isAppLocked) {
+        LaunchedEffect(
+            hostActivity,
+            isOverVideo,
+            activeForcedAd,
+            uiState.pictureInPictureEnabled,
+            isAppLocked,
+            isExternalAuthActive,
+            isGoogleSignInActive,
+            isExternalAdLaunchActive
+        ) {
+            val externalOverlayActive = isExternalAuthActive || isGoogleSignInActive || isExternalAdLaunchActive
+            hostActivity?.isExternalAuthOrSignInActive = isExternalAuthActive || isGoogleSignInActive
             hostActivity?.syncPipParams(
                 (isOverVideo || activeForcedAd != null) &&
                     uiState.pictureInPictureEnabled &&
-                    !isAppLocked
+                    !isAppLocked &&
+                    !externalOverlayActive
             )
         }
         DisposableEffect(hostActivity) {
             onDispose {
+                hostActivity?.isExternalAuthOrSignInActive = false
                 hostActivity?.syncPipParams(false)
             }
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isWideScreen = maxWidth >= 720.dp && !isInPipMode
-            val isVideoSceneHidden = isInPipMode || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
+            val isCcEditorOpen = activeSubScreen is SubScreen.CcLayoutEditor
+            val isVideoSceneHidden = isInPipMode || isCcEditorOpen || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
-            val useDarkVideoBars = isOverVideo && !isAppLocked && activeForcedAd == null
+            val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && activeForcedAd == null
             LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window
@@ -756,6 +792,7 @@ fun AuraStreamApp(
                         is SubScreen.CommunityPosts -> "sub:community"
                         is SubScreen.PostDetail -> "sub:post:${s.post.id}"
                         is SubScreen.Settings -> "sub:settings"
+                        is SubScreen.CcLayoutEditor -> "sub:cc_editor"
                         is SubScreen.Downloads -> "sub:downloads"
                         is SubScreen.ProfileCollection -> "sub:profile:${s.section}"
                         is SubScreen.CreatorProfile -> "sub:creator:${s.author.id}:${s.author.name}"
@@ -784,6 +821,8 @@ fun AuraStreamApp(
                             val involvesVideoPlayer =
                                 targetState.first.startsWith("sub:context:") ||
                                     initialState.first.startsWith("sub:context:") ||
+                                    targetState.first == "sub:cc_editor" ||
+                                    initialState.first == "sub:cc_editor" ||
                                     targetState.first == "tab:HOME" ||
                                     initialState.first == "tab:HOME"
                             when {
@@ -881,6 +920,14 @@ fun AuraStreamApp(
                                     isAppLocked = true
                                     lockSessionNonce++
                                 }
+                            )
+                        }
+                        is SubScreen.CcLayoutEditor -> {
+                            CcLayoutEditorScreen(
+                                config = sub,
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onClose = { viewModel.popSubScreen() }
                             )
                         }
                         is SubScreen.Downloads -> {
@@ -1004,7 +1051,7 @@ fun AuraStreamApp(
                 }
             }
 
-            if (uiState.showApiKeyOnboardingSheet && !isAppLocked && !isInPipMode) {
+            if (uiState.showApiKeyOnboardingSheet && !isAppLocked && !isInPipMode && activeForcedAd == null) {
                 ApiKeyOnboardingDialog(
                     snapshot = apiKeyPool,
                     authMode = uiState.authMode,

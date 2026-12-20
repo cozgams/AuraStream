@@ -225,8 +225,8 @@ class AuraPlatformFeatureTests {
         assertEquals("$node1/hls/5/main.m3u8", parsed.fallbackVideoUrl)
         assertEquals("tok_9988", parsed.headers["X-Auth-Token"])
         assertEquals(2, parsed.subtitles.size)
-        assertEquals(4.5f, parsed.subtitles[0].endSec, 0.01f)
-        assertEquals(8.0f, parsed.subtitles[1].endSec, 0.01f)
+        assertEquals(4.5, parsed.subtitles[0].endSec, 0.01)
+        assertEquals(8.0, parsed.subtitles[1].endSec, 0.01)
 
         // Strict security rejects insecure http:// custom lines while accepting https://
         AuraApiClient.strictSecurity = true
@@ -305,6 +305,7 @@ class AuraPlatformFeatureTests {
             val orphanDir = File(mediaRoot, "9999_ep9").apply {
                 mkdirs()
                 File(this, "stale.tmp").writeBytes(ByteArray(128))
+                setLastModified(System.currentTimeMillis() - 120_000L)
             }
 
             val vm = AuraViewModel(

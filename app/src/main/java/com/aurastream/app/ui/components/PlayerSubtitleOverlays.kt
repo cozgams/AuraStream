@@ -1,7 +1,9 @@
 package com.aurastream.app.ui.components
 
-import androidx.activity.compose.BackHandler
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,53 +12,57 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClosedCaption
-import androidx.compose.material.icons.filled.OpenWith
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -67,26 +73,451 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurastream.app.data.CcStyle
-import com.aurastream.app.data.CcTextSize
 import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
- * Modular player closed-caption overlay and draggable CC position editor.
- * Extracted from HomeFeedScreen to keep video-player overlays maintainable.
+ * Direct-touch broadcast-grade closed-caption overlay.
+ * Supports simultaneous pinch-to-zoom resizing, free drag positioning with magnetic snap guides,
+ * and double-tap reset directly on the live subtitle with zero modal edit mode.
  * This App Created by AAA. All rights reserved.
  */
+@Composable
+fun InteractiveSubtitleOverlay(
+    subtitleTrack: EpisodeSubtitleTrack,
+    activePosMs: Long,
+    cleanViewMode: Boolean,
+    cinemaShadow: Shadow,
+    ccTextScale: Float,
+    ccStyle: CcStyle,
+    ccPosX: Float,
+    ccPosY: Float,
+    ccBgOpacity: Float = 0.80f,
+    bottomDockOffset: Dp,
+    onGestureActiveChanged: (Boolean) -> Unit,
+    onCommitTransform: (x: Float, y: Float, scale: Float) -> Unit,
+    onResetTransform: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val auraColors = LocalAuraColors.current
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
+    val activeCue = remember(subtitleTrack.cues, activePosMs) {
+        VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
+    }
+
+    val captionText: String? = when {
+        activeCue != null -> activeCue.text
+        subtitleTrack.isGenerating && subtitleTrack.cues.isEmpty() -> {
+            val langPart = subtitleTrack.detectedLanguage.takeIf { it.isNotBlank() }
+            val progressSuffix = if (subtitleTrack.totalChunks > 0 && subtitleTrack.completedChunks > 0) {
+                " (${subtitleTrack.completedChunks}/${subtitleTrack.totalChunks})"
+            } else {
+                ""
+            }
+            if (langPart != null) {
+                "Detected $langPart · Translating to English CC$progressSuffix"
+            } else {
+                "Detecting voice language for English CC$progressSuffix"
+            }
+        }
+        !cleanViewMode && !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
+            subtitleTrack.errorMessage
+        }
+        else -> null
+    }
+    val isStatusOnly = activeCue == null
+
+    val (clampedPropX, clampedPropY) = remember(ccPosX, ccPosY) {
+        VoiceSubtitleEngine.clampCcPosition(ccPosX, ccPosY)
+    }
+    val clampedPropScale = remember(ccTextScale) {
+        VoiceSubtitleEngine.clampCcTextScale(ccTextScale)
+    }
+
+    var isTransforming by remember { mutableStateOf(false) }
+    var showTransformHud by remember { mutableStateOf(false) }
+    var resetFlashActive by remember { mutableStateOf(false) }
+    var draftX by remember { mutableFloatStateOf(clampedPropX) }
+    var draftY by remember { mutableFloatStateOf(clampedPropY) }
+    var draftScale by remember { mutableFloatStateOf(clampedPropScale) }
+    var snappedCenterX by remember { mutableStateOf(abs(clampedPropX - VoiceSubtitleEngine.DEFAULT_CC_POS_X) < 0.008f) }
+    var snappedDefaultY by remember { mutableStateOf(abs(clampedPropY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.008f) }
+    var cueBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    var hudHideJob by remember { mutableStateOf<Job?>(null) }
+    var lastTapUpMs by remember { mutableLongStateOf(0L) }
+    var lastScaleFeedbackBucket by remember { mutableIntStateOf((clampedPropScale * 10f).roundToInt()) }
+
+    val latestOnGestureActiveChanged by rememberUpdatedState(onGestureActiveChanged)
+    val latestOnCommitTransform by rememberUpdatedState(onCommitTransform)
+    val latestOnResetTransform by rememberUpdatedState(onResetTransform)
+
+    LaunchedEffect(clampedPropX, clampedPropY, clampedPropScale, isTransforming) {
+        if (!isTransforming) {
+            draftX = clampedPropX
+            draftY = clampedPropY
+            draftScale = clampedPropScale
+            snappedCenterX = abs(clampedPropX - VoiceSubtitleEngine.DEFAULT_CC_POS_X) < 0.008f
+            snappedDefaultY = abs(clampedPropY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.008f
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            hudHideJob?.cancel()
+            latestOnGestureActiveChanged(false)
+        }
+    }
+
+    fun scheduleHudAutoHide(delayMs: Long = 950L) {
+        hudHideJob?.cancel()
+        hudHideJob = scope.launch {
+            delay(delayMs)
+            showTransformHud = false
+            resetFlashActive = false
+        }
+    }
+
+    val displayX = if (isTransforming) draftX else clampedPropX
+    val displayY = if (isTransforming) draftY else clampedPropY
+    val displayScale = if (isTransforming) draftScale else clampedPropScale
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(
+                start = 14.dp,
+                end = 14.dp,
+                top = 12.dp,
+                bottom = bottomDockOffset + 12.dp
+            )
+    ) {
+        val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val adaptiveMaxWidth = remember(maxWidth, displayScale, cleanViewMode) {
+            val baseRatio = if (cleanViewMode) 0.92f else 0.86f
+            val scaleExpand = ((displayScale - 1f) * 0.14f).coerceIn(0f, 0.10f)
+            val ratio = (baseRatio + scaleExpand).coerceAtMost(0.96f)
+            (maxWidth * ratio).coerceIn(220.dp, 540.dp)
+        }
+
+        // Whisper-thin magnetic snap guides visible strictly while dragging or pinching
+        if (isTransforming && !isStatusOnly) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val midX = size.width * 0.50f
+                val defaultY = size.height * VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+                drawLine(
+                    color = if (snappedCenterX) auraColors.accent.copy(alpha = 0.82f) else Color.White.copy(alpha = 0.16f),
+                    start = Offset(midX, 0f),
+                    end = Offset(midX, size.height),
+                    strokeWidth = if (snappedCenterX) 1.6.dp.toPx() else 0.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = if (snappedDefaultY) auraColors.accent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.13f),
+                    start = Offset(0f, defaultY),
+                    end = Offset(size.width, defaultY),
+                    strokeWidth = if (snappedDefaultY) 1.5.dp.toPx() else 0.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+
+        if (!captionText.isNullOrBlank()) {
+            val currentAlignment = BiasAlignment(
+                horizontalBias = (displayX * 2f - 1f).coerceIn(-1f, 1f),
+                verticalBias = (displayY * 2f - 1f).coerceIn(-1f, 1f)
+            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .align(currentAlignment)
+                    .then(
+                        if (!isStatusOnly) {
+                            Modifier
+                                .pointerInput(Unit) {
+                                    val touchSlop = viewConfiguration.touchSlop * 0.55f
+                                    awaitEachGesture {
+                                        val firstDown = awaitFirstDown(requireUnconsumed = true)
+                                        firstDown.consume()
+                                        hudHideJob?.cancel()
+                                        latestOnGestureActiveChanged(true)
+
+                                        var rawX = draftX
+                                        var rawY = draftY
+                                        var rawScale = draftScale
+                                        var gestureEngaged = false
+                                        var sawMultiTouch = false
+                                        var prevPressedCount = 1
+                                        var totalPanX = 0f
+                                        var totalPanY = 0f
+                                        var wasSnappedX = abs(rawX - VoiceSubtitleEngine.DEFAULT_CC_POS_X) < 0.008f
+                                        var wasSnappedY = abs(rawY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.008f
+                                        var wasSnappedScale = abs(rawScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.008f
+                                        var hitScaleBoundary = false
+                                        lastScaleFeedbackBucket = (rawScale * 10f).roundToInt()
+
+                                        fun applyPan(pan: Offset) {
+                                            if (pan == Offset.Zero) return
+                                            val availW = (containerWidthPx - cueBoxSize.width).coerceAtLeast(1f)
+                                            val availH = (containerHeightPx - cueBoxSize.height).coerceAtLeast(1f)
+                                            val (clampedRawX, clampedRawY) = VoiceSubtitleEngine.clampCcPosition(
+                                                rawX + pan.x / availW,
+                                                rawY + pan.y / availH
+                                            )
+                                            rawX = clampedRawX
+                                            rawY = clampedRawY
+                                            val (sx, snapX) = VoiceSubtitleEngine.snapCcAxis(
+                                                rawX,
+                                                VoiceSubtitleEngine.DEFAULT_CC_POS_X
+                                            )
+                                            val (sy, snapY) = VoiceSubtitleEngine.snapCcAxis(
+                                                rawY,
+                                                VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
+                                                threshold = 0.022f
+                                            )
+                                            if ((snapX && !wasSnappedX) || (snapY && !wasSnappedY)) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            wasSnappedX = snapX
+                                            wasSnappedY = snapY
+                                            snappedCenterX = snapX
+                                            snappedDefaultY = snapY
+                                            draftX = sx
+                                            draftY = sy
+                                        }
+
+                                        var completedNormally = false
+                                        try {
+                                            do {
+                                                val event = awaitPointerEvent()
+                                                val pressedChanges = event.changes.filter { it.pressed }
+                                                val pressedCount = pressedChanges.size
+                                                if (pressedCount == 0) break
+
+                                                val countChanged = pressedCount != prevPressedCount
+                                                prevPressedCount = pressedCount
+                                                val zoom = event.calculateZoom()
+                                                // Skip centroid jump on the single frame a finger lands or lifts
+                                                val pan = if (countChanged) Offset.Zero else event.calculatePan()
+
+                                                if (pressedCount >= 2) {
+                                                    sawMultiTouch = true
+                                                    lastTapUpMs = 0L
+                                                    if (!gestureEngaged) {
+                                                        gestureEngaged = true
+                                                        isTransforming = true
+                                                        showTransformHud = true
+                                                        resetFlashActive = false
+                                                    }
+                                                    if (zoom.isFinite() && zoom > 0f && abs(zoom - 1f) > 0.001f) {
+                                                        val unclamped = rawScale * zoom
+                                                        rawScale = VoiceSubtitleEngine.clampCcTextScale(unclamped)
+                                                        val (snappedScale, isAtDefault) = VoiceSubtitleEngine.snapCcScaleWithDetent(rawScale)
+                                                        val atBoundary = unclamped <= VoiceSubtitleEngine.MIN_CC_TEXT_SCALE ||
+                                                            unclamped >= VoiceSubtitleEngine.MAX_CC_TEXT_SCALE
+                                                        val feedbackBucket = (snappedScale * 10f).roundToInt()
+                                                        if ((isAtDefault && !wasSnappedScale) || (atBoundary && !hitScaleBoundary)) {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                        wasSnappedScale = isAtDefault
+                                                        hitScaleBoundary = atBoundary
+                                                        lastScaleFeedbackBucket = feedbackBucket
+                                                        draftScale = snappedScale
+                                                    }
+                                                    applyPan(pan)
+                                                    event.changes.forEach { if (it.pressed) it.consume() }
+                                                } else {
+                                                    if (pan != Offset.Zero) {
+                                                        totalPanX += pan.x
+                                                        totalPanY += pan.y
+                                                    }
+                                                    if (!gestureEngaged && hypot(totalPanX, totalPanY) > touchSlop) {
+                                                        gestureEngaged = true
+                                                        lastTapUpMs = 0L
+                                                        isTransforming = true
+                                                        showTransformHud = true
+                                                        resetFlashActive = false
+                                                    }
+                                                    if (gestureEngaged) {
+                                                        applyPan(pan)
+                                                    }
+                                                    event.changes.forEach {
+                                                        if (it.pressed && (gestureEngaged || it.positionChanged())) {
+                                                            it.consume()
+                                                        }
+                                                    }
+                                                }
+                                            } while (event.changes.any { it.pressed })
+                                            completedNormally = true
+                                        } finally {
+                                            latestOnGestureActiveChanged(false)
+                                            if (gestureEngaged) {
+                                                latestOnCommitTransform(draftX, draftY, draftScale)
+                                                isTransforming = false
+                                                scheduleHudAutoHide(900L)
+                                            } else if (completedNormally && !sawMultiTouch) {
+                                                val nowMs = SystemClock.uptimeMillis()
+                                                if (lastTapUpMs > 0L && nowMs - lastTapUpMs <= 300L) {
+                                                    lastTapUpMs = 0L
+                                                    draftX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
+                                                    draftY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+                                                    draftScale = VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE
+                                                    snappedCenterX = true
+                                                    snappedDefaultY = true
+                                                    resetFlashActive = true
+                                                    showTransformHud = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    latestOnResetTransform()
+                                                    scheduleHudAutoHide(1100L)
+                                                } else {
+                                                    lastTapUpMs = nowMs
+                                                    resetFlashActive = false
+                                                    showTransformHud = true
+                                                    scheduleHudAutoHide(950L)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .onSizeChanged { cueBoxSize = it }
+            ) {
+                // Auto-fading live numeric badge strictly during drag/pinch or tap feedback
+                AnimatedVisibility(
+                    visible = showTransformHud && !isStatusOnly,
+                    enter = fadeIn(tween(110)),
+                    exit = fadeOut(tween(240))
+                ) {
+                    val pct = (displayScale * 100f).roundToInt()
+                    val hudText = when {
+                        resetFlashActive -> "Reset · 100%"
+                        snappedCenterX && snappedDefaultY -> "$pct% · Default"
+                        snappedCenterX -> "$pct% · Center"
+                        else -> "$pct% · Pinch / Drag"
+                    }
+                    SurfacePillHud(
+                        text = hudText,
+                        accentBorder = snappedCenterX || resetFlashActive,
+                        accentColor = auraColors.accent
+                    )
+                }
+
+                // Invisible grab margin so even compact 65% captions are effortless to pinch with 2 fingers
+                Box(
+                    modifier = Modifier
+                        .then(
+                            if (!isStatusOnly && showTransformHud) {
+                                val frameColor = if (snappedCenterX || resetFlashActive) {
+                                    auraColors.accent
+                                } else {
+                                    Color.White.copy(alpha = 0.78f)
+                                }
+                                Modifier
+                                    .drawBehind {
+                                        val stroke = 1.dp.toPx()
+                                        val bracket = 9.dp.toPx().coerceAtMost(size.minDimension * 0.45f)
+                                        val w = size.width
+                                        val h = size.height
+                                        // Subtle precision frame
+                                        drawRoundRect(
+                                            color = frameColor.copy(alpha = 0.34f),
+                                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(8.dp.toPx()),
+                                            style = Stroke(width = stroke)
+                                        )
+                                        val bStroke = 2.dp.toPx()
+                                        // 4 crisp corner brackets
+                                        drawLine(frameColor, Offset(0f, bracket), Offset(0f, 0f), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(0f, 0f), Offset(bracket, 0f), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(w - bracket, 0f), Offset(w, 0f), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(w, 0f), Offset(w, bracket), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(0f, h - bracket), Offset(0f, h), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(0f, h), Offset(bracket, h), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(w - bracket, h), Offset(w, h), bStroke, StrokeCap.Round)
+                                        drawLine(frameColor, Offset(w, h - bracket), Offset(w, h), bStroke, StrokeCap.Round)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            } else if (!isStatusOnly) {
+                                Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .testTag("cc_interactive_hitbox"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    YouTubeStyleSubtitleOverlay(
+                        subtitleTrack = subtitleTrack,
+                        activePosMs = activePosMs,
+                        cleanViewMode = cleanViewMode,
+                        cinemaShadow = cinemaShadow,
+                        ccTextScale = displayScale,
+                        ccStyle = ccStyle,
+                        ccBgOpacity = ccBgOpacity,
+                        maxWidthOverride = adaptiveMaxWidth
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SurfacePillHud(
+    text: String,
+    accentBorder: Boolean,
+    accentColor: Color
+) {
+    val shape = RoundedCornerShape(percent = 50)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(Color(0xD9070B14))
+            .border(
+                width = 0.8.dp,
+                color = if (accentBorder) accentColor.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
+                shape = shape
+            )
+            .padding(horizontal = 10.dp, vertical = 3.dp)
+            .testTag("cc_transform_hud_badge")
+    ) {
+        Text(
+            text = text,
+            fontFamily = JetBrainsMono,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (accentBorder) accentColor else Color.White.copy(alpha = 0.94f),
+            maxLines = 1
+        )
+    }
+}
+
 @Composable
 fun YouTubeStyleSubtitleOverlay(
     subtitleTrack: EpisodeSubtitleTrack,
     activePosMs: Long,
     cleanViewMode: Boolean,
     cinemaShadow: Shadow,
-    ccTextSize: CcTextSize = CcTextSize.MEDIUM,
+    ccTextScale: Float = VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE,
     ccStyle: CcStyle = CcStyle.STUDIO,
+    ccBgOpacity: Float = 0.80f,
+    maxWidthOverride: Dp? = null,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
@@ -118,65 +549,28 @@ fun YouTubeStyleSubtitleOverlay(
 
     AnimatedContent(
         targetState = captionText to isStatusOnly,
+        contentAlignment = Alignment.BottomCenter,
         transitionSpec = {
-            fadeIn(animationSpec = tween(90)) togetherWith fadeOut(animationSpec = tween(70))
+            (fadeIn(animationSpec = tween(55)) togetherWith fadeOut(animationSpec = tween(42)))
+                .using(SizeTransform(clip = false) { _, _ -> tween(65) })
         },
         modifier = modifier,
         label = "youtube_cc_cue_transition"
     ) { (text, statusOnly) ->
         if (!text.isNullOrBlank()) {
-            val isDialogueBlock = !statusOnly && text.lines().any { it.trimStart().startsWith("- ") }
-            val cueAlignment = if (isDialogueBlock) TextAlign.Start else TextAlign.Center
-            val pillBg = when {
-                statusOnly -> Color(0xB8090B10)
-                ccStyle == CcStyle.CINEMA -> Color.Transparent
-                ccStyle == CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
-                else -> Color(0xD6090B10)
-            }
-            val pillBorder = when {
-                statusOnly -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.16f))
-                ccStyle == CcStyle.CINEMA -> null
-                ccStyle == CcStyle.HIGH_CONTRAST -> BorderStroke(0.9.dp, Color(0x66FACC15))
-                else -> BorderStroke(0.6.dp, Color.White.copy(alpha = 0.14f))
-            }
-            val cueTextColor = when {
-                statusOnly -> Color.White.copy(alpha = 0.92f)
-                ccStyle == CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
-                ccStyle == CcStyle.CINEMA -> Color(0xFFFFFDF7)
-                else -> Color.White
-            }
-            val cueShadow = when {
-                statusOnly -> cinemaShadow
-                ccStyle == CcStyle.CINEMA -> Shadow(
-                    color = Color(0xFA000000),
-                    offset = Offset(0f, 2f),
-                    blurRadius = 10f
-                )
-                ccStyle == CcStyle.HIGH_CONTRAST -> null
-                else -> cinemaShadow
-            }
-            val cueShape = if (statusOnly) RoundedCornerShape(percent = 50) else RoundedCornerShape(10.dp)
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 16.dp)
-                    .widthIn(max = 360.dp)
-                    .clip(cueShape)
-                    .background(pillBg)
-                    .then(
-                        if (pillBorder != null) {
-                            Modifier.border(pillBorder, cueShape)
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .padding(
-                        horizontal = if (statusOnly) 11.dp else 13.dp,
-                        vertical = if (statusOnly) 5.dp else 6.dp
-                    )
-                    .testTag("youtube_cc_overlay"),
-                contentAlignment = Alignment.Center
-            ) {
-                if (statusOnly) {
+            if (statusOnly) {
+                val cueShape = RoundedCornerShape(percent = 50)
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 20.dp)
+                        .widthIn(max = 310.dp)
+                        .clip(cueShape)
+                        .background(Color(0xB807090F))
+                        .border(BorderStroke(0.5.dp, Color.White.copy(alpha = 0.14f)), cueShape)
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                        .testTag("youtube_cc_overlay"),
+                    contentAlignment = Alignment.Center
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -193,359 +587,136 @@ fun YouTubeStyleSubtitleOverlay(
                                 fontSize = 11.5.sp,
                                 lineHeight = 14.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = cueTextColor,
+                                color = Color.White.copy(alpha = 0.92f),
                                 platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                shadow = cueShadow
+                                shadow = cinemaShadow
                             ),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.testTag("youtube_cc_status_text")
                         )
                     }
-                } else {
-                    Text(
-                        text = text,
-                        style = TextStyle(
-                            fontSize = ccTextSize.fontSp.sp,
-                            lineHeight = ccTextSize.lineHeightSp.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.15.sp,
-                            color = cueTextColor,
-                            textAlign = cueAlignment,
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            shadow = cueShadow
-                        ),
-                        textAlign = cueAlignment,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("youtube_cc_cue_text")
-                    )
                 }
+            } else {
+                val maxWidthDp = maxWidthOverride ?: if (cleanViewMode) 340.dp else 306.dp
+                val horizontalMargin = if (cleanViewMode) 4.dp else 6.dp
+                SubtitleCueSurface(
+                    text = text,
+                    ccTextScale = ccTextScale,
+                    ccStyle = ccStyle,
+                    ccBgOpacity = ccBgOpacity,
+                    cinemaShadow = cinemaShadow,
+                    maxLines = 3,
+                    modifier = Modifier
+                        .padding(horizontal = horizontalMargin)
+                        .widthIn(max = maxWidthDp)
+                        .testTag("youtube_cc_overlay"),
+                    textModifier = Modifier.testTag("youtube_cc_cue_text")
+                )
             }
         }
     }
 }
 
+/**
+ * Shared broadcast-grade caption pill / frameless outlined text renderer used across
+ * live playback and Settings preview with continuous vector typography scaling.
+ */
 @Composable
-fun CcPositionEditorOverlay(
-    initialX: Float,
-    initialY: Float,
-    ccTextSize: CcTextSize,
+fun SubtitleCueSurface(
+    text: String,
+    ccTextScale: Float,
     ccStyle: CcStyle,
+    ccBgOpacity: Float = 0.80f,
     cinemaShadow: Shadow,
-    previewText: String?,
-    bottomDockOffset: Dp,
-    onSave: (Float, Float) -> Unit,
-    modifier: Modifier = Modifier
+    maxLines: Int = 2,
+    modifier: Modifier = Modifier,
+    textModifier: Modifier = Modifier
 ) {
-    val auraColors = LocalAuraColors.current
-    val haptic = LocalHapticFeedback.current
-    val (clampedInitX, clampedInitY) = remember(initialX, initialY) {
-        VoiceSubtitleEngine.clampCcPosition(initialX, initialY)
+    val density = LocalDensity.current
+    val safeScale = VoiceSubtitleEngine.clampCcTextScale(ccTextScale)
+    val safeOpacity = if (ccBgOpacity.isFinite()) ccBgOpacity.coerceIn(0f, 1f) else 0.80f
+    val (fontSp, lineHeightSp) = VoiceSubtitleEngine.computeCcFontMetrics(safeScale)
+    val isDialogueBlock = text.lines().any { it.trimStart().startsWith("- ") }
+    val cueAlignment = if (isDialogueBlock) TextAlign.Start else TextAlign.Center
+    val pillBg = when (ccStyle) {
+        CcStyle.CINEMA -> Color.Transparent
+        CcStyle.HIGH_CONTRAST -> Color.Black.copy(alpha = (safeOpacity + 0.14f).coerceIn(0f, 1f))
+        CcStyle.STUDIO -> Color(0xFF06080E).copy(alpha = safeOpacity)
     }
-    var rawX by remember(clampedInitX) { mutableFloatStateOf(clampedInitX) }
-    var rawY by remember(clampedInitY) { mutableFloatStateOf(clampedInitY) }
-    var draftX by remember(clampedInitX) { mutableFloatStateOf(clampedInitX) }
-    var draftY by remember(clampedInitY) { mutableFloatStateOf(clampedInitY) }
-    var wasSnappedCenter by remember(clampedInitX) { mutableStateOf(abs(clampedInitX - 0.50f) < 0.005f) }
-    var previewSize by remember { mutableStateOf(IntSize.Zero) }
-
-    BackHandler {
-        onSave(draftX, draftY)
+    val pillBorder = when (ccStyle) {
+        CcStyle.CINEMA -> null
+        CcStyle.HIGH_CONTRAST -> if (safeOpacity > 0.05f) BorderStroke(0.75.dp, Color(0x52FDE047)) else null
+        CcStyle.STUDIO -> null
     }
-
-    val isSnappedCenter = abs(draftX - 0.50f) < 0.005f
-    val sampleCaption = previewText?.takeIf { it.isNotBlank() }
-        ?: "Drag anywhere to move captions\nRelease to place your English CC"
-
+    val cueTextColor = when (ccStyle) {
+        CcStyle.HIGH_CONTRAST -> Color(0xFFFDE047)
+        CcStyle.CINEMA -> Color.White
+        CcStyle.STUDIO -> Color.White
+    }
+    val cueShadow = when (ccStyle) {
+        CcStyle.CINEMA -> Shadow(
+            color = Color(0xF5000000),
+            offset = Offset(0f, 1.8f),
+            blurRadius = 7f
+        )
+        CcStyle.HIGH_CONTRAST -> null
+        CcStyle.STUDIO -> Shadow(
+            color = Color(0xC2000000),
+            offset = Offset(0f, 1f),
+            blurRadius = 3f
+        )
+    }
+    val cornerDp = (6f * safeScale.coerceIn(0.85f, 1.35f)).dp
+    val padH = ((if (ccStyle == CcStyle.CINEMA) 6f else 11f) * safeScale.coerceIn(0.82f, 1.35f)).dp
+    val padV = ((if (ccStyle == CcStyle.CINEMA) 2f else 5f) * safeScale.coerceIn(0.82f, 1.35f)).dp
+    val cueShape = RoundedCornerShape(cornerDp)
+    val baseStyle = TextStyle(
+        fontSize = fontSp.sp,
+        lineHeight = lineHeightSp.sp,
+        fontWeight = if (ccStyle == CcStyle.CINEMA) FontWeight.Bold else FontWeight.SemiBold,
+        letterSpacing = (0.08f * safeScale.coerceIn(0.85f, 1.25f)).sp,
+        color = cueTextColor,
+        textAlign = cueAlignment,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        shadow = cueShadow
+    )
     Box(
         modifier = modifier
-            .background(Color(0x66060912))
-            .testTag("cc_pos_editor_overlay")
+            .clip(cueShape)
+            .background(pillBg)
+            .then(
+                if (pillBorder != null) {
+                    Modifier.border(pillBorder, cueShape)
+                } else {
+                    Modifier
+                }
+            )
+            .padding(horizontal = padH, vertical = padV),
+        contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val midX = size.width * 0.5f
-            val midY = size.height * 0.5f
-            val vColor = if (isSnappedCenter) auraColors.accent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f)
-            val vWidth = if (isSnappedCenter) 2.dp.toPx() else 1.dp.toPx()
-            drawLine(
-                color = vColor,
-                start = Offset(midX, 0f),
-                end = Offset(midX, size.height),
-                strokeWidth = vWidth
-            )
-            drawLine(
-                color = Color.White.copy(alpha = 0.14f),
-                start = Offset(0f, midY),
-                end = Offset(size.width, midY),
-                strokeWidth = 1.dp.toPx()
+        if (ccStyle == CcStyle.CINEMA) {
+            val strokePx = with(density) { (3.0f * safeScale.coerceIn(0.80f, 1.45f)).dp.toPx() }
+            Text(
+                text = text,
+                style = baseStyle.copy(
+                    color = Color(0xF2000000),
+                    shadow = null,
+                    drawStyle = Stroke(width = strokePx, join = StrokeJoin.Round)
+                ),
+                textAlign = cueAlignment,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clearAndSetSemantics { }
             )
         }
-
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(
-                    start = 14.dp,
-                    end = 14.dp,
-                    top = 12.dp,
-                    bottom = bottomDockOffset + 12.dp
-                )
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = {
-                            rawX = draftX
-                            rawY = draftY
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val availW = (size.width - previewSize.width).coerceAtLeast(1).toFloat()
-                            val availH = (size.height - previewSize.height).coerceAtLeast(1).toFloat()
-                            val (nextRawX, nextRawY) = VoiceSubtitleEngine.clampCcPosition(
-                                rawX + dragAmount.x / availW,
-                                rawY + dragAmount.y / availH
-                            )
-                            rawX = nextRawX
-                            rawY = nextRawY
-                            val snapped = abs(nextRawX - 0.50f) < 0.025f
-                            if (snapped && !wasSnappedCenter) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                            wasSnappedCenter = snapped
-                            draftX = if (snapped) 0.50f else nextRawX
-                            draftY = nextRawY
-                        }
-                    )
-                }
-        ) {
-            val previewBg = when (ccStyle) {
-                CcStyle.CINEMA -> Color(0x52000000)
-                CcStyle.HIGH_CONTRAST -> Color(0xFA000000)
-                CcStyle.STUDIO -> Color(0xE008080A)
-            }
-            val previewTextColor = when (ccStyle) {
-                CcStyle.HIGH_CONTRAST -> Color(0xFFFACC15)
-                CcStyle.CINEMA -> Color(0xFFFFFDF7)
-                CcStyle.STUDIO -> Color.White
-            }
-            Box(
-                modifier = Modifier
-                    .align(
-                        BiasAlignment(
-                            horizontalBias = (draftX * 2f - 1f).coerceIn(-1f, 1f),
-                            verticalBias = (draftY * 2f - 1f).coerceIn(-1f, 1f)
-                        )
-                    )
-                    .onSizeChanged { previewSize = it }
-                    .widthIn(max = 368.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(previewBg)
-                    .border(
-                        width = 1.5.dp,
-                        color = if (isSnappedCenter) auraColors.accent else Color.White.copy(alpha = 0.85f),
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                    .padding(horizontal = 13.dp, vertical = 7.dp)
-                    .testTag("cc_pos_drag_box"),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Text(
-                        text = sampleCaption,
-                        style = TextStyle(
-                            fontSize = ccTextSize.fontSp.sp,
-                            lineHeight = ccTextSize.lineHeightSp.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = previewTextColor,
-                            textAlign = TextAlign.Center,
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            shadow = if (ccStyle == CcStyle.HIGH_CONTRAST) null else cinemaShadow
-                        ),
-                        textAlign = TextAlign.Center,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.OpenWith,
-                            contentDescription = null,
-                            tint = auraColors.accent,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Text(
-                            text = if (isSnappedCenter) "Centered · Drag to move" else "Drag to move",
-                            fontFamily = JetBrainsMono,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White.copy(alpha = 0.78f)
-                        )
-                    }
-                }
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 12.dp, start = 14.dp, end = 14.dp)
-                .widthIn(max = 420.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xEB0B0F19))
-                .border(0.9.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Caption Position",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
-                Text(
-                    text = "X ${(draftX * 100f).toInt()}% · Y ${(draftY * 100f).toInt()}%",
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = auraColors.accent
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                listOf(
-                    Triple("Bottom", 0.50f, VoiceSubtitleEngine.DEFAULT_CC_POS_Y),
-                    Triple("Middle", 0.50f, 0.50f),
-                    Triple("Upper", 0.50f, 0.18f)
-                ).forEach { (presetLabel, px, py) ->
-                    val activePreset = abs(draftX - px) < 0.03f && abs(draftY - py) < 0.04f
-                    Surface(
-                        onClick = {
-                            rawX = px
-                            rawY = py
-                            draftX = px
-                            draftY = py
-                            wasSnappedCenter = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (activePreset) auraColors.accent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.07f),
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (activePreset) auraColors.accent else Color.White.copy(alpha = 0.16f)
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("cc_pos_preset_${presetLabel.lowercase()}")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = presetLabel,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (activePreset) FontWeight.Bold else FontWeight.Medium,
-                                color = if (activePreset) Color.White else Color.White.copy(alpha = 0.82f)
-                            )
-                        }
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        rawX = 0.50f
-                        draftX = 0.50f
-                        wasSnappedCenter = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_pos_center_btn")
-                ) {
-                    Text(
-                        text = "Center",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
-                OutlinedButton(
-                    onClick = {
-                        rawX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
-                        rawY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
-                        draftX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
-                        draftY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
-                        wasSnappedCenter = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_pos_reset_btn")
-                ) {
-                    Text(
-                        text = "Reset",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
-                Button(
-                    onClick = { onSave(draftX, draftY) },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = auraColors.accent,
-                        contentColor = auraColors.onAccent
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_pos_done_btn")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "Done",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
+        Text(
+            text = text,
+            style = baseStyle,
+            textAlign = cueAlignment,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = textModifier
+        )
     }
 }

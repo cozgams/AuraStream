@@ -2929,11 +2929,11 @@ class AppUpdaterAndPlaybackTests {
         requireNotNull(info)
         assertEquals("The Gynecology Master", info.title)
         assertEquals(2, info.subtitles.size)
-        assertEquals(1.5f, info.subtitles[0].startSec, 0.01f)
-        assertEquals(4.2f, info.subtitles[0].endSec, 0.01f)
+        assertEquals(1.5, info.subtitles[0].startSec, 0.01)
+        assertEquals(4.2, info.subtitles[0].endSec, 0.01)
         assertEquals("I've seen this plot in several places", info.subtitles[0].text)
-        assertEquals(5.0f, info.subtitles[1].startSec, 0.01f)
-        assertEquals(8.0f, info.subtitles[1].endSec, 0.01f)
+        assertEquals(5.0, info.subtitles[1].startSec, 0.01)
+        assertEquals(8.0, info.subtitles[1].endSec, 0.01)
         assertFalse("Subtitle line must contain zero CJK characters", DramaTranslator.containsCjk(info.subtitles[1].text))
     }
 

@@ -229,6 +229,32 @@ test("schema rules block extra fields, @DocumentId leakage, bad enums, future ti
 
   // Valid create, then reject createdAt mutation on update
   await assertSucceeds(profileRef.set(validUserProfile(ALICE_UID)));
+  // Optional ccTextScale bounds validation
+  await assertSucceeds(
+    profileRef.update({
+      ccTextScale: 1.25,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    profileRef.update({
+      ccTextScale: 2.5,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+  await assertFails(
+    profileRef.update({
+      ccTextScale: 0.4,
+      updatedAt: new Date(Date.now() - 250),
+    })
+  );
+  await assertFails(
+    profileRef.update({
+      ccTextScale: "large",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
   await assertFails(
     profileRef.update({
       createdAt: new Date(Date.now() - 500),

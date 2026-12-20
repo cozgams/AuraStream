@@ -32,11 +32,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aurastream.app.R
 import com.aurastream.app.data.ActiveDownload
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.DownloadQuality
@@ -971,7 +973,7 @@ fun DownloadsStudioScreen(
                                                 containerColor = auraColors.surface1
                                             ) {
                                                 DropdownMenuItem(
-                                                    text = { Text("Download More Episodes") },
+                                                    text = { Text(stringResource(R.string.downloads_more_episodes)) },
                                                     leadingIcon = {
                                                         Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                                                     },
@@ -981,7 +983,7 @@ fun DownloadsStudioScreen(
                                                     }
                                                 )
                                                 DropdownMenuItem(
-                                                    text = { Text("Manage Episodes") },
+                                                    text = { Text(stringResource(R.string.downloads_manage_episodes)) },
                                                     leadingIcon = {
                                                         Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                                                     },
@@ -1009,7 +1011,7 @@ fun DownloadsStudioScreen(
                                                     )
                                                 }
                                                 DropdownMenuItem(
-                                                    text = { Text("Delete Folder", color = auraColors.danger) },
+                                                    text = { Text(stringResource(R.string.downloads_delete_folder), color = auraColors.danger) },
                                                     leadingIcon = {
                                                         Icon(
                                                             Icons.Default.DeleteOutline,
@@ -1413,12 +1415,12 @@ fun DownloadsStudioScreen(
                         deleteEpisodeConfirm = null
                     }
                 ) {
-                    Text("Delete", color = Color.White)
+                    Text(stringResource(R.string.action_delete), color = Color.White)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { deleteEpisodeConfirm = null }) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )
@@ -1718,8 +1720,8 @@ fun DownloadsStudioScreen(
     deleteSeriesConfirm?.let { (videoId, seriesTitle) ->
         AlertDialog(
             onDismissRequest = { deleteSeriesConfirm = null },
-            title = { Text("Delete Series Folder?") },
-            text = { Text("Remove all offline episodes of \"$seriesTitle\" from device storage?") },
+            title = { Text(stringResource(R.string.downloads_delete_series_title)) },
+            text = { Text(stringResource(R.string.downloads_delete_series_message, seriesTitle)) },
             confirmButton = {
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = auraColors.danger),
@@ -1728,12 +1730,12 @@ fun DownloadsStudioScreen(
                         deleteSeriesConfirm = null
                     }
                 ) {
-                    Text("Delete", color = Color.White)
+                    Text(stringResource(R.string.action_delete), color = Color.White)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { deleteSeriesConfirm = null }) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )
@@ -1826,7 +1828,7 @@ fun DownloadsStudioScreen(
                 ) {
                     Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Clean Thumbnail & Temp Cache", fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.downloads_clean_temp_cache), fontWeight = FontWeight.Bold)
                 }
 
                 OutlinedButton(
@@ -1846,7 +1848,7 @@ fun DownloadsStudioScreen(
                 ) {
                     Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = auraColors.danger, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Clear All Downloaded Folders", color = auraColors.danger, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.downloads_clear_all_folders), color = auraColors.danger, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1858,7 +1860,7 @@ fun DownloadsStudioScreen(
             containerColor = auraColors.surface1,
             titleContentColor = auraColors.textPrimary,
             textContentColor = auraColors.textSecondary,
-            title = { Text("Clear Download Folder?") },
+            title = { Text(stringResource(R.string.downloads_clear_folder_title)) },
             text = {
                 Text(
                     "Delete all ${uiState.offlineEpisodes.size} downloaded episodes (${formatBytes(appBytes)}) and cancel any queued downloads? This cannot be undone."
@@ -1873,12 +1875,12 @@ fun DownloadsStudioScreen(
                     },
                     modifier = Modifier.testTag("confirm_clear_all_downloads_button")
                 ) {
-                    Text("Delete All", color = Color.White)
+                    Text(stringResource(R.string.action_delete_all), color = Color.White)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearAllConfirm = false }) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )

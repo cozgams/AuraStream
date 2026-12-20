@@ -361,7 +361,7 @@ object EpisodeAudioExtractor {
                     bufferInfo.flags = extractor.sampleFlags
                     muxer?.writeSampleData(muxTrack, sampleBuf, bufferInfo)
                     lastWrittenPtsUs = safePtsUs
-                    chunkLastUs = sampleTimeUs
+                    chunkLastUs = maxOf(chunkLastUs, sampleTimeUs)
                     chunkSamples++
                     extractor.advance()
                 }
@@ -515,7 +515,7 @@ object EpisodeAudioExtractor {
             }
             // Fetch all segments in this window concurrently (up to 3 in parallel) while preserving exact order
             val fetchedSegments: List<Pair<HlsMediaSegment, ByteArray?>> = if (window.size <= 1) {
-                window.map { seg -> seg to readAsset(seg.uri) }
+                window.map { seg -> seg to (readAsset(seg.uri) ?: readAsset(seg.uri)) }
             } else {
                 val gate = Semaphore(permits = 3)
                 coroutineScope {
@@ -525,7 +525,12 @@ object EpisodeAudioExtractor {
                                 if (!currentCoroutineContext().isActive) {
                                     throw CancellationException("HLS audio extraction cancelled")
                                 }
-                                seg to readAsset(seg.uri)
+                                val bytes = readAsset(seg.uri) ?: if (currentCoroutineContext().isActive) {
+                                    readAsset(seg.uri)
+                                } else {
+                                    null
+                                }
+                                seg to bytes
                             }
                         }
                     }.awaitAll()
@@ -540,17 +545,71 @@ object EpisodeAudioExtractor {
             // Only keep raw segment payloads in memory if fMP4 fallback is actually required,
             // preventing 15-30 MB of raw MPEG-TS video frames from lingering on the heap.
             var fmp4RawSegments: MutableList<ByteArray>? = null
+            var fmp4FirstStartMs = -1L
+            var fmp4IncludedDurationMs = 0L
+            var subChunkCounter = 0
+
+            suspend fun flushContiguousAacRun() {
+                if (fmp4FallbackNeeded || aacOut.size() < 1024) {
+                    aacOut.reset()
+                    firstIncludedStartMs = -1L
+                    includedDurationMs = 0L
+                    return
+                }
+                val effectiveStartMs = if (firstIncludedStartMs >= 0L) firstIncludedStartMs else window.first().startMs
+                val effectiveDurationMs = if (includedDurationMs > 0L) {
+                    includedDurationMs
+                } else {
+                    window.sumOf { it.durationMs }.coerceAtLeast(1000L)
+                }
+                val chunkBytes = aacOut.toByteArray()
+                aacOut.reset()
+                firstIncludedStartMs = -1L
+                includedDurationMs = 0L
+                val emittedIdx = if (subChunkCounter == 0) windowIdx else (windows.size + emitted)
+                subChunkCounter++
+                onChunkReady(
+                    ExtractedAudioChunk(
+                        index = emittedIdx,
+                        totalChunks = maxOf(windows.size, emitted + 1),
+                        offsetMs = effectiveStartMs,
+                        durationMs = effectiveDurationMs,
+                        mimeType = detectedAudioMime,
+                        bytes = chunkBytes
+                    )
+                )
+                emitted++
+            }
 
             for ((seg, rawFetched) in fetchedSegments) {
                 if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
-                var raw = rawFetched ?: continue
-                if (!seg.keyUri.isNullOrBlank()) {
-                    val keyBytes = keyCache[seg.keyUri]
-                    if (keyBytes != null && keyBytes.size == 16) {
-                        raw = decryptAes128Cbc(raw, keyBytes, seg.keyIvHex, seg.sequenceNumber) ?: raw
+                var raw = rawFetched
+                if (raw == null) {
+                    // Missing mid-window segment: flush contiguous audio gathered so far before the gap
+                    // so subsequent segments start a fresh chunk anchored at their exact seg.startMs
+                    // instead of concatenating across the gap and shifting all later captions early.
+                    if (!fmp4FallbackNeeded && aacOut.size() > 0) {
+                        flushContiguousAacRun()
                     }
+                    continue
                 }
+                val decrypted = resolveDecryptedHlsSegmentBytes(
+                    rawBytes = raw,
+                    keyUri = seg.keyUri,
+                    keyBytes = seg.keyUri?.let { keyCache[it] },
+                    ivHex = seg.keyIvHex,
+                    sequenceNumber = seg.sequenceNumber
+                )
+                if (decrypted == null) {
+                    if (!fmp4FallbackNeeded && aacOut.size() > 0) {
+                        flushContiguousAacRun()
+                    }
+                    continue
+                }
+                raw = decrypted
                 if (fmp4FallbackNeeded) {
+                    if (fmp4FirstStartMs < 0L) fmp4FirstStartMs = seg.startMs
+                    fmp4IncludedDurationMs += seg.durationMs
                     fmp4RawSegments?.add(raw)
                     continue
                 }
@@ -571,14 +630,22 @@ object EpisodeAudioExtractor {
                     }
                     if (alignedAudio.isNotEmpty()) {
                         detectedAudioMime = demuxed.mimeType
+                        if (aacOut.size() + alignedAudio.size > MAX_CHUNK_BYTES && aacOut.size() >= 1024) {
+                            flushContiguousAacRun()
+                        }
                         if (aacOut.size() + alignedAudio.size <= MAX_CHUNK_BYTES) {
                             if (firstIncludedStartMs < 0L) firstIncludedStartMs = seg.startMs
                             includedDurationMs += seg.durationMs
                             aacOut.write(alignedAudio)
                         }
+                    } else if (aacOut.size() > 0) {
+                        flushContiguousAacRun()
                     }
                 } else if (isRawAdtsAac(raw)) {
                     detectedAudioMime = "audio/aac"
+                    if (aacOut.size() + raw.size > MAX_CHUNK_BYTES && aacOut.size() >= 1024) {
+                        flushContiguousAacRun()
+                    }
                     if (aacOut.size() + raw.size <= MAX_CHUNK_BYTES) {
                         if (firstIncludedStartMs < 0L) firstIncludedStartMs = seg.startMs
                         includedDurationMs += seg.durationMs
@@ -587,31 +654,27 @@ object EpisodeAudioExtractor {
                 } else if (aacOut.size() == 0) {
                     // Non-TS / non-ADTS stream (fMP4 HLS): collect raw segments for MP4 audio remux
                     fmp4FallbackNeeded = true
+                    fmp4FirstStartMs = seg.startMs
+                    fmp4IncludedDurationMs = seg.durationMs
                     fmp4RawSegments = ArrayList<ByteArray>(fetchedSegments.size).apply { add(raw) }
                 }
             }
 
-            if (!fmp4FallbackNeeded && aacOut.size() >= 1024) {
-                val effectiveStartMs = if (firstIncludedStartMs >= 0L) firstIncludedStartMs else window.first().startMs
-                val effectiveDurationMs = if (includedDurationMs > 0L) includedDurationMs else window.sumOf { it.durationMs }.coerceAtLeast(1000L)
-                onChunkReady(
-                    ExtractedAudioChunk(
-                        index = windowIdx,
-                        totalChunks = windows.size,
-                        offsetMs = effectiveStartMs,
-                        durationMs = effectiveDurationMs,
-                        mimeType = detectedAudioMime,
-                        bytes = aacOut.toByteArray()
-                    )
-                )
-                emitted++
+            if (!fmp4FallbackNeeded) {
+                if (aacOut.size() >= 1024) {
+                    flushContiguousAacRun()
+                }
                 continue
             }
 
             // fMP4 HLS segments: reuse already-downloaded & decrypted segments instead of re-fetching
             val rawForFmp4 = fmp4RawSegments ?: continue
-            val windowStartMs = window.first().startMs
-            val windowDurationMs = window.sumOf { it.durationMs }.coerceAtLeast(1000L)
+            val windowStartMs = if (fmp4FirstStartMs >= 0L) fmp4FirstStartMs else window.first().startMs
+            val windowDurationMs = if (fmp4IncludedDurationMs > 0L) {
+                fmp4IncludedDurationMs.coerceAtLeast(1000L)
+            } else {
+                window.sumOf { it.durationMs }.coerceAtLeast(1000L)
+            }
             val tempMp4 = File(tempDir, "hls_win_${System.nanoTime()}_$windowIdx.mp4")
             try {
                 tempMp4.outputStream().buffered(64 * 1024).use { fos ->
@@ -855,23 +918,44 @@ object EpisodeAudioExtractor {
     }
 
     internal fun isRawAdtsAac(data: ByteArray): Boolean {
-        if (data.size < 7) return false
-        return (data[0].toInt() and 0xFF) == 0xFF && (data[1].toInt() and 0xF0) == 0xF0
+        return isValidAdtsHeaderAt(data, 0)
+    }
+
+    private fun isValidAdtsHeaderAt(data: ByteArray, offset: Int): Boolean {
+        if (offset < 0 || offset + 7 > data.size) return false
+        val b0 = data[offset].toInt() and 0xFF
+        val b1 = data[offset + 1].toInt() and 0xFF
+        // Syncword 0xFFF and MPEG layer bits MUST be 00 ((b1 & 0xF6) == 0xF0)
+        if (b0 != 0xFF || (b1 and 0xF6) != 0xF0) return false
+        val sampleRateIdx = (data[offset + 2].toInt() ushr 2) and 0x0F
+        if (sampleRateIdx == 15) return false // 15 is forbidden in ADTS spec
+        val frameLen = ((data[offset + 3].toInt() and 0x03) shl 11) or
+            ((data[offset + 4].toInt() and 0xFF) shl 3) or
+            ((data[offset + 5].toInt() ushr 5) and 0x07)
+        return frameLen in 7..8192
     }
 
     /**
-     * Aligns a demuxed ADTS AAC payload onto the first valid 0xFFF syncword so audio decoders
-     * never choke on or mis-time a leading partial frame split across MPEG-TS segment boundaries.
+     * Aligns a demuxed ADTS AAC payload onto the first valid 0xFFF frame header (verifying layer==00,
+     * valid frame length, and chained next-frame syncword when present) so audio decoders never
+     * false-lock on random compressed bytes or mis-time a partial frame across MPEG-TS boundaries.
      */
     internal fun trimToFirstAdtsSync(data: ByteArray): ByteArray {
-        if (data.size < 7 || isRawAdtsAac(data)) return data
+        if (data.size < 7) return data
         val limit = minOf(data.size - 7, 2048)
-        for (i in 1..limit) {
-            if ((data[i].toInt() and 0xFF) == 0xFF && (data[i + 1].toInt() and 0xF0) == 0xF0) {
-                return data.copyOfRange(i, data.size)
+        var firstLooseMatch = -1
+        for (i in 0..limit) {
+            if (!isValidAdtsHeaderAt(data, i)) continue
+            if (firstLooseMatch < 0) firstLooseMatch = i
+            val frameLen = ((data[i + 3].toInt() and 0x03) shl 11) or
+                ((data[i + 4].toInt() and 0xFF) shl 3) or
+                ((data[i + 5].toInt() ushr 5) and 0x07)
+            val nextIdx = i + frameLen
+            if (nextIdx == data.size || (nextIdx + 7 <= data.size && isValidAdtsHeaderAt(data, nextIdx))) {
+                return if (i == 0) data else data.copyOfRange(i, data.size)
             }
         }
-        return data
+        return if (firstLooseMatch > 0) data.copyOfRange(firstLooseMatch, data.size) else data
     }
 
     /**
@@ -995,6 +1079,18 @@ object EpisodeAudioExtractor {
             cursor += 5 + esInfoLen
         }
         return null
+    }
+
+    internal fun resolveDecryptedHlsSegmentBytes(
+        rawBytes: ByteArray,
+        keyUri: String?,
+        keyBytes: ByteArray?,
+        ivHex: String?,
+        sequenceNumber: Long
+    ): ByteArray? {
+        if (keyUri.isNullOrBlank()) return rawBytes
+        if (keyBytes == null || keyBytes.size != 16) return null
+        return decryptAes128Cbc(rawBytes, keyBytes, ivHex, sequenceNumber)
     }
 
     internal fun decryptAes128Cbc(

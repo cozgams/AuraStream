@@ -78,3 +78,9 @@
 -dontwarn io.ktor.**
 -dontwarn org.slf4j.**
 
+# Jetpack Credential Manager & Google Sign-In (prevents R8 release provider stripping)
+-keep class * implements androidx.credentials.CredentialProvider { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-dontwarn androidx.credentials.**
+
+

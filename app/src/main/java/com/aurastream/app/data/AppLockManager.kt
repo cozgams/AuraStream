@@ -271,8 +271,14 @@ class AppLockManager internal constructor(
         val expectedHash = hexToBytes(hashHex) ?: return PinVerifyResult.NotConfigured
         val clean = candidate.trim()
         val candidateHash = hashPinPbkdf2(clean, salt)
-        return if (MessageDigest.isEqual(candidateHash, expectedHash)) {
+        val matchedPrimary = MessageDigest.isEqual(candidateHash, expectedHash)
+        val matchedLegacySha256 = !matchedPrimary &&
+            MessageDigest.isEqual(hashPinLegacySha256(clean, salt), expectedHash)
+        return if (matchedPrimary || matchedLegacySha256) {
             prefs.edit {
+                if (matchedLegacySha256) {
+                    putString(KEY_PIN_HASH, candidateHash.toHex())
+                }
                 putInt(KEY_FAILED_ATTEMPTS, 0)
                 putLong(KEY_LOCKOUT_UNTIL_MS, 0L)
             }
@@ -521,18 +527,27 @@ class AppLockManager internal constructor(
         }
     }
 
-    private fun hashPinPbkdf2(pin: String, salt: ByteArray): ByteArray {
+    internal fun hashPinPbkdf2(pin: String, salt: ByteArray): ByteArray {
         val spec = PBEKeySpec(pin.toCharArray(), salt, PBKDF2_ITERATIONS, 256)
         return try {
-            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            val factory = try {
+                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            } catch (_: java.security.NoSuchAlgorithmException) {
+                // Android 7.0/7.1 (API 24-25) lacks PBKDF2WithHmacSHA256; keep key stretching via HmacSHA1.
+                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
+            }
             factory.generateSecret(spec).encoded
         } catch (_: Exception) {
-            val digest = MessageDigest.getInstance("SHA-256")
-            digest.update(salt)
-            digest.digest(pin.toByteArray(Charsets.UTF_8))
+            hashPinLegacySha256(pin, salt)
         } finally {
             spec.clearPassword()
         }
+    }
+
+    internal fun hashPinLegacySha256(pin: String, salt: ByteArray): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(salt)
+        return digest.digest(pin.toByteArray(Charsets.UTF_8))
     }
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(java.util.Locale.US, it) }

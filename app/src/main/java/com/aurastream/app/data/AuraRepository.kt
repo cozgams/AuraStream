@@ -59,7 +59,11 @@ data class PersistedVaultState(
     val ccTextSize: String = CcTextSize.MEDIUM.name,
     val ccStyle: String = CcStyle.STUDIO.name,
     val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
-    val ccPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+    val ccPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
+    val ccTextScale: Float = 0f,
+    val ccBgOpacity: Float = 0.80f,
+    val ccPosXLandscape: Float = 0.50f,
+    val ccPosYLandscape: Float = 0.86f
 )
 
 class AuraRepository internal constructor(
@@ -160,18 +164,22 @@ class AuraRepository internal constructor(
     )
 
     fun observeNetworkConnectivity(): Flow<NetworkStatus> = callbackFlow {
-        fun snapshot(): NetworkStatus {
-            val status = NetworkStatus(
-                isConnected = queryNetworkAvailable(),
-                isWifi = queryOnWifi()
-            )
+        val ctx = context
+        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        fun snapshot(lostNetwork: Network? = null): NetworkStatus {
+            val status = if (lostNetwork != null && cm != null && runCatching { cm.activeNetwork == lostNetwork }.getOrDefault(false)) {
+                NetworkStatus(isConnected = false, isWifi = false)
+            } else {
+                NetworkStatus(
+                    isConnected = queryNetworkAvailable(),
+                    isWifi = queryOnWifi()
+                )
+            }
             cachedNetworkStatus = status
             cachedNetworkStatusAtNs = System.nanoTime()
             return status
         }
         trySend(snapshot())
-        val ctx = context
-        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (cm == null) {
             awaitClose { }
             return@callbackFlow
@@ -186,7 +194,7 @@ class AuraRepository internal constructor(
             }
 
             override fun onLost(network: Network) {
-                trySend(snapshot())
+                trySend(snapshot(lostNetwork = network))
             }
 
             override fun onUnavailable() {
@@ -501,6 +509,11 @@ class AuraRepository internal constructor(
             .filterNot { "${it.videoId}:${it.epNum}" in completedOfflineKeys }
         val targetUsesDefaultCcPos = target.ccPosX == VoiceSubtitleEngine.DEFAULT_CC_POS_X &&
             target.ccPosY == VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+        val targetUsesDefaultCcScale = target.ccTextScale <= 0f ||
+            kotlin.math.abs(target.ccTextScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.005f
+        val targetUsesDefaultCcLandscapePos = target.ccPosXLandscape == 0.50f &&
+            target.ccPosYLandscape == 0.86f
+        val targetUsesDefaultCcBgOpacity = kotlin.math.abs(target.ccBgOpacity - 0.80f) < 0.008f
         val merged = target.copy(
             likes = target.likes + source.likes,
             favs = target.favs + source.favs,
@@ -519,7 +532,11 @@ class AuraRepository internal constructor(
             ccStyle = if (target.ccStyle == CcStyle.STUDIO.name) source.ccStyle else target.ccStyle,
             ccTextSize = if (target.ccTextSize == CcTextSize.MEDIUM.name) source.ccTextSize else target.ccTextSize,
             ccPosX = if (targetUsesDefaultCcPos) source.ccPosX else target.ccPosX,
-            ccPosY = if (targetUsesDefaultCcPos) source.ccPosY else target.ccPosY
+            ccPosY = if (targetUsesDefaultCcPos) source.ccPosY else target.ccPosY,
+            ccTextScale = if (targetUsesDefaultCcScale && source.ccTextScale > 0f) source.ccTextScale else target.ccTextScale,
+            ccBgOpacity = if (targetUsesDefaultCcBgOpacity) source.ccBgOpacity else target.ccBgOpacity,
+            ccPosXLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosXLandscape else target.ccPosXLandscape,
+            ccPosYLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosYLandscape else target.ccPosYLandscape
         )
         saveVaultState(merged)
         return merged

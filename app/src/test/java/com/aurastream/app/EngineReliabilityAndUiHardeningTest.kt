@@ -1929,7 +1929,7 @@ class EngineReliabilityAndUiHardeningTest {
                 com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, null)
             )
         } finally {
-            epDir.deleteRecursively()
+            runCatching { if (epDir.exists()) epDir.deleteRecursively() }
             com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
         }
     }
@@ -3463,6 +3463,856 @@ class EngineReliabilityAndUiHardeningTest {
             com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(context, testVideoId, testEpNum).delete()
         }
     }
+
+    @Test
+    fun appLockManager_verifiesLegacySha256PinAndSilentlyUpgradesToPbkdf2() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("app_lock_legacy_upgrade_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val lockManager = AppLockManager(context = null, prefs = prefs)
+
+        assertTrue(lockManager.setCustomPin("2580"))
+        val saltHex = prefs.getString("pin_salt", "").orEmpty()
+        val pbkdf2Hex = prefs.getString("pin_hash", "").orEmpty()
+        assertTrue(saltHex.isNotBlank())
+        assertTrue(pbkdf2Hex.isNotBlank())
+
+        val saltBytes = ByteArray(saltHex.length / 2) { i ->
+            saltHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        val legacyHex = lockManager.hashPinLegacySha256("2580", saltBytes)
+            .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+        assertFalse("PBKDF2 hash must differ from legacy single-round SHA-256", pbkdf2Hex == legacyHex)
+
+        // Simulate a PIN hash stored on an older build using legacy SHA-256
+        prefs.edit().putString("pin_hash", legacyHex).commit()
+
+        val now = 1_700_000_000_000L
+        assertEquals(PinVerifyResult.WrongPin(4), lockManager.verifyPin("0000", nowMs = now))
+        assertEquals("Wrong PIN must not modify stored hash", legacyHex, prefs.getString("pin_hash", ""))
+
+        assertEquals(PinVerifyResult.Success, lockManager.verifyPin("2580", nowMs = now + 100L))
+        assertEquals(
+            "Matching legacy SHA-256 PIN must silently upgrade stored pin_hash to PBKDF2",
+            pbkdf2Hex,
+            prefs.getString("pin_hash", "")
+        )
+        assertEquals(PinVerifyResult.Success, lockManager.verifyPin("2580", nowMs = now + 200L))
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    @Test
+    fun auraOkHttpDataSource_ignoresMalformedOptionalRequestHeadersWithoutCrashing() {
+        val payload = "AuraStreamOK".toByteArray(Charsets.UTF_8)
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(payload.toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val ds = AuraOkHttpDataSource.Factory(mockClient)
+            .setUserAgent("AuraStream\nInvalidUA")
+            .createDataSource()
+        val spec = androidx.media3.datasource.DataSpec.Builder()
+            .setUri(android.net.Uri.parse("https://cdn.example.com/ep2.mp4"))
+            .setHttpRequestHeaders(
+                mapOf(
+                    "X-Valid-Header" to "ok",
+                    "X-Bad-Header" to "line1\r\nInjected: yes",
+                    "Bad\nName" to "value"
+                )
+            )
+            .build()
+        try {
+            val length = ds.open(spec)
+            assertEquals(payload.size.toLong(), length)
+            val out = ByteArray(payload.size)
+            val read = ds.read(out, 0, out.size)
+            assertEquals(payload.size, read)
+            assertTrue(payload.contentEquals(out))
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
+    fun voiceSubtitleEngine_splitsLongMultiSentenceCuesIntoReadablePacedBeats() {
+        val denseCue = com.aurastream.app.data.SubtitleCue(
+            startMs = 1_000L,
+            endMs = 7_500L,
+            text = "I told you never to come back here again. You lied to everyone in this family, and now it is way too late to apologize."
+        )
+        val paced = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(listOf(denseCue))
+        assertTrue("Dense multi-sentence cue must split into >= 3 sequential beats, got ${paced.size}", paced.size >= 3)
+        for (i in paced.indices) {
+            val cue = paced[i]
+            val singleLen = cue.text.replace('\n', ' ').trim().length
+            assertTrue("Each beat must stay concise (<= 56 chars), got $singleLen: '${cue.text}'", singleLen <= 56)
+            assertTrue("Each beat must be at most 2 lines, got ${cue.text.lines().size}", cue.text.lines().size <= 2)
+            assertTrue("Each beat must have readable duration >= 1000ms, got ${cue.endMs - cue.startMs}", cue.endMs - cue.startMs >= 1_000L)
+            if (i > 0) {
+                assertTrue("Sequential beats must never overlap", cue.startMs > paced[i - 1].endMs)
+            }
+        }
+        assertEquals(1_000L, paced.first().startMs)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_extendsShortCuesAndBorrowsSlackFromGenerousFollower() {
+        // Cue 0 is rushed (500ms) followed immediately by Cue 1 with generous 4500ms window for a short phrase
+        val cues = listOf(
+            com.aurastream.app.data.SubtitleCue(1_000L, 1_500L, "Wait, do not sign that!"),
+            com.aurastream.app.data.SubtitleCue(1_505L, 6_005L, "Why not?"),
+            com.aurastream.app.data.SubtitleCue(10_000L, 10_600L, "Because he forged every single page.")
+        )
+        val paced = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(cues)
+        assertEquals(3, paced.size)
+        assertTrue(
+            "Rushed cue 0 should borrow slack from generous cue 1 (> 500ms), got ${paced[0].endMs - paced[0].startMs}",
+            paced[0].endMs - paced[0].startMs >= 800L
+        )
+        assertTrue("Non-overlapping boundary preserved", paced[1].startMs > paced[0].endMs)
+        // Cue 2 followed by silence should extend to comfortable ~16 CPS reading floor (>= 2400ms for 36 chars)
+        assertTrue(
+            "Cue followed by silence must extend to comfortable reading duration, got ${paced[2].endMs - paced[2].startMs}",
+            paced[2].endMs - paced[2].startMs >= 2_400L
+        )
+    }
+
+    @Test
+    fun voiceSubtitleEngine_parseWebVttRetroactivelySplitsPreviouslyCachedDenseCues() {
+        val denseVtt = """
+            WEBVTT
+            NOTE Language: Mandarin
+
+            1
+            00:00:01.000 --> 00:00:05.500
+            Tell me right now why you hid the truth from me. I waited three whole years for your answer!
+        """.trimIndent()
+        val (lang, cues) = com.aurastream.app.data.VoiceSubtitleEngine.parseWebVtt(denseVtt)
+        assertEquals("Mandarin", lang)
+        assertTrue("Cached dense VTT cue must retroactively split into >= 2 beats", cues.size >= 2)
+        assertTrue("All parsed beats must be <= 2 lines", cues.all { it.text.lines().size <= 2 })
+    }
+
+    @Test
+    fun subtitleCue_preservesExactMillisecondPrecisionAcrossLongEpisodes() {
+        val trickyTimestamps = listOf(
+            2_679L to 4_123L,
+            600_001L to 602_345L,
+            3_599_999L to 3_602_001L
+        )
+        for ((startMs, endMs) in trickyTimestamps) {
+            val cue = com.aurastream.app.data.SubtitleCue(startMs = startMs, endMs = endMs, text = "Exact cue.")
+            assertEquals("startMs must round-trip without Float truncation", startMs, cue.startMs)
+            assertEquals("endMs must round-trip without Float truncation", endMs, cue.endMs)
+        }
+        val floatCompatCue = com.aurastream.app.data.SubtitleCue(startSec = 1.5f, endSec = 3.25f, text = "Float compat")
+        assertEquals(1_500L, floatCompatCue.startMs)
+        assertEquals(3_250L, floatCompatCue.endMs)
+    }
+
+    @Test
+    fun auraAdsManager_reopenSponsorOfferFromGatePreservesRemainingSecondsAndClearsLaunchState() {
+        com.aurastream.app.data.AuraAdsManager.resetForTesting()
+        try {
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = true
+            com.aurastream.app.data.AuraAdsManager.testNetworkConnectedOverride = true
+            com.aurastream.app.data.AuraAdsManager.testExternalBrowserLauncherOverride = { true }
+
+            val gate = com.aurastream.app.data.AuraAdsManager.activateForcedAdGate(
+                trigger = com.aurastream.app.data.ForcedAdTrigger.EPISODE_TRANSITION,
+                smartlinkUrl = com.aurastream.app.data.AuraAdsManager.DEFAULT_ADSTERRA_SMARTLINK_URL,
+                totalSeconds = 5,
+                nowMs = 10_000L
+            )
+            assertNotNull(gate)
+            // Tick down from 5s -> 2s remaining
+            repeat(3) {
+                assertFalse(com.aurastream.app.data.AuraAdsManager.tickForcedAdBreak(gate!!.sessionId))
+            }
+            assertEquals(2, com.aurastream.app.data.AuraAdsManager.forcedAdBreakFlow.value?.remainingSeconds)
+
+            // Reopen sponsor offer from gate at t=13_000ms
+            assertTrue(com.aurastream.app.data.AuraAdsManager.reopenSponsorOfferFromGate(context = null, nowMs = 13_000L))
+            assertTrue(com.aurastream.app.data.AuraAdsManager.isExternalAdLaunchActiveAt(13_500L))
+
+            // User closes Custom Tab early after 1s (activity == null simulates TAB_HIDDEN)
+            com.aurastream.app.data.AuraAdsManager.onHostActivityResumed(activity = null, nowMs = 14_000L)
+            val resumedGate = com.aurastream.app.data.AuraAdsManager.forcedAdBreakFlow.value
+            assertNotNull(resumedGate)
+            assertTrue(
+                "Reopening sponsor offer must never reset countdown above prior 2s remaining, got ${resumedGate?.remainingSeconds}",
+                (resumedGate?.remainingSeconds ?: 99) <= 2
+            )
+            assertFalse(
+                "Consuming pending external ad session must clear externalAdLaunchStartedAtMs",
+                com.aurastream.app.data.AuraAdsManager.isExternalAdLaunchActiveAt(14_100L)
+            )
+
+            // Returning after >= 2s unlocks cleanly
+            assertTrue(com.aurastream.app.data.AuraAdsManager.reopenSponsorOfferFromGate(context = null, nowMs = 20_000L))
+            com.aurastream.app.data.AuraAdsManager.onHostActivityResumed(activity = null, nowMs = 22_100L)
+            assertNull("Spending full preserved remaining seconds must clear the forced ad gate", com.aurastream.app.data.AuraAdsManager.forcedAdBreakFlow.value)
+        } finally {
+            com.aurastream.app.data.AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun cloudUserSyncRepository_sanitizeSettingsGuardsNaNAndInvalidEnums() {
+        val corrupted = com.aurastream.app.data.CloudUserSettings(
+            uid = "wrong",
+            playbackSpeed = Double.NaN,
+            ccPosX = Double.POSITIVE_INFINITY,
+            ccPosY = Double.NaN,
+            streamQualityMode = "INVALID_Q",
+            downloadQuality = "",
+            themePreference = "NEON_LEGACY",
+            accentColor = "UNKNOWN_COLOR",
+            videoScaleMode = "STRETCHED_OLD"
+        )
+        val clean = com.aurastream.app.data.CloudUserSyncRepository.sanitizeSettings("uid_123", corrupted)
+        assertEquals("uid_123", clean.uid)
+        assertEquals(1.0, clean.playbackSpeed, 0.0001)
+        assertTrue(clean.ccPosX.isFinite() && clean.ccPosX in 0.06..0.94)
+        assertTrue(clean.ccPosY.isFinite() && clean.ccPosY in 0.08..0.92)
+        assertEquals(com.aurastream.app.data.StreamQualityMode.AUTO.name, clean.streamQualityMode)
+        assertEquals(com.aurastream.app.data.DownloadQuality.AUTO.name, clean.downloadQuality)
+        assertEquals(com.aurastream.app.data.ThemePreference.LIGHT.name, clean.themePreference)
+        assertEquals(com.aurastream.app.data.AccentColor.BLUE.name, clean.accentColor)
+        assertEquals(com.aurastream.app.data.VideoScaleMode.SHORTS.name, clean.videoScaleMode)
+    }
+
+    @Test
+    fun auraApiClient_parsePlaybackJsonPreservesDoublePrecisionSubtitles() {
+        val json = """
+            {
+              "playback": {
+                "ep_num": 1,
+                "duration": 720,
+                "title": "Precision Test",
+                "streams": { "main": "https://cdn.example.com/ep1.m3u8" },
+                "subtitles": [
+                  { "startMs": 600001, "endMs": 602345, "text": "Meet me at dawn." }
+                ]
+              }
+            }
+        """.trimIndent()
+        val info = com.aurastream.app.data.AuraApiClient.parsePlaybackJson(9701, 1, json)
+        assertNotNull(info)
+        assertEquals(1, info!!.subtitles.size)
+        assertEquals(600_001L, info.subtitles[0].startMs)
+        assertEquals(602_345L, info.subtitles[0].endMs)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_normalizesEpisodeAbsoluteSecondsOnLaterChunks() {
+        val json = """
+            {
+              "detectedLanguage": "Mandarin Chinese",
+              "cues": [
+                {"startMs": 46.5, "endMs": 49.2, "text": "Stay right where you are."},
+                {"startMs": 50.0, "endMs": 52.8, "text": "Do not move another step."}
+              ]
+            }
+        """.trimIndent()
+        val (lang, cues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
+            rawJson = json,
+            chunkOffsetMs = 45_000L,
+            chunkDurationMs = 30_000L
+        )
+        assertEquals("Mandarin Chinese", lang)
+        assertEquals(2, cues.size)
+        assertEquals(46_500L, cues[0].startMs)
+        assertEquals(49_200L, cues[0].endMs)
+        assertEquals(50_000L, cues[1].startMs)
+        assertEquals(52_800L, cues[1].endMs)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_splitBeatsStayWithinSpokenSpanWithoutCrushingFinalBeat() {
+        val cues = listOf(
+            com.aurastream.app.data.SubtitleCue(
+                startMs = 1_000L,
+                endMs = 3_200L,
+                text = "You hid the will from grandfather. Now give me the keys right now!"
+            ),
+            com.aurastream.app.data.SubtitleCue(
+                startMs = 3_250L,
+                endMs = 5_500L,
+                text = "Never, over my dead body."
+            )
+        )
+        val paced = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(cues)
+        assertTrue("Dense 2-sentence cue + follower must produce >= 3 cues, got ${paced.size}", paced.size >= 3)
+        for (i in 1 until paced.size) {
+            assertTrue(
+                "Cues must remain strictly sequential and non-overlapping at index $i",
+                paced[i].startMs > paced[i - 1].endMs
+            )
+        }
+        val finalSplitBeat = paced[paced.size - 2]
+        val finalSplitDuration = finalSplitBeat.endMs - finalSplitBeat.startMs
+        assertTrue(
+            "Final split beat must not be crushed against the next speaker (>= 500ms), got ${finalSplitDuration}ms",
+            finalSplitDuration >= 500L
+        )
+        assertTrue(
+            "Final split beat must end before the next speaker starts at 3250ms, got ${finalSplitBeat.endMs}",
+            finalSplitBeat.endMs < paced.last().startMs
+        )
+    }
+
+    @Test
+    fun episodeAudioExtractor_trimToFirstAdtsSyncRejectsFalseSyncBytesAndAlignsChainedFrames() {
+        fun buildAdtsFrame(frameLen: Int): ByteArray {
+            val frame = ByteArray(frameLen) { 0x2A }
+            frame[0] = 0xFF.toByte()
+            frame[1] = 0xF1.toByte() // MPEG-4, layer=00, protection_absent=1
+            frame[2] = 0x50.toByte() // AAC-LC, 44.1kHz (idx=4), channel=0
+            frame[3] = (0x80 or ((frameLen ushr 11) and 0x03)).toByte()
+            frame[4] = ((frameLen ushr 3) and 0xFF).toByte()
+            frame[5] = (((frameLen and 0x07) shl 5) or 0x1F).toByte()
+            frame[6] = 0xFC.toByte()
+            return frame
+        }
+
+        val noise = byteArrayOf(
+            0x11,
+            0xFF.toByte(), 0xF7.toByte(), 0x50, 0x00, 0x02, 0x00, 0xFC.toByte(), // invalid layer bits (0xF7)
+            0xFF.toByte(), 0xF1.toByte(), 0x3C, 0x00, 0x02, 0x00, 0xFC.toByte(), // forbidden sampleRateIdx=15 (0x3C)
+            0x33
+        )
+        val frame1 = buildAdtsFrame(24)
+        val frame2 = buildAdtsFrame(24)
+        val combined = noise + frame1 + frame2
+
+        val trimmed = com.aurastream.app.data.EpisodeAudioExtractor.trimToFirstAdtsSync(combined)
+        assertEquals("Should trim leading noise and false sync bytes cleanly", frame1.size + frame2.size, trimmed.size)
+        assertTrue("Trimmed output must start on valid ADTS frame", com.aurastream.app.data.EpisodeAudioExtractor.isRawAdtsAac(trimmed))
+        assertEquals(0xFF, trimmed[0].toInt() and 0xFF)
+        assertEquals(0xF1, trimmed[1].toInt() and 0xFF)
+    }
+
+    @Test
+    fun episodeAudioExtractor_flushesContiguousHlsRunBeforeMissingSegmentGapToPreventSyncDrift() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "hls_gap_test_${System.nanoTime()}").apply { mkdirs() }
+        fun buildAdtsChunk(frames: Int, frameLen: Int = 64): ByteArray {
+            val out = java.io.ByteArrayOutputStream(frames * frameLen)
+            repeat(frames) {
+                val frame = ByteArray(frameLen) { 0x15 }
+                frame[0] = 0xFF.toByte()
+                frame[1] = 0xF1.toByte()
+                frame[2] = 0x50.toByte()
+                frame[3] = (0x80 or ((frameLen ushr 11) and 0x03)).toByte()
+                frame[4] = ((frameLen ushr 3) and 0xFF).toByte()
+                frame[5] = (((frameLen and 0x07) shl 5) or 0x1F).toByte()
+                frame[6] = 0xFC.toByte()
+                out.write(frame)
+            }
+            return out.toByteArray()
+        }
+        try {
+            File(tempDir, "seg0.aac").writeBytes(buildAdtsChunk(frames = 20))
+            // seg1.aac intentionally missing (simulates failed middle segment fetch)
+            File(tempDir, "seg2.aac").writeBytes(buildAdtsChunk(frames = 20))
+            val playlist = File(tempDir, "index.m3u8").apply {
+                writeText(
+                    """
+                    #EXTM3U
+                    #EXT-X-VERSION:3
+                    #EXT-X-TARGETDURATION:5
+                    #EXTINF:5.0,
+                    seg0.aac
+                    #EXTINF:5.0,
+                    seg1.aac
+                    #EXTINF:5.0,
+                    seg2.aac
+                    #EXT-X-ENDLIST
+                    """.trimIndent(),
+                    Charsets.UTF_8
+                )
+            }
+            val emitted = mutableListOf<com.aurastream.app.data.ExtractedAudioChunk>()
+            runBlocking {
+                com.aurastream.app.data.EpisodeAudioExtractor.extractChunks(
+                    context = context,
+                    mediaUrl = "file://${playlist.absolutePath}"
+                ) { chunk ->
+                    emitted.add(chunk)
+                }
+            }
+            assertEquals("Missing mid-window segment must split into 2 zero-drift chunks", 2, emitted.size)
+            assertEquals(0L, emitted[0].offsetMs)
+            assertEquals(5_000L, emitted[0].durationMs)
+            assertEquals("Post-gap chunk must re-anchor at exact seg2 startMs (10000ms)", 10_000L, emitted[1].offsetMs)
+            assertEquals(5_000L, emitted[1].durationMs)
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun auraAdsManager_completingForcedGateClearsPendingExternalAdSession() {
+        com.aurastream.app.data.AuraAdsManager.resetForTesting()
+        try {
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = true
+            com.aurastream.app.data.AuraAdsManager.testNetworkConnectedOverride = true
+            com.aurastream.app.data.AuraAdsManager.testExternalBrowserLauncherOverride = { true }
+
+            val gate = com.aurastream.app.data.AuraAdsManager.activateForcedAdGate(
+                trigger = com.aurastream.app.data.ForcedAdTrigger.EPISODE_TRANSITION,
+                smartlinkUrl = com.aurastream.app.data.AuraAdsManager.DEFAULT_ADSTERRA_SMARTLINK_URL,
+                totalSeconds = 2,
+                nowMs = 10_000L
+            )
+            assertNotNull(gate)
+            assertTrue(com.aurastream.app.data.AuraAdsManager.reopenSponsorOfferFromGate(context = null, nowMs = 10_500L))
+            assertTrue(com.aurastream.app.data.AuraAdsManager.isExternalAdLaunchActiveAt(10_600L))
+
+            // Complete the gate to 0s
+            assertFalse(com.aurastream.app.data.AuraAdsManager.tickForcedAdBreak(gate!!.sessionId))
+            assertTrue(com.aurastream.app.data.AuraAdsManager.tickForcedAdBreak(gate.sessionId))
+            assertNull(com.aurastream.app.data.AuraAdsManager.forcedAdBreakFlow.value)
+            assertFalse(com.aurastream.app.data.AuraAdsManager.isExternalAdLaunchActiveAt(10_700L))
+
+            // Early resume must NOT resurrect a duplicate forced ad break
+            com.aurastream.app.data.AuraAdsManager.onHostActivityResumed(activity = null, nowMs = 11_000L)
+            assertNull(
+                "Completed forced ad break must never be resurrected by stale pendingExternalAdSession",
+                com.aurastream.app.data.AuraAdsManager.forcedAdBreakFlow.value
+            )
+        } finally {
+            com.aurastream.app.data.AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun auraOkHttpDataSource_mergeHeadersCaseInsensitiveReplacesDefaultsCleanly() {
+        val defaults = linkedMapOf(
+            "Referer" to "https://default.example/",
+            "Origin" to "https://default.example",
+            "Accept" to "*/*"
+        )
+        val requestProps = linkedMapOf(
+            "referer" to "https://cdn.example/watch",
+            "X-Custom" to "one"
+        )
+        val dataSpecHeaders = linkedMapOf(
+            "ORIGIN" to "https://cdn.example",
+            "accept" to "video/*",
+            "x-custom" to "two"
+        )
+
+        val merged = com.aurastream.app.data.AuraOkHttpDataSource.mergeHeadersCaseInsensitive(
+            defaults,
+            null,
+            requestProps,
+            emptyMap(),
+            dataSpecHeaders
+        )
+
+        assertEquals(4, merged.size)
+        assertFalse("Old Referer casing must be removed", merged.containsKey("Referer"))
+        assertFalse("Old Origin casing must be removed", merged.containsKey("Origin"))
+        assertFalse("Old Accept casing must be removed", merged.containsKey("Accept"))
+        assertFalse("Old X-Custom casing must be removed", merged.containsKey("X-Custom"))
+        assertEquals("https://cdn.example/watch", merged["referer"])
+        assertEquals("https://cdn.example", merged["ORIGIN"])
+        assertEquals("video/*", merged["accept"])
+        assertEquals("two", merged["x-custom"])
+    }
+
+    @Test
+    fun voiceSubtitleEngine_chunkZeroFailureReportsAccurateCountsWithoutDoubleCounting() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+        com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            val chunk0 = com.aurastream.app.data.ExtractedAudioChunk(
+                index = 0,
+                totalChunks = 2,
+                offsetMs = 0L,
+                durationMs = 15_000L,
+                mimeType = "audio/aac",
+                bytes = ByteArray(256) { 0x11 }
+            )
+            val chunk1 = com.aurastream.app.data.ExtractedAudioChunk(
+                index = 1,
+                totalChunks = 2,
+                offsetMs = 15_000L,
+                durationMs = 15_000L,
+                mimeType = "audio/aac",
+                bytes = ByteArray(256) { 0x22 }
+            )
+
+            // Case 1: Non-transient failure on chunk 0 (single chunk) -> 0 completed, clean error
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = { listOf(chunk0.copy(totalChunks = 1)) }
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                throw IllegalStateException("PERMISSION_DENIED invalid configuration")
+            }
+            val fatalTrack = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = 9901,
+                epNum = 1,
+                mediaUrl = "file:///nonexistent_v227.m3u8",
+                forceRegenerate = true
+            )
+            assertEquals(0, fatalTrack.completedChunks)
+            assertEquals(1, fatalTrack.totalChunks)
+            assertTrue(fatalTrack.cues.isEmpty())
+            assertFalse(fatalTrack.errorMessage.isNullOrBlank())
+
+            // Case 2: Transient failure on chunk 0, success on chunk 1 -> exactly 1 completed, 1 missing, total 2
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = { listOf(chunk0, chunk1) }
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = { c ->
+                if (c.index == 0) {
+                    throw IllegalStateException("503 Service Unavailable")
+                }
+                """{"detectedLanguage":"Mandarin","cues":[{"startMs":1000,"endMs":3000,"text":"Second chunk line."}]}"""
+            }
+            val partialTrack = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = 9902,
+                epNum = 1,
+                mediaUrl = "file:///nonexistent_v227_partial.m3u8",
+                forceRegenerate = true
+            )
+            assertEquals("Only chunk 1 completed", 1, partialTrack.completedChunks)
+            assertEquals("Total chunks must remain 2 without double-counting chunk 0", 2, partialTrack.totalChunks)
+            assertEquals(setOf(0), partialTrack.missingChunkIndices)
+            assertTrue(partialTrack.isPartial)
+            assertEquals(1, partialTrack.cues.size)
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun ccDirectTouchHelpers_clampScaleSnapCenterAndMigrateLegacySize() {
+        // Clamping guards NaN, Inf, zero, negative, below min, and above max
+        assertEquals(
+            com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE,
+            com.aurastream.app.data.VoiceSubtitleEngine.clampCcTextScale(Float.NaN),
+            0.001f
+        )
+        assertEquals(
+            com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE,
+            com.aurastream.app.data.VoiceSubtitleEngine.clampCcTextScale(0f),
+            0.001f
+        )
+        assertEquals(
+            com.aurastream.app.data.VoiceSubtitleEngine.MIN_CC_TEXT_SCALE,
+            com.aurastream.app.data.VoiceSubtitleEngine.clampCcTextScale(0.20f),
+            0.001f
+        )
+        assertEquals(
+            com.aurastream.app.data.VoiceSubtitleEngine.MAX_CC_TEXT_SCALE,
+            com.aurastream.app.data.VoiceSubtitleEngine.clampCcTextScale(4.50f),
+            0.001f
+        )
+
+        // Legacy bucket migration & nearest bucket derivation
+        assertEquals(
+            0.86f,
+            com.aurastream.app.data.VoiceSubtitleEngine.ccTextScaleFromLegacySize(com.aurastream.app.data.CcTextSize.SMALL),
+            0.001f
+        )
+        assertEquals(
+            com.aurastream.app.data.CcTextSize.SMALL,
+            com.aurastream.app.data.VoiceSubtitleEngine.nearestCcTextSize(0.75f)
+        )
+        assertEquals(
+            com.aurastream.app.data.CcTextSize.MEDIUM,
+            com.aurastream.app.data.VoiceSubtitleEngine.nearestCcTextSize(1.00f)
+        )
+        assertEquals(
+            com.aurastream.app.data.CcTextSize.LARGE,
+            com.aurastream.app.data.VoiceSubtitleEngine.nearestCcTextSize(1.65f)
+        )
+
+        // Vector font metric scaling
+        val (fontSp, lineSp) = com.aurastream.app.data.VoiceSubtitleEngine.computeCcFontMetrics(1.5f)
+        assertEquals(21.75f, fontSp, 0.01f)
+        assertTrue("Line height must scale proportionally above font size", lineSp > fontSp)
+
+        // Magnetic snap
+        val (snappedX, didSnapX) = com.aurastream.app.data.VoiceSubtitleEngine.snapCcAxis(0.515f, 0.50f)
+        assertTrue(didSnapX)
+        assertEquals(0.50f, snappedX, 0.001f)
+
+        val (freeX, didFreeSnapX) = com.aurastream.app.data.VoiceSubtitleEngine.snapCcAxis(0.62f, 0.50f)
+        assertFalse(didFreeSnapX)
+        assertEquals(0.62f, freeX, 0.001f)
+    }
+
+    @Test
+    fun auraViewModel_persistsCcTransformAndMigratesLegacyTextSize() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(context)
+        // Legacy vault saved only ccTextSize=LARGE with unset ccTextScale (0f)
+        repo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                ccTextSize = com.aurastream.app.data.CcTextSize.LARGE.name,
+                ccTextScale = 0f,
+                ccPosX = 0.40f,
+                ccPosY = 0.30f
+            )
+        )
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+        assertEquals(1.17f, vm.uiState.value.ccTextScale, 0.001f)
+        assertEquals(0.40f, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(0.30f, vm.uiState.value.ccPosY, 0.001f)
+
+        // Direct pinch + drag transform clamps and derives cloud bucket cleanly
+        vm.setCcTransform(x = 1.4f, y = -0.2f, scale = 1.72f, persist = true)
+        assertEquals(0.94f, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(0.08f, vm.uiState.value.ccPosY, 0.001f)
+        assertEquals(1.72f, vm.uiState.value.ccTextScale, 0.001f)
+        assertEquals(com.aurastream.app.data.CcTextSize.LARGE, vm.uiState.value.ccTextSize)
+
+        // Double-tap / Reset restores both position and scale
+        vm.resetCcTransform(showFeedback = false)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, vm.uiState.value.ccPosY, 0.001f)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE, vm.uiState.value.ccTextScale, 0.001f)
+        assertEquals(com.aurastream.app.data.CcTextSize.MEDIUM, vm.uiState.value.ccTextSize)
+    }
+
+    @Test
+    fun ccDirectTouchHelpers_snapCcScaleWithDetentEscapesSlowlyWithoutSticking() {
+        var rawScale = 1.00f
+        // Simulate slow incremental pinch out (0.8% per frame) from 1.00f
+        repeat(6) {
+            rawScale = com.aurastream.app.data.VoiceSubtitleEngine.clampCcTextScale(rawScale * 1.008f)
+        }
+        val (escapedScale, stillSnapped) = com.aurastream.app.data.VoiceSubtitleEngine.snapCcScaleWithDetent(rawScale)
+        assertFalse("Slow pinch using unsnapped rawScale must escape the 100% detent", stillSnapped)
+        assertTrue("Escaped scale must exceed 1.032f", escapedScale > 1.032f)
+
+        // Inside detent window -> snaps cleanly to 1.00f
+        val (detentScale, didSnap) = com.aurastream.app.data.VoiceSubtitleEngine.snapCcScaleWithDetent(1.018f)
+        assertTrue(didSnap)
+        assertEquals(1.00f, detentScale, 0.001f)
+    }
+
+    @Test
+    fun auraViewModel_shouldDeferInboundCloudSettingsProtectsLocalEdits() {
+        assertTrue(
+            "Active pending upload must defer stale inbound snapshot",
+            com.aurastream.app.ui.AuraViewModel.shouldDeferInboundCloudSettings(
+                nowMs = 10_000L,
+                uploadActive = true,
+                lastLocalEditMs = 0L
+            )
+        )
+        assertTrue(
+            "Recent local edit within 1.5s window must defer stale inbound snapshot",
+            com.aurastream.app.ui.AuraViewModel.shouldDeferInboundCloudSettings(
+                nowMs = 10_800L,
+                uploadActive = false,
+                lastLocalEditMs = 10_000L
+            )
+        )
+        assertFalse(
+            "Settled edit past 1.5s window must allow inbound cloud settings",
+            com.aurastream.app.ui.AuraViewModel.shouldDeferInboundCloudSettings(
+                nowMs = 11_600L,
+                uploadActive = false,
+                lastLocalEditMs = 10_000L
+            )
+        )
+        assertFalse(
+            "Sign-out / fresh session (lastLocalEditMs == 0) must accept cloud settings immediately",
+            com.aurastream.app.ui.AuraViewModel.shouldDeferInboundCloudSettings(
+                nowMs = 10_000L,
+                uploadActive = false,
+                lastLocalEditMs = 0L
+            )
+        )
+    }
+
+    @Test
+    fun auraViewModel_ccStyleUpdateAndResetIdempotencyWorkCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(context)
+        repo.saveVaultState(com.aurastream.app.data.PersistedVaultState())
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+
+        vm.setCcStyle(com.aurastream.app.data.CcStyle.CINEMA)
+        assertEquals(com.aurastream.app.data.CcStyle.CINEMA, vm.uiState.value.ccStyle)
+
+        vm.resetCcTransform(showFeedback = false)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE, vm.uiState.value.ccTextScale, 0.001f)
+    }
+
+    @Test
+    fun episodeAudioExtractor_resolveDecryptedHlsSegmentBytesNeverReturnsCiphertextOnFailure() {
+        val rawPlain = "HELLO-HLS-AUDIO-PAYLOAD-12345678".toByteArray(Charsets.UTF_8)
+        // Unencrypted segment passes through untouched
+        val passthrough = com.aurastream.app.data.EpisodeAudioExtractor.resolveDecryptedHlsSegmentBytes(
+            rawBytes = rawPlain,
+            keyUri = null,
+            keyBytes = null,
+            ivHex = null,
+            sequenceNumber = 1L
+        )
+        assertTrue(passthrough != null && passthrough.contentEquals(rawPlain))
+
+        // Missing or wrong-sized key for an encrypted segment must return null (never ciphertext)
+        assertNull(
+            com.aurastream.app.data.EpisodeAudioExtractor.resolveDecryptedHlsSegmentBytes(
+                rawBytes = rawPlain,
+                keyUri = "https://cdn.example.com/key.bin",
+                keyBytes = null,
+                ivHex = null,
+                sequenceNumber = 1L
+            )
+        )
+        assertNull(
+            com.aurastream.app.data.EpisodeAudioExtractor.resolveDecryptedHlsSegmentBytes(
+                rawBytes = rawPlain,
+                keyUri = "https://cdn.example.com/key.bin",
+                keyBytes = ByteArray(8) { 1 },
+                ivHex = null,
+                sequenceNumber = 1L
+            )
+        )
+
+        // Valid AES-128 round-trip decrypts cleanly; corrupt ciphertext returns null
+        val keyBytes = ByteArray(16) { (it + 1).toByte() }
+        val iv = ByteArray(16).apply { this[15] = 7 }
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+            javax.crypto.spec.IvParameterSpec(iv)
+        )
+        val encrypted = cipher.doFinal(rawPlain)
+        val decrypted = com.aurastream.app.data.EpisodeAudioExtractor.resolveDecryptedHlsSegmentBytes(
+            rawBytes = encrypted,
+            keyUri = "https://cdn.example.com/key.bin",
+            keyBytes = keyBytes,
+            ivHex = null,
+            sequenceNumber = 7L
+        )
+        assertTrue(decrypted != null && decrypted.contentEquals(rawPlain))
+
+        val corrupted = encrypted.copyOf().apply { this[lastIndex] = (this[lastIndex].toInt() xor 0xFF).toByte() }
+        assertNull(
+            com.aurastream.app.data.EpisodeAudioExtractor.resolveDecryptedHlsSegmentBytes(
+                rawBytes = corrupted,
+                keyUri = "https://cdn.example.com/key.bin",
+                keyBytes = keyBytes,
+                ivHex = null,
+                sequenceNumber = 7L
+            )
+        )
+    }
+
+    @Test
+    fun auraAdsManager_reopenSponsorOfferFromGateRejectsStaleCompletedSession() {
+        AuraAdsManager.resetForTesting()
+        try {
+            AuraAdsManager.testAdsEnabledOverride = true
+            AuraAdsManager.testNetworkConnectedOverride = true
+            AuraAdsManager.testAdsterraSmartlinkUrlOverride = "https://example.com/smartlink"
+
+            val gate = AuraAdsManager.activateForcedAdGate(
+                trigger = com.aurastream.app.data.ForcedAdTrigger.VIDEO_WATCH,
+                smartlinkUrl = "https://example.com/smartlink",
+                totalSeconds = 1,
+                nowMs = 10_000L
+            )
+            assertNotNull(gate)
+            // Simulate countdown completing while external offer launch is in flight
+            AuraAdsManager.testExternalBrowserLauncherOverride = {
+                AuraAdsManager.tickForcedAdBreak(gate!!.sessionId)
+                true
+            }
+            val reopened = AuraAdsManager.reopenSponsorOfferFromGate(nowMs = 10_500L)
+            assertFalse("Reopen must reject a gate that completed mid-launch", reopened)
+            assertFalse(
+                "Must not leave a stale external ad launch timestamp after gate completion",
+                AuraAdsManager.isExternalAdLaunchActiveAt(10_500L)
+            )
+        } finally {
+            AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun ccLayoutEditor_nudgeClampsAndSaveAppliesStyleTransformAtomically() {
+        val (leftX, leftY) = com.aurastream.app.ui.screens.nudgeCcPosition(0.08f, 0.50f, -0.50f, 0f)
+        assertEquals(0.06f, leftX, 0.001f)
+        assertEquals(0.50f, leftY, 0.001f)
+
+        val (downX, downY) = com.aurastream.app.ui.screens.nudgeCcPosition(0.50f, 0.85f, 0f, 0.50f)
+        assertEquals(0.50f, downX, 0.001f)
+        assertEquals(0.92f, downY, 0.001f)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(context, accountKey = "cc_editor_${System.nanoTime()}")
+        repo.saveVaultState(com.aurastream.app.data.PersistedVaultState())
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+
+        vm.openCcLayoutEditor(
+            previewVideoId = 42,
+            previewEpNum = 3,
+            previewStreamUrl = "https://cdn.example.com/ep3.m3u8",
+            previewTitle = "Test Drama"
+        )
+        val top = vm.uiState.value.subScreenStack.lastOrNull() as? com.aurastream.app.ui.SubScreen.CcLayoutEditor
+        assertNotNull("openCcLayoutEditor must push SubScreen.CcLayoutEditor", top)
+        assertEquals(42, top?.previewVideoId)
+        assertEquals(3, top?.previewEpNum)
+
+        vm.applyCcEditorDraft(
+            style = com.aurastream.app.data.CcStyle.HIGH_CONTRAST,
+            x = 0.35f,
+            y = 0.62f,
+            scale = 1.45f
+        )
+        assertTrue(vm.uiState.value.ccEnabled)
+        assertEquals(com.aurastream.app.data.CcStyle.HIGH_CONTRAST, vm.uiState.value.ccStyle)
+        assertEquals(0.35f, vm.uiState.value.ccPosX, 0.001f)
+        assertEquals(0.62f, vm.uiState.value.ccPosY, 0.001f)
+        assertEquals(1.45f, vm.uiState.value.ccTextScale, 0.001f)
+        assertEquals(com.aurastream.app.data.CcTextSize.LARGE, vm.uiState.value.ccTextSize)
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    @Test
+    fun ccLayoutEditor_resolveEditorResizeModeMatchesVideoScaleMode() {
+        assertEquals(
+            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT,
+            com.aurastream.app.ui.screens.resolveEditorResizeMode(VideoScaleMode.FIT)
+        )
+        assertEquals(
+            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+            com.aurastream.app.ui.screens.resolveEditorResizeMode(VideoScaleMode.SHORTS)
+        )
+        assertEquals(
+            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL,
+            com.aurastream.app.ui.screens.resolveEditorResizeMode(VideoScaleMode.FILL)
+        )
+    }
 }
+
+
+
+
 
 

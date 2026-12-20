@@ -17,6 +17,7 @@ import okhttp3.Response
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.util.Locale
 import kotlin.math.min
 
 /**
@@ -194,9 +195,11 @@ class AuraOkHttpDataSource private constructor(
                     var total = 0
                     while (total < maxErrBytes) {
                         val n = stream.read(buf, 0, minOf(buf.size, maxErrBytes - total))
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        total += n
+                        if (n == -1) break
+                        if (n > 0) {
+                            out.write(buf, 0, n)
+                            total += n
+                        }
                     }
                     out.toByteArray()
                 }
@@ -295,18 +298,22 @@ class AuraOkHttpDataSource private constructor(
 
     private fun buildRequest(dataSpec: DataSpec): Request {
         val builder = Request.Builder().url(dataSpec.uri.toString())
-        val mergedHeaders = LinkedHashMap<String, String>()
-        defaultRequestProperties?.snapshot?.let { mergedHeaders.putAll(it) }
-        mergedHeaders.putAll(requestProperties.snapshot)
-        mergedHeaders.putAll(dataSpec.httpRequestHeaders)
+        val mergedHeaders = mergeHeadersCaseInsensitive(
+            defaultRequestProperties?.snapshot,
+            requestProperties.snapshot,
+            dataSpec.httpRequestHeaders
+        )
 
         var hasUserAgent = false
         for ((key, value) in mergedHeaders) {
-            if (key.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
-            builder.header(key, value)
+            val applied = runCatching { builder.header(key, value) }.isSuccess
+            if (applied && key.equals("User-Agent", ignoreCase = true)) {
+                hasUserAgent = true
+            }
         }
-        if (!hasUserAgent && !userAgent.isNullOrBlank()) {
-            builder.header("User-Agent", userAgent)
+        val ua = userAgent
+        if (!hasUserAgent && !ua.isNullOrBlank()) {
+            runCatching { builder.header("User-Agent", ua) }
         }
 
         if (dataSpec.position != 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
@@ -410,5 +417,25 @@ class AuraOkHttpDataSource private constructor(
         val slashIdx = header.lastIndexOf('/')
         if (slashIdx < 0 || slashIdx + 1 >= header.length) return C.LENGTH_UNSET.toLong()
         return header.substring(slashIdx + 1).trim().toLongOrNull() ?: C.LENGTH_UNSET.toLong()
+    }
+
+    companion object {
+        internal fun mergeHeadersCaseInsensitive(vararg sources: Map<String, String>?): LinkedHashMap<String, String> {
+            val result = LinkedHashMap<String, String>()
+            val canonicalKeyByLower = HashMap<String, String>()
+            for (source in sources) {
+                if (source.isNullOrEmpty()) continue
+                for ((key, value) in source) {
+                    val lower = key.lowercase(Locale.ROOT)
+                    val existing = canonicalKeyByLower[lower]
+                    if (existing != null && existing != key) {
+                        result.remove(existing)
+                    }
+                    canonicalKeyByLower[lower] = key
+                    result[key] = value
+                }
+            }
+            return result
+        }
     }
 }

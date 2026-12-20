@@ -79,16 +79,22 @@ data class PlayInfo(
 
 @Serializable
 data class SubtitleCue(
-    val startSec: Float,
-    val endSec: Float,
+    val startSec: Double,
+    val endSec: Double,
     val text: String
 ) {
-    val startMs: Long get() = (startSec * 1000f).toLong()
-    val endMs: Long get() = (endSec * 1000f).toLong()
+    val startMs: Long get() = Math.round(startSec * 1000.0)
+    val endMs: Long get() = Math.round(endSec * 1000.0)
+
+    constructor(startSec: Float, endSec: Float, text: String) : this(
+        startSec = startSec.toDouble(),
+        endSec = endSec.toDouble(),
+        text = text
+    )
 
     constructor(startMs: Long, endMs: Long, text: String) : this(
-        startSec = startMs / 1000f,
-        endSec = endMs / 1000f,
+        startSec = startMs / 1000.0,
+        endSec = endMs / 1000.0,
         text = text
     )
 }

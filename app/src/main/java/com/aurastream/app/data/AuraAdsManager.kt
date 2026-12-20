@@ -68,6 +68,7 @@ private data class PendingExternalAdSession(
     val trigger: ForcedAdTrigger,
     val smartlinkUrl: String,
     val launchedAtMs: Long,
+    val requiredViewSecondsOverride: Int = trigger.requiredViewSeconds,
     @Volatile var pageLoadedConfirmed: Boolean = false
 )
 
@@ -156,6 +157,9 @@ object AuraAdsManager {
 
     private val _isPlaybackPausedByAdFlow = MutableStateFlow(false)
     val isPlaybackPausedByAdFlow: StateFlow<Boolean> = _isPlaybackPausedByAdFlow.asStateFlow()
+
+    private val _isExternalAdLaunchActiveFlow = MutableStateFlow(false)
+    val isExternalAdLaunchActiveFlow: StateFlow<Boolean> = _isExternalAdLaunchActiveFlow.asStateFlow()
 
     @Volatile
     private var pendingExternalAdSession: PendingExternalAdSession? = null
@@ -806,6 +810,7 @@ object AuraAdsManager {
             } else {
                 lastExternalAdClickAtMs = nowMs
                 externalAdLaunchStartedAtMs = nowMs
+                _isExternalAdLaunchActiveFlow.value = true
                 true
             }
         }
@@ -820,6 +825,7 @@ object AuraAdsManager {
                 }
                 if (externalAdLaunchStartedAtMs == nowMs) {
                     externalAdLaunchStartedAtMs = previousLaunchStartedAtMs
+                    _isExternalAdLaunchActiveFlow.value = isExternalAdLaunchActiveAt(nowMs)
                 }
             }
         }
@@ -1090,6 +1096,7 @@ object AuraAdsManager {
     fun detachActivity(activity: Activity) {
         if (currentActivityRef?.get() === activity) {
             currentActivityRef = null
+            _isInPipModeFlow.value = false
         }
     }
 
@@ -1179,20 +1186,24 @@ object AuraAdsManager {
         }
         if (!isAdsEnabled) return
         val activeSession = synchronized(pacingLock) {
-            if (activity != null) {
+            val session = pendingExternalAdSession.also { pendingExternalAdSession = null }
+            if (activity != null || session != null) {
                 externalAdLaunchStartedAtMs = 0L
+                _isExternalAdLaunchActiveFlow.value = false
             }
-            pendingExternalAdSession.also { pendingExternalAdSession = null }
+            session
         }
         if (activeSession != null) {
             val elapsedMs = (nowMs - activeSession.launchedAtMs).coerceAtLeast(0L)
-            val requiredMs = activeSession.trigger.requiredViewSeconds * 1000L
+            val requiredSec = activeSession.requiredViewSecondsOverride.coerceAtLeast(1)
+            val requiredMs = requiredSec * 1000L
             if (elapsedMs >= requiredMs) {
                 completedForcedAdsCount.incrementAndGet()
                 clearForcedAdGate()
             } else {
-                val remainingSec = (activeSession.trigger.requiredViewSeconds - (elapsedMs / 1000L).toInt())
-                    .coerceIn(3, activeSession.trigger.requiredViewSeconds)
+                val minRemainingFloor = minOf(3, requiredSec)
+                val remainingSec = (requiredSec - (elapsedMs / 1000L).toInt())
+                    .coerceIn(minRemainingFloor, requiredSec)
                 activateForcedAdGate(
                     trigger = activeSession.trigger,
                     smartlinkUrl = activeSession.smartlinkUrl,
@@ -1213,8 +1224,8 @@ object AuraAdsManager {
         externalBrowserOpened: Boolean = false,
         returnedEarly: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
-    ): ForcedAdBreakState? {
-        if (!isAdsEnabled) return null
+    ): ForcedAdBreakState? = synchronized(pacingLock) {
+        if (!isAdsEnabled) return@synchronized null
         val safeSeconds = totalSeconds.coerceIn(1, 30)
         val state = ForcedAdBreakState(
             sessionId = forcedAdSessionSeq.incrementAndGet(),
@@ -1228,16 +1239,16 @@ object AuraAdsManager {
         )
         _forcedAdBreakFlow.value = state
         _isPlaybackPausedByAdFlow.value = true
-        return state
+        state
     }
 
-    fun tickForcedAdBreak(sessionId: Long): Boolean {
-        val current = _forcedAdBreakFlow.value ?: return false
-        if (current.sessionId != sessionId) return false
+    fun tickForcedAdBreak(sessionId: Long): Boolean = synchronized(pacingLock) {
+        val current = _forcedAdBreakFlow.value ?: return@synchronized false
+        if (current.sessionId != sessionId) return@synchronized false
         val nextRemaining = (current.remainingSeconds - 1).coerceAtLeast(0)
-        return if (nextRemaining <= 0) {
+        if (nextRemaining <= 0) {
             completedForcedAdsCount.incrementAndGet()
-            clearForcedAdGate()
+            clearForcedAdGateLocked()
             true
         } else {
             _forcedAdBreakFlow.value = current.copy(remainingSeconds = nextRemaining)
@@ -1250,35 +1261,59 @@ object AuraAdsManager {
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         if (!isAdsEnabled) return false
-        val currentGate = _forcedAdBreakFlow.value ?: return false
+        val currentGate = synchronized(pacingLock) { _forcedAdBreakFlow.value } ?: return false
         val targetCtx = resolveActiveActivity(context) ?: context ?: appContext
         if (!isNetworkAvailableForAd(targetCtx)) return false
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = targetCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
+        return if (launchedUrl != null) {
             synchronized(pacingLock) {
+                val activeGate = _forcedAdBreakFlow.value
+                if (activeGate == null || activeGate.sessionId != currentGate.sessionId) {
+                    return@synchronized false
+                }
                 lastShownAtMs = nowMs
-                recordPendingExternalForcedAdLocked(currentGate.trigger, launchedUrl, nowMs)
+                val preservedRemainingSec = activeGate.remainingSeconds
+                    .coerceIn(1, activeGate.trigger.requiredViewSeconds)
+                recordPendingExternalForcedAdLocked(
+                    trigger = activeGate.trigger,
+                    launchedUrl = launchedUrl,
+                    nowMs = nowMs,
+                    requiredViewSecondsOverride = preservedRemainingSec
+                )
+                true
             }
-            return true
+        } else {
+            false
         }
-        return false
     }
 
     private fun clearForcedAdGate() {
+        synchronized(pacingLock) {
+            clearForcedAdGateLocked()
+        }
+    }
+
+    private fun clearForcedAdGateLocked() {
         _forcedAdBreakFlow.value = null
         _isPlaybackPausedByAdFlow.value = false
+        pendingExternalAdSession = null
+        externalAdLaunchStartedAtMs = 0L
+        _isExternalAdLaunchActiveFlow.value = false
     }
 
     private fun recordPendingExternalForcedAdLocked(
         trigger: ForcedAdTrigger,
         launchedUrl: String,
-        nowMs: Long
+        nowMs: Long,
+        requiredViewSecondsOverride: Int = trigger.requiredViewSeconds
     ) {
         externalAdLaunchStartedAtMs = nowMs
+        _isExternalAdLaunchActiveFlow.value = true
         pendingExternalAdSession = PendingExternalAdSession(
             trigger = trigger,
             smartlinkUrl = launchedUrl,
-            launchedAtMs = nowMs
+            launchedAtMs = nowMs,
+            requiredViewSecondsOverride = requiredViewSecondsOverride.coerceAtLeast(1)
         )
     }
 
@@ -1572,6 +1607,7 @@ object AuraAdsManager {
         _isPlaybackPausedByAdFlow.value = false
         pendingExternalAdSession = null
         externalAdLaunchStartedAtMs = 0L
+        _isExternalAdLaunchActiveFlow.value = false
         lastAppBackgroundedAtMs = 0L
         initialized.set(false)
         lastShownAtMs = 0L

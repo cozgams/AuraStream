@@ -1,0 +1,290 @@
+package com.aurastream.app.ui
+
+import android.content.Context
+import androidx.lifecycle.viewModelScope
+import com.aurastream.app.data.AccentColor
+import com.aurastream.app.data.ApiKeyRoutingMode
+import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.CcStyle
+import com.aurastream.app.data.CcTextSize
+import com.aurastream.app.data.CloudUserSettings
+import com.aurastream.app.data.CloudUserSyncRepository
+import com.aurastream.app.data.DownloadQuality
+import com.aurastream.app.data.GeminiApiKeyPool
+import com.aurastream.app.data.StreamQualityMode
+import com.aurastream.app.data.ThemePreference
+import com.aurastream.app.data.VideoScaleMode
+import com.aurastream.app.data.VoiceSubtitleEngine
+import com.aurastream.app.ui.screens.clampCcBgOpacity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal fun AuraViewModel.markOnboardingSeenLocallyImpl(appCtx: Context) {
+    onboardingCompletedLocal = true
+    runCatching {
+        appCtx.applicationContext
+            .getSharedPreferences(AuraViewModel.ONBOARDING_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(onboardingSeenKey, true)
+            .apply()
+    }
+}
+
+internal fun AuraViewModel.buildCloudSettingsSnapshotImpl(uid: String): CloudUserSettings {
+    val st = _uiState.value
+    val routing = GeminiApiKeyPool.stateFlow.value.routingMode.name
+    return CloudUserSettings(
+        uid = uid,
+        email = accountEmail.orEmpty(),
+        displayName = st.userProfile?.nickname.orEmpty().ifBlank { accountDisplayName },
+        routingMode = routing,
+        ccEnabled = st.ccEnabled,
+        ccTextSize = st.ccTextSize.name,
+        ccStyle = st.ccStyle.name,
+        ccPosX = st.ccPosX.toDouble(),
+        ccPosY = st.ccPosY.toDouble(),
+        ccTextScale = VoiceSubtitleEngine.clampCcTextScale(st.ccTextScale).toDouble(),
+        ccBgOpacity = clampCcBgOpacity(st.ccBgOpacity).toDouble(),
+        ccPosXLandscape = st.ccPosXLandscape.toDouble(),
+        ccPosYLandscape = st.ccPosYLandscape.toDouble(),
+        playbackSpeed = st.playbackSpeed.toDouble(),
+        streamQualityMode = st.streamQualityMode.name,
+        downloadQuality = st.downloadQuality.name,
+        themePreference = st.themePreference.name,
+        accentColor = st.accentColor.name,
+        autoSkipIntroSec = st.autoSkipIntroSec,
+        fullEpisodePreCache = st.fullEpisodePreCache,
+        nextEpisodePreload = st.nextEpisodePreload,
+        stopAfterOneEp = st.stopAfterOneEp,
+        loopSingleEpisode = st.loopSingleEpisode,
+        muteOnStartup = st.muteOnStartup,
+        pictureInPictureEnabled = st.pictureInPictureEnabled,
+        wifiOnlyDownload = st.wifiOnlyDownload,
+        autoDownloadNext = st.autoDownloadNext,
+        autoDeleteWatched = st.autoDeleteWatched,
+        videoScaleMode = st.videoScaleMode.name,
+        onboardingCompleted = onboardingCompletedLocal
+    )
+}
+
+internal fun AuraViewModel.attachFirebaseUidIfNeededImpl(uid: String) {
+    val cleanUid = uid.trim()
+    if (cleanUid.isEmpty() || authMode != AuthMode.GOOGLE) return
+    if (activeFirebaseUid == cleanUid && _uiState.value.isCloudSyncActive) return
+    activeFirebaseUid = cleanUid
+    val appCtx = repository.appContext ?: return
+    startCloudSyncIfAuthenticated(appCtx, cleanUid)
+}
+
+internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
+    if (suppressCloudUpload) return
+    lastLocalSettingsEditMs = System.currentTimeMillis()
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+    val repo = cloudSyncRepo ?: return
+    cloudSettingsUploadJob?.cancel()
+    cloudSettingsUploadJob = viewModelScope.launch {
+        delay(450L)
+        repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+    }
+}
+
+internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: CloudUserSettings) {
+    if (AuraViewModel.shouldDeferInboundCloudSettings(
+            nowMs = System.currentTimeMillis(),
+            uploadActive = cloudSettingsUploadJob?.isActive == true,
+            lastLocalEditMs = lastLocalSettingsEditMs
+        )
+    ) {
+        return
+    }
+    suppressCloudUpload = true
+    try {
+        val (safeX, safeY) = VoiceSubtitleEngine.clampCcPosition(
+            cloud.ccPosX.toFloat(),
+            cloud.ccPosY.toFloat()
+        )
+        val parsedRouting = runCatching { ApiKeyRoutingMode.valueOf(cloud.routingMode) }.getOrNull()
+        if (parsedRouting != null && GeminiApiKeyPool.stateFlow.value.routingMode != parsedRouting) {
+            GeminiApiKeyPool.setRoutingMode(appCtx, parsedRouting)
+        }
+        if (cloud.onboardingCompleted) {
+            markOnboardingSeenLocally(appCtx)
+        }
+        _uiState.update { st ->
+            val resolvedSpeed = if (cloud.playbackSpeed.isFinite()) {
+                cloud.playbackSpeed.toFloat().coerceIn(0.5f, 3.0f)
+            } else {
+                st.playbackSpeed
+            }
+            val resolvedScale = runCatching { VideoScaleMode.valueOf(cloud.videoScaleMode) }
+                .getOrDefault(st.videoScaleMode)
+            val resolvedCcSize = runCatching { CcTextSize.valueOf(cloud.ccTextSize) }
+                .getOrDefault(st.ccTextSize)
+            val resolvedCcStyle = runCatching { CcStyle.valueOf(cloud.ccStyle) }
+                .getOrDefault(st.ccStyle)
+            val resolvedTheme = runCatching { ThemePreference.valueOf(cloud.themePreference) }
+                .getOrDefault(st.themePreference)
+            val resolvedAccent = runCatching { AccentColor.valueOf(cloud.accentColor) }
+                .getOrDefault(st.accentColor)
+            val resolvedStreamQ = runCatching { StreamQualityMode.valueOf(cloud.streamQualityMode) }
+                .getOrDefault(st.streamQualityMode)
+            val resolvedDownQ = runCatching { DownloadQuality.valueOf(cloud.downloadQuality) }
+                .getOrDefault(st.downloadQuality)
+            val preferHevcNow = when (resolvedStreamQ) {
+                StreamQualityMode.HIGH -> true
+                StreamQualityMode.DATA_SAVER -> false
+                StreamQualityMode.AUTO -> st.preferHevc
+            }
+            api.preferHevc = preferHevcNow
+            val cloudScale = cloud.ccTextScale?.takeIf { it.isFinite() }?.let {
+                VoiceSubtitleEngine.clampCcTextScale(it.toFloat())
+            }
+            val resolvedCcScale = cloudScale ?: if (resolvedCcSize == VoiceSubtitleEngine.nearestCcTextSize(st.ccTextScale)) {
+                st.ccTextScale
+            } else {
+                VoiceSubtitleEngine.ccTextScaleFromLegacySize(resolvedCcSize)
+            }
+            val resolvedCcBgOpacity = cloud.ccBgOpacity?.takeIf { it.isFinite() }?.let {
+                clampCcBgOpacity(it.toFloat())
+            } ?: st.ccBgOpacity
+            val rawLandX = cloud.ccPosXLandscape?.takeIf { it.isFinite() }?.toFloat() ?: st.ccPosXLandscape
+            val rawLandY = cloud.ccPosYLandscape?.takeIf { it.isFinite() }?.toFloat() ?: st.ccPosYLandscape
+            val (safeLandX, safeLandY) = VoiceSubtitleEngine.clampCcPosition(rawLandX, rawLandY)
+            st.copy(
+                ccEnabled = cloud.ccEnabled,
+                ccTextSize = resolvedCcSize,
+                ccStyle = resolvedCcStyle,
+                ccPosX = safeX,
+                ccPosY = safeY,
+                ccTextScale = resolvedCcScale,
+                ccBgOpacity = resolvedCcBgOpacity,
+                ccPosXLandscape = safeLandX,
+                ccPosYLandscape = safeLandY,
+                playbackSpeed = resolvedSpeed,
+                streamQualityMode = resolvedStreamQ,
+                preferHevc = preferHevcNow,
+                downloadQuality = resolvedDownQ,
+                themePreference = resolvedTheme,
+                accentColor = resolvedAccent,
+                autoSkipIntroSec = cloud.autoSkipIntroSec.coerceIn(0, 90),
+                fullEpisodePreCache = cloud.fullEpisodePreCache,
+                nextEpisodePreload = cloud.nextEpisodePreload,
+                stopAfterOneEp = cloud.stopAfterOneEp,
+                loopSingleEpisode = cloud.loopSingleEpisode,
+                muteOnStartup = cloud.muteOnStartup,
+                pictureInPictureEnabled = cloud.pictureInPictureEnabled,
+                wifiOnlyDownload = cloud.wifiOnlyDownload,
+                autoDownloadNext = cloud.autoDownloadNext,
+                autoDeleteWatched = cloud.autoDeleteWatched,
+                videoScaleMode = resolvedScale,
+                showApiKeyOnboardingSheet = if (cloud.onboardingCompleted) false else st.showApiKeyOnboardingSheet
+            )
+        }
+        saveLocalOnly()
+    } finally {
+        suppressCloudUpload = false
+    }
+}
+
+internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, uid: String) {
+    cloudSyncInitJob?.cancel()
+    cloudSettingsJob?.cancel()
+    cloudApiKeysJob?.cancel()
+    cloudSyncInitJob = viewModelScope.launch(Dispatchers.IO) {
+        val repo = runCatching { CloudUserSyncRepository(appCtx) }.getOrNull() ?: return@launch
+        withContext(Dispatchers.Main.immediate) {
+            if (!isActive || activeFirebaseUid != uid || authMode != AuthMode.GOOGLE) return@withContext
+            cloudSyncRepo = repo
+            _uiState.update { it.copy(isCloudSyncActive = true) }
+
+            val cloudReportedOnboardingDone = AtomicBoolean(false)
+            cloudSettingsJob?.cancel()
+            cloudSettingsJob = viewModelScope.launch {
+            var seededInitial = false
+            repo.observeUserSettings(uid).collect { result ->
+                result.onSuccess { cloud ->
+                    if (!_uiState.value.isCloudSyncActive) {
+                        _uiState.update { it.copy(isCloudSyncActive = true) }
+                    }
+                    if (cloud == null) {
+                        if (!seededInitial) {
+                            seededInitial = true
+                            repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+                        }
+                    } else {
+                        seededInitial = true
+                        cloudReportedOnboardingDone.set(cloud.onboardingCompleted)
+                        applyCloudUserSettings(appCtx, cloud)
+                    }
+                }.onFailure { err ->
+                    val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
+                    if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                        code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED
+                    ) {
+                        _uiState.update { it.copy(isCloudSyncActive = false) }
+                    }
+                }
+            }
+        }
+
+        cloudApiKeysJob?.cancel()
+        cloudApiKeysJob = viewModelScope.launch {
+            var uploadedLocalOnConnect = false
+            repo.observeSyncedApiKeys(uid).collect { result ->
+                result.onSuccess { restoredKeys ->
+                    if (restoredKeys.isNotEmpty()) {
+                        val importedCount = withContext(Dispatchers.IO) {
+                            GeminiApiKeyPool.importKeysFromCloud(appCtx, restoredKeys)
+                        }
+                        val markedNewlyCompleted = !onboardingCompletedLocal
+                        if (markedNewlyCompleted) {
+                            markOnboardingSeenLocally(appCtx)
+                        }
+                        if (markedNewlyCompleted || !cloudReportedOnboardingDone.get()) {
+                            scheduleCloudSettingsSync()
+                        }
+                        if (_uiState.value.showApiKeyOnboardingSheet) {
+                            _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
+                        }
+                        if (importedCount > 0) {
+                            clearErrorOnlySubtitleTracks()
+                            showToast("Restored $importedCount API ${if (importedCount == 1) "key" else "keys"} from cloud")
+                            withContext(Dispatchers.IO) {
+                                GeminiApiKeyPool.testAllKeys()
+                            }
+                        }
+                    }
+                    if (!uploadedLocalOnConnect) {
+                        uploadedLocalOnConnect = true
+                        val cloudFingerprints = restoredKeys.map { it.keyFingerprint }.toSet()
+                        val localExport = withContext(Dispatchers.IO) {
+                            GeminiApiKeyPool.exportKeysForCloudSync()
+                        }
+                        localExport.filterNot { it.keyFingerprint in cloudFingerprints }.forEach { localKey ->
+                            repo.upsertSyncedApiKey(uid, localKey)
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+internal fun AuraViewModel.syncAllLocalKeysToCloudIfSignedInImpl() {
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+    val repo = cloudSyncRepo ?: return
+    viewModelScope.launch {
+        val exported = withContext(Dispatchers.IO) {
+            GeminiApiKeyPool.exportKeysForCloudSync()
+        }
+        exported.forEach { item ->
+            repo.upsertSyncedApiKey(uid, item)
+        }
+    }
+}

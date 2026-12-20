@@ -580,7 +580,7 @@ internal fun SettingsAboutDialog(
                 ),
                 modifier = Modifier.heightIn(min = 48.dp)
             ) {
-                Text("Done", fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.action_done), fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -594,7 +594,7 @@ internal fun SettingsAboutDialog(
                     .heightIn(min = 48.dp)
                     .testTag("about_visit_store_button")
             ) {
-                Text("Visit Store", fontWeight = FontWeight.SemiBold)
+                Text(stringResource(R.string.action_visit_store), fontWeight = FontWeight.SemiBold)
             }
         }
     )
@@ -699,7 +699,7 @@ internal fun SettingsUpdateDialog(
                         .heightIn(min = 48.dp)
                         .testTag("settings_update_cancel_button")
                 ) {
-                    Text("Cancel", fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.action_cancel), fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 Button(
@@ -719,7 +719,10 @@ internal fun SettingsUpdateDialog(
                         .testTag("settings_update_install_button")
                 ) {
                     Text(
-                        text = if (isReadyToInstall) "Install Update" else "Download & Install",
+                        text = stringResource(
+                            if (isReadyToInstall) R.string.action_install_update
+                            else R.string.action_download_and_install
+                        ),
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -735,14 +738,14 @@ internal fun SettingsUpdateDialog(
                             .heightIn(min = 48.dp)
                             .testTag("settings_update_store_button")
                     ) {
-                        Text("Store Page", fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.action_store_page), fontWeight = FontWeight.SemiBold)
                     }
                     TextButton(
                         onClick = onDismiss,
                         colors = ButtonDefaults.textButtonColors(contentColor = auraColors.textSecondary),
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
-                        Text("Later")
+                        Text(stringResource(R.string.action_later))
                     }
                 }
             }
