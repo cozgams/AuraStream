@@ -307,17 +307,13 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
     val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
     val offlineDir = resolveOfflineEpisodeDir(videoId, epNum, if (cleanUrl.startsWith("file://")) cleanUrl else null)
 
+    VoiceSubtitleEngine.migrateLegacyOnlineCacheIfNeeded(appCtx)
+
+    val existingState = _uiState.value.subtitleTracks[key]
+    var effectiveRetryMissingOnly = retryMissingOnly
     if (!forceRegenerate) {
-        val existingState = _uiState.value.subtitleTracks[key]
-        val hasSufficientPartialCues = existingState != null &&
-            existingState.isPartial &&
-            existingState.cues.isNotEmpty() &&
-            existingState.totalChunks > 0 &&
-            existingState.completedChunks * 2 >= existingState.totalChunks
-        if (existingState != null && existingState.cues.isNotEmpty() && !existingState.isGenerating &&
-            (!existingState.isPartial || hasSufficientPartialCues)
-        ) {
-            if (offlineDir != null && !existingState.isFromOfflineBundle && !existingState.isPartial) {
+        if (existingState != null && existingState.cues.isNotEmpty() && !existingState.isGenerating && !existingState.isPartial) {
+            if (offlineDir != null && !existingState.isFromOfflineBundle) {
                 viewModelScope.launch(Dispatchers.IO) {
                     val copied = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineDir)
                     if (copied) {
@@ -326,6 +322,13 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 }
             }
             return
+        }
+        if (existingState != null && existingState.isPartial && !existingState.isGenerating &&
+            existingState.missingChunkIndices.isNotEmpty()
+        ) {
+            // Automatically resume ONLY the missing chunks using the saved checkpoint rather than
+            // permanently leaving half the episode without captions.
+            effectiveRetryMissingOnly = true
         }
         val memTrack = VoiceSubtitleEngine.loadCachedSubtitlesFromMemory(
             videoId = videoId,
@@ -412,7 +415,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 headers = headers,
                 offlineEpisodeDir = offlineDir,
                 forceRegenerate = forceRegenerate,
-                retryMissingOnly = retryMissingOnly
+                retryMissingOnly = effectiveRetryMissingOnly
             ) { progressTrack ->
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))

@@ -219,7 +219,7 @@ object GeminiApiKeyPool {
     private const val GROQ_TRANSLATIONS_URL = "https://api.groq.com/openai/v1/audio/translations"
     const val GROQ_WHISPER_MODEL = "whisper-large-v3"
     private const val LIVE_TEST_TIMEOUT_MS = 22_000L
-    private const val CHUNK_CALL_TIMEOUT_MS = 28_000L
+    private const val CHUNK_CALL_TIMEOUT_MS = 34_000L
     private const val STREAM_EMIT_INTERVAL_MS = 120L
 
     internal data class ModelSpec(
@@ -1164,7 +1164,8 @@ object GeminiApiKeyPool {
         plainKey: String,
         audioBytes: ByteArray,
         mimeType: String,
-        promptText: String
+        contextHint: String,
+        chunkDurationMs: Long
     ): RestCallResult {
         val startMs = System.currentTimeMillis()
         return try {
@@ -1177,12 +1178,15 @@ object GeminiApiKeyPool {
                         apiKey = plainKey,
                         audioBytes = audioBytes,
                         mimeType = mimeType,
-                        promptText = promptText
+                        contextHint = contextHint
                     )
                 }
                 if (rawResult.httpCode in 200..299 && rawResult.responseText.isNotBlank()) {
                     rawResult.copy(
-                        responseText = normalizeGroqVerboseResponseToCueJson(rawResult.responseText)
+                        responseText = normalizeGroqVerboseResponseToCueJson(
+                            rawBody = rawResult.responseText,
+                            fallbackDurationMs = chunkDurationMs
+                        )
                     )
                 } else {
                     rawResult
@@ -1215,7 +1219,10 @@ object GeminiApiKeyPool {
      * `{"detectedLanguage": ..., "cues": [{"startMs": ..., "endMs": ..., "text": ...}]}`.
      * Passes through untouched if already formatted with a `"cues"` array.
      */
-    internal fun normalizeGroqVerboseResponseToCueJson(rawBody: String): String {
+    internal fun normalizeGroqVerboseResponseToCueJson(
+        rawBody: String,
+        fallbackDurationMs: Long = 20_000L
+    ): String {
         val trimmed = rawBody.trim()
         val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return trimmed
         if (obj.has("cues")) return trimmed
@@ -1235,10 +1242,12 @@ object GeminiApiKeyPool {
                 val segText = VoiceSubtitleEngine.stripOrDropForeignScript(segTextRaw)
                 if (segText.isEmpty()) continue
                 val noSpeechProb = seg.optDouble("no_speech_prob", -1.0)
+                val avgLogProb = seg.optDouble("avg_logprob", 0.0)
                 val compressionRatio = seg.optDouble("compression_ratio", -1.0)
-                if (compressionRatio.isFinite() && compressionRatio > 2.8) continue
+                if (compressionRatio.isFinite() && compressionRatio > 3.2) continue
                 if (noSpeechProb.isFinite()) {
-                    if (noSpeechProb >= 0.85) continue
+                    if (noSpeechProb >= 0.94) continue
+                    if (noSpeechProb >= 0.82 && avgLogProb.isFinite() && avgLogProb < -1.15) continue
                     val lowerSeg = segText.lowercase(Locale.US)
                     if (noSpeechProb >= 0.68 && GROQ_HALLUCINATION_PHRASES.any { it in lowerSeg }) continue
                 }
@@ -1259,10 +1268,11 @@ object GeminiApiKeyPool {
             val fullTextRaw = obj.optString("text", "").trim()
             val fullText = VoiceSubtitleEngine.stripOrDropForeignScript(fullTextRaw)
             if (fullText.isNotEmpty()) {
+                val resolvedFallbackEnd = fallbackDurationMs.coerceIn(1_500L, 25_000L)
                 cuesArr.put(
                     JSONObject().apply {
                         put("startMs", 0L)
-                        put("endMs", 4_500L)
+                        put("endMs", resolvedFallbackEnd)
                         put("text", fullText)
                     }
                 )
@@ -1284,6 +1294,8 @@ object GeminiApiKeyPool {
         mimeType: String,
         systemInstruction: String,
         promptText: String,
+        chunkDurationMs: Long = 20_000L,
+        contextHint: String = "",
         onStreamText: ((String) -> Unit)? = null
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         if (audioBytes.isEmpty()) {
@@ -1322,7 +1334,8 @@ object GeminiApiKeyPool {
                     plainKey = plainKey,
                     audioBytes = audioBytes,
                     mimeType = mimeType,
-                    promptText = promptText
+                    contextHint = contextHint,
+                    chunkDurationMs = chunkDurationMs
                 )
                 if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
                     val latency = res.latencyMs.coerceAtLeast(1L)
@@ -1729,28 +1742,32 @@ object GeminiApiKeyPool {
         apiKey: String,
         audioBytes: ByteArray,
         mimeType: String,
-        promptText: String
+        contextHint: String
     ): RestCallResult {
         val startMs = System.currentTimeMillis()
         val lowerMime = mimeType.lowercase(Locale.US)
-        val fileExt = when {
-            "mp4" in lowerMime -> "m4a"
-            "mpeg" in lowerMime || "mp3" in lowerMime -> "mp3"
-            "wav" in lowerMime -> "wav"
-            "ogg" in lowerMime -> "ogg"
-            "webm" in lowerMime -> "webm"
-            else -> "m4a"
+        val (fileExt, uploadMime) = when {
+            "mp4" in lowerMime -> "m4a" to "audio/mp4"
+            "aac" in lowerMime -> "aac" to "audio/aac"
+            "mpeg" in lowerMime || "mp3" in lowerMime -> "mp3" to "audio/mpeg"
+            "wav" in lowerMime -> "wav" to "audio/wav"
+            "ogg" in lowerMime -> "ogg" to "audio/ogg"
+            "webm" in lowerMime -> "webm" to "audio/webm"
+            else -> "m4a" to "audio/mp4"
         }
-        val uploadMime = if ("aac" in lowerMime) "audio/mp4" else mimeType
         val audioBody = audioBytes.toRequestBody(uploadMime.toMediaType())
 
-        val multipart = MultipartBody.Builder()
+        val multipartBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", "audio.$fileExt", audioBody)
             .addFormDataPart("model", GROQ_WHISPER_MODEL)
             .addFormDataPart("response_format", "verbose_json")
             .addFormDataPart("temperature", "0")
-            .build()
+        val cleanHint = contextHint.trim().take(160)
+        if (cleanHint.isNotEmpty()) {
+            multipartBuilder.addFormDataPart("prompt", cleanHint)
+        }
+        val multipart = multipartBuilder.build()
 
         val req = Request.Builder()
             .url(GROQ_TRANSLATIONS_URL)
@@ -1925,6 +1942,7 @@ object GeminiApiKeyPool {
                 JSONObject().apply {
                     put("responseMimeType", "application/json")
                     put("responseSchema", responseSchemaJson)
+                    put("temperature", 0.15)
                     put("maxOutputTokens", 8192)
                     if (spec.thinkingLevel != null) {
                         put("thinkingConfig", JSONObject().put("thinkingLevel", spec.thinkingLevel))

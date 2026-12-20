@@ -924,6 +924,11 @@ internal fun DramaPlayerPage(
             val playerPosMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
             val playerBuf = runCatching { (exoPlayer.bufferedPosition.coerceAtLeast(0L)) / 1000L }.getOrDefault(0L)
 
+            val manualSeekCooldownActive =
+                lastManualSeekRealtimeMs > 0L &&
+                    (android.os.SystemClock.elapsedRealtime() - lastManualSeekRealtimeMs) < 650L
+            val seekPendingCatchup = (seekStepFeedback != null || manualSeekCooldownActive) &&
+                kotlin.math.abs(playerPosMs - timelineState.positionMs) > 1_200L
             val playerDuration = (playerDurationMs / 1000L).coerceAtMost(Int.MAX_VALUE.toLong())
             if (playerDuration > 0L) {
                 val durInt = playerDuration.toInt().coerceAtLeast(1)
@@ -931,11 +936,6 @@ internal fun DramaPlayerPage(
                 val bufInt = playerBuf.coerceIn(0L, durInt.toLong()).toInt()
                 if (durInt != timelineState.durationSec) timelineState.durationSec = durInt
                 if (bufInt != timelineState.bufferedSec) timelineState.bufferedSec = bufInt
-                val manualSeekCooldownActive =
-                    lastManualSeekRealtimeMs > 0L &&
-                        (android.os.SystemClock.elapsedRealtime() - lastManualSeekRealtimeMs) < 650L
-                val seekPendingCatchup = (seekStepFeedback != null || manualSeekCooldownActive) &&
-                    kotlin.math.abs(playerPosMs - timelineState.positionMs) > 1_200L
                 if (!timelineState.isScrubbing && !seekPendingCatchup) {
                     timelineState.positionMs = playerPosMs.coerceIn(0L, playerDurationMs)
                     if (posInt != timelineState.positionSec) {
@@ -951,6 +951,13 @@ internal fun DramaPlayerPage(
                         durationSec = durInt,
                         isOfflinePlayback = isOfflineOnlyFeed || latestIsPlayingOfflineFile
                     )
+                }
+            } else if (!timelineState.isScrubbing && !seekPendingCatchup && playerPosMs > 0L) {
+                // Keep live CC timestamps advancing even on HLS playlists before duration resolves
+                timelineState.positionMs = playerPosMs
+                val posInt = (playerPosMs / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                if (posInt != timelineState.positionSec) {
+                    timelineState.positionSec = posInt
                 }
             }
         }

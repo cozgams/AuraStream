@@ -2089,14 +2089,16 @@ class EngineReliabilityAndUiHardeningTest {
             )
 
             assertEquals("Chunk 0 must run first for fast-start", 0, startedOrder.first())
-            assertEquals("All 3 audio chunks must be transcribed", 3, startedOrder.size)
-            assertTrue("Remaining chunks 1 & 2 should transcribe concurrently", peakParallelism.get() >= 2)
+            assertEquals("All 5 audio chunks (12s + 18s + 18s + 18s + 6s) must be transcribed", 5, startedOrder.size)
+            assertTrue("Remaining chunks should transcribe concurrently", peakParallelism.get() >= 2)
             assertEquals("Mandarin", track.detectedLanguage)
-            assertEquals(3, track.cues.size)
-            assertEquals("Line from chunk 0", track.cues[0].text)
-            assertEquals("Line from chunk 1", track.cues[1].text)
-            assertEquals("Line from chunk 2", track.cues[2].text)
-            assertTrue("Cues must be strictly ordered chronologically", track.cues[0].endMs < track.cues[1].startMs && track.cues[1].endMs < track.cues[2].startMs)
+            assertEquals(5, track.cues.size)
+            for (idx in 0 until 5) {
+                assertEquals("Line from chunk $idx", track.cues[idx].text)
+                if (idx > 0) {
+                    assertTrue("Cues must be strictly ordered chronologically", track.cues[idx - 1].endMs < track.cues[idx].startMs)
+                }
+            }
             assertFalse(track.isGenerating)
             assertNull(track.errorMessage)
         } finally {
@@ -2996,28 +2998,28 @@ class EngineReliabilityAndUiHardeningTest {
     @Test
     fun ccHardeningAndBackupExcludedVaultMigrationWorkCleanly() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        // 1. CC fallback timestamp keys (start_ms/end_ms and start/end) + quote & double-hyphen cleanup + majority offset
+        // 1. CC fallback timestamp keys (start_ms/end_ms and start/end) + quote & double-hyphen cleanup + majority absolute offset
         val json = """
             {
               "detectedLanguage": "id",
               "cues": [
-                {"start_ms": 13000, "end_ms": 14500, "text": "\"Opening line.\""},
-                {"start": 15200, "end": 17000, "text": "- - Wait for me!"},
-                {"start": 17200, "end": 18900, "text": "Wait for me."},
-                {"startMs": 19500, "endMs": 21200, "text": "I am right here."}
+                {"start_ms": 43000, "end_ms": 44500, "text": "\"Opening line.\""},
+                {"start": 45200, "end": 47000, "text": "- - Wait for me!"},
+                {"start": 47200, "end": 48900, "text": "Wait for me."},
+                {"startMs": 49500, "endMs": 51200, "text": "I am right here."}
               ]
             }
         """.trimIndent()
         val (lang, rawCues) = com.aurastream.app.data.VoiceSubtitleEngine.parseStructuredChunkJson(
             rawJson = json,
-            chunkOffsetMs = 15_000L,
-            chunkDurationMs = 30_000L
+            chunkOffsetMs = 45_000L,
+            chunkDurationMs = 20_000L
         )
         assertEquals("id", lang)
         val merged = com.aurastream.app.data.VoiceSubtitleEngine.sanitizeAndSortCues(rawCues)
-        // Cue 0 had 13000 relative to offset 15000 -> clamped cleanly near chunk start; 3/4 matched absolute window
+        // Cue 0 had 43000 relative to offset 45000 -> clamped cleanly near chunk start; 3/4 matched absolute window
         assertEquals("Opening line.", merged.first().text)
-        assertEquals(15_000L, merged.first().startMs)
+        assertEquals(45_000L, merged.first().startMs)
         // Punctuation-echoed "Wait for me." must dedupe against "- Wait for me!" only if identical after trim;
         // verify double-hyphen collapsed cleanly.
         assertTrue(merged.any { it.text == "- Wait for me!" })

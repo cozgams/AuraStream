@@ -70,19 +70,23 @@ object VoiceSubtitleEngine {
     private const val TAG = "VoiceSubtitleEngine"
     private const val ONLINE_SUBTITLE_CACHE_DIR = "aura_subtitles"
     internal const val OFFLINE_SUBTITLE_FILENAME = "subtitles_en.vtt"
+    private const val CC_CACHE_MIGRATION_PREFS = "aura_cc_cache_meta"
+    private const val KEY_CC_CACHE_SCHEMA_VERSION = "cc_cache_schema_version"
+    internal const val CURRENT_CC_CACHE_SCHEMA_VERSION = 2
     private const val MAX_ONLINE_CACHE_FILES = 240
-    private const val PRIMARY_TIMEOUT_MS = 22_000L
-    private const val FALLBACK_TIMEOUT_MS = 32_000L
-    private const val PARALLEL_TRANSCRIPTION_WORKERS = 3
+    private const val PRIMARY_TIMEOUT_MS = 28_000L
+    private const val FALLBACK_TIMEOUT_MS = 38_000L
+    private const val PARALLEL_TRANSCRIPTION_WORKERS = 2
+    private const val MAX_CHUNK_TRANSIENT_ATTEMPTS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
     internal const val MAX_LINE_CHARS = 34
     internal const val MAX_CUE_CHARS = 54
     private const val MULTI_SENTENCE_SPLIT_THRESHOLD = 40
-    private const val MIN_READABLE_CUE_MS = 1_200L
-    private const val TARGET_MS_PER_CHAR = 62L
-    private const val BASE_READ_OVERHEAD_MS = 380L
-    private const val MAX_READABLE_FLOOR_MS = 4_200L
-    private const val MAX_SINGLE_CUE_DURATION_MS = 6_500L
+    private const val MIN_READABLE_CUE_MS = 900L
+    private const val TARGET_MS_PER_CHAR = 58L
+    private const val BASE_READ_OVERHEAD_MS = 360L
+    private const val MAX_READABLE_FLOOR_MS = 3_200L
+    private const val MAX_SINGLE_CUE_DURATION_MS = 5_800L
     private val WEAK_LINE_END_WORDS = setOf(
         "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "from", "by", "as",
         "is", "are", "was", "were", "be", "my", "your", "his", "her", "our", "their", "its",
@@ -231,16 +235,17 @@ object VoiceSubtitleEngine {
 
     // Shared broadcast-grade system instruction mirrored identically on Firebase AI Logic and API Key Pool models.
     private const val SUBTITLE_SYSTEM_INSTRUCTION_TEXT =
-        "You are a senior Netflix and DramaBox mobile drama subtitle translator and timer. " +
-            "Your job is to listen to the voice audio track, accurately identify the spoken language(s), " +
-            "and produce studio-grade, comfortably paced, tightly synchronized English closed captions in JSON.\n" +
+        "You are a senior Netflix and DramaBox mobile drama subtitle translator and precision audio timer. " +
+            "Your job is to listen carefully to the ENTIRE voice audio track from 0 ms to the very end, accurately identify the spoken language(s), " +
+            "and produce complete, frame-accurate English closed captions in JSON.\n" +
             "Strict quality rules:\n" +
-            "1. Language accuracy: Detect the real spoken language from the voice track (Mandarin Chinese, Cantonese, Korean, Japanese, Thai, Spanish, Vietnamese, Hindi, Indonesian, English, or Mixed). Never guess English unless English is actually spoken.\n" +
-            "2. Natural idiomatic English: Translate meaning, emotion, urgency, sarcasm, and relationships into tight, punchy conversational English—never wordy or robotic literal translations. Preserve character names, titles, and pronoun continuity.\n" +
-            "3. Tight millisecond sync: Anchor startMs strictly to voice onset and endMs to when the speaker finishes within 0..clipDurationMs. Never bunch cues together or drift timestamps.\n" +
-            "4. Broadcast mobile pacing (NEVER crowd the screen): Keep every cue crisp and effortless to read—ideally 3 to 8 words (target 22 to 48 characters total, strictly under 54 characters, 1 to 2 short balanced lines of ~24–28 chars each). NEVER pack two full sentences or a long speech into one cue; split cleanly at natural pauses, commas, clauses, or sentence boundaries into separate sequential cues synced to each spoken phrase. Aim for a comfortable ~15 characters/sec reading pace (at least 1.2s per cue when speech permits) by keeping phrasing concise. Prefer separate sequential cues for consecutive speakers; use '- ' two-line turns ONLY for simultaneous or instant sub-second exchanges.\n" +
-            "5. Zero hallucinations or clutter: NEVER output timestamps in text, HTML tags, generic speaker labels ('Man:', 'Woman:', 'Speaker 1:'), or sound/music descriptors ('[Music]', '(Silence)', '(Laughs)', '[Applause]', '♪'). Never invent words during BGM, silence, or noise; return an empty cues array if no human speech occurs.\n" +
-            "6. Strictly English Latin alphabet only: Every cue's text MUST be 100% translated into natural English using Latin letters only. NEVER output Chinese (Hanzi/Kanji), Japanese (Hiragana/Katakana), or Korean (Hangul) characters anywhere in text—translate names, honorifics, exclamations, and titles into English."
+            "1. Complete verbatim coverage (NEVER skip lines): Translate EVERY SINGLE spoken utterance from 0 ms through clipDurationMs—including short exclamations ('Wait!', 'No!', 'What?', 'Stop!'), rapid back-and-forth replies, whispered/emotional lines, and dialogue spoken over loud background music or sound effects. NEVER summarize, merge away, or omit any speaker's line.\n" +
+            "2. Language accuracy: Detect the real spoken language from the voice track (Mandarin Chinese, Cantonese, Korean, Japanese, Thai, Spanish, Vietnamese, Hindi, Indonesian, English, or Mixed). Never guess English unless English is actually spoken.\n" +
+            "3. Natural idiomatic English: Translate meaning, emotion, urgency, sarcasm, and relationships into natural conversational English. Preserve character names, titles, and pronoun continuity.\n" +
+            "4. Exact video lip-sync timing: Set startMs strictly to the exact millisecond the speaker's voice starts and endMs strictly to the exact millisecond the speaker finishes that phrase (within 0..clipDurationMs). NEVER bunch timestamps near the start or end, NEVER compress/stretch timing, and NEVER drift early or late.\n" +
+            "5. Crisp mobile phrasing: Keep each cue concise and easy to read (typically 3 to 9 words, under 54 characters, 1 to 2 short lines). Split multi-sentence speeches at natural spoken pauses into separate sequential cues synced to each spoken phrase. Prefer separate sequential cues for consecutive speakers; use '- ' two-line turns ONLY for simultaneous overlapping speech.\n" +
+            "6. Zero hallucinations or clutter: NEVER output timestamps in text, HTML tags, generic speaker labels ('Man:', 'Woman:', 'Speaker 1:'), or sound/music descriptors ('[Music]', '(Silence)', '(Laughs)', '[Applause]', '♪'). Never invent words during pure BGM or silence; return an empty cues array ONLY if zero human speech occurs in the entire clip.\n" +
+            "7. Strictly English Latin alphabet only: Every cue's text MUST be 100% translated into natural English using Latin letters only. NEVER output Chinese (Hanzi/Kanji), Japanese (Hiragana/Katakana), or Korean (Hangul) characters anywhere in text—translate names, honorifics, exclamations, and titles into English."
 
     private val subtitleSystemInstruction = content {
         text(SUBTITLE_SYSTEM_INSTRUCTION_TEXT)
@@ -249,6 +254,7 @@ object VoiceSubtitleEngine {
     private fun subtitleGenerationConfig(level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = subtitleSchema
+        temperature = 0.15f
         maxOutputTokens = 8192
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
@@ -325,6 +331,45 @@ object VoiceSubtitleEngine {
         val dir = File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
         if (!dir.exists()) dir.mkdirs()
         return File(dir, "${videoId}_ep${epNum}_en.vtt")
+    }
+
+    /**
+     * One-time upgrade migration that clears stale pre-v2 online subtitle cache files so episodes
+     * previously cached with older timing/chunking bugs automatically regenerate cleanly.
+     * Leaves offline downloaded episode bundles untouched.
+     */
+    fun migrateLegacyOnlineCacheIfNeeded(context: Context): Int {
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(CC_CACHE_MIGRATION_PREFS, Context.MODE_PRIVATE)
+        val storedVersion = prefs.getInt(KEY_CC_CACHE_SCHEMA_VERSION, 1)
+        if (storedVersion >= CURRENT_CC_CACHE_SCHEMA_VERSION) return 0
+        var removedCount = 0
+        val dir = File(appCtx.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
+        if (dir.isDirectory) {
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".vtt") }?.forEach { file ->
+                val isAlreadyCurrent = runCatching {
+                    file.bufferedReader(Charsets.UTF_8).use { reader ->
+                        var matched = false
+                        repeat(5) {
+                            val line = reader.readLine() ?: return@repeat
+                            if (line.trim().equals("NOTE EngineVersion: $CURRENT_CC_CACHE_SCHEMA_VERSION", ignoreCase = true)) {
+                                matched = true
+                            }
+                        }
+                        matched
+                    }
+                }.getOrDefault(false)
+                if (!isAlreadyCurrent && file.delete()) {
+                    removedCount++
+                }
+            }
+        }
+        if (removedCount > 0) {
+            memoryCache.entries.removeIf { !it.value.isFromOfflineBundle }
+            partialCheckpoints.clear()
+        }
+        prefs.edit().putInt(KEY_CC_CACHE_SCHEMA_VERSION, CURRENT_CC_CACHE_SCHEMA_VERSION).apply()
+        return removedCount
     }
 
     fun offlineSubtitleFile(offlineEpisodeDir: File): File =
@@ -622,12 +667,13 @@ object VoiceSubtitleEngine {
         }
 
         GeminiApiKeyPool.initialize(context)
+        var extractionIncomplete = false
             try {
                 coroutineScope {
                     val chunkChannel = Channel<ExtractedAudioChunk>(capacity = 2)
                     var extractionError: Throwable? = null
 
-                    // Producer extracts upcoming audio chunks in parallel while Gemini transcribes earlier chunks
+                    // Producer extracts upcoming audio chunks in parallel while AI transcribes earlier chunks
                     val producerJob: Job = launch {
                         try {
                             val chunkOverride = testAudioChunksOverride
@@ -667,7 +713,7 @@ object VoiceSubtitleEngine {
                         }
                     }
 
-                    // 1) Fast-start Chunk 0 (first ~15s): stream live cues immediately with 1 transient retry
+                    // 1) Fast-start Chunk 0 (first ~12s): stream live cues immediately with exponential transient retry
                     // When retrying only missing chunks, reuse already-completed chunks from checkpoint.
                     var openingLanguage = synchronized(stateLock) { selectDominantLanguage(languageCounts) }
                     var openingContext = synchronized(stateLock) { latestContextSnippet }
@@ -678,7 +724,7 @@ object VoiceSubtitleEngine {
                     if (firstChunk != null && firstChunk.index !in seededChunkIndices) {
                         currentCoroutineContext().ensureActive()
                         var firstAttempt = 0
-                        while (firstAttempt < 2) {
+                        while (firstAttempt < MAX_CHUNK_TRANSIENT_ATTEMPTS) {
                             try {
                                 val (lang, chunkCues) = transcribeAudioChunk(
                                     chunk = firstChunk,
@@ -724,9 +770,9 @@ object VoiceSubtitleEngine {
                                 throw ce
                             } catch (t: Throwable) {
                                 val isTransient = t is TimeoutCancellationException || (t is Exception && isTransientAiFailure(t))
-                                if (isTransient && firstAttempt == 0) {
+                                if (isTransient && firstAttempt + 1 < MAX_CHUNK_TRANSIENT_ATTEMPTS) {
                                     firstAttempt++
-                                    delay(700L)
+                                    delay(if (firstAttempt == 1) 900L else 2_200L)
                                     continue
                                 }
                                 Log.e(TAG, "Chunk ${firstChunk.index} voice CC generation failed", t)
@@ -749,7 +795,8 @@ object VoiceSubtitleEngine {
                         }
                     }
 
-                    // 2) Transcribe remaining 30s chunks concurrently (3 workers) with 1 automatic transient retry
+                    // 2) Transcribe remaining ~20s chunks concurrently (2 workers to avoid 429 bursts)
+                    // with up to 3 automatic transient attempts and exponential backoff
                     val workerSemaphore = Semaphore(PARALLEL_TRANSCRIPTION_WORKERS)
                     val workerJobs = mutableListOf<Job>()
                     for (chunk in chunkChannel) {
@@ -759,7 +806,7 @@ object VoiceSubtitleEngine {
                             workerSemaphore.withPermit {
                                 currentCoroutineContext().ensureActive()
                                 var attempt = 0
-                                while (attempt < 2) {
+                                while (attempt < MAX_CHUNK_TRANSIENT_ATTEMPTS) {
                                     try {
                                         val (langHint, ctxHint) = synchronized(stateLock) {
                                             val domLang = selectDominantLanguage(languageCounts).ifBlank { openingLanguage }
@@ -777,11 +824,11 @@ object VoiceSubtitleEngine {
                                     } catch (ce: CancellationException) {
                                         throw ce
                                     } catch (t: Throwable) {
-                                        val canRetry = attempt == 0 &&
+                                        val canRetry = attempt + 1 < MAX_CHUNK_TRANSIENT_ATTEMPTS &&
                                             (t is TimeoutCancellationException || (t is Exception && isTransientAiFailure(t)))
                                         if (canRetry) {
                                             attempt++
-                                            delay(700L)
+                                            delay(if (attempt == 1) 900L else 2_200L)
                                         } else {
                                             Log.e(TAG, "Chunk ${chunk.index} voice CC generation failed", t)
                                             synchronized(stateLock) {
@@ -800,12 +847,17 @@ object VoiceSubtitleEngine {
                     producerJob.join()
 
                     val prodErr = extractionError
+                    if (prodErr != null) {
+                        extractionIncomplete = true
+                    }
                     synchronized(stateLock) {
                         if (pendingSeededMissing.isNotEmpty()) {
                             failedChunkIndices.addAll(pendingSeededMissing)
                             if (prodErr != null && lastChunkError.isNullOrBlank()) {
                                 lastChunkError = formatUserFacingError(prodErr)
                             }
+                        } else if (prodErr != null && lastChunkError.isNullOrBlank()) {
+                            lastChunkError = formatUserFacingError(prodErr)
                         }
                     }
                     if (prodErr != null && synchronized(stateLock) { cuesByChunk.values.all { it.isEmpty() } }) {
@@ -886,10 +938,10 @@ object VoiceSubtitleEngine {
                 return@withContext emptyTrack
             }
 
-            // Avoid poisoning the persistent VTT cache if any audio chunk failed permanently;
-            // still deliver the partial cues to the viewer and checkpoint them so Retry Missing
-            // only re-transcribes the failed chunks.
-            val isCompleteTrack = finalFailedCount == 0
+            // Avoid poisoning the persistent VTT cache if any audio chunk failed permanently
+            // or if audio extraction aborted mid-episode; still deliver partial cues to the viewer
+            // and checkpoint them so Retry Missing only re-transcribes the missing chunks.
+            val isCompleteTrack = finalFailedCount == 0 && !extractionIncomplete
             val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount)
             if (isCompleteTrack) {
                 partialCheckpoints.remove(key)
@@ -958,7 +1010,7 @@ object VoiceSubtitleEngine {
         }
 
         val promptText = buildString {
-            append("Transcribe and translate this ")
+            append("Listen to this entire ")
             append(chunk.durationMs)
             append(" ms drama audio clip (segment ")
             append(chunk.index + 1)
@@ -966,10 +1018,13 @@ object VoiceSubtitleEngine {
                 append(" of ")
                 append(chunk.totalChunks)
             }
-            append(") into tightly synchronized English closed captions. ")
+            append(") from 0 ms to ")
+            append(chunk.durationMs)
+            append(" ms and transcribe + translate EVERY spoken line into frame-accurate English closed captions. ")
+            append("Do NOT skip short exclamations, quick replies, whispered speech, or dialogue over music. ")
             append("Return exact startMs and endMs relative to the start of THIS clip (0 to ")
             append(chunk.durationMs)
-            append(" ms). ")
+            append(" ms), anchored strictly to when each voice begins and ends. ")
             if (knownLanguageHint.isNotBlank()) {
                 append("Earlier dialogue in this episode was in ")
                 append(knownLanguageHint)
@@ -980,7 +1035,7 @@ object VoiceSubtitleEngine {
                 append(openingContext)
                 append("\". ")
             }
-            append("Break long speeches into short, easy-to-read sequential cues (3 to 8 words per cue, under 50 characters each—never pack multiple sentences into one cue). ")
+            append("Break long speeches at natural pauses into short sequential cues (3 to 9 words, under 54 characters each). ")
             append("Return 100% natural English Latin-alphabet dialogue only—no Chinese, Japanese, or Korean characters, no music, silence, or non-speech tags.")
         }
 
@@ -1012,6 +1067,20 @@ object VoiceSubtitleEngine {
             }
         }
 
+        suspend fun streamFromFirebaseModel(model: GenerativeModel): String {
+            val buffer = StringBuilder(2048)
+            model.generateContentStream(inputContent).collect { part ->
+                val delta = part.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                    if (onLivePartial != null && (delta.indexOf('}') >= 0 || (lastEmittedLang.isEmpty() && delta.indexOf('"') >= 0))) {
+                        emitLiveIfAdvanced(buffer.toString())
+                    }
+                }
+            }
+            return buffer.toString()
+        }
+
         suspend fun runFirebaseEngine(): String {
             val fbOverride = testFirebaseStreamOverride
             if (fbOverride != null) {
@@ -1019,21 +1088,44 @@ object VoiceSubtitleEngine {
                 GeminiApiKeyPool.recordFirebaseBackendUsed()
                 return out
             }
-            val raw = runWithFallback { model ->
-                val buffer = StringBuilder(2048)
-                model.generateContentStream(inputContent).collect { part ->
-                    val delta = part.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
-                        if (onLivePartial != null && (delta.indexOf('}') >= 0 || (lastEmittedLang.isEmpty() && delta.indexOf('"') >= 0))) {
-                            emitLiveIfAdvanced(buffer.toString())
-                        }
+            var usedFallback = false
+            val raw = try {
+                withTimeout(PRIMARY_TIMEOUT_MS) { streamFromFirebaseModel(primaryModel) }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                usedFallback = true
+                Log.w(TAG, "Primary CC model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+                withTimeout(FALLBACK_TIMEOUT_MS) { streamFromFirebaseModel(fallbackModel) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                usedFallback = true
+                Log.w(TAG, "Primary CC model hit transient failure; falling back", e)
+                withTimeout(FALLBACK_TIMEOUT_MS) { streamFromFirebaseModel(fallbackModel) }
+            }
+            // If primary returned 0 cues on a >=10s clip, double-check once with fallback model
+            // so transient empty-array hiccups never leave silent holes in the middle of an episode.
+            val finalRaw = if (!usedFallback && chunk.durationMs >= 10_000L) {
+                val parsedPrimary = runCatching {
+                    parseStructuredChunkJson(raw, chunk.offsetMs, chunk.durationMs)
+                }.getOrNull()
+                if (parsedPrimary == null || parsedPrimary.second.isEmpty()) {
+                    val verifyRaw = runCatching {
+                        withTimeout(FALLBACK_TIMEOUT_MS) { streamFromFirebaseModel(fallbackModel) }
+                    }.getOrNull()
+                    val parsedVerify = verifyRaw?.let {
+                        runCatching { parseStructuredChunkJson(it, chunk.offsetMs, chunk.durationMs) }.getOrNull()
                     }
+                    if (parsedVerify != null && parsedVerify.second.isNotEmpty()) verifyRaw else raw
+                } else {
+                    raw
                 }
-                buffer.toString()
+            } else {
+                raw
             }
             GeminiApiKeyPool.recordFirebaseBackendUsed()
-            return raw
+            return finalRaw
         }
 
         suspend fun runApiKeyPoolEngine(): String {
@@ -1042,6 +1134,8 @@ object VoiceSubtitleEngine {
                 mimeType = chunk.mimeType,
                 systemInstruction = SUBTITLE_SYSTEM_INSTRUCTION_TEXT,
                 promptText = promptText,
+                chunkDurationMs = chunk.durationMs,
+                contextHint = openingContext,
                 onStreamText = if (onLivePartial != null) { prefix -> emitLiveIfAdvanced(prefix) } else null
             )
             return raw
@@ -1209,7 +1303,8 @@ object VoiceSubtitleEngine {
         chunkDurationMs: Long
     ): List<SubtitleCue> {
         if (drafts.isEmpty()) return emptyList()
-        val maxLocalMs = (chunkDurationMs + 1_500L).coerceAtLeast(2_000L)
+        val maxStartLocalMs = (chunkDurationMs - 150L).coerceAtLeast(0L)
+        val maxEndLocalMs = (chunkDurationMs + 350L).coerceAtLeast(1_000L)
         val chunkSecCeil = (chunkDurationMs / 1000.0) + 4.0
         val episodeAbsSecCeil = ((chunkOffsetMs + chunkDurationMs) / 1000.0) + 6.0
 
@@ -1238,15 +1333,16 @@ object VoiceSubtitleEngine {
             Triple(s, e, d.text)
         }
 
-        val minStartMs = scaled.minOf { it.first }
         val maxTimeMs = scaled.maxOf { (s, e, _) -> if (e > s) e else s }
         val absMatches = scaled.count { (s, _, _) ->
             s in (chunkOffsetMs - 1_500L)..(chunkOffsetMs + chunkDurationMs + 2_500L)
         }
+        // Only treat timestamps as episode-absolute when at least one cue clearly exceeds
+        // chunkDurationMs; otherwise valid relative cues in the second half of Chunk 1 (e.g.
+        // 15s..20s when offset=12s, duration=20s) would be wrongly shifted 12s early!
         val clearlyBeyondClip = maxTimeMs > chunkDurationMs + 2_000L
-        val allStartAtOrAfterOffset = minStartMs >= chunkOffsetMs - 2_000L
         val looksAlreadyAbsolute = chunkOffsetMs >= 5_000L &&
-            (clearlyBeyondClip || allStartAtOrAfterOffset) &&
+            clearlyBeyondClip &&
             (
                 (scaled.size < 3 && absMatches == scaled.size) ||
                     (scaled.size >= 3 && absMatches * 3 >= scaled.size * 2)
@@ -1255,9 +1351,10 @@ object VoiceSubtitleEngine {
         return scaled.map { (rawStartMs, rawEndMs, text) ->
             val localStart = if (looksAlreadyAbsolute) rawStartMs - chunkOffsetMs else rawStartMs
             val localEnd = if (looksAlreadyAbsolute && rawEndMs >= 0L) rawEndMs - chunkOffsetMs else rawEndMs
-            val clampedStart = localStart.coerceIn(0L, maxLocalMs)
-            val clampedEnd = (if (localEnd > clampedStart) localEnd else clampedStart + 2_200L)
-                .coerceIn(clampedStart + 350L, maxLocalMs + 500L)
+            val clampedStart = localStart.coerceIn(0L, maxStartLocalMs)
+            val fallbackEnd = (clampedStart + 2_000L).coerceAtMost(maxEndLocalMs)
+            val clampedEnd = (if (localEnd > clampedStart) localEnd else fallbackEnd)
+                .coerceIn(clampedStart + 300L, maxOf(clampedStart + 300L, maxEndLocalMs))
             SubtitleCue(
                 startMs = chunkOffsetMs + clampedStart,
                 endMs = chunkOffsetMs + clampedEnd,
@@ -1430,10 +1527,34 @@ object VoiceSubtitleEngine {
         for (cue in sorted) {
             val prev = merged.lastOrNull()
             if (prev != null) {
-                // Deduplicate identical or punctuation-echoed text repeated across adjacent chunk boundaries
-                val prevNorm = prev.text.replace('\n', ' ').trim().trim('.', '!', '?', ',', ';', ':', '"', '\'').lowercase(Locale.US)
-                val cueNorm = cue.text.replace('\n', ' ').trim().trim('.', '!', '?', ',', ';', ':', '"', '\'').lowercase(Locale.US)
-                if (prevNorm.isNotEmpty() && prevNorm == cueNorm && cue.startMs - prev.endMs <= 1_500L) {
+                // Deduplicate identical or overlap-boundary-echoed text from the 1.5s chunk overlap
+                // without deleting legitimate repeated short exclamations separated in time ("Wait!" ... "Wait!").
+                val prevNorm = normalizeForCueDedup(prev.text)
+                val cueNorm = normalizeForCueDedup(cue.text)
+                val isOverlappingOrTight = cue.startMs <= prev.endMs + 400L
+                val exactDedupGapMs = if (prevNorm.contains(' ')) 800L else 250L
+                val isSameOrOverlapDuplicate = prevNorm.isNotEmpty() && cueNorm.isNotEmpty() && (
+                    (prevNorm == cueNorm && cue.startMs <= prev.endMs + exactDedupGapMs) ||
+                        (isOverlappingOrTight && areOverlapDuplicateCues(prevNorm, cueNorm))
+                    )
+                if (isSameOrOverlapDuplicate) {
+                    // Keep the fuller / more complete version of the boundary-crossing sentence
+                    if (cueNorm.length > prevNorm.length + 3) {
+                        val combinedStart = minOf(prev.startMs, cue.startMs)
+                        val combinedEnd = maxOf(prev.endMs, cue.endMs)
+                            .coerceAtMost(combinedStart + MAX_SINGLE_CUE_DURATION_MS)
+                        merged[merged.lastIndex] = SubtitleCue(
+                            startMs = combinedStart,
+                            endMs = maxOf(combinedEnd, combinedStart + 350L),
+                            text = cue.text
+                        )
+                    } else if (cue.endMs > prev.endMs && prevNorm == cueNorm) {
+                        merged[merged.lastIndex] = SubtitleCue(
+                            startMs = prev.startMs,
+                            endMs = minOf(cue.endMs, prev.startMs + MAX_SINGLE_CUE_DURATION_MS),
+                            text = prev.text
+                        )
+                    }
                     continue
                 }
                 // Prevent overlapping cues from flickering on screen
@@ -1451,8 +1572,8 @@ object VoiceSubtitleEngine {
             merged.add(SubtitleCue(startMs = safeStart, endMs = safeEnd, text = cue.text))
         }
 
-        // Second pass: broadcast reading-speed pacing (~16 CPS), gentle anti-rush slack borrowing,
-        // and sub-220ms anti-flicker gap bridging.
+        // Second pass: lip-sync-preserving readability floor, gentle anti-rush slack borrowing
+        // ONLY for genuinely rushed cues (< 950ms), and sub-140ms anti-flicker gap bridging.
         for (i in merged.indices) {
             val cue = merged[i]
             val nextCue = if (i + 1 < merged.size) merged[i + 1] else null
@@ -1467,15 +1588,16 @@ object VoiceSubtitleEngine {
                     targetEnd
                 }
             }
-            // If this cue is still rushed (< 1.05s) and the next cue has generous surplus time,
-            // borrow a small slice (<= 350ms) from the next cue's start so fast dialogue stays readable.
-            if (nextCue != null && (endMs - cue.startMs) < 1_050L) {
+            // If this cue is still genuinely rushed (< 950ms) and the next cue has generous surplus time,
+            // borrow a tiny slice (<= 300ms) from the next cue's start so fast dialogue stays readable
+            // without noticeably drifting onset away from the speaker.
+            if (nextCue != null && (endMs - cue.startMs) < 950L) {
                 val nextNeedMs = computeComfortableDurationMs(nextCue.text)
                 val nextDurMs = nextCue.endMs - nextCue.startMs
                 val nextSurplusMs = nextDurMs - nextNeedMs
-                if (nextSurplusMs >= 450L) {
-                    val deficitMs = 1_050L - (endMs - cue.startMs)
-                    val borrowMs = minOf(deficitMs, 350L, nextSurplusMs / 2L)
+                if (nextSurplusMs >= 600L) {
+                    val deficitMs = 950L - (endMs - cue.startMs)
+                    val borrowMs = minOf(deficitMs, 300L, nextSurplusMs / 3L)
                     if (borrowMs > 0L) {
                         val shiftedNextStart = nextCue.startMs + borrowMs
                         merged[i + 1] = SubtitleCue(
@@ -1499,6 +1621,29 @@ object VoiceSubtitleEngine {
             }
         }
         return merged
+    }
+
+    private fun normalizeForCueDedup(text: String): String =
+        text.replace('\n', ' ')
+            .lowercase(Locale.US)
+            .replace(Regex("""[^a-z0-9\s]"""), " ")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+
+    private fun areOverlapDuplicateCues(a: String, b: String): Boolean {
+        if (a == b) return true
+        val shorter = if (a.length <= b.length) a else b
+        val longer = if (a.length <= b.length) b else a
+        // Catch truncated boundary fragments (e.g. "I told you" vs "I told you never to come back")
+        if (shorter.length >= 6 && (longer.startsWith("$shorter ") || longer.endsWith(" $shorter"))) {
+            return true
+        }
+        val wordsA = a.split(' ').filter { it.isNotEmpty() }.toSet()
+        val wordsB = b.split(' ').filter { it.isNotEmpty() }.toSet()
+        if (wordsA.size < 2 || wordsB.size < 2) return false
+        val intersection = wordsA.count { it in wordsB }
+        val minSize = minOf(wordsA.size, wordsB.size)
+        return intersection * 100 >= minSize * 75
     }
 
     private fun computeComfortableDurationMs(text: String): Long {
@@ -1737,8 +1882,9 @@ object VoiceSubtitleEngine {
     }
 
     internal fun formatWebVtt(detectedLanguage: String, cues: List<SubtitleCue>): String {
-        val sb = StringBuilder(cues.size * 64 + 64)
+        val sb = StringBuilder(cues.size * 64 + 80)
         sb.append("WEBVTT\n")
+        sb.append("NOTE EngineVersion: ").append(CURRENT_CC_CACHE_SCHEMA_VERSION).append('\n')
         if (detectedLanguage.isNotBlank()) {
             sb.append("NOTE Language: ").append(detectedLanguage.replace("\n", " ").trim()).append('\n')
         }

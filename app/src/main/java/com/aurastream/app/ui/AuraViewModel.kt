@@ -2077,6 +2077,7 @@ class AuraViewModel(
             }
             if (streamUrl.isBlank() || streamUrl.startsWith("file://")) return@launch
             if (state.ccEnabled && state.subtitleTracks[playKey] == null) {
+                VoiceSubtitleEngine.migrateLegacyOnlineCacheIfNeeded(appCtx)
                 val cachedSub = VoiceSubtitleEngine.loadCachedSubtitles(
                     context = appCtx,
                     videoId = targetVideoId,
