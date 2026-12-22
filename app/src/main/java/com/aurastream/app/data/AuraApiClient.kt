@@ -1,6 +1,7 @@
 package com.aurastream.app.data
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -9,7 +10,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -116,7 +120,7 @@ object AuraApiClient {
         SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
     )
     internal val dxSessions = ConcurrentHashMap<String, Dx150Session>()
-    internal val dxHandshakeLocks = ConcurrentHashMap<String, Any>()
+    internal val dxHandshakeLocks = ConcurrentHashMap<String, Mutex>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
     internal val parallelRangeDisabledHosts = ConcurrentHashMap.newKeySet<String>()
 
@@ -146,12 +150,21 @@ object AuraApiClient {
         if (forceRefresh) {
             return withContext(Dispatchers.IO) { block() }
         }
+        var cancelledRetries = 0
         while (true) {
+            currentCoroutineContext().ensureActive()
             val existing = inFlightRequests[key]
             if (existing != null) {
                 if (!existing.isCompleted && !existing.isCancelled) {
                     existing.start()
-                    return existing.await() as T
+                    try {
+                        return existing.await() as T
+                    } catch (ce: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        inFlightRequests.remove(key, existing)
+                        if (cancelledRetries++ < 1) continue
+                        throw ce
+                    }
                 }
                 // Evict stale completed/failed/cancelled deferred before starting a fresh request
                 inFlightRequests.remove(key, existing)
@@ -170,12 +183,26 @@ object AuraApiClient {
                     inFlightRequests.remove(key, candidate)
                 }
                 candidate.start()
-                return candidate.await() as T
+                try {
+                    return candidate.await() as T
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    inFlightRequests.remove(key, candidate)
+                    if (cancelledRetries++ < 1) continue
+                    throw ce
+                }
             } else {
                 candidate.cancel()
                 if (!raced.isCompleted && !raced.isCancelled) {
                     raced.start()
-                    return raced.await() as T
+                    try {
+                        return raced.await() as T
+                    } catch (ce: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        inFlightRequests.remove(key, raced)
+                        if (cancelledRetries++ < 1) continue
+                        throw ce
+                    }
                 }
                 inFlightRequests.remove(key, raced)
             }
@@ -399,6 +426,29 @@ object AuraApiClient {
         }
     }
 
+    private fun retireOkHttpClients(
+        oldBase: OkHttpClient?,
+        oldStreaming: OkHttpClient?,
+        oldDownload: OkHttpClient?,
+        oldTimeouts: List<OkHttpClient>,
+        cancelActiveCalls: Boolean
+    ) {
+        if (cancelActiveCalls) {
+            oldTimeouts.forEach { client -> runCatching { client.dispatcher.cancelAll() } }
+            runCatching { oldStreaming?.dispatcher?.cancelAll() }
+            runCatching { oldDownload?.dispatcher?.cancelAll() }
+            runCatching { oldBase?.dispatcher?.cancelAll() }
+        }
+        oldTimeouts.forEach { client -> runCatching { client.connectionPool.evictAll() } }
+        runCatching { oldStreaming?.connectionPool?.evictAll() }
+        runCatching { oldDownload?.connectionPool?.evictAll() }
+        runCatching { oldBase?.connectionPool?.evictAll() }
+        // Shut down dedicated Dispatchers owned by oldBase and oldDownload so their
+        // idle worker thread pools exit cleanly once active calls drain (prevents thread leaks).
+        runCatching { oldDownload?.dispatcher?.executorService?.shutdown() }
+        runCatching { oldBase?.dispatcher?.executorService?.shutdown() }
+    }
+
     fun setWifiTurboEnabled(enabled: Boolean) {
         var oldBase: OkHttpClient? = null
         var oldStreaming: OkHttpClient? = null
@@ -416,20 +466,25 @@ object AuraApiClient {
             sharedDownloadClient = null
             timeoutClients.clear()
         }
-        oldTimeouts.forEach { client -> runCatching { client.connectionPool.evictAll() } }
-        runCatching { oldStreaming?.connectionPool?.evictAll() }
-        runCatching { oldDownload?.connectionPool?.evictAll() }
-        runCatching { oldBase?.connectionPool?.evictAll() }
+        retireOkHttpClients(
+            oldBase = oldBase,
+            oldStreaming = oldStreaming,
+            oldDownload = oldDownload,
+            oldTimeouts = oldTimeouts,
+            cancelActiveCalls = false
+        )
     }
 
     fun setProxyConfig(mode: ProxyMode, url: String) {
+        val cleanedUrl = url.trim()
         var oldBase: OkHttpClient? = null
         var oldStreaming: OkHttpClient? = null
         var oldDownload: OkHttpClient? = null
         var oldTimeouts: List<OkHttpClient> = emptyList()
         synchronized(this) {
             proxyMode = mode
-            customProxyUrl = url.trim()
+            customProxyUrl = cleanedUrl
+            lineEpoch.incrementAndGet()
             oldBase = sharedBaseClient
             oldStreaming = sharedStreamingClient
             oldDownload = sharedDownloadClient
@@ -442,10 +497,14 @@ object AuraApiClient {
             dxSessions.clear()
             hostCooldownUntilMs.clear()
         }
-        oldTimeouts.forEach { client -> runCatching { client.connectionPool.evictAll() } }
-        runCatching { oldStreaming?.connectionPool?.evictAll() }
-        runCatching { oldDownload?.connectionPool?.evictAll() }
-        runCatching { oldBase?.connectionPool?.evictAll() }
+        cancelAndClearInFlightRequests()
+        retireOkHttpClients(
+            oldBase = oldBase,
+            oldStreaming = oldStreaming,
+            oldDownload = oldDownload,
+            oldTimeouts = oldTimeouts,
+            cancelActiveCalls = true
+        )
     }
 
     fun apiCacheEntryCount(): Int = memoryCache.size
@@ -646,7 +705,8 @@ object AuraApiClient {
             val candidates = healthyCandidates.ifEmpty { allCandidates }
 
             var lastErr: String? = null
-            fun tryCandidateBase(base: String, totalCandidates: Int): Any? {
+            suspend fun tryCandidateBase(base: String, totalCandidates: Int): Any? {
+                currentCoroutineContext().ensureActive()
                 if (lineEpoch.get() != startEpoch) return null
                 try {
                     val lastStatus = intArrayOf(0)
@@ -679,7 +739,7 @@ object AuraApiClient {
                             "$nodeLabel returned an empty catalog response"
                         }
                     }
-                } catch (ce: kotlinx.coroutines.CancellationException) {
+                } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
                     if (totalCandidates > 1) {
@@ -693,15 +753,18 @@ object AuraApiClient {
             }
 
             for (base in candidates) {
+                currentCoroutineContext().ensureActive()
                 if (lineEpoch.get() != startEpoch) break
                 tryCandidateBase(base, candidates.size)?.let { return@withContext it }
             }
 
             // If all initial candidates failed on real upstream nodes and mirror discovery has not run yet, discover mirrors once and try any new ones
             if (lineEpoch.get() == startEpoch && !isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
+                currentCoroutineContext().ensureActive()
                 val discovered = runSuspendCatching { discoverMirrors(force = true) }.getOrNull().orEmpty()
                 val newMirrors = discovered.map { it.url }.filterNot { it in candidates }
                 for (base in newMirrors) {
+                    currentCoroutineContext().ensureActive()
                     if (lineEpoch.get() != startEpoch) break
                     tryCandidateBase(base, candidates.size + newMirrors.size)?.let { return@withContext it }
                 }

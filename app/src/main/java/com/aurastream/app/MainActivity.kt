@@ -176,6 +176,8 @@ class MainActivity : FragmentActivity() {
             runCatching { DramaTranslator.init(appCtx) }
             runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
+            runCatching { com.aurastream.app.data.VoiceSubtitleEngine.warmUpLocalCacheIndexAsync(appCtx) }
+            runCatching { com.aurastream.app.data.CloudSubtitleRepository.warmUpIndex(appCtx) }
         }
         setContent {
             AuraStreamRoot()
@@ -531,6 +533,7 @@ fun AuraStreamApp(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
+    val isMandatoryPublicApiKeyGate = apiKeyPool.isPublicEdition && !apiKeyPool.hasMandatoryLiveKeyForPublic
     val context = LocalContext.current
     var isOverlaySheetOpen by remember { mutableStateOf(false) }
     var isCleanViewMode by remember { mutableStateOf(false) }
@@ -557,6 +560,7 @@ fun AuraStreamApp(
 
     val latestIsExternalAuthActive by rememberUpdatedState(isExternalAuthActive || isGoogleSignInActive)
     val latestIsAppLocked by rememberUpdatedState(isAppLocked)
+    val latestIsMandatoryPublicApiKeyGate by rememberUpdatedState(isMandatoryPublicApiKeyGate)
     DisposableEffect(lifecycleOwner, viewModel, appLockManager, hostActivity) {
         val observer = LifecycleEventObserver { _, event ->
             val pipActiveNow = AuraAdsManager.isInPipModeFlow.value ||
@@ -588,7 +592,7 @@ fun AuraStreamApp(
                     } else {
                         latestIsAppLocked
                     }
-                    if (!lockedNow && !pipActiveNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
+                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipActiveNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
                         AuraAdsManager.onAppForegroundResume(
                             activity = hostActivity,
                             isAppLocked = false
@@ -606,8 +610,8 @@ fun AuraStreamApp(
         hostActivity?.pendingReminderVideoIdFlow ?: MutableStateFlow(null)
     }.collectAsStateWithLifecycle()
 
-    LaunchedEffect(pendingReminderVideoId, isAppLocked) {
-        if (isAppLocked) return@LaunchedEffect
+    LaunchedEffect(pendingReminderVideoId, isAppLocked, isMandatoryPublicApiKeyGate) {
+        if (isAppLocked || isMandatoryPublicApiKeyGate) return@LaunchedEffect
         val targetId = pendingReminderVideoId ?: return@LaunchedEffect
         hostActivity?.pendingReminderVideoIdFlow?.value = null
         viewModel.openRemindedDramaById(targetId)
@@ -706,6 +710,8 @@ fun AuraStreamApp(
             activeForcedAd,
             uiState.pictureInPictureEnabled,
             isAppLocked,
+            isMandatoryPublicApiKeyGate,
+            uiState.showApiKeyOnboardingSheet,
             isExternalAuthActive,
             isGoogleSignInActive,
             isExternalAdLaunchActive
@@ -716,6 +722,8 @@ fun AuraStreamApp(
                 (isOverVideo || activeForcedAd != null) &&
                     uiState.pictureInPictureEnabled &&
                     !isAppLocked &&
+                    !isMandatoryPublicApiKeyGate &&
+                    !uiState.showApiKeyOnboardingSheet &&
                     !externalOverlayActive
             )
         }
@@ -732,7 +740,7 @@ fun AuraStreamApp(
             val isVideoSceneHidden = isInPipMode || isCcEditorOpen || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
-            val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && activeForcedAd == null
+            val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && !isMandatoryPublicApiKeyGate && activeForcedAd == null
             LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window
@@ -804,7 +812,7 @@ fun AuraStreamApp(
                     LaunchedEffect(sceneKey) {
                         val prev = lastAdTrackedSceneKey
                         lastAdTrackedSceneKey = sceneKey
-                        if (prev != null && prev != sceneKey && !isOverVideo && !isInPipMode && !isAppLocked) {
+                        if (prev != null && prev != sceneKey && !isOverVideo && !isInPipMode && !isAppLocked && !isMandatoryPublicApiKeyGate) {
                             AuraAdsManager.onMeaningfulNavigation(
                                 activity = AuraAdsManager.resolveActiveActivity(context),
                                 isVideoScreen = false,
@@ -966,7 +974,7 @@ fun AuraStreamApp(
                                     contextTitle = sub.title,
                                     contextSessionId = sub.sessionId,
                                     initialIndex = sub.initialIndex,
-                                    isAppLocked = isAppLocked,
+                                    isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                     onCleanViewChanged = { clean -> isCleanViewMode = clean }
@@ -980,7 +988,7 @@ fun AuraStreamApp(
                                         uiState = uiState,
                                         viewModel = viewModel,
                                         initialIndex = uiState.currentHomeIndex,
-                                        isAppLocked = isAppLocked,
+                                        isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                         onCleanViewChanged = { clean -> isCleanViewMode = clean }
                                     )
@@ -1051,18 +1059,32 @@ fun AuraStreamApp(
                 }
             }
 
-            if (uiState.showApiKeyOnboardingSheet && !isAppLocked && !isInPipMode && activeForcedAd == null) {
+            if ((uiState.showApiKeyOnboardingSheet || isMandatoryPublicApiKeyGate) &&
+                !isAppLocked &&
+                !isInPipMode &&
+                activeForcedAd == null &&
+                !isExternalAuthActive &&
+                !isGoogleSignInActive
+            ) {
                 ApiKeyOnboardingDialog(
                     snapshot = apiKeyPool,
                     authMode = uiState.authMode,
+                    isMandatory = isMandatoryPublicApiKeyGate,
                     isVerifyingKeys = uiState.isVerifyingNewApiKeys,
                     verifyFeedbackError = uiState.lastApiKeyVerifyError,
+                    onClearVerifyError = { viewModel.clearApiKeyVerifyError() },
                     onAddAndVerifyKeys = { raw, label -> viewModel.addGeminiApiKeys(raw, label) },
                     onSignInToUnlock = {
-                        viewModel.dismissApiKeyOnboarding()
+                        if (!isMandatoryPublicApiKeyGate) {
+                            viewModel.dismissApiKeyOnboarding()
+                        }
                         onConnectGoogleAccount()
                     },
-                    onDismiss = { viewModel.dismissApiKeyOnboarding() }
+                    onDismiss = {
+                        if (!isMandatoryPublicApiKeyGate) {
+                            viewModel.dismissApiKeyOnboarding()
+                        }
+                    }
                 )
             }
 

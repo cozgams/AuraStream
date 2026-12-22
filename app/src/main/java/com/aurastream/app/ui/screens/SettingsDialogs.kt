@@ -626,7 +626,7 @@ internal fun SettingsUpdateDialog(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("AuraStream v${dialogUpdate.versionName}")
+                Text(stringResource(R.string.update_dialog_version_title, dialogUpdate.versionName))
             }
         },
         text = {

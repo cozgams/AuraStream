@@ -1,5 +1,7 @@
 package com.aurastream.app.ui.components
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -56,6 +58,8 @@ fun ApiKeyManagerSheet(
     snapshot: ApiKeyPoolSnapshot,
     authMode: AuthMode = AuthMode.GUEST,
     isVerifyingNewKeys: Boolean = false,
+    verifyFeedbackError: String? = null,
+    onClearVerifyError: () -> Unit = {},
     onOpenSetupGuide: () -> Unit = {},
     onAddKeys: (rawInput: String, label: String) -> Unit,
     onRemoveKey: (keyId: String) -> Unit,
@@ -77,6 +81,23 @@ fun ApiKeyManagerSheet(
     var showRawInput by remember { mutableStateOf(false) }
     var renamingEntry by remember { mutableStateOf<ApiKeyEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    var pendingClearAfterVerify by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isVerifyingNewKeys, verifyFeedbackError) {
+        if (!isVerifyingNewKeys && pendingClearAfterVerify) {
+            pendingClearAfterVerify = false
+            if (verifyFeedbackError.isNullOrBlank()) {
+                rawKeysInput = ""
+                labelInput = ""
+            }
+        }
+    }
+
+    LaunchedEffect(snapshot.isPublicEdition, snapshot.hasMandatoryLiveKeyForPublic) {
+        if (snapshot.isPublicEdition && !snapshot.hasMandatoryLiveKeyForPublic) {
+            onDismiss()
+        }
+    }
 
     BackHandler(enabled = renamingEntry != null) {
         renamingEntry = null
@@ -506,7 +527,10 @@ fun ApiKeyManagerSheet(
 
                 OutlinedTextField(
                     value = rawKeysInput,
-                    onValueChange = { rawKeysInput = it },
+                    onValueChange = {
+                        rawKeysInput = it
+                        if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                    },
                     label = { Text(stringResource(R.string.label_apikey_paste_prompt)) },
                     minLines = 1,
                     maxLines = 4,
@@ -520,12 +544,37 @@ fun ApiKeyManagerSheet(
                         autoCorrectEnabled = false
                     ),
                     trailingIcon = {
-                        IconButton(onClick = { showRawInput = !showRawInput }) {
-                            Icon(
-                                imageVector = if (showRawInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (showRawInput) "Hide API key" else "Show API key",
-                                modifier = Modifier.size(20.dp)
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val pasted = cm?.primaryClip
+                                        ?.takeIf { it.itemCount > 0 }
+                                        ?.getItemAt(0)
+                                        ?.coerceToText(context)
+                                        ?.toString()
+                                        ?.trim()
+                                        .orEmpty()
+                                    if (pasted.isNotEmpty()) {
+                                        rawKeysInput = pasted
+                                        if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                                    }
+                                },
+                                modifier = Modifier.testTag("apikey_manager_paste_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = stringResource(R.string.apikey_action_paste),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(onClick = { showRawInput = !showRawInput }) {
+                                Icon(
+                                    imageVector = if (showRawInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showRawInput) "Hide API key" else "Show API key",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     },
                     shape = RoundedCornerShape(12.dp),
@@ -534,13 +583,38 @@ fun ApiKeyManagerSheet(
                         .testTag("apikey_raw_input")
                 )
 
+                if (!verifyFeedbackError.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(auraColors.danger.copy(alpha = 0.12f))
+                            .border(0.75.dp, auraColors.danger.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                            .testTag("apikey_manager_error_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = auraColors.danger,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = verifyFeedbackError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.danger
+                        )
+                    }
+                }
+
                 Button(
                     onClick = {
                         val trimmed = rawKeysInput.trim()
                         if (trimmed.isNotEmpty()) {
+                            pendingClearAfterVerify = true
                             onAddKeys(trimmed, labelInput.trim())
-                            rawKeysInput = ""
-                            labelInput = ""
                         }
                     },
                     enabled = rawKeysInput.isNotBlank() && !isVerifyingNewKeys,

@@ -1,31 +1,36 @@
-AuraStream v0.1.241 (versionCode 341)
+AuraStream v0.1.253 (versionCode 353) — Signed Release Bundle
 This App Created by AAA. All rights reserved.
 
-Release Artifacts
-1. AuraStream_v0.1.241_personal_release.apk (Ad-Free, com.aurastream.app)
-   Size: 9,532,160 bytes
-   SHA-256: 0c30c56aa55ea79fe9fc5e4408efcbe0979ecd5738f13f4ea97d4d7453df75df
+Included Release Artifacts (Strictly Two Release APKs Only):
+1. AuraStream_v0.1.253_personal_release.apk
+   - Edition: Personal Edition (Ad-Free)
+   - Application ID: com.aurastream.app
+   - Size: 9,598,400 bytes (9.15 MB)
+   - SHA-256: 2d6a05e8de4d8b724b7138c2c18887cb28ada1f79b4c14a705d6c04c18ca1acd
+   - Signing: APK Signature Scheme v2 verified (permanent cert SHA-256: 8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1)
 
-2. AuraStream_v0.1.241_public_ads_release.apk (Adsterra, com.aurastream.publicapp)
-   Size: 9,532,176 bytes
-   SHA-256: 07b5fb26f9a6af4c5d12f47eaf3ddf07d1de458a22bcb0758df78015435450fd
+2. AuraStream_v0.1.253_public_ads_release.apk
+   - Edition: Public Edition (Adsterra)
+   - Application ID: com.aurastream.publicapp
+   - Size: 9,598,428 bytes (9.15 MB)
+   - SHA-256: 1b37ab3aef82ae8167ab6f1def0bb0e2c9bb4d363eb31e613104038ec9f5278b
+   - Signing: APK Signature Scheme v2 verified (permanent cert SHA-256: 8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1)
 
-Signing Verification
-- APK Signature Scheme v2: verified on both APKs
-- Signer SHA-256: 8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1
-- DebugAppCheckProvider in R8 mapping: 0 on both APKs
+3. SHA256SUMS.txt
+   - SHA-256 verification checksums for both signed release APKs.
 
-Changes in v0.1.241
-- Anchored HLS MPEG-TS audio chunks to real 90 kHz PES PTS timelines with #EXT-X-DISCONTINUITY handling, ADTS frame sanitization, and clean M4A container wrapping so captions match spoken lip-sync accurately from start to finish.
-- Added shared video/audio MP4 base-PTS alignment, 1.5-second compressed audio overlap across MP4 chunk boundaries, and truncated HTTP range fallback recovery so mid-episode dialogue is never clipped or dropped.
-- Tightened audio chunking to 12s first chunk + 20s subsequent chunks with lower-temperature transcription (0.15), stricter verbatim coverage for short/whispered lines over background music, empty-chunk fallback double-check, and 3-attempt exponential retry.
-- Fixed false-positive Chunk 1 absolute-timestamp shifting, tightened cue clamping, upgraded overlap-zone deduplication while preserving repeated short exclamations, and fixed Groq Whisper ADTS MIME/extension matching with gentler BGM filtering.
-- Removed partial-subtitle completion lockout so missing chunks auto-resume seamlessly, added one-time automatic invalidation of stale pre-v0.1.241 online CC cache files (preserving offline bundles), and fixed live subtitle playback position polling when HLS duration reports TIME_UNSET.
-- Added 9 dedicated CC accuracy and sync unit tests (100% pass across both Personal and Public editions).
+4. README.txt
+   - Release notes, exact APK sizes, and verification metadata.
 
-Download / Release Page
-https://github.com/cozgams/AuraStream/releases/tag/v0.1.241
+What Changed in v0.1.253:
+- End-to-End Downloader Storage-Full Guard: Fixed zero-byte-free masking in AuraRepository so 0 bytes free on a real mounted partition is reported accurately (never masked as 4 GB), added StorageFullException and full ENOSPC cause-chain detection, and guarded downloads at pre-flight, HTTP Content-Length/Content-Range, pre-merge, and every 2 MB during streaming writes across HLS, single-stream MP4, and parallel MP4 parts.
+- Smart Parallel-to-Single MP4 Fallback: Automatically switches from 2x-space parallel range merge to single-stream MP4 when free storage fits 1x episode plus the 50 MB safety reserve.
+- Instant Queue Auto-Pause on Storage Full: Cancels running parallel workers and pending retry wakeups immediately on StorageFullException/ENOSPC with zero wasted retries, pauses the queue cleanly, blocks manual/network-restore resume until space is freed, and formats user-facing errors without raw errno strings.
+- Cross-Sector Storage Protection: EpisodePrebufferManager automatically steps aside below 50 MB (opening prebuffer) and 100 MB (full-episode cache), AppUpdater checks 25 MB + remaining APK size and fails fast on ENOSPC without mirror retries, and Smart Wi-Fi Auto-Download skips queuing when paused or low on space.
+- Downloads Hub Storage Guard Banner: Added live storage refresh and a Material 3 Storage Guard warning banner with a 1-tap Clear Cache button when device space runs low.
+- Regression Coverage: Added deterministic Robolectric tests verifying zero-byte detection, ENOSPC cause chains, pre-flight and Content-Length abort without retries, prebuffer/AppUpdater backoff, and clean error formatting across both Personal and Public editions.
 
-Checksum Verification
-Verify included files with:
-  sha256sum -c SHA256SUMS.txt
+GitHub Release:
+https://github.com/cozgams/AuraStream/releases/tag/v0.1.253
+
+This App Created by AAA. All rights reserved.

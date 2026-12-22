@@ -2469,8 +2469,10 @@ fun CreatorProfileScreen(
                             activeTab = 0
                             scrollStore.saveString(tabStoreKey, "0")
                         },
-                        label = { Text("Dramas (${creatorDramas.size})") },
-                        modifier = Modifier.testTag("creator_tab_dramas")
+                        label = { Text(stringResource(R.string.tab_dramas_count, creatorDramas.size)) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("creator_tab_dramas")
                     )
                     FilterChip(
                         selected = activeTab == 1,
@@ -2478,8 +2480,10 @@ fun CreatorProfileScreen(
                             activeTab = 1
                             scrollStore.saveString(tabStoreKey, "1")
                         },
-                        label = { Text("Community Threads (${creatorPosts.size})") },
-                        modifier = Modifier.testTag("creator_tab_threads")
+                        label = { Text(stringResource(R.string.tab_community_threads_count, creatorPosts.size)) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("creator_tab_threads")
                     )
                 }
             }

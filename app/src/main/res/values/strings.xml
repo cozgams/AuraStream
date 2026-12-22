@@ -52,6 +52,16 @@
     <string name="cc_editor_nudge_right">Move CC Right</string>
     <string name="cc_editor_discard_title">Discard unsaved changes?</string>
     <string name="cc_editor_discard_message">You changed the caption layout. Save before leaving or discard your draft.</string>
+    <string name="cc_editor_tab_style">Style</string>
+    <string name="cc_editor_tab_size">Size</string>
+    <string name="cc_editor_tab_backdrop">Cover</string>
+    <string name="cc_editor_tab_position">Move</string>
+    <string name="cc_editor_cover_hardsubs">Cover Hardsubs</string>
+    <string name="cc_editor_cover_hardsubs_active">Solid Mask On</string>
+    <string name="cc_editor_cover_hardsubs_hint">100% solid matte box with extra padding to hide burned-in subtitles</string>
+    <string name="cc_editor_resize_handle">Drag corner to resize CC</string>
+    <string name="cc_editor_sample_live">Live</string>
+    <string name="cc_editor_seek_preview">Scrub preview video</string>
 
     <!-- Playback Options -->
     <string name="playback_options_title">Playback Options</string>
@@ -112,4 +122,23 @@
     <string name="label_apikey_paste_prompt">Paste Gemini (AIza... / AQ....) or Groq (gsk_...)</string>
     <string name="action_verify_save_key">Verify &amp; Save Key</string>
     <string name="action_verifying">Verifying…</string>
+    <string name="downloads_generate_missing_cc_count">Generate Missing CC (%1$d)</string>
+    <string name="downloads_delete_episode_title">Delete Episode %1$d?</string>
+    <string name="downloads_delete_episode_message">Remove Episode %1$d (%2$s) from your download folder?</string>
+    <string name="downloads_watched_count">Watched (%1$d)</string>
+    <string name="downloads_folder_ep_count">Download Folder (%1$d EP)</string>
+    <string name="tab_dramas_count">Dramas (%1$d)</string>
+    <string name="tab_community_threads_count">Community Threads (%1$d)</string>
+    <string name="tab_community_posts_count">Community Posts (%1$d)</string>
+    <string name="update_dialog_version_title">AuraStream v%1$s</string>
+    <string name="settings_cc_cache_title">Saved AI Subtitles</string>
+    <string name="settings_cc_cache_subtitle">Durable local + shared cloud WebVTT · Offline CC stays saved</string>
+    <string name="apikey_mandatory_title">Live AI API Key Required</string>
+    <string name="apikey_mandatory_badge">REQUIRED · LIVE KEY ONLY</string>
+    <string name="apikey_mandatory_subtitle">Public Edition · Verify a real live Gemini or Groq key to unlock</string>
+    <string name="apikey_mandatory_policy">Our system runs a live server check right now and only accepts real active Gemini or Groq API keys. Dead, expired, leaked, revoked, or zero-quota keys are automatically blocked.</string>
+    <string name="apikey_action_verify_unlock">Verify Live &amp; Unlock</string>
+    <string name="apikey_action_paste">Paste</string>
+    <string name="apikey_help_title">How to get a free live key (60s)</string>
+    <string name="apikey_help_steps">1. Tap Get Key below on Google AI Studio or Groq Console.\n2. Sign in and tap Create API Key (100% free tier).\n3. Copy the key, tap Paste below, then tap Verify Live &amp; Unlock.</string>
 </resources>

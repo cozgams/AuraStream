@@ -1865,8 +1865,9 @@ internal fun MoreControlsSheet(
 
                     // Sleek Settings Row for AI API Keys & Guide (replaces heavy 4th box button)
                     val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
-                    val needsPublicLiveKey = apiKeyPool.isPublicEdition && apiKeyPool.verifiedLiveCount == 0
-                    val keyNeedsAttention = needsPublicLiveKey || uiState.authMode == AuthMode.GUEST
+                    val needsPublicLiveKey = apiKeyPool.isPublicEdition && !apiKeyPool.hasMandatoryLiveKeyForPublic
+                    val keyNeedsAttention = needsPublicLiveKey ||
+                        (!apiKeyPool.isPublicEdition && uiState.authMode == AuthMode.GUEST && apiKeyPool.keys.isEmpty())
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1895,8 +1896,8 @@ internal fun MoreControlsSheet(
                             )
                             Text(
                                 text = when {
-                                    uiState.authMode == AuthMode.GUEST -> "Sign in for AI Keys & Guide"
                                     needsPublicLiveKey -> "Add Live Gemini / Groq Key"
+                                    uiState.authMode == AuthMode.GUEST && apiKeyPool.keys.isEmpty() -> "Sign in for AI Keys & Guide"
                                     else -> "AI API Keys & Guide"
                                 },
                                 fontSize = 12.5.sp,

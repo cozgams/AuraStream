@@ -7,6 +7,7 @@ import android.util.Base64
 import android.util.Log
 import com.aurastream.app.BuildConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -95,7 +96,8 @@ internal data class StoredApiKeyRecord(
     val keyFingerprint: String,
     val enabled: Boolean = true,
     val addedAtMs: Long = 0L,
-    val provider: String = AiKeyProvider.GEMINI.name
+    val provider: String = AiKeyProvider.GEMINI.name,
+    val lastVerifiedLiveAtMs: Long = 0L
 ) {
     fun resolvedProvider(): AiKeyProvider =
         AiKeyProvider.entries.firstOrNull { it.name.equals(provider, ignoreCase = true) }
@@ -124,7 +126,8 @@ data class ApiKeyEntry(
     val cooldownUntilMs: Long = 0L,
     val successCount: Int = 0,
     val failureCount: Int = 0,
-    val addedAtMs: Long = 0L
+    val addedAtMs: Long = 0L,
+    val lastVerifiedLiveAtMs: Long = 0L
 )
 
 data class ApiKeyPoolSnapshot(
@@ -154,6 +157,24 @@ data class ApiKeyPoolSnapshot(
             return keys.count { it.enabled && it.cooldownUntilMs > now }
         }
     val invalidCount: Int get() = keys.count { it.enabled && it.status == ApiKeyHealthStatus.INVALID }
+
+    /**
+     * Public Edition requires at least one enabled, non-revoked API key that passed real live
+     * verification (in this session or persisted from a prior verified live check, until live
+     * re-verification proves it dead/revoked). Personal Edition always returns true.
+     */
+    val hasMandatoryLiveKeyForPublic: Boolean
+        get() = !isPublicEdition || keys.any { entry ->
+            entry.enabled &&
+                entry.status != ApiKeyHealthStatus.INVALID &&
+                (
+                    entry.status == ApiKeyHealthStatus.ACTIVE ||
+                        (entry.status == ApiKeyHealthStatus.RATE_LIMITED && (entry.successCount > 0 || entry.lastVerifiedLiveAtMs > 0L)) ||
+                        (entry.status == ApiKeyHealthStatus.UNTESTED && entry.lastVerifiedLiveAtMs > 0L) ||
+                        (entry.status == ApiKeyHealthStatus.TESTING && entry.lastVerifiedLiveAtMs > 0L) ||
+                        (entry.status == ApiKeyHealthStatus.ERROR && entry.lastVerifiedLiveAtMs > 0L)
+                    )
+        }
 
     /**
      * Public Edition ALWAYS routes exclusively through the user's API Key Pool (zero Firebase AI).
@@ -306,6 +327,7 @@ object GeminiApiKeyPool {
     private var currentAccountKey: String = LocalAccountStore.GUEST_ACCOUNT_KEY
     private var lastBackendLabel: String = ""
     private var testingAllInProgress: Boolean = false
+    private var inFlightTestAllDeferred: CompletableDeferred<Unit>? = null
     private var appContextRef: Context? = null
 
     private val _stateFlow = MutableStateFlow(ApiKeyPoolSnapshot())
@@ -444,7 +466,8 @@ object GeminiApiKeyPool {
                 cooldownUntilMs = health.cooldownUntilMs,
                 successCount = health.successCount,
                 failureCount = health.failureCount,
-                addedAtMs = rec.addedAtMs
+                addedAtMs = rec.addedAtMs,
+                lastVerifiedLiveAtMs = rec.lastVerifiedLiveAtMs
             )
         }
         _stateFlow.value = ApiKeyPoolSnapshot(
@@ -666,8 +689,9 @@ object GeminiApiKeyPool {
 
     /**
      * Adds key(s) and runs live verification right away.
-     * On Public Edition (`rejectDeadKeys = true`), any key that fails live probing (401/403/invalid/unreachable)
-     * is rejected and automatically removed so dead keys cannot unlock AI captions.
+     * On Public Edition (`rejectDeadKeys = true`), ONLY keys that pass a genuine live HTTP 200
+     * response (`ACTIVE`) are accepted. Dead, revoked, leaked, expired, zero-quota/429, unsupported,
+     * or unreachable keys are rejected and immediately removed so only real live keys can unlock the app.
      */
     suspend fun addAndVerifyKeys(
         context: Context,
@@ -675,6 +699,20 @@ object GeminiApiKeyPool {
         customLabel: String = "",
         rejectDeadKeys: Boolean = currentIsPublicEdition()
     ): AddAndVerifyKeysResult {
+        val unsupportedHint = classifyUnsupportedKeyPrefix(rawInput)
+        val hasEmbeddedSupportedKey = EMBEDDED_PROVIDER_KEY_REGEX.containsMatchIn(rawInput)
+        if (!unsupportedHint.isNullOrBlank() && !hasEmbeddedSupportedKey) {
+            return AddAndVerifyKeysResult(
+                addedLiveCount = 0,
+                addedPendingCount = 0,
+                rejectedDeadCount = 0,
+                duplicateCount = 0,
+                invalidFormatCount = 1,
+                capReached = false,
+                lastErrorMessage = unsupportedHint
+            )
+        }
+
         val addRes = addKeys(context, rawInput, customLabel)
         if (addRes.addedIds.isEmpty()) {
             return AddAndVerifyKeysResult(
@@ -706,15 +744,24 @@ object GeminiApiKeyPool {
 
         for ((id, entry) in testedResults) {
             val status = entry?.status ?: ApiKeyHealthStatus.ERROR
-            val isLive = status == ApiKeyHealthStatus.ACTIVE || status == ApiKeyHealthStatus.RATE_LIMITED
-            val isDead = status == ApiKeyHealthStatus.INVALID || status == ApiKeyHealthStatus.ERROR
-            if (isLive) {
+            // Strict live-only verification on Public Edition: ONLY genuine HTTP 200 ACTIVE passes.
+            // Revoked, dead, expired, leaked, rate-limited/zero-quota (429), or unreachable keys are rejected.
+            val isVerifiedLive = if (rejectDeadKeys) {
+                status == ApiKeyHealthStatus.ACTIVE
+            } else {
+                status == ApiKeyHealthStatus.ACTIVE || status == ApiKeyHealthStatus.RATE_LIMITED
+            }
+            if (isVerifiedLive) {
                 liveCount++
-            } else if (rejectDeadKeys && isDead) {
+            } else if (rejectDeadKeys) {
                 idsToRemove.add(id)
                 rejectedCount++
-                if (!entry?.lastError.isNullOrBlank()) {
-                    lastErr = entry?.lastError
+                val errDetail = entry?.lastError?.takeIf { it.isNotBlank() }
+                lastErr = when {
+                    status == ApiKeyHealthStatus.RATE_LIMITED ->
+                        errDetail ?: "API key quota exhausted or zero-limit (HTTP 429). Only active live keys are accepted."
+                    !errDetail.isNullOrBlank() -> errDetail
+                    else -> "Dead, revoked, or invalid API key rejected. Only live verified keys are accepted."
                 }
             } else {
                 pendingCount++
@@ -963,9 +1010,11 @@ object GeminiApiKeyPool {
         synchronized(stateLock) {
             return cachedRecords.any { rec ->
                 if (!rec.enabled) return@any false
-                val h = runtimeHealth[rec.id] ?: return@any false
-                h.status == ApiKeyHealthStatus.ACTIVE ||
-                    (h.status == ApiKeyHealthStatus.RATE_LIMITED && h.successCount > 0)
+                val h = runtimeHealth[rec.id]
+                val status = h?.status ?: ApiKeyHealthStatus.UNTESTED
+                if (status == ApiKeyHealthStatus.INVALID) return@any false
+                val previouslyVerified = rec.lastVerifiedLiveAtMs > 0L || (h?.successCount ?: 0) > 0
+                status == ApiKeyHealthStatus.ACTIVE || previouslyVerified
             }
         }
     }
@@ -1013,9 +1062,34 @@ object GeminiApiKeyPool {
     ) {
         synchronized(stateLock) {
             val current = runtimeHealth[keyId] ?: RuntimeKeyHealth()
-            runtimeHealth[keyId] = transform(current)
+            val updated = transform(current)
+            runtimeHealth[keyId] = updated
             if (backendLabel != null) {
                 lastBackendLabel = backendLabel
+            }
+            var recordPersisted = false
+            if (updated.status == ApiKeyHealthStatus.ACTIVE) {
+                val now = System.currentTimeMillis()
+                cachedRecords = cachedRecords.map { rec ->
+                    if (rec.id == keyId) {
+                        recordPersisted = true
+                        rec.copy(lastVerifiedLiveAtMs = now)
+                    } else {
+                        rec
+                    }
+                }
+            } else if (updated.status == ApiKeyHealthStatus.INVALID) {
+                cachedRecords = cachedRecords.map { rec ->
+                    if (rec.id == keyId && rec.lastVerifiedLiveAtMs != 0L) {
+                        recordPersisted = true
+                        rec.copy(lastVerifiedLiveAtMs = 0L)
+                    } else {
+                        rec
+                    }
+                }
+            }
+            if (recordPersisted) {
+                persistToDiskLocked(null)
             }
             publishSnapshotLocked()
         }
@@ -1053,7 +1127,24 @@ object GeminiApiKeyPool {
     ): Pair<ApiKeyHealthStatus, String> {
         val lower = errorBody.lowercase(Locale.US)
         val cleanSnippet = extractApiErrorMessage(errorBody)
+        val isRevokedOrLeaked = "revoked" in lower ||
+            "leaked" in lower ||
+            "suspended" in lower ||
+            "deactivated" in lower ||
+            "organization_restricted" in lower ||
+            "deleted" in lower ||
+            "disabled" in lower
+        val isExpired = "expired" in lower
+        val isZeroQuotaDead = code == 429 && (
+            "limit: 0" in lower ||
+                "limit\": 0" in lower ||
+                "billing" in lower ||
+                "not enabled" in lower
+            )
         return when {
+            isZeroQuotaDead -> {
+                ApiKeyHealthStatus.INVALID to "Zero-quota or billing-disabled API key rejected (HTTP 429). Create an active free-tier key."
+            }
             code == 429 || "resource_exhausted" in lower || "quota" in lower || "rate limit" in lower -> {
                 val isDaily = "per day" in lower || "daily" in lower || "rpd" in lower
                 val msg = when {
@@ -1065,18 +1156,33 @@ object GeminiApiKeyPool {
             }
             code == 401 || code == 403 ||
                 (code == 400 && (
-                    "api_key_invalid" in lower ||
+                    isRevokedOrLeaked ||
+                        isExpired ||
+                        "api_key_invalid" in lower ||
                         "api key not valid" in lower ||
                         "invalid api key" in lower ||
                         "invalid_api_key" in lower ||
-                        "expired" in lower
+                        "permission_denied" in lower ||
+                        "unauthorized" in lower ||
+                        "not active" in lower
                     )) -> {
-                val fallbackMsg = if (code == 401 || code == 403) {
-                    "Key unauthorized (HTTP $code). New Google AQ. keys can take ~60s to activate."
-                } else {
-                    "Dead or invalid API key (HTTP $code)"
+                val fallbackMsg = when {
+                    isRevokedOrLeaked ->
+                        "Revoked, leaked, or suspended API key rejected (HTTP $code). Generate a fresh live key."
+                    isExpired ->
+                        "Expired API key rejected (HTTP $code). Generate a new live key."
+                    code == 401 || code == 403 ->
+                        "Revoked or unauthorized API key rejected (HTTP $code). Only live keys are accepted."
+                    else ->
+                        "Dead or invalid API key rejected (HTTP $code)."
                 }
-                ApiKeyHealthStatus.INVALID to cleanSnippet.ifBlank { fallbackMsg }
+                val finalMsg = when {
+                    isRevokedOrLeaked -> fallbackMsg
+                    isExpired -> fallbackMsg
+                    cleanSnippet.isNotBlank() -> cleanSnippet
+                    else -> fallbackMsg
+                }
+                ApiKeyHealthStatus.INVALID to finalMsg
             }
             else -> {
                 ApiKeyHealthStatus.ERROR to (
@@ -1652,16 +1758,37 @@ object GeminiApiKeyPool {
 
     /**
      * Tests all enabled keys concurrently (max 4 parallel probes) and updates live status pills.
+     * Concurrent callers coalesce onto the in-flight batch and await its completion instead of
+     * returning early with stale UNTESTED key statuses.
      */
     suspend fun testAllKeys() = withContext(Dispatchers.IO) {
+        var existingBatch: CompletableDeferred<Unit>? = null
+        var ownedBatch: CompletableDeferred<Unit>? = null
         val targetIds = synchronized(stateLock) {
-            if (testingAllInProgress) return@withContext
-            val ids = cachedRecords.filter { it.enabled }.map { it.id }
-            if (ids.isEmpty()) return@withContext
-            testingAllInProgress = true
-            publishSnapshotLocked()
-            ids
+            val active = inFlightTestAllDeferred
+            if (testingAllInProgress && active != null) {
+                existingBatch = active
+                emptyList()
+            } else {
+                val ids = cachedRecords.filter { it.enabled }.map { it.id }
+                if (ids.isEmpty()) {
+                    emptyList()
+                } else {
+                    val batch = CompletableDeferred<Unit>()
+                    ownedBatch = batch
+                    inFlightTestAllDeferred = batch
+                    testingAllInProgress = true
+                    publishSnapshotLocked()
+                    ids
+                }
+            }
         }
+        val waitTarget = existingBatch
+        if (waitTarget != null) {
+            waitTarget.await()
+            return@withContext
+        }
+        if (targetIds.isEmpty()) return@withContext
         try {
             val sem = Semaphore(4)
             coroutineScope {
@@ -1674,10 +1801,16 @@ object GeminiApiKeyPool {
                 }.awaitAll()
             }
         } finally {
-            synchronized(stateLock) {
+            val batchToComplete = synchronized(stateLock) {
                 testingAllInProgress = false
+                val done = ownedBatch
+                if (inFlightTestAllDeferred === done) {
+                    inFlightTestAllDeferred = null
+                }
                 publishSnapshotLocked()
+                done
             }
+            batchToComplete?.complete(Unit)
         }
     }
 
@@ -1849,6 +1982,18 @@ object GeminiApiKeyPool {
                         errorBody = redactSecrets(bodyStr),
                         latencyMs = latency,
                         retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                    )
+                }
+                val hasValidCandidates = runCatching {
+                    val arr = JSONObject(bodyStr).optJSONArray("candidates")
+                    arr != null && arr.length() > 0
+                }.getOrDefault(false)
+                if (!hasValidCandidates) {
+                    return RestCallResult(
+                        httpCode = 502,
+                        responseText = "",
+                        errorBody = "Unexpected non-Gemini response during live key check.",
+                        latencyMs = latency
                     )
                 }
                 val replyText = extractTextFromCandidateJson(bodyStr)
@@ -2040,6 +2185,8 @@ object GeminiApiKeyPool {
             cachedRoutingMode = ApiKeyRoutingMode.AUTO
             lastBackendLabel = ""
             testingAllInProgress = false
+            inFlightTestAllDeferred?.complete(Unit)
+            inFlightTestAllDeferred = null
             context?.applicationContext?.let { ctx ->
                 ctx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
                 ctx.getSharedPreferences(prefsNameForAccount(LocalAccountStore.GUEST_ACCOUNT_KEY), Context.MODE_PRIVATE)

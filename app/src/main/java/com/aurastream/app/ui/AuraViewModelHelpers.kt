@@ -77,7 +77,9 @@ internal object AuraViewModelHelpers {
         if (cleaned.isEmpty()) return "Stream unavailable"
         val lower = cleaned.lowercase()
         return when {
+            lower.contains("storage full") -> cleaned.substringBefore("—").trim().take(48)
             lower.contains("low phone storage") -> cleaned.take(48)
+            lower.contains("enospc") || lower.contains("no space left") || lower.contains("disk full") -> "Storage full · Free up space"
             lower.contains("http 401") || lower.contains("http 403") || lower.contains("link expired") -> "Link expired"
             lower.contains("http 404") || lower.contains("http 410") || lower.contains("episode unavailable") -> "Episode unavailable"
             lower.contains("http 429") || lower.contains("http 503") || lower.contains("server busy") -> "Server busy"

@@ -2061,6 +2061,7 @@ class EngineReliabilityAndUiHardeningTest {
         try {
             com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
             com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = 1L
 
             com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { chunk ->
                 startedOrder.add(chunk.index)

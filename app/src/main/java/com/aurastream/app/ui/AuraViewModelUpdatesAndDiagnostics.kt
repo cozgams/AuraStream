@@ -383,7 +383,8 @@ internal fun AuraViewModel.runRamBoosterAndCachePurgeImpl(context: Context? = nu
     val isDownloadingUpdate = _uiState.value.appUpdateState.isDownloading
     viewModelScope.launch(Dispatchers.IO) {
         val videoBytes = if (appCtx != null) EpisodePrebufferManager.clearCache(appCtx) else 0L
-        val subtitleBytes = if (appCtx != null) VoiceSubtitleEngine.clearOnlineCache(appCtx) else 0L
+        // Preserve durable local AI subtitles on disk (tiny ~4 KB/ep WebVTT files); only trim RAM cache
+        VoiceSubtitleEngine.trimMemoryCache(8)
         val audioTmpBytes = if (appCtx != null && subtitleJobs.isEmpty()) {
             EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx, maxAgeMs = 0L)
         } else 0L
@@ -401,13 +402,12 @@ internal fun AuraViewModel.runRamBoosterAndCachePurgeImpl(context: Context? = nu
                 }.getOrDefault(0L)
             }
         } else 0L
-        val totalFreedBytes = videoBytes + subtitleBytes + audioTmpBytes + imageBytes + updateApkBytes
+        val totalFreedBytes = videoBytes + audioTmpBytes + imageBytes + updateApkBytes
         val freedMb = totalFreedBytes.toFloat() / (1024f * 1024f)
         _uiState.update { state ->
             state.copy(
                 playInfoCache = emptyMap(),
                 fullCachedEpisodeKeys = emptySet(),
-                subtitleTracks = state.subtitleTracks.filterValues { it.isFromOfflineBundle || it.isGenerating },
                 ramCacheFreedMb = freedMb,
                 appUpdateState = if (!isDownloadingUpdate && updateApkBytes > 0L) {
                     state.appUpdateState.copy(downloadedApkPath = null)
@@ -422,7 +422,7 @@ internal fun AuraViewModel.runRamBoosterAndCachePurgeImpl(context: Context? = nu
         showToast(
             String.format(
                 java.util.Locale.US,
-                "Cleared %.1f MB of temp cache (offline downloads protected)",
+                "Cleared %.1f MB of temp cache (downloads & saved CC protected)",
                 freedMb
             )
         )
@@ -469,6 +469,7 @@ internal fun AuraViewModel.autoRecoverAndRefreshFeedImpl() {
 }
 
 internal fun AuraViewModel.probeStreamingLinesImpl() {
+    if (_uiState.value.isProbingLines) return
     viewModelScope.launch {
         _uiState.update { it.copy(isProbingLines = true) }
         try {
@@ -487,6 +488,10 @@ internal fun AuraViewModel.probeStreamingLinesImpl() {
                     selectBaseLine(fastest.url, silent = true)
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            showToast("Mirror probe failed: ${t.message?.take(60) ?: "network unavailable"}")
         } finally {
             _uiState.update { it.copy(isProbingLines = false) }
         }
@@ -535,6 +540,10 @@ internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum
                 }
                 showToast("Could not reach any mirror right now")
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            showToast("Mirror switch failed: ${t.message?.take(60) ?: "network unavailable"}")
         } finally {
             _uiState.update { it.copy(isProbingLines = false) }
         }
@@ -564,6 +573,7 @@ internal fun AuraViewModel.selectBaseLineImpl(url: String, silent: Boolean = fal
 }
 
 internal fun AuraViewModel.runNetworkDiagnosticsImpl() {
+    if (_uiState.value.isRunningDiag) return
     viewModelScope.launch {
         _uiState.update { it.copy(isRunningDiag = true) }
         try {
@@ -574,6 +584,10 @@ internal fun AuraViewModel.runNetworkDiagnosticsImpl() {
                     isRunningDiag = false
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            showToast("Network diagnostics failed: ${t.message?.take(60) ?: "unknown error"}")
         } finally {
             _uiState.update { it.copy(isRunningDiag = false) }
         }

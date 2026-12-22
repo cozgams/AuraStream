@@ -1,5 +1,7 @@
 package com.aurastream.app.ui.components
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -13,13 +15,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
@@ -62,8 +67,10 @@ import com.aurastream.app.ui.theme.LocalAuraColors
 fun ApiKeyOnboardingDialog(
     snapshot: ApiKeyPoolSnapshot,
     authMode: AuthMode,
+    isMandatory: Boolean = snapshot.isPublicEdition && !snapshot.hasMandatoryLiveKeyForPublic,
     isVerifyingKeys: Boolean,
     verifyFeedbackError: String?,
+    onClearVerifyError: () -> Unit = {},
     onAddAndVerifyKeys: (rawInput: String, label: String) -> Unit,
     onSignInToUnlock: () -> Unit,
     onDismiss: () -> Unit
@@ -73,25 +80,42 @@ fun ApiKeyOnboardingDialog(
     var rawKeyInput by remember { mutableStateOf("") }
     var labelInput by remember { mutableStateOf("") }
     var showRawInput by remember { mutableStateOf(false) }
+    var pendingClearAfterVerify by remember { mutableStateOf(false) }
 
     val verifiedCount = snapshot.verifiedLiveCount
     val hasAnyReady = snapshot.activeHealthyCount > 0
 
+    LaunchedEffect(isVerifyingKeys, verifyFeedbackError, verifiedCount) {
+        if (!isVerifyingKeys && pendingClearAfterVerify) {
+            pendingClearAfterVerify = false
+            if (verifyFeedbackError.isNullOrBlank()) {
+                rawKeyInput = ""
+                labelInput = ""
+            }
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        onDismissRequest = {
+            if (!isMandatory) onDismiss()
+        },
+        properties = DialogProperties(
+            dismissOnBackPress = !isMandatory,
+            dismissOnClickOutside = !isMandatory,
+            usePlatformDefaultWidth = false
+        )
     ) {
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = auraColors.surface1,
             contentColor = auraColors.textPrimary,
-            border = BorderStroke(1.dp, auraColors.borderSubtle),
+            border = BorderStroke(1.dp, if (isMandatory) auraColors.accent.copy(alpha = 0.55f) else auraColors.borderSubtle),
             tonalElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 520.dp)
-                .heightIn(max = 680.dp)
+                .heightIn(max = 700.dp)
                 .testTag("apikey_onboarding_dialog")
         ) {
             Column(
@@ -114,28 +138,49 @@ fun ApiKeyOnboardingDialog(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(42.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(auraColors.accentSoft),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Key,
+                                imageVector = if (isMandatory) Icons.Default.Lock else Icons.Default.Key,
                                 contentDescription = null,
                                 tint = auraColors.accent,
                                 modifier = Modifier.size(21.dp)
                             )
                         }
-                        Column {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (isMandatory) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = auraColors.accent.copy(alpha = 0.16f),
+                                    border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.45f)),
+                                    modifier = Modifier.testTag("onboarding_mandatory_badge")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.apikey_mandatory_badge),
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.accent,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
                             Text(
-                                text = "Enable English Voice CC",
+                                text = if (isMandatory) {
+                                    stringResource(R.string.apikey_mandatory_title)
+                                } else {
+                                    "Enable English Voice CC"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = auraColors.textPrimary
                             )
                             Text(
                                 text = if (snapshot.isPublicEdition) {
-                                    "Public Edition · Free Gemini or Groq Whisper key required"
+                                    stringResource(R.string.apikey_mandatory_subtitle)
                                 } else {
                                     "Personal Edition · Add optional backup Gemini / Groq keys"
                                 },
@@ -146,20 +191,22 @@ fun ApiKeyOnboardingDialog(
                         }
                     }
 
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.testTag("onboarding_close_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Skip API Key Setup",
-                            tint = auraColors.textMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
+                    if (!isMandatory) {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("onboarding_close_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Skip API Key Setup",
+                                tint = auraColors.textMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
 
-                // Edition policy notice
+                // Edition policy & live-only verification notice
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = auraColors.surface2.copy(alpha = 0.72f),
@@ -168,11 +215,11 @@ fun ApiKeyOnboardingDialog(
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
                             text = if (snapshot.isPublicEdition) {
-                                "AuraStream translates foreign drama audio into synced English captions in real time using your free personal API key. Dead or invalid keys are rejected."
+                                stringResource(R.string.apikey_mandatory_policy)
                             } else {
                                 "Personal Edition includes built-in AI captions and seamlessly rotates to your backup Gemini or Groq Whisper keys whenever quota limits are reached."
                             },
@@ -180,6 +227,40 @@ fun ApiKeyOnboardingDialog(
                             color = auraColors.textSecondary,
                             lineHeight = 18.sp
                         )
+                        if (snapshot.isPublicEdition) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(auraColors.surface1.copy(alpha = 0.7f))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier
+                                        .padding(top = 1.dp)
+                                        .size(16.dp)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.apikey_help_title),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.apikey_help_steps),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = auraColors.textSecondary,
+                                        lineHeight = 16.sp
+                                    )
+                                }
+                            }
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -192,10 +273,10 @@ fun ApiKeyOnboardingDialog(
                             )
                             Text(
                                 text = when (authMode) {
-                                    AuthMode.GOOGLE -> "Signed in with Google · Keys & settings auto-sync to your cloud account."
-                                    AuthMode.EMAIL -> "Signed in · Keys stay encrypted on this device."
+                                    AuthMode.GOOGLE -> "Signed in with Google · Verified keys auto-sync to your cloud account."
+                                    AuthMode.EMAIL -> "Signed in · Verified keys stay encrypted on this device."
                                     AuthMode.GUEST -> if (snapshot.isPublicEdition) {
-                                        "Guest Mode · Add a live key for AI CC. Sign in with Google to sync keys."
+                                        "Guest Mode · Live key required. Sign in with Google to restore or sync keys."
                                     } else {
                                         "Guest Mode · Built-in AI CC works now. Sign in with Google to sync keys."
                                     }
@@ -328,7 +409,10 @@ fun ApiKeyOnboardingDialog(
 
                 OutlinedTextField(
                     value = rawKeyInput,
-                    onValueChange = { rawKeyInput = it },
+                    onValueChange = {
+                        rawKeyInput = it
+                        if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                    },
                     label = { Text(stringResource(R.string.label_apikey_paste_prompt)) },
                     minLines = 1,
                     maxLines = 3,
@@ -342,12 +426,37 @@ fun ApiKeyOnboardingDialog(
                         autoCorrectEnabled = false
                     ),
                     trailingIcon = {
-                        IconButton(onClick = { showRawInput = !showRawInput }) {
-                            Icon(
-                                imageVector = if (showRawInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (showRawInput) "Hide API key" else "Show API key",
-                                modifier = Modifier.size(20.dp)
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val pasted = cm?.primaryClip
+                                        ?.takeIf { it.itemCount > 0 }
+                                        ?.getItemAt(0)
+                                        ?.coerceToText(context)
+                                        ?.toString()
+                                        ?.trim()
+                                        .orEmpty()
+                                    if (pasted.isNotEmpty()) {
+                                        rawKeyInput = pasted
+                                        if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                                    }
+                                },
+                                modifier = Modifier.testTag("onboarding_paste_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = stringResource(R.string.apikey_action_paste),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(onClick = { showRawInput = !showRawInput }) {
+                                Icon(
+                                    imageVector = if (showRawInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showRawInput) "Hide API key" else "Show API key",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     },
                     shape = RoundedCornerShape(12.dp),
@@ -423,29 +532,30 @@ fun ApiKeyOnboardingDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("onboarding_skip_btn")
-                    ) {
-                        Text(
-                            text = if (hasAnyReady) "Done" else "Later",
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textSecondary
-                        )
+                    if (!isMandatory) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("onboarding_skip_btn")
+                        ) {
+                            Text(
+                                text = if (hasAnyReady) "Done" else "Later",
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textSecondary
+                            )
+                        }
                     }
 
                     Button(
                         onClick = {
                             val cleaned = rawKeyInput.trim()
                             if (cleaned.isNotEmpty()) {
+                                pendingClearAfterVerify = true
                                 onAddAndVerifyKeys(cleaned, labelInput.trim())
-                                rawKeyInput = ""
-                                labelInput = ""
                             }
                         },
                         enabled = rawKeyInput.isNotBlank() && !isVerifyingKeys,
@@ -455,7 +565,7 @@ fun ApiKeyOnboardingDialog(
                             contentColor = auraColors.onAccent
                         ),
                         modifier = Modifier
-                            .weight(1.5f)
+                            .weight(if (isMandatory) 1f else 1.5f)
                             .heightIn(min = 48.dp)
                             .testTag("onboarding_verify_save_btn")
                     ) {
@@ -469,12 +579,20 @@ fun ApiKeyOnboardingDialog(
                             Text(stringResource(R.string.action_verifying), fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                         } else {
                             Icon(
-                                imageVector = Icons.Default.Add,
+                                imageVector = if (isMandatory) Icons.Default.VerifiedUser else Icons.Default.Add,
                                 contentDescription = null,
                                 modifier = Modifier.size(17.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.action_verify_save_key), fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Text(
+                                text = if (isMandatory) {
+                                    stringResource(R.string.apikey_action_verify_unlock)
+                                } else {
+                                    stringResource(R.string.action_verify_save_key)
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            )
                         }
                     }
                 }

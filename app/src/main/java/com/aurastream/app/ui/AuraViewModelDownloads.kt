@@ -11,6 +11,7 @@ import com.aurastream.app.data.DownloadQuality
 import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.PlayInfo
 import com.aurastream.app.data.PostItem
+import com.aurastream.app.data.StorageFullException
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.data.runSuspendCatching
@@ -366,6 +367,82 @@ internal suspend fun AuraViewModel.awaitDownloadNetworkOrPauseImpl(key: String) 
     }
 }
 
+internal fun AuraViewModel.handleStorageFullGuardImpl(
+    triggerKey: String?,
+    freeBytes: Long,
+    partialBytes: Long = 0L,
+    selfJob: Job? = null,
+    silentToast: Boolean = false
+) {
+    val safeFree = freeBytes.coerceAtLeast(0L)
+    val freeText = api.formatBytes(safeFree)
+    val reasonText = "Storage full ($freeText free)"
+    val otherJobsToCancel = synchronized(downloadSchedulerLock) {
+        val toCancel = mutableListOf<Job>()
+        val iter = downloadJobs.entries.iterator()
+        while (iter.hasNext()) {
+            val (k, job) = iter.next()
+            if (k == triggerKey && selfJob != null && job === selfJob) {
+                iter.remove()
+            } else {
+                toCancel.add(job)
+                iter.remove()
+            }
+        }
+        toCancel
+    }
+    otherJobsToCancel.forEach { it.cancel() }
+    retryWakeJobs.values.forEach { it.cancel() }
+    retryWakeJobs.clear()
+    retryCooldownUntilMs.clear()
+    if (triggerKey != null) {
+        pausedDownloadKeys.remove(triggerKey)
+        retryAttemptByKey.remove(triggerKey)
+    }
+    _uiState.update { state ->
+        if (state.activeDownloads.isEmpty()) {
+            state.copy(isDownloadQueuePaused = true)
+        } else {
+            state.copy(
+                isDownloadQueuePaused = true,
+                playInfoCache = if (triggerKey != null) state.playInfoCache - triggerKey else state.playInfoCache,
+                activeDownloads = state.activeDownloads.mapValues { (k, cur) ->
+                    if (k == triggerKey) {
+                        val mergedBytes = maxOf(cur.downloadedBytes, partialBytes)
+                        val (safeDown, safeTotal, safePct) = AuraViewModel.reconcileDownloadProgress(
+                            downloadedBytes = mergedBytes,
+                            totalBytes = cur.totalBytes,
+                            reportedPercent = cur.progressPercent
+                        )
+                        cur.copy(
+                            paused = false,
+                            isActivelyDownloading = false,
+                            speedBytesPerSec = 0L,
+                            downloadedBytes = safeDown,
+                            totalBytes = safeTotal,
+                            progressPercent = safePct,
+                            failedReason = reasonText,
+                            waitingReason = null
+                        )
+                    } else {
+                        cur.copy(
+                            paused = true,
+                            isActivelyDownloading = false,
+                            speedBytesPerSec = 0L,
+                            waitingReason = null
+                        )
+                    }
+                }
+            )
+        }
+    }
+    syncBackgroundServiceNotification(_uiState.value)
+    saveLocalOnly()
+    if (!silentToast) {
+        showToast("Storage full ($freeText free) · Downloads paused — clear space to resume")
+    }
+}
+
 internal fun AuraViewModel.markDownloadFailedImpl(
     key: String,
     partialBytes: Long,
@@ -471,6 +548,7 @@ internal fun AuraViewModel.pickNextRunnableDownloadsLockedImpl(
 
 internal fun AuraViewModel.scheduleDownloadWorkersImpl() {
     val toLaunch = mutableListOf<Pair<ActiveDownload, Job>>()
+    var triggeredStorageGuardKey: String? = null
     synchronized(downloadSchedulerLock) {
         downloadJobs.entries.removeAll { it.value.isCompleted || it.value.isCancelled }
         val availableSlots = (AuraViewModel.MAX_PARALLEL_DOWNLOADS - downloadJobs.size).coerceAtLeast(0)
@@ -481,11 +559,24 @@ internal fun AuraViewModel.scheduleDownloadWorkersImpl() {
         val picks = pickNextRunnableDownloadsLockedImpl(state, availableSlots, now)
         if (picks.isEmpty()) return
 
-        for (item in picks) {
-            val job = createDownloadWorkerJobImpl(item)
-            downloadJobs[item.key] = job
-            toLaunch.add(item to job)
+        if (!repository.hasEnoughStorageForDownload()) {
+            triggeredStorageGuardKey = picks.first().key
+        } else {
+            for (item in picks) {
+                val job = createDownloadWorkerJobImpl(item)
+                downloadJobs[item.key] = job
+                toLaunch.add(item to job)
+            }
         }
+    }
+    if (triggeredStorageGuardKey != null) {
+        handleStorageFullGuardImpl(
+            triggerKey = triggeredStorageGuardKey,
+            freeBytes = repository.availableStorageBytes(),
+            partialBytes = 0L,
+            selfJob = null
+        )
+        return
     }
     if (toLaunch.isNotEmpty()) {
         val nowLaunchMs = monotonicClockMs()
@@ -644,9 +735,13 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                 syncBackgroundServiceNotification(_uiState.value)
             }
             if (!repository.hasEnoughStorageForDownload()) {
-                val freeText = api.formatBytes(repository.availableStorageBytes())
                 val partial = repository.measureDirectoryBytes(File(repository.offlineMediaDir(), "${video.id}_ep$epNum"))
-                markDownloadFailedImpl(key, partial, "Low phone storage ($freeText free)", silentQueue, selfJob)
+                handleStorageFullGuardImpl(
+                    triggerKey = key,
+                    freeBytes = repository.availableStorageBytes(),
+                    partialBytes = partial,
+                    selfJob = selfJob
+                )
                 return@launch
             }
 
@@ -772,7 +867,7 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                     throw primaryErr
                 }
                 val msg = primaryErr.message.orEmpty()
-                if (msg.contains("Low phone storage", ignoreCase = true)) {
+                if (AuraRepository.isStorageFullException(primaryErr)) {
                     throw primaryErr
                 }
                 val isAuthOrLinkErr = cachedPlayInfo != null ||
@@ -812,6 +907,7 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                                 runDownloadAttempt(refreshedUrl, refreshedInfo.headers)
                             } catch (e: Exception) {
                                 if (e is CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                                if (AuraRepository.isStorageFullException(e)) throw e
                                 lastErr = e
                                 null
                             }
@@ -826,6 +922,7 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                             runDownloadAttempt(altUrl, playInfo?.headers.orEmpty())
                         } catch (e: Exception) {
                             if (e is CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                            if (AuraRepository.isStorageFullException(e)) throw e
                             lastErr = e
                             null
                         }
@@ -850,6 +947,34 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                     epNum = epNum,
                     offlineEpisodeDir = targetDir
                 )
+                if (!hasBundledOfflineCc && canUseDownloadNetwork()) {
+                    // Tier 2 fast path: check shared Firebase cloud subtitles before starting AI extraction.
+                    val cloudTrack = try {
+                        VoiceSubtitleEngine.tryRestoreFromCloudCache(
+                            context = appCtxForCc,
+                            videoId = video.id,
+                            epNum = epNum,
+                            offlineEpisodeDir = targetDir
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
+                        _uiState.update { st ->
+                            st.copy(
+                                subtitleTracks = boundedMapPut(
+                                    st.subtitleTracks,
+                                    key,
+                                    cloudTrack,
+                                    24
+                                )
+                            )
+                        }
+                        hasBundledOfflineCc = VoiceSubtitleEngine.offlineSubtitleFile(targetDir).exists()
+                    }
+                }
                 if (!hasBundledOfflineCc && canUseDownloadNetwork()) {
                     updateActiveDownloadItem(key) { cur ->
                         cur.copy(
@@ -975,14 +1100,24 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
             }
             val partialBytes = if (isCorrupt) 0L else repository.measureDirectoryBytes(targetDir)
             val errMsg = e.message.orEmpty()
-            val isStorageErr = errMsg.contains("Low phone storage", ignoreCase = true)
+            val isStorageErr = AuraRepository.isStorageFullException(e)
+            if (isStorageErr) {
+                val reportedFree = (e as? StorageFullException)?.freeBytes ?: repository.availableStorageBytes()
+                handleStorageFullGuardImpl(
+                    triggerKey = key,
+                    freeBytes = reportedFree,
+                    partialBytes = partialBytes,
+                    selfJob = selfJob
+                )
+                return@launch
+            }
             val isPermanentMiss = errMsg.contains("HTTP 404", ignoreCase = true) ||
                 errMsg.contains("HTTP 410", ignoreCase = true) ||
                 errMsg.contains("Upstream returned error", ignoreCase = true)
             val allowedRetries = if (isCorrupt || isPermanentMiss) 2 else AuraViewModel.MAX_AUTO_DOWNLOAD_RETRIES
             val nextAttempt = autoRetryAttempt + 1
 
-            if (!isStorageErr && nextAttempt <= allowedRetries) {
+            if (nextAttempt <= allowedRetries) {
                 retryAttemptByKey[key] = nextAttempt
                 if (!canUseDownloadNetwork()) {
                     val waitMsg = downloadNetworkWaitReason() ?: "Waiting for internet"
@@ -1078,6 +1213,11 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
 
 internal fun AuraViewModel.retryDownloadImpl(key: String, silent: Boolean = false) {
     val item = _uiState.value.activeDownloads[key] ?: return
+    if (!repository.hasEnoughStorageForDownload()) {
+        val freeText = api.formatBytes(repository.availableStorageBytes())
+        if (!silent) showToast("Storage full ($freeText free) · Clear cache or delete episodes to resume")
+        return
+    }
     val netWait = downloadNetworkWaitReason()
     if (netWait != null && !silent) {
         showToast("Queued EP ${item.epNum} · $netWait")
@@ -1129,6 +1269,11 @@ internal fun AuraViewModel.retryAllFailedDownloadsImpl(silent: Boolean = false) 
         }
         .map { it.key }
     if (retryableKeys.isEmpty()) return
+    if (!repository.hasEnoughStorageForDownload()) {
+        val freeText = api.formatBytes(repository.availableStorageBytes())
+        if (!silent) showToast("Storage full ($freeText free) · Clear cache or delete episodes to retry")
+        return
+    }
     retryableKeys.forEach { k ->
         pausedDownloadKeys.remove(k)
         retryAttemptByKey.remove(k)
@@ -1175,10 +1320,13 @@ internal fun AuraViewModel.retryAllFailedDownloadsImpl(silent: Boolean = false) 
 }
 
 internal fun AuraViewModel.autoRetryFailedDownloadsOnNetworkRestoreImpl() {
+    if (!repository.hasEnoughStorageForDownload()) return
     val failedOrWaitingKeys = _uiState.value.activeDownloads.values
         .filter { item ->
+            val isStorageFail = item.failedReason?.contains("storage", ignoreCase = true) == true
             !pausedDownloadKeys.contains(item.key) &&
                 !_uiState.value.isDownloadQueuePaused &&
+                !isStorageFail &&
                 (item.failedReason != null ||
                     item.waitingReason?.startsWith("Waiting", ignoreCase = true) == true ||
                     item.waitingReason?.startsWith("Retry", ignoreCase = true) == true)
@@ -1344,6 +1492,11 @@ internal fun AuraViewModel.batchDownloadEpisodesImpl(
 }
 
 internal fun AuraViewModel.resumeQueueFromNotificationImpl() {
+    if (!repository.hasEnoughStorageForDownload()) {
+        val freeText = api.formatBytes(repository.availableStorageBytes())
+        showToast("Storage full ($freeText free) · Free up space before resuming")
+        return
+    }
     pausedDownloadKeys.clear()
     retryCooldownUntilMs.clear()
     retryWakeJobs.values.forEach { it.cancel() }
@@ -1369,6 +1522,11 @@ internal fun AuraViewModel.resumeQueueFromNotificationImpl() {
 
 internal fun AuraViewModel.togglePauseAllDownloadsImpl() {
     val nextPaused = !_uiState.value.isDownloadQueuePaused
+    if (!nextPaused && !repository.hasEnoughStorageForDownload()) {
+        val freeText = api.formatBytes(repository.availableStorageBytes())
+        showToast("Storage full ($freeText free) · Clear cache or delete episodes to resume")
+        return
+    }
     if (nextPaused) {
         val runningJobs = synchronized(downloadSchedulerLock) {
             downloadJobs.values.toList().also { downloadJobs.clear() }
@@ -1417,6 +1575,11 @@ internal fun AuraViewModel.togglePauseDownloadImpl(key: String) {
     val wasGloballyPaused = _uiState.value.isDownloadQueuePaused
     val currentlyPaused = pausedDownloadKeys.contains(key) || wasGloballyPaused || existingItem.paused
     if (currentlyPaused) {
+        if (!repository.hasEnoughStorageForDownload()) {
+            val freeText = api.formatBytes(repository.availableStorageBytes())
+            showToast("Storage full ($freeText free) · Clear cache or delete episodes to resume")
+            return
+        }
         if (wasGloballyPaused) {
             _uiState.value.activeDownloads.keys
                 .filter { it != key }

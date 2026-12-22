@@ -3,6 +3,7 @@ package com.aurastream.app.ui
 import android.content.Context
 import androidx.lifecycle.viewModelScope
 import com.aurastream.app.data.AccentColor
+import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.CcStyle
@@ -182,7 +183,11 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
                 autoDownloadNext = cloud.autoDownloadNext,
                 autoDeleteWatched = cloud.autoDeleteWatched,
                 videoScaleMode = resolvedScale,
-                showApiKeyOnboardingSheet = if (cloud.onboardingCompleted) false else st.showApiKeyOnboardingSheet
+                showApiKeyOnboardingSheet = when {
+                    GeminiApiKeyPool.currentIsPublicEdition() && !GeminiApiKeyPool.stateFlow.value.hasMandatoryLiveKeyForPublic -> true
+                    cloud.onboardingCompleted -> false
+                    else -> st.showApiKeyOnboardingSheet
+                }
             )
         }
         saveLocalOnly()
@@ -235,28 +240,45 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
         cloudApiKeysJob?.cancel()
         cloudApiKeysJob = viewModelScope.launch {
             var uploadedLocalOnConnect = false
+            var initialPublicVerificationRan = false
             repo.observeSyncedApiKeys(uid).collect { result ->
                 result.onSuccess { restoredKeys ->
                     if (restoredKeys.isNotEmpty()) {
                         val importedCount = withContext(Dispatchers.IO) {
                             GeminiApiKeyPool.importKeysFromCloud(appCtx, restoredKeys)
                         }
-                        val markedNewlyCompleted = !onboardingCompletedLocal
-                        if (markedNewlyCompleted) {
-                            markOnboardingSeenLocally(appCtx)
-                        }
-                        if (markedNewlyCompleted || !cloudReportedOnboardingDone.get()) {
-                            scheduleCloudSettingsSync()
-                        }
-                        if (_uiState.value.showApiKeyOnboardingSheet) {
-                            _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
-                        }
-                        if (importedCount > 0) {
-                            clearErrorOnlySubtitleTracks()
-                            showToast("Restored $importedCount API ${if (importedCount == 1) "key" else "keys"} from cloud")
+                        val snapBeforeProbe = GeminiApiKeyPool.stateFlow.value
+                        val needsPublicLiveCheck = GeminiApiKeyPool.currentIsPublicEdition() &&
+                            (!initialPublicVerificationRan || !snapBeforeProbe.hasMandatoryLiveKeyForPublic) &&
+                            snapBeforeProbe.keys.any { it.enabled && it.status != ApiKeyHealthStatus.ACTIVE }
+                        if (importedCount > 0 || needsPublicLiveCheck) {
+                            initialPublicVerificationRan = true
                             withContext(Dispatchers.IO) {
                                 GeminiApiKeyPool.testAllKeys()
                             }
+                        } else if (GeminiApiKeyPool.currentIsPublicEdition()) {
+                            initialPublicVerificationRan = true
+                        }
+                        val hasLiveNow = GeminiApiKeyPool.stateFlow.value.hasMandatoryLiveKeyForPublic
+                        if (hasLiveNow) {
+                            val markedNewlyCompleted = !onboardingCompletedLocal
+                            if (markedNewlyCompleted) {
+                                markOnboardingSeenLocally(appCtx)
+                            }
+                            if (markedNewlyCompleted || !cloudReportedOnboardingDone.get()) {
+                                scheduleCloudSettingsSync()
+                            }
+                            if (_uiState.value.showApiKeyOnboardingSheet) {
+                                _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
+                            }
+                            if (importedCount > 0) {
+                                clearErrorOnlySubtitleTracks()
+                                showToast("Restored & verified $importedCount live API ${if (importedCount == 1) "key" else "keys"} from cloud")
+                            }
+                        } else {
+                            enforcePublicMandatoryApiKeyGateIfNeeded(
+                                "Restored cloud API keys are dead or revoked. Add a live Gemini or Groq key to continue."
+                            )
                         }
                     }
                     if (!uploadedLocalOnConnect) {
@@ -272,6 +294,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                 }
             }
         }
+            backfillLocalSubtitlesToFirebaseSilentlyImpl(maxCount = 25)
         }
     }
 }

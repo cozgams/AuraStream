@@ -64,6 +64,9 @@ object AesImageDecryptor {
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val cacheLock = Any()
     private val fastBitmapIndex = ConcurrentHashMap<String, Bitmap>()
+    private val lastLruPromoteMs = ConcurrentHashMap<String, Long>()
+    @Volatile
+    internal var lruPromoteIntervalMs: Long = 2_500L
     private var bitmapCache: LruCache<String, Bitmap> = createLruCache(12 * 1024 * 1024)
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val failedUrlUntilMs = ConcurrentHashMap<String, Long>()
@@ -105,7 +108,9 @@ object AesImageDecryptor {
 
             override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
                 if (newValue == null) {
-                    fastBitmapIndex.remove(key, oldValue)
+                    if (fastBitmapIndex.remove(key, oldValue)) {
+                        lastLruPromoteMs.remove(key)
+                    }
                 } else {
                     fastBitmapIndex[key] = newValue
                 }
@@ -128,6 +133,7 @@ object AesImageDecryptor {
             if (bitmapCache.maxSize() != budget.coverCacheBytes) {
                 bitmapCache.evictAll()
                 fastBitmapIndex.clear()
+                lastLruPromoteMs.clear()
                 bitmapCache = createLruCache(budget.coverCacheBytes)
             }
         }
@@ -143,12 +149,25 @@ object AesImageDecryptor {
     fun getCachedBitmap(url: String): Bitmap? {
         val resolved = AuraApiClient.resolveMediaUrl(url)
         if (resolved.isBlank()) return null
-        // Lock-free fast path avoids stalling the Main thread on cacheLock during rapid LazyColumn/Grid scrolls
+        // Lock-free fast path avoids stalling the Main thread on cacheLock during rapid scrolls,
+        // while throttled LRU promotion preserves true MRU ordering for frequently viewed covers.
         val fast = fastBitmapIndex[resolved]
-        if (fast != null && !fast.isRecycled) return fast
+        if (fast != null && !fast.isRecycled) {
+            val now = System.currentTimeMillis()
+            val interval = lruPromoteIntervalMs
+            val lastPromoted = lastLruPromoteMs[resolved] ?: 0L
+            if (interval <= 0L || now - lastPromoted >= interval) {
+                lastLruPromoteMs[resolved] = now
+                synchronized(cacheLock) {
+                    bitmapCache.get(resolved)
+                }
+            }
+            return fast
+        }
         return synchronized(cacheLock) {
             bitmapCache.get(resolved)?.takeUnless { it.isRecycled }?.also {
                 fastBitmapIndex[resolved] = it
+                lastLruPromoteMs[resolved] = System.currentTimeMillis()
             }
         }
     }
@@ -164,6 +183,7 @@ object AesImageDecryptor {
             count = bitmapCache.putCount()
             bitmapCache.evictAll()
             fastBitmapIndex.clear()
+            lastLruPromoteMs.clear()
         }
         failedUrlUntilMs.clear()
         runCatching {
@@ -751,6 +771,7 @@ object AesImageDecryptor {
             count = bitmapCache.putCount()
             bitmapCache.evictAll()
             fastBitmapIndex.clear()
+            lastLruPromoteMs.clear()
         }
         return count
     }

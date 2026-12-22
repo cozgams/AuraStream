@@ -14,6 +14,10 @@
         "ccStyle": { "type": "string", "enum": ["STUDIO", "CINEMA", "HIGH_CONTRAST"] },
         "ccPosX": { "type": "number" },
         "ccPosY": { "type": "number" },
+        "ccTextScale": { "type": "number" },
+        "ccBgOpacity": { "type": "number" },
+        "ccPosXLandscape": { "type": "number" },
+        "ccPosYLandscape": { "type": "number" },
         "playbackSpeed": { "type": "number" },
         "streamQualityMode": { "type": "string" },
         "downloadQuality": { "type": "string" },
@@ -92,6 +96,35 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SharedSubtitle": {
+      "title": "SharedSubtitle",
+      "description": "Shared cloud-cached WebVTT English subtitle track keyed by {videoId}_{epNum}_en.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "integer", "description": "Drama video identifier." },
+        "epNum": { "type": "integer", "description": "1-based episode number." },
+        "language": { "type": "string", "enum": ["en"] },
+        "detectedLanguage": { "type": "string", "description": "Detected source spoken language." },
+        "engineVersion": { "type": "integer", "description": "Subtitle engine schema version." },
+        "cueCount": { "type": "integer", "description": "Number of parsed WebVTT cues." },
+        "vtt": { "type": "string", "description": "Complete serialized WebVTT subtitle payload." },
+        "uploadedByUid": { "type": "string", "description": "Firebase Auth UID that uploaded this version." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "videoId",
+        "epNum",
+        "language",
+        "detectedLanguage",
+        "engineVersion",
+        "cueCount",
+        "vtt",
+        "uploadedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -102,6 +135,10 @@
     "/users/{userId}/api_keys/{keyId}": {
       "schema": "SyncedApiKey",
       "description": "Per-user encrypted API key entries for automatic cross-device restore."
+    },
+    "/shared_subtitles/{subtitleId}": {
+      "schema": "SharedSubtitle",
+      "description": "Shared cloud-cached WebVTT subtitle documents keyed by {videoId}_{epNum}_en."
     }
   }
 }

@@ -88,6 +88,9 @@ class AuraViewModel(
     internal var prebufferJob: Job? = null
     internal var fullCacheJob: Job? = null
     internal var batchOfflineCcJob: Job? = null
+    internal var nextEpisodeCcPreGenJob: Job? = null
+    internal var localCcBackfillJob: Job? = null
+    internal val prefetchingSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val subtitleJobs = ConcurrentHashMap<String, Job>()
     internal val subtitleJobUrls = ConcurrentHashMap<String, String>()
     private var networkObserverJob: Job? = null
@@ -171,8 +174,22 @@ class AuraViewModel(
             val isSyntheticKey = repository.activeAccountKey.startsWith("test_") ||
                 repository.activeAccountKey.startsWith("cc_") ||
                 repository.activeAccountKey == "default"
-            if (!isSyntheticKey && !alreadySeen && GeminiApiKeyPool.stateFlow.value.keys.isEmpty()) {
-                _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
+            val isPublicNow = GeminiApiKeyPool.currentIsPublicEdition()
+            val poolSnapNow = GeminiApiKeyPool.stateFlow.value
+            if (!isSyntheticKey) {
+                if (isPublicNow && !poolSnapNow.hasMandatoryLiveKeyForPublic) {
+                    _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
+                } else if (!isPublicNow && !alreadySeen && poolSnapNow.keys.isEmpty()) {
+                    _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
+                }
+                if (isPublicNow && poolSnapNow.enabledCount > 0 && repository.isNetworkAvailable()) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { GeminiApiKeyPool.testAllKeys() }
+                        enforcePublicMandatoryApiKeyGateIfNeeded(
+                            "Your saved API key is dead or revoked. Add a live Gemini or Groq key to continue."
+                        )
+                    }
+                }
             }
             val initialUid = activeFirebaseUid
             if (authMode == AuthMode.GOOGLE && !initialUid.isNullOrBlank()) {
@@ -701,6 +718,8 @@ class AuraViewModel(
         cloudApiKeysJob = null
         cloudSettingsUploadJob?.cancel()
         cloudSettingsUploadJob = null
+        localCcBackfillJob?.cancel()
+        localCcBackfillJob = null
         lastLocalSettingsEditMs = 0L
         cloudSyncRepo = null
         downloadWatchdogJob?.cancel()
@@ -738,6 +757,7 @@ class AuraViewModel(
         prebufferJob?.cancel()
         fullCacheJob?.cancel()
         batchOfflineCcJob?.cancel()
+        nextEpisodeCcPreGenJob?.cancel()
         subtitleJobs.values.forEach { it.cancel() }
         subtitleJobs.clear()
         subtitleJobUrls.clear()
@@ -838,10 +858,37 @@ class AuraViewModel(
         _uiState.update { it.copy(showApiKeyOnboardingSheet = true, lastApiKeyVerifyError = null) }
     }
 
+    fun clearApiKeyVerifyError() {
+        _uiState.update { if (it.lastApiKeyVerifyError != null) it.copy(lastApiKeyVerifyError = null) else it }
+    }
+
     fun dismissApiKeyOnboarding() {
+        val snap = GeminiApiKeyPool.stateFlow.value
+        if (snap.isPublicEdition && !snap.hasMandatoryLiveKeyForPublic) {
+            _uiState.update {
+                it.copy(
+                    showApiKeyOnboardingSheet = true,
+                    lastApiKeyVerifyError = "A live verified Gemini or Groq API key is mandatory on AuraStream Public."
+                )
+            }
+            return
+        }
         repository.appContext?.let { markOnboardingSeenLocally(it) }
         _uiState.update { it.copy(showApiKeyOnboardingSheet = false, lastApiKeyVerifyError = null) }
         scheduleCloudSettingsSync()
+    }
+
+    internal fun enforcePublicMandatoryApiKeyGateIfNeeded(reason: String? = null) {
+        val snap = GeminiApiKeyPool.stateFlow.value
+        if (snap.isPublicEdition && !snap.hasMandatoryLiveKeyForPublic) {
+            _uiState.update {
+                it.copy(
+                    showApiKeyOnboardingSheet = true,
+                    lastApiKeyVerifyError = reason ?: it.lastApiKeyVerifyError
+                        ?: "A live verified Gemini or Groq API key is required on AuraStream Public."
+                )
+            }
+        }
     }
 
     internal fun buildCloudSettingsSnapshot(uid: String): CloudUserSettings = buildCloudSettingsSnapshotImpl(uid)
@@ -1997,8 +2044,11 @@ class AuraViewModel(
 
     fun preloadDramaPlayback(video: VideoCard) {
         val state = _uiState.value
-        if (!state.nextEpisodePreload || !repository.isNetworkAvailable()) return
         val epNum = getActiveEpisode(video.id)
+        if (state.ccEnabled) {
+            prefetchSubtitleFromLocalOrCloud(video.id, epNum)
+        }
+        if (!state.nextEpisodePreload || !repository.isNetworkAvailable()) return
         val playKey = "${video.id}:$epNum"
         if (video.cover.isNotBlank() && AesImageDecryptor.getCachedBitmap(video.cover) == null) {
             viewModelScope.launch {
@@ -2077,19 +2127,7 @@ class AuraViewModel(
             }
             if (streamUrl.isBlank() || streamUrl.startsWith("file://")) return@launch
             if (state.ccEnabled && state.subtitleTracks[playKey] == null) {
-                VoiceSubtitleEngine.migrateLegacyOnlineCacheIfNeeded(appCtx)
-                val cachedSub = VoiceSubtitleEngine.loadCachedSubtitles(
-                    context = appCtx,
-                    videoId = targetVideoId,
-                    epNum = targetEp,
-                    offlineEpisodeDir = resolveOfflineEpisodeDir(targetVideoId, targetEp, null)
-                )
-                if (cachedSub != null && cachedSub.cues.isNotEmpty()) {
-                    _uiState.update { cur ->
-                        if (cur.subtitleTracks[playKey] != null) cur
-                        else cur.copy(subtitleTracks = boundedMapPut(cur.subtitleTracks, playKey, cachedSub, 24))
-                    }
-                }
+                prefetchSubtitleFromLocalOrCloud(targetVideoId, targetEp)
             }
             EpisodePrebufferManager.prebufferEpisode(
                 context = appCtx,
@@ -2502,6 +2540,9 @@ class AuraViewModel(
         if (!repository.isNetworkAvailable()) return
         val playKey = "${video.id}:$epNum"
         val snapshot = _uiState.value
+        if (snapshot.ccEnabled) {
+            prefetchSubtitleFromLocalOrCloud(video.id, epNum)
+        }
         if (snapshot.playInfoCache[playKey] != null) return
         if (snapshot.verifiedOfflineKeys.contains(video.id to epNum)) return
         val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
@@ -2547,7 +2588,7 @@ class AuraViewModel(
         }
 
         // Smart Wi-Fi Auto-Download queue for upcoming episodes (check eligibility before querying connectivity)
-        if (state.autoDownloadNext && ratio >= 0.45f && nextEp <= maxEp) {
+        if (state.autoDownloadNext && !state.isDownloadQueuePaused && ratio >= 0.45f && nextEp <= maxEp) {
             fun needsAutoQueue(targetEp: Int): Boolean {
                 if (targetEp > maxEp) return false
                 val autoKey = "${video.id}:$targetEp"
@@ -2558,11 +2599,17 @@ class AuraViewModel(
             val needsNext1 = needsAutoQueue(nextEp)
             val ep2 = epNum + 2
             val needsNext2 = ratio >= 0.75f && !DeviceMemoryProfile.current().isLowRamDevice && needsAutoQueue(ep2)
-            if ((needsNext1 || needsNext2) && repository.isOnWifi()) {
+            if ((needsNext1 || needsNext2) &&
+                repository.isOnWifi() &&
+                repository.hasEnoughStorageForDownload(AuraRepository.DEFAULT_HEVC_EPISODE_BYTES)
+            ) {
                 if (needsNext1 && enqueueEpisodeDownload(video, nextEp, silentQueue = true)) {
                     autoQueuedNextKeys.add("${video.id}:$nextEp")
                 }
-                if (needsNext2 && enqueueEpisodeDownload(video, ep2, silentQueue = true)) {
+                if (needsNext2 &&
+                    repository.hasEnoughStorageForDownload(AuraRepository.DEFAULT_HEVC_EPISODE_BYTES * 2L) &&
+                    enqueueEpisodeDownload(video, ep2, silentQueue = true)
+                ) {
                     autoQueuedNextKeys.add("${video.id}:$ep2")
                 }
             }
@@ -3347,6 +3394,9 @@ class AuraViewModel(
 
     fun generateMissingOfflineSubtitlesForSeries(videoId: Int) =
         generateMissingOfflineSubtitlesForSeriesImpl(videoId)
+
+    fun prefetchSubtitleFromLocalOrCloud(videoId: Int, epNum: Int) =
+        prefetchSubtitleFromLocalOrCloudImpl(videoId, epNum)
 
     fun setNextEpisodePreload(enabled: Boolean) {
         if (!enabled) {

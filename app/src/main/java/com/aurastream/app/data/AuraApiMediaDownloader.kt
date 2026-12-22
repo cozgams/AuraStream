@@ -36,6 +36,13 @@ import java.util.concurrent.atomic.AtomicLong
  */
 private val HLS_DOWNLOAD_URI_ATTR_REGEX = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
 private val HLS_DOWNLOAD_BYTERANGE_ATTR_REGEX = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val HLS_DOWNLOAD_BANDWIDTH_REGEX = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+
+internal fun resolveHlsRelativeUrl(baseUrl: String, ref: String): String {
+    val clean = ref.trim()
+    if (clean.isEmpty()) return ""
+    return EpisodePrebufferManager.resolveUrl(baseUrl, clean).ifBlank { clean }
+}
 
 internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     streamUrl: String,
@@ -51,10 +58,30 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
 ): Pair<File, Long> = withContext(Dispatchers.IO) {
     if (!targetDir.exists()) targetDir.mkdirs()
-    val usable = AuraRepository.queryAllocatableFreeBytes(appContext, targetDir)
-    if (usable in 1L until (25L * 1024L * 1024L)) {
-        error("Low phone storage (<25 MB free) — free up space to continue downloading")
+    val storageCheckIntervalBytes = 2L * 1024L * 1024L
+    fun enforceStorageGuard(additionalNeededBytes: Long = 0L) {
+        val freeBytes = AuraRepository.queryAllocatableFreeBytesOrNull(appContext, targetDir) ?: return
+        val requiredBytes = AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES + additionalNeededBytes.coerceAtLeast(0L)
+        if (freeBytes < requiredBytes) {
+            throw StorageFullException(
+                freeBytes = freeBytes,
+                requiredBytes = requiredBytes,
+                message = "Storage full (${formatBytes(freeBytes)} free) — free up space to continue downloading"
+            )
+        }
     }
+    fun rethrowIfStorageFull(e: Exception) {
+        if (e is StorageFullException) throw e
+        if (AuraRepository.isStorageFullException(e)) {
+            val freeBytes = AuraRepository.queryAllocatableFreeBytesOrNull(appContext, targetDir) ?: 0L
+            throw StorageFullException(
+                freeBytes = freeBytes,
+                requiredBytes = AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES,
+                message = "Storage full (${formatBytes(freeBytes)} free) — free up space to continue downloading"
+            )
+        }
+    }
+    enforceStorageGuard()
     val client = downloadHttpClient()
     val isLowRamDevice = DeviceMemoryProfile.current().isLowRamDevice
     val readBufSize = resolveDownloadReadBufferBytes(isLowRamDevice, wifiTurboMode)
@@ -320,6 +347,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                 fetchedPair?.let { return it }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                rethrowIfStorageFull(e)
                 lastErr = e
                 val msg = e.message.orEmpty()
                 if (msg.startsWith("Unexpected ") || msg.startsWith("Upstream returned") ||
@@ -383,6 +411,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 contentLen > 0L -> contentLen
                                 else -> -1L
                             }
+                            if (expectedBytes > 0L) {
+                                enforceStorageGuard(expectedBytes)
+                            }
                             var written = 0L
                             var checkedPrefix = !checkErrorPrefix
                             val maxRangeBytes = if (byteRange != null && resp.code == 200) {
@@ -393,6 +424,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 null
                             }
                             var bytesSinceNetCheck = 0L
+                            var bytesSinceStorageCheck = 0L
                             BufferedOutputStream(FileOutputStream(partFile), writeBufSize).use { bos ->
                                 body.byteStream().use { ins ->
                                     if (maxRangeBytes != null) {
@@ -423,6 +455,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                             written += r
                                             remaining -= r
                                             bytesSinceNetCheck += r
+                                            bytesSinceStorageCheck += r
+                                            if (bytesSinceStorageCheck >= storageCheckIntervalBytes) {
+                                                bytesSinceStorageCheck = 0L
+                                                enforceStorageGuard()
+                                            }
                                         }
                                     } else {
                                         while (true) {
@@ -440,6 +477,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                             bos.write(ioBuf, 0, r)
                                             written += r
                                             bytesSinceNetCheck += r
+                                            bytesSinceStorageCheck += r
+                                            if (bytesSinceStorageCheck >= storageCheckIntervalBytes) {
+                                                bytesSinceStorageCheck = 0L
+                                                enforceStorageGuard()
+                                            }
                                         }
                                     }
                                 }
@@ -484,6 +526,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
             } catch (e: Exception) {
                 partFile.delete()
                 if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                rethrowIfStorageFull(e)
                 lastErr = e
                 val msg = e.message.orEmpty()
                 if (msg.startsWith("Unexpected ") || msg.startsWith("Upstream returned") ||
@@ -499,12 +542,8 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         throw lastErr ?: IllegalStateException("Failed downloading $label")
     }
 
-    fun resolveRelative(baseUrl: String, ref: String): String {
-        val clean = ref.trim()
-        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
-        if (clean.startsWith("//")) return "https:$clean"
-        return runCatching { URI(baseUrl).resolve(clean).toString() }.getOrDefault(clean)
-    }
+    fun resolveRelative(baseUrl: String, ref: String): String =
+        resolveHlsRelativeUrl(baseUrl, ref)
 
     fun orderedVariants(masterUrl: String, masterText: String): List<String> {
         val lines = masterText.lines().map { it.trim() }
@@ -512,7 +551,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         var pendingBandwidth = 0L
         for (line in lines) {
             if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                val bwMatch = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE).find(line)
+                val bwMatch = HLS_DOWNLOAD_BANDWIDTH_REGEX.find(line)
                 pendingBandwidth = bwMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
             } else if (line.isNotEmpty() && !line.startsWith("#")) {
                 val resolved = resolveRelative(masterUrl, line)
@@ -666,6 +705,19 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     }
                 )
                 val initialExistingPartBytes = totalDownloadedParts.get()
+                val remainingParallelBytes = (parallelTotal - initialExistingPartBytes).coerceAtLeast(0L)
+                // Always verify disk has room for the episode itself plus safety reserve.
+                enforceStorageGuard(remainingParallelBytes)
+                // Parallel merge temporarily needs 2x file size (parts + merged episode.mp4.tmp).
+                // If storage is tight for 2x merge, gracefully skip parallel mode and use single-stream MP4.
+                val freeNow = AuraRepository.queryAllocatableFreeBytesOrNull(appContext, targetDir)
+                val canSafelyMergeParallel = freeNow == null ||
+                    freeNow >= (AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES + remainingParallelBytes + parallelTotal)
+                if (!canSafelyMergeParallel) {
+                    ranges.forEach { it.file.delete() }
+                    partsMetaFile.delete()
+                }
+                if (canSafelyMergeParallel) {
                 if (initialExistingPartBytes > 0L) {
                     val resumePct = ((initialExistingPartBytes * 100L) / parallelTotal).toInt().coerceIn(1, 99)
                     onProgress(initialExistingPartBytes, parallelTotal, resumePct, 0L)
@@ -688,6 +740,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     var partUseOrigin = probeOriginHeaders.get()
                     for (attempt in 0 until maxPartAttempts) {
                         waitIfPaused()
+                        enforceStorageGuard()
                         if (part.file.exists() && part.file.length() > expectedPartLen) {
                             val overBytes = part.file.length()
                             part.file.delete()
@@ -734,6 +787,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 val body = resp.body ?: throw IllegalStateException("Empty body on part ${part.index}")
                                 val isAppend = partDone > 0L
                                 var bytesSinceNetCheck = 0L
+                                var bytesSinceStorageCheck = 0L
                                 BufferedOutputStream(FileOutputStream(part.file, isAppend), writeBufSize).use { bos ->
                                     body.byteStream().use { ins ->
                                         while (partDone < expectedPartLen) {
@@ -746,6 +800,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                             bos.write(ioBuf, 0, r)
                                             partDone += r
                                             bytesSinceNetCheck += r
+                                            bytesSinceStorageCheck += r
+                                            if (bytesSinceStorageCheck >= storageCheckIntervalBytes) {
+                                                bytesSinceStorageCheck = 0L
+                                                enforceStorageGuard()
+                                            }
                                             val agg = totalDownloadedParts.addAndGet(r.toLong())
                                             val fresh = newlyDownloadedParts.addAndGet(r.toLong())
                                             val now = monotonicMs()
@@ -769,6 +828,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                             if (retryWithoutOrigin) continue
                         } catch (e: Exception) {
                             if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                            rethrowIfStorageFull(e)
                             lastPartErr = e
                             if (rejectedByCdn.get() && !rateLimited) break
                             if (attempt < maxPartAttempts - 1) backoffOrAwaitNetwork(attempt, rateLimited = rateLimited)
@@ -789,6 +849,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                     downloadMp4Part(part, maxPartAttempts = 3)
                                 } catch (e: Exception) {
                                     if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                                    rethrowIfStorageFull(e)
                                     failedParts.add(part)
                                     waveFailure.compareAndSet(null, e)
                                 }
@@ -807,6 +868,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     true
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                    rethrowIfStorageFull(e)
                     val savedSoFar = totalDownloadedParts.get()
                     if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
                         if (streamHost.isNotEmpty()) {
@@ -827,18 +889,25 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     val headSample = ByteArray(48)
                     val headRead = runCatching { ranges[0].file.inputStream().use { it.read(headSample) } }.getOrDefault(0)
                     if (!isRejectedErrorBytesPrefix(headSample, headRead)) {
+                        enforceStorageGuard(parallelTotal)
                         val mergeBuf = ByteArray(256 * 1024)
-                        BufferedOutputStream(FileOutputStream(tempFile, false), 256 * 1024).use { out ->
-                            for (part in ranges) {
-                                part.file.inputStream().use { ins ->
-                                    while (true) {
-                                        val r = ins.read(mergeBuf)
-                                        if (r == -1) break
-                                        out.write(mergeBuf, 0, r)
+                        try {
+                            BufferedOutputStream(FileOutputStream(tempFile, false), 256 * 1024).use { out ->
+                                for (part in ranges) {
+                                    part.file.inputStream().use { ins ->
+                                        while (true) {
+                                            val r = ins.read(mergeBuf)
+                                            if (r == -1) break
+                                            out.write(mergeBuf, 0, r)
+                                        }
                                     }
                                 }
+                                out.flush()
                             }
-                            out.flush()
+                        } catch (e: Exception) {
+                            tempFile.delete()
+                            rethrowIfStorageFull(e)
+                            throw e
                         }
                         ranges.forEach { it.file.delete() }
                         partsMetaFile.delete()
@@ -867,6 +936,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     ranges.forEach { it.file.delete() }
                     partsMetaFile.delete()
                     tempFile.delete()
+                }
                 }
             }
         }
@@ -952,6 +1022,12 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                             remainingLen > 0L -> remainingLen
                             else -> -1L
                         }
+                        if (expectedTotal > 0L) {
+                            val remainingNeeded = (expectedTotal - downloaded).coerceAtLeast(0L)
+                            enforceStorageGuard(remainingNeeded)
+                        } else {
+                            enforceStorageGuard()
+                        }
                         val total = expectedTotal.coerceAtLeast(1L)
                         if (expectedTotal > 0L && downloaded > 0L) {
                             val resumePct = ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
@@ -961,6 +1037,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         var checkedPrefix = isAppend
                         var emittedFirstChunk = false
                         var bytesSinceNetCheck = 0L
+                        var bytesSinceStorageCheck = 0L
                         BufferedOutputStream(FileOutputStream(tempFile, isAppend), writeBufSize).use { fos ->
                             body.byteStream().use { ins ->
                                 while (true) {
@@ -996,6 +1073,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                     fos.write(buf, 0, read)
                                     downloaded += read
                                     bytesSinceNetCheck += read
+                                    bytesSinceStorageCheck += read
+                                    if (bytesSinceStorageCheck >= storageCheckIntervalBytes) {
+                                        bytesSinceStorageCheck = 0L
+                                        enforceStorageGuard()
+                                    }
                                     val now = monotonicMs()
                                     val prevEmit = lastProgressEmitMs.get()
                                     if (!emittedFirstChunk || (now - prevEmit >= 250L && lastProgressEmitMs.compareAndSet(prevEmit, now))) {
@@ -1022,6 +1104,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                 if (shouldRetryImmediately) continue
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                rethrowIfStorageFull(e)
                 lastMp4Err = e
                 val msg = e.message.orEmpty()
                 val isPermanentClientErr = msg.startsWith("Upstream returned") ||
@@ -1098,6 +1181,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                rethrowIfStorageFull(e)
                 lastVariantErr = e
             }
         }
@@ -1329,6 +1413,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                             emitHlsProgress(force = done == segmentLines.size)
                         } catch (e: Exception) {
                             if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                            rethrowIfStorageFull(e)
                             val msg = e.message.orEmpty()
                             if (msg.contains("HTTP 429") || msg.contains("HTTP 503")) {
                                 rateLimitHits.incrementAndGet()

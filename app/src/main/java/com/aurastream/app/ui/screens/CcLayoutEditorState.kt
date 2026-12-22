@@ -20,6 +20,13 @@ internal enum class CcEditorSample(val label: String, val text: String) {
     DIALOGUE("Chat", "- Are you ready?\n- Let's go now.")
 }
 
+internal enum class CcEditorTab {
+    STYLE,
+    SIZE,
+    BACKDROP,
+    POSITION
+}
+
 internal enum class CcOrientationProfile {
     PORTRAIT,
     LANDSCAPE
@@ -107,6 +114,25 @@ internal data class CcLayoutDraft(
             CcOrientationProfile.LANDSCAPE -> preset.landscapeX to preset.landscapeY
         }
         return abs(px - tx) < 0.012f && abs(py - ty) < 0.012f
+    }
+
+    val isCoverHardsubsActive: Boolean
+        get() = style != CcStyle.CINEMA && bgOpacity >= 0.98f
+
+    fun withCoverHardsubsToggle(profile: CcOrientationProfile): CcLayoutDraft {
+        return if (isCoverHardsubsActive) {
+            copy(bgOpacity = DEFAULT_CC_BG_OPACITY)
+        } else {
+            val nextStyle = if (style == CcStyle.CINEMA) CcStyle.STUDIO else style
+            val (curX, curY) = positionFor(profile)
+            val isStillAtDefaultY = abs(curY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.015f
+            val base = copy(style = nextStyle, bgOpacity = MAX_CC_BG_OPACITY)
+            if (profile == CcOrientationProfile.PORTRAIT && isStillAtDefaultY) {
+                base.withPosition(profile, curX, 0.86f)
+            } else {
+                base
+            }
+        }
     }
 
     fun differsFrom(other: CcLayoutDraft): Boolean {

@@ -191,9 +191,13 @@ internal fun DramaPlayerPage(
     var autoPlayerRetryCount by remember(video.id, epNum) { mutableIntStateOf(0) }
     var pendingAutoPlayerRetry by remember(video.id, epNum) { mutableStateOf(false) }
     val offlineEpisodeMissing = isOfflineOnlyFeed && verifiedOfflineUrl.isNullOrBlank()
+    val safeFallbackIndex = fallbackIndex.coerceIn(0, (candidateStreams.size - 1).coerceAtLeast(0))
+    val activeStreamUrl = candidateStreams.getOrNull(safeFallbackIndex)
+    val isPlayingOfflineFile = activeStreamUrl?.startsWith("file://") == true
+    val hasPlayFetchError = activeStreamUrl.isNullOrBlank() && !playError.isNullOrBlank()
     var isBuffering by bridge.isBufferingState
     LaunchedEffect(video.id, epNum, bridge) {
-        isBuffering = candidateStreams.isEmpty() && !offlineEpisodeMissing
+        isBuffering = candidateStreams.isEmpty() && !offlineEpisodeMissing && !hasPlayFetchError
     }
     LaunchedEffect(playInfo?.duration, bridge) {
         val infoDur = (playInfo?.duration ?: 0).coerceAtLeast(0)
@@ -201,12 +205,9 @@ internal fun DramaPlayerPage(
             bridge.timelineState.durationSec = infoDur
         }
     }
-    val safeFallbackIndex = fallbackIndex.coerceIn(0, (candidateStreams.size - 1).coerceAtLeast(0))
-    val activeStreamUrl = candidateStreams.getOrNull(safeFallbackIndex)
-    val isPlayingOfflineFile = activeStreamUrl?.startsWith("file://") == true
 
-    LaunchedEffect(offlineEpisodeMissing, bridge) {
-        if (offlineEpisodeMissing) {
+    LaunchedEffect(offlineEpisodeMissing, hasPlayFetchError, streamExhausted, bridge) {
+        if (offlineEpisodeMissing || hasPlayFetchError || streamExhausted) {
             isBuffering = false
         }
     }
@@ -238,8 +239,8 @@ internal fun DramaPlayerPage(
 
     val haptic = LocalHapticFeedback.current
     var showBufferingSpinner by bridge.showBufferingSpinnerState
-    LaunchedEffect(isBuffering, isPlaying, streamExhausted, isPlayingOfflineFile, bridge) {
-        if (isBuffering && isPlaying && !streamExhausted) {
+    LaunchedEffect(isBuffering, isPlaying, streamExhausted, offlineEpisodeMissing, hasPlayFetchError, isPlayingOfflineFile, bridge) {
+        if (isBuffering && isPlaying && !streamExhausted && !offlineEpisodeMissing && !hasPlayFetchError) {
             // Silent grace window so fast streams start cleanly with zero spinner flash
             delay(if (isPlayingOfflineFile) 320L else 420L)
             showBufferingSpinner = true

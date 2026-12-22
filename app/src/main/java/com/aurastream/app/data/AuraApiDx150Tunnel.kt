@@ -1,10 +1,18 @@
 package com.aurastream.app.data
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
 import java.net.URI
 import java.security.KeyFactory
@@ -97,18 +105,37 @@ private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length:
     return result
 }
 
-internal fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClient, base: String): Dx150Session? {
+private suspend inline fun <T> executeCancellable(call: Call, block: (Response) -> T): T {
+    val job = currentCoroutineContext()[Job]
+    val handle = job?.invokeOnCompletion { cause ->
+        if (cause != null) {
+            runCatching { call.cancel() }
+        }
+    }
+    try {
+        currentCoroutineContext().ensureActive()
+        return call.execute().use(block)
+    } catch (t: Throwable) {
+        currentCoroutineContext().ensureActive()
+        throw t
+    } finally {
+        handle?.dispose()
+    }
+}
+
+internal suspend fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClient, base: String): Dx150Session? {
     val existing = dxSessions[base]
     if (existing != null && existing.expiresAtMs > System.currentTimeMillis() + 15_000L) {
         return existing
     }
-    val baseLock = dxHandshakeLocks.computeIfAbsent(base) { Any() }
-    synchronized(baseLock) {
+    val baseLock = dxHandshakeLocks.computeIfAbsent(base) { Mutex() }
+    return baseLock.withLock {
         val rechecked = dxSessions[base]
         if (rechecked != null && rechecked.expiresAtMs > System.currentTimeMillis() + 15_000L) {
-            return rechecked
+            return@withLock rechecked
         }
-        return try {
+        try {
+            currentCoroutineContext().ensureActive()
             val kpg = KeyPairGenerator.getInstance("EC")
             kpg.initialize(ECGenParameterSpec("secp256r1"))
             val kp = kpg.generateKeyPair()
@@ -129,17 +156,17 @@ internal fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClient, base
                 .post(helloBody.toString().toRequestBody("application/json".toMediaType()))
                 .build()
 
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+            executeCancellable(client.newCall(req)) { resp ->
+                if (!resp.isSuccessful) return@executeCancellable null
                 val raw = resp.body?.string()?.trim().orEmpty()
-                if (!raw.startsWith("{")) return null
+                if (!raw.startsWith("{")) return@executeCancellable null
                 val root = JSONObject(raw)
                 val obj = root.optJSONObject("data") ?: root
                 val serverPubStr = obj.optString("server_pub", "")
                 val saltStr = obj.optString("salt", "")
                 val kid = obj.optString("kid", "")
                 val sid = obj.optString("sid", "")
-                if (serverPubStr.isBlank() || kid.isBlank() || sid.isBlank()) return null
+                if (serverPubStr.isBlank() || kid.isBlank() || sid.isBlank()) return@executeCancellable null
 
                 val serverPubKey = decodeUncompressedEcPublicKey(base64UrlDecode(serverPubStr), ecPub.params)
                 val ka = KeyAgreement.getInstance("ECDH")
@@ -170,13 +197,15 @@ internal fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClient, base
                     expiresAtMs = expiresMs
                 ).also { dxSessions[base] = it }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             null
         }
     }
 }
 
-internal fun AuraApiClient.tryDx150Call(
+internal suspend fun AuraApiClient.tryDx150Call(
     client: OkHttpClient,
     base: String,
     method: String,
@@ -223,24 +252,24 @@ internal fun AuraApiClient.tryDx150Call(
             .post(callEnvelope.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        executeCancellable(client.newCall(req)) { resp ->
             if (!resp.isSuccessful) {
                 if (resp.code == 401 || resp.code == 403 || resp.code >= 500) {
                     dxSessions.remove(base)
                 }
-                return null
+                return@executeCancellable null
             }
             val raw = resp.body?.string()?.trim().orEmpty()
             if (!raw.startsWith("{")) {
                 dxSessions.remove(base)
-                return null
+                return@executeCancellable null
             }
             val respObj = JSONObject(raw)
             val ctStr = respObj.optString("ciphertext", "")
             if (ctStr.isBlank()) {
                 val parsed = parseEnvelopeData(raw)
                 if (parsed == null) dxSessions.remove(base)
-                return parsed
+                return@executeCancellable parsed
             }
             val ivField = respObj.optString("iv", "")
             val ctBytes = base64UrlDecode(ctStr)
@@ -249,7 +278,7 @@ internal fun AuraApiClient.tryDx150Call(
             } else {
                 if (ctBytes.size <= 12) {
                     dxSessions.remove(base)
-                    return null
+                    return@executeCancellable null
                 }
                 ctBytes.copyOfRange(0, 12) to ctBytes.copyOfRange(12, ctBytes.size)
             }
@@ -260,13 +289,15 @@ internal fun AuraApiClient.tryDx150Call(
             if (parsed == null) dxSessions.remove(base)
             parsed
         }
+    } catch (ce: CancellationException) {
+        throw ce
     } catch (_: Exception) {
         dxSessions.remove(base)
         null
     }
 }
 
-internal fun AuraApiClient.tryEdgeEnvelopeCall(
+internal suspend fun AuraApiClient.tryEdgeEnvelopeCall(
     client: OkHttpClient,
     base: String,
     method: String,
@@ -292,22 +323,24 @@ internal fun AuraApiClient.tryEdgeEnvelopeCall(
             .header("User-Agent", AuraApiClient.USER_AGENT)
             .post(envelope.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        client.newCall(req).execute().use { resp ->
+        executeCancellable(client.newCall(req)) { resp ->
             if (!resp.isSuccessful) {
                 if (httpStatusOut != null && httpStatusOut.isNotEmpty()) {
                     httpStatusOut[0] = resp.code
                 }
-                return null
+                return@executeCancellable null
             }
             val text = resp.body?.string().orEmpty()
             parseEnvelopeData(text)
         }
+    } catch (ce: CancellationException) {
+        throw ce
     } catch (_: Exception) {
         null
     }
 }
 
-internal fun AuraApiClient.tryDirectCall(
+internal suspend fun AuraApiClient.tryDirectCall(
     client: OkHttpClient,
     base: String,
     method: String,
@@ -328,16 +361,18 @@ internal fun AuraApiClient.tryDirectCall(
         } else {
             reqBuilder.get()
         }
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        executeCancellable(client.newCall(reqBuilder.build())) { resp ->
             if (!resp.isSuccessful) {
                 if (httpStatusOut != null && httpStatusOut.isNotEmpty()) {
                     httpStatusOut[0] = resp.code
                 }
-                return null
+                return@executeCancellable null
             }
             val text = resp.body?.string().orEmpty()
             parseEnvelopeData(text)
         }
+    } catch (ce: CancellationException) {
+        throw ce
     } catch (_: Exception) {
         null
     }

@@ -65,6 +65,31 @@ function validApiKey(userId, ts = new Date(Date.now() - 10000)) {
   };
 }
 
+function validSharedSubtitle(
+  uid,
+  {
+    videoId = 12345,
+    epNum = 1,
+    engineVersion = 2,
+    cueCount = 2,
+    vtt = "WEBVTT\nNOTE EngineVersion: 2\nNOTE DetectedLanguage: Mandarin\n\n00:00:00.500 --> 00:00:02.400\nDo not leave yet.\n\n00:00:02.600 --> 00:00:05.000\nI need to tell you the truth.\n",
+    ts = new Date(Date.now() - 10000),
+  } = {}
+) {
+  return {
+    videoId,
+    epNum,
+    language: "en",
+    detectedLanguage: "Mandarin",
+    engineVersion,
+    cueCount,
+    vtt,
+    uploadedByUid: uid,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
   testEnv = await initializeTestEnvironment({
@@ -85,7 +110,7 @@ beforeEach(async () => {
   if (testEnv) await testEnv.clearFirestore();
 });
 
-test("unauthenticated read and write are denied on user profiles and api_keys", async () => {
+test("unauthenticated read and write are denied on user profiles, api_keys, and shared_subtitles", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
   await assertFails(
@@ -101,6 +126,13 @@ test("unauthenticated read and write are denied on user profiles and api_keys", 
       .collection("api_keys")
       .doc("key_01")
       .set(validApiKey(ALICE_UID))
+  );
+  await assertFails(unauthDb.collection("shared_subtitles").doc("12345_1_en").get());
+  await assertFails(
+    unauthDb
+      .collection("shared_subtitles")
+      .doc("12345_1_en")
+      .set(validSharedSubtitle(ALICE_UID))
   );
 });
 
@@ -179,6 +211,79 @@ test("cross-user reads, writes, queries, and deletes are rejected", async () => 
   );
 });
 
+test("shared_subtitles allows direct get, create, and non-downgrade upgrades while blocking list, vandalism, and delete", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const created = new Date(Date.now() - 20000);
+  const subRefAlice = aliceDb.collection("shared_subtitles").doc("12345_1_en");
+  const subRefBob = bobDb.collection("shared_subtitles").doc("12345_1_en");
+
+  // Collection listing is always denied to prevent scraping
+  await assertFails(aliceDb.collection("shared_subtitles").get());
+
+  // Valid create succeeds
+  await assertSucceeds(
+    subRefAlice.set(validSharedSubtitle(ALICE_UID, { cueCount: 2, engineVersion: 2, ts: created }))
+  );
+
+  // Another signed-in user can fetch by exact ID
+  const bobSnap = await assertSucceeds(subRefBob.get());
+  assert.equal(bobSnap.data().videoId, 12345);
+  assert.equal(bobSnap.data().cueCount, 2);
+
+  // Same engineVersion with strictly more cues succeeds (preserving createdAt)
+  await assertSucceeds(
+    subRefBob.set({
+      ...validSharedSubtitle(BOB_UID, { cueCount: 5, engineVersion: 2, ts: created }),
+      updatedAt: new Date(Date.now() - 5000),
+    })
+  );
+
+  // Downgrade (fewer cues at same engineVersion) is rejected
+  await assertFails(
+    subRefAlice.set({
+      ...validSharedSubtitle(ALICE_UID, { cueCount: 1, engineVersion: 2, ts: created }),
+      updatedAt: new Date(Date.now() - 3000),
+    })
+  );
+
+  // Upgrade to higher engineVersion succeeds even with refined cueCount
+  await assertSucceeds(
+    subRefAlice.set({
+      ...validSharedSubtitle(ALICE_UID, { cueCount: 4, engineVersion: 3, ts: created }),
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Mismatched doc ID vs videoId/epNum rejected
+  await assertFails(
+    aliceDb
+      .collection("shared_subtitles")
+      .doc("99999_1_en")
+      .set(validSharedSubtitle(ALICE_UID, { videoId: 12345, epNum: 1 }))
+  );
+
+  // Invalid VTT header rejected
+  await assertFails(
+    aliceDb
+      .collection("shared_subtitles")
+      .doc("12345_2_en")
+      .set(validSharedSubtitle(ALICE_UID, { epNum: 2, vtt: "NOT A VTT FILE" }))
+  );
+
+  // Spoofed uploadedByUid rejected
+  await assertFails(
+    aliceDb
+      .collection("shared_subtitles")
+      .doc("12345_3_en")
+      .set(validSharedSubtitle(BOB_UID, { epNum: 3 }))
+  );
+
+  // Delete is always rejected
+  await assertFails(subRefAlice.delete());
+  await assertFails(subRefBob.delete());
+});
+
 test("schema rules block extra fields, @DocumentId leakage, bad enums, future timestamps, and createdAt mutations", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const profileRef = aliceDb.collection("users").doc(ALICE_UID);
@@ -229,11 +334,26 @@ test("schema rules block extra fields, @DocumentId leakage, bad enums, future ti
 
   // Valid create, then reject createdAt mutation on update
   await assertSucceeds(profileRef.set(validUserProfile(ALICE_UID)));
-  // Optional ccTextScale bounds validation
+  // Optional CC Layout Studio fields bounds validation
   await assertSucceeds(
     profileRef.update({
       ccTextScale: 1.25,
+      ccBgOpacity: 1.0,
+      ccPosXLandscape: 0.5,
+      ccPosYLandscape: 0.86,
       updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    profileRef.update({
+      ccBgOpacity: 1.5,
+      updatedAt: new Date(Date.now() - 350),
+    })
+  );
+  await assertFails(
+    profileRef.update({
+      ccPosXLandscape: -0.1,
+      updatedAt: new Date(Date.now() - 320),
     })
   );
   await assertFails(

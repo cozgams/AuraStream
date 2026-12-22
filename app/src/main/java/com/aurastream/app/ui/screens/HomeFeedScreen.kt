@@ -361,7 +361,7 @@ fun HomeFeedScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Download Folder (${uiState.offlineEpisodes.size} EP)", fontWeight = FontWeight.Bold)
+                            Text(stringResource(R.string.downloads_folder_ep_count, uiState.offlineEpisodes.size), fontWeight = FontWeight.Bold)
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                     }
@@ -538,10 +538,14 @@ fun HomeFeedScreen(
     LaunchedEffect(
         currentVideo.id,
         currentEp,
+        uiState.ccEnabled,
         isOfflineOnlyFeed,
         currentOffline,
         currentPlayInfoMissing
     ) {
+        if (uiState.ccEnabled) {
+            viewModel.prefetchSubtitleFromLocalOrCloud(currentVideo.id, currentEp)
+        }
         if (!isOfflineOnlyFeed && !currentOffline) {
             viewModel.ensureVideoDetailLoaded(currentVideo.id, currentEp)
         }
@@ -549,15 +553,27 @@ fun HomeFeedScreen(
 
     val nextVideoForPreload = feedItems.getOrNull(safeCurrentPage + 1)
     val nextNextVideoForPreload = feedItems.getOrNull(safeCurrentPage + 2)
+    val nextEpForPreload = contextEpisodeNumbers?.getOrNull(safeCurrentPage + 1)
+    val nextNextEpForPreload = contextEpisodeNumbers?.getOrNull(safeCurrentPage + 2)
     LaunchedEffect(
         nextVideoForPreload?.id,
         nextNextVideoForPreload?.id,
+        nextEpForPreload,
+        nextNextEpForPreload,
+        uiState.ccEnabled,
         isOfflineOnlyFeed,
         currentOffline
     ) {
         if (!isOfflineOnlyFeed && !currentOffline) {
             nextVideoForPreload?.let { viewModel.preloadDramaPlayback(it) }
             nextNextVideoForPreload?.let { viewModel.preloadDramaPlayback(it) }
+        } else if (uiState.ccEnabled) {
+            nextVideoForPreload?.let {
+                viewModel.prefetchSubtitleFromLocalOrCloud(it.id, nextEpForPreload ?: viewModel.getActiveEpisode(it.id))
+            }
+            nextNextVideoForPreload?.let {
+                viewModel.prefetchSubtitleFromLocalOrCloud(it.id, nextNextEpForPreload ?: viewModel.getActiveEpisode(it.id))
+            }
         }
     }
 
@@ -1584,6 +1600,8 @@ fun HomeFeedScreen(
                     snapshot = apiKeyPool,
                     authMode = uiState.authMode,
                     isVerifyingNewKeys = uiState.isVerifyingNewApiKeys,
+                    verifyFeedbackError = uiState.lastApiKeyVerifyError,
+                    onClearVerifyError = { viewModel.clearApiKeyVerifyError() },
                     onOpenSetupGuide = {
                         activeSheet = ActivePlayerSheet.NONE
                         viewModel.openApiKeyOnboarding()

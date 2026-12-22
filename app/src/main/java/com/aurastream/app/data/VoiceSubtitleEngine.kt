@@ -73,12 +73,21 @@ object VoiceSubtitleEngine {
     private const val CC_CACHE_MIGRATION_PREFS = "aura_cc_cache_meta"
     private const val KEY_CC_CACHE_SCHEMA_VERSION = "cc_cache_schema_version"
     internal const val CURRENT_CC_CACHE_SCHEMA_VERSION = 2
-    private const val MAX_ONLINE_CACHE_FILES = 240
-    private const val PRIMARY_TIMEOUT_MS = 28_000L
-    private const val FALLBACK_TIMEOUT_MS = 38_000L
-    private const val PARALLEL_TRANSCRIPTION_WORKERS = 2
+    private const val MAX_ONLINE_CACHE_FILES = 2_500
+    private const val MAX_ONLINE_CACHE_BYTES = 24L * 1024L * 1024L
+    private const val DISK_LRU_TOUCH_INTERVAL_MS = 60L * 60_000L
+    private const val STALE_TMP_FILE_MAX_AGE_MS = 5L * 60_000L
+    private const val PRUNE_CHECK_INTERVAL = 20
+    private const val PRIMARY_TIMEOUT_MS = 24_000L
+    private const val PRIMARY_FULL_EPISODE_TIMEOUT_MS = 38_000L
+    private const val FALLBACK_TIMEOUT_MS = 35_000L
+    private const val FALLBACK_FULL_EPISODE_TIMEOUT_MS = 48_000L
+    private const val PARALLEL_TRANSCRIPTION_WORKERS = 3
     private const val MAX_CHUNK_TRANSIENT_ATTEMPTS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
+    private val cloudUploadScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+    )
     internal const val MAX_LINE_CHARS = 34
     internal const val MAX_CUE_CHARS = 54
     private const val MULTI_SENTENCE_SPLIT_THRESHOLD = 40
@@ -279,9 +288,23 @@ object VoiceSubtitleEngine {
         )
     }
 
-    private const val MAX_MEMORY_CACHE_ENTRIES = 48
+    private const val MAX_MEMORY_CACHE_ENTRIES = 96
     private const val MAX_PARTIAL_CHECKPOINTS = 16
-    private val memoryCache = ConcurrentHashMap<String, EpisodeSubtitleTrack>()
+    private val memoryCacheLock = Any()
+    private val memoryCache = object : LinkedHashMap<String, EpisodeSubtitleTrack>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EpisodeSubtitleTrack>?): Boolean {
+            return size > MAX_MEMORY_CACHE_ENTRIES
+        }
+    }
+    private val localDiskIndexLock = Any()
+    private val localDiskIndex: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    @Volatile
+    private var localDiskIndexReady = false
+    @Volatile
+    private var localDiskIndexDirPath: String? = null
+    @Volatile
+    private var migrationCheckedForSession = false
+    private val savesSinceLastPrune = java.util.concurrent.atomic.AtomicInteger(0)
     private val partialCheckpoints = ConcurrentHashMap<String, PartialSubtitleCheckpoint>()
     private val inFlightGenerations = ConcurrentHashMap<String, CompletableDeferred<EpisodeSubtitleTrack>>()
     private val inFlightJobs = ConcurrentHashMap<String, Job>()
@@ -303,72 +326,203 @@ object VoiceSubtitleEngine {
         partialCheckpoints[cacheKey(videoId, epNum)]?.missingChunkIndices.orEmpty()
 
     private fun putMemoryCache(key: String, track: EpisodeSubtitleTrack) {
-        if (memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES && !memoryCache.containsKey(key)) {
-            val iter = memoryCache.keys.iterator()
-            var removed = 0
-            while (iter.hasNext() && memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES && removed < 8) {
-                iter.next()
-                iter.remove()
-                removed++
-            }
+        synchronized(memoryCacheLock) {
+            memoryCache[key] = track
         }
-        memoryCache[key] = track
     }
 
     // Test hooks allowing deterministic JVM verification without hitting live Firebase endpoints.
     internal var testChunkTranscriberOverride: (suspend (ExtractedAudioChunk) -> Pair<String, List<SubtitleCue>>)? = null
+    internal var testLiveChunkTranscriberOverride: (suspend (ExtractedAudioChunk, ((String, List<SubtitleCue>) -> Unit)?) -> Pair<String, List<SubtitleCue>>)? = null
     internal var testFirebaseStreamOverride: (suspend (ExtractedAudioChunk) -> String)? = null
     internal var testAudioChunksOverride: (suspend () -> List<ExtractedAudioChunk>)? = null
 
     fun cacheKey(videoId: Int, epNum: Int): String = "$videoId:$epNum"
 
-    private fun onlineSubtitleFileReadOnly(context: Context, videoId: Int, epNum: Int): File {
-        val dir = File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
-        return File(dir, "${videoId}_ep${epNum}_en.vtt")
+    private fun durableSubtitleDir(context: Context): File =
+        File(context.applicationContext.filesDir, ONLINE_SUBTITLE_CACHE_DIR)
+
+    private fun legacyCacheSubtitleDir(context: Context): File =
+        File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
+
+    /**
+     * Warms up one-time legacy cache migration and the O(1) local disk subtitle index off the
+     * main thread during startup so subsequent lookups incur zero unnecessary filesystem syscalls.
+     */
+    fun warmUpLocalCacheIndexAsync(context: Context) {
+        val appCtx = context.applicationContext
+        cloudUploadScope.launch {
+            runCatching {
+                migrateLegacyOnlineCacheIfNeeded(appCtx)
+                ensureLocalDiskIndex(appCtx)
+            }
+        }
     }
 
-    fun onlineSubtitleFile(context: Context, videoId: Int, epNum: Int): File {
-        val dir = File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
-        if (!dir.exists()) dir.mkdirs()
-        return File(dir, "${videoId}_ep${epNum}_en.vtt")
+    private fun ensureLocalDiskIndex(context: Context) {
+        val dir = durableSubtitleDir(context)
+        val dirPath = dir.absolutePath
+        if (localDiskIndexReady && localDiskIndexDirPath == dirPath) return
+        synchronized(localDiskIndexLock) {
+            if (localDiskIndexReady && localDiskIndexDirPath == dirPath) return
+            localDiskIndex.clear()
+            if (dir.isDirectory) {
+                val now = System.currentTimeMillis()
+                dir.listFiles()?.forEach { file ->
+                    if (!file.isFile) return@forEach
+                    val name = file.name
+                    if (name.endsWith(".tmp")) {
+                        if (now - file.lastModified() > STALE_TMP_FILE_MAX_AGE_MS) {
+                            runCatching { file.delete() }
+                        }
+                        return@forEach
+                    }
+                    if (file.length() > 12L && name.endsWith(".vtt")) {
+                        val match = LOCAL_SUBTITLE_FILE_REGEX.matchEntire(name) ?: return@forEach
+                        val vid = match.groupValues[1].toIntOrNull()?.takeIf { it >= 1 } ?: return@forEach
+                        val ep = match.groupValues[2].toIntOrNull()?.takeIf { it in 1..5000 } ?: return@forEach
+                        localDiskIndex.add(cacheKey(vid, ep))
+                    }
+                }
+            }
+            localDiskIndexDirPath = dirPath
+            localDiskIndexReady = true
+        }
     }
 
     /**
-     * One-time upgrade migration that clears stale pre-v2 online subtitle cache files so episodes
-     * previously cached with older timing/chunking bugs automatically regenerate cleanly.
+     * O(1) check indicating whether an episode already has local CC in memory or durable disk index.
+     */
+    fun hasLocalSubtitleFast(context: Context, videoId: Int, epNum: Int): Boolean {
+        val key = cacheKey(videoId, epNum)
+        if (loadCachedSubtitlesFromMemory(videoId, epNum) != null) return true
+        val dirPath = durableSubtitleDir(context).absolutePath
+        return localDiskIndexReady && localDiskIndexDirPath == dirPath && localDiskIndex.contains(key)
+    }
+
+    private fun onlineSubtitleFileReadOnly(context: Context, videoId: Int, epNum: Int): File {
+        val fileName = "${videoId}_ep${epNum}_en.vtt"
+        val durable = File(durableSubtitleDir(context), fileName)
+        if (durable.exists() && durable.length() > 12L) return durable
+        if (!migrationCheckedForSession) {
+            val legacy = File(legacyCacheSubtitleDir(context), fileName)
+            if (legacy.exists() && legacy.length() > 12L) return legacy
+        }
+        return durable
+    }
+
+    fun onlineSubtitleFile(context: Context, videoId: Int, epNum: Int): File {
+        val dir = durableSubtitleDir(context)
+        if (!dir.exists()) dir.mkdirs()
+        if (localDiskIndexReady && localDiskIndexDirPath == dir.absolutePath) {
+            localDiskIndex.add(cacheKey(videoId, epNum))
+        }
+        return File(dir, "${videoId}_ep${epNum}_en.vtt")
+    }
+
+    data class LocalSubtitleFileRef(
+        val videoId: Int,
+        val epNum: Int,
+        val file: File
+    )
+
+    private val LOCAL_SUBTITLE_FILE_REGEX = Regex("^([0-9]+)_ep([0-9]+)_en\\.vtt$")
+
+    /**
+     * Lists all locally cached WebVTT subtitle files across durable filesDir (and any unmigrated
+     * legacy cacheDir entries), deduplicated by (videoId, epNum) and ordered newest-first.
+     */
+    fun listDurableLocalSubtitles(context: Context): List<LocalSubtitleFileRef> {
+        val appCtx = context.applicationContext
+        val byKey = LinkedHashMap<Pair<Int, Int>, LocalSubtitleFileRef>()
+        val dirs = listOf(durableSubtitleDir(appCtx), legacyCacheSubtitleDir(appCtx))
+        for (dir in dirs) {
+            if (!dir.isDirectory) continue
+            val files = dir.listFiles { f -> f.isFile && f.length() > 12L && f.name.endsWith(".vtt") }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+            for (file in files) {
+                val match = LOCAL_SUBTITLE_FILE_REGEX.matchEntire(file.name) ?: continue
+                val videoId = match.groupValues[1].toIntOrNull()?.takeIf { it >= 1 } ?: continue
+                val epNum = match.groupValues[2].toIntOrNull()?.takeIf { it in 1..5000 } ?: continue
+                val pair = videoId to epNum
+                if (!byKey.containsKey(pair)) {
+                    byKey[pair] = LocalSubtitleFileRef(videoId = videoId, epNum = epNum, file = file)
+                }
+            }
+        }
+        return byKey.values.sortedByDescending { it.file.lastModified() }
+    }
+
+    /**
+     * One-time upgrade migration that clears stale pre-v2 online subtitle cache files and
+     * migrates valid v2+ files from temporary cacheDir into durable filesDir storage so
+     * Android's cache cleaner never wipes generated subtitles.
      * Leaves offline downloaded episode bundles untouched.
      */
     fun migrateLegacyOnlineCacheIfNeeded(context: Context): Int {
+        if (migrationCheckedForSession) return 0
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(CC_CACHE_MIGRATION_PREFS, Context.MODE_PRIVATE)
         val storedVersion = prefs.getInt(KEY_CC_CACHE_SCHEMA_VERSION, 1)
-        if (storedVersion >= CURRENT_CC_CACHE_SCHEMA_VERSION) return 0
+        val durableDir = durableSubtitleDir(appCtx)
+        val legacyDir = legacyCacheSubtitleDir(appCtx)
         var removedCount = 0
-        val dir = File(appCtx.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
-        if (dir.isDirectory) {
-            dir.listFiles { f -> f.isFile && f.name.endsWith(".vtt") }?.forEach { file ->
-                val isAlreadyCurrent = runCatching {
-                    file.bufferedReader(Charsets.UTF_8).use { reader ->
-                        var matched = false
-                        repeat(5) {
-                            val line = reader.readLine() ?: return@repeat
-                            if (line.trim().equals("NOTE EngineVersion: $CURRENT_CC_CACHE_SCHEMA_VERSION", ignoreCase = true)) {
-                                matched = true
-                            }
-                        }
-                        matched
+
+        fun isCurrentSchemaVtt(file: File): Boolean = runCatching {
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                var matched = false
+                repeat(5) {
+                    val line = reader.readLine() ?: return@repeat
+                    if (line.trim().equals("NOTE EngineVersion: $CURRENT_CC_CACHE_SCHEMA_VERSION", ignoreCase = true)) {
+                        matched = true
                     }
-                }.getOrDefault(false)
-                if (!isAlreadyCurrent && file.delete()) {
+                }
+                matched
+            }
+        }.getOrDefault(false)
+
+        // Always migrate any leftover valid v2+ files from legacy cacheDir into durable filesDir
+        if (legacyDir.isDirectory) {
+            legacyDir.listFiles { f -> f.isFile && f.name.endsWith(".vtt") }?.forEach { file ->
+                if (isCurrentSchemaVtt(file)) {
+                    runCatching {
+                        if (!durableDir.exists()) durableDir.mkdirs()
+                        val target = File(durableDir, file.name)
+                        if (!target.exists() || target.length() <= 12L) {
+                            file.copyTo(target, overwrite = true)
+                        }
+                        file.delete()
+                    }
+                } else if (storedVersion < CURRENT_CC_CACHE_SCHEMA_VERSION && file.delete()) {
+                    removedCount++
+                }
+            }
+            if (legacyDir.listFiles().isNullOrEmpty()) {
+                runCatching { legacyDir.delete() }
+            }
+        }
+        if (storedVersion < CURRENT_CC_CACHE_SCHEMA_VERSION && durableDir.isDirectory) {
+            durableDir.listFiles { f -> f.isFile && f.name.endsWith(".vtt") }?.forEach { file ->
+                if (!isCurrentSchemaVtt(file) && file.delete()) {
                     removedCount++
                 }
             }
         }
         if (removedCount > 0) {
-            memoryCache.entries.removeIf { !it.value.isFromOfflineBundle }
+            synchronized(memoryCacheLock) {
+                val iter = memoryCache.entries.iterator()
+                while (iter.hasNext()) {
+                    if (!iter.next().value.isFromOfflineBundle) iter.remove()
+                }
+            }
             partialCheckpoints.clear()
+            localDiskIndexReady = false
         }
-        prefs.edit().putInt(KEY_CC_CACHE_SCHEMA_VERSION, CURRENT_CC_CACHE_SCHEMA_VERSION).apply()
+        if (storedVersion < CURRENT_CC_CACHE_SCHEMA_VERSION) {
+            prefs.edit().putInt(KEY_CC_CACHE_SCHEMA_VERSION, CURRENT_CC_CACHE_SCHEMA_VERSION).apply()
+        }
+        migrationCheckedForSession = true
         return removedCount
     }
 
@@ -377,13 +531,16 @@ object VoiceSubtitleEngine {
 
     /**
      * O(1) non-blocking memory-only lookup safe to invoke on the main thread.
+     * Refreshes LRU recency on every hit.
      */
     fun loadCachedSubtitlesFromMemory(
         videoId: Int,
         epNum: Int,
         requireOfflineBacked: Boolean = false
     ): EpisodeSubtitleTrack? {
-        val mem = memoryCache[cacheKey(videoId, epNum)] ?: return null
+        val mem = synchronized(memoryCacheLock) {
+            memoryCache[cacheKey(videoId, epNum)]
+        } ?: return null
         if (mem.cues.isEmpty() || mem.isGenerating || mem.isPartial) return null
         if (requireOfflineBacked && !mem.isFromOfflineBundle) return null
         return mem
@@ -391,7 +548,8 @@ object VoiceSubtitleEngine {
 
     /**
      * Loads the best locally persisted WebVTT track (checking offline episode folder first,
-     * then online subtitle cache, then in-memory cache).
+     * then durable online subtitle cache via O(1) index + fast-path v2 VTT reader, then memory).
+     * Automatically updates disk LRU recency on hit and self-heals corrupted online VTT files.
      */
     fun loadCachedSubtitles(
         context: Context,
@@ -400,36 +558,58 @@ object VoiceSubtitleEngine {
         offlineEpisodeDir: File? = null
     ): EpisodeSubtitleTrack? {
         val key = cacheKey(videoId, epNum)
-        val mem = memoryCache[key]
+        val mem = synchronized(memoryCacheLock) { memoryCache[key] }
         // Always prioritize offline bundle when an offlineEpisodeDir is supplied and mem is not already offline-backed
         if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial &&
             (offlineEpisodeDir == null || mem.isFromOfflineBundle)
         ) {
             return mem
         }
+        ensureLocalDiskIndex(context)
         val candidates = buildList {
             if (offlineEpisodeDir != null) {
                 add(Triple(offlineSubtitleFile(offlineEpisodeDir), "Offline CC", true))
             }
-            add(Triple(onlineSubtitleFileReadOnly(context, videoId, epNum), "Cached CC", false))
+            val shouldProbeOnline = !migrationCheckedForSession || localDiskIndex.contains(key)
+            if (shouldProbeOnline) {
+                add(Triple(onlineSubtitleFileReadOnly(context, videoId, epNum), "Cached CC", false))
+            }
         }
+        val nowMs = System.currentTimeMillis()
         for ((file, label, isOffline) in candidates) {
-            if (file.exists() && file.isFile && file.length() > 12L) {
-                val parsed = runCatching { parseWebVtt(file.readText(Charsets.UTF_8)) }.getOrNull()
-                if (parsed != null && parsed.second.isNotEmpty()) {
-                    val track = EpisodeSubtitleTrack(
-                        videoId = videoId,
-                        epNum = epNum,
-                        detectedLanguage = parsed.first,
-                        cues = parsed.second,
-                        isGenerating = false,
-                        isPartial = false,
-                        sourceLabel = label,
-                        isFromOfflineBundle = isOffline
-                    )
-                    putMemoryCache(key, track)
-                    return track
+            if (!file.exists() || !file.isFile) {
+                if (!isOffline) localDiskIndex.remove(key)
+                continue
+            }
+            if (file.length() <= 12L) {
+                if (!isOffline) {
+                    runCatching { file.delete() }
+                    localDiskIndex.remove(key)
                 }
+                continue
+            }
+            val parsed = runCatching { parseLocalCachedWebVtt(file.readText(Charsets.UTF_8)) }.getOrNull()
+            if (parsed != null && parsed.second.isNotEmpty()) {
+                // Touch disk LRU recency (throttled to 1h) so frequently re-watched episodes stay protected
+                if (!isOffline && nowMs - file.lastModified() > DISK_LRU_TOUCH_INTERVAL_MS) {
+                    runCatching { file.setLastModified(nowMs) }
+                }
+                val track = EpisodeSubtitleTrack(
+                    videoId = videoId,
+                    epNum = epNum,
+                    detectedLanguage = parsed.first,
+                    cues = parsed.second,
+                    isGenerating = false,
+                    isPartial = false,
+                    sourceLabel = label,
+                    isFromOfflineBundle = isOffline
+                )
+                putMemoryCache(key, track)
+                return track
+            } else if (!isOffline) {
+                // Self-heal corrupted or truncated local VTT so fallback to Firebase/AI succeeds immediately
+                runCatching { file.delete() }
+                localDiskIndex.remove(key)
             }
         }
         return if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial) mem else null
@@ -447,13 +627,23 @@ object VoiceSubtitleEngine {
             if (!parent.exists()) parent.mkdirs()
             val vtt = formatWebVtt(detectedLanguage, cues)
             tmp.writeText(vtt, Charsets.UTF_8)
-            if (tmp.renameTo(file)) {
+            val saved = if (tmp.renameTo(file)) {
                 true
             } else {
                 // Keep existing file intact while copying over it instead of deleting first
                 tmp.copyTo(file, overwrite = true)
                 file.exists() && file.length() > 0L
             }
+            if (saved && parent.name == ONLINE_SUBTITLE_CACHE_DIR) {
+                LOCAL_SUBTITLE_FILE_REGEX.matchEntire(file.name)?.let { match ->
+                    val vid = match.groupValues[1].toIntOrNull()
+                    val ep = match.groupValues[2].toIntOrNull()
+                    if (vid != null && ep != null && localDiskIndexReady) {
+                        localDiskIndex.add(cacheKey(vid, ep))
+                    }
+                }
+            }
+            saved
         } catch (_: Exception) {
             false
         } finally {
@@ -473,7 +663,7 @@ object VoiceSubtitleEngine {
     ): Boolean {
         val offlineFile = offlineSubtitleFile(offlineEpisodeDir)
         if (offlineFile.exists() && offlineFile.length() > 12L) return true
-        val onlineFile = onlineSubtitleFile(context, videoId, epNum)
+        val onlineFile = onlineSubtitleFileReadOnly(context, videoId, epNum)
         if (!onlineFile.exists() || onlineFile.length() <= 12L) return false
         return runCatching {
             offlineEpisodeDir.mkdirs()
@@ -483,9 +673,42 @@ object VoiceSubtitleEngine {
     }
 
     /**
+     * Checks the shared cloud subtitle cache (Tier 2) without invoking any AI model.
+     * On a hit, persists the track into durable local storage (and optional offline episode folder)
+     * so signed-in users across both Personal and Public editions receive instant captions with zero API key needed.
+     */
+    suspend fun tryRestoreFromCloudCache(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        offlineEpisodeDir: File? = null
+    ): EpisodeSubtitleTrack? = withContext(Dispatchers.IO) {
+        val cloudTrack = CloudSubtitleRepository.fetchSharedSubtitle(context, videoId, epNum)
+            ?: return@withContext null
+        if (cloudTrack.cues.isEmpty()) return@withContext null
+        val key = cacheKey(videoId, epNum)
+        val onlineFile = onlineSubtitleFile(context, videoId, epNum)
+        saveSubtitlesToFile(onlineFile, cloudTrack.detectedLanguage, cloudTrack.cues)
+        maybePruneOnlineSubtitleCache(context)
+        var finalCloudTrack = cloudTrack
+        if (offlineEpisodeDir != null) {
+            val savedOffline = saveSubtitlesToFile(
+                offlineSubtitleFile(offlineEpisodeDir),
+                cloudTrack.detectedLanguage,
+                cloudTrack.cues
+            )
+            if (savedOffline) {
+                finalCloudTrack = cloudTrack.copy(isFromOfflineBundle = true)
+            }
+        }
+        putMemoryCache(key, finalCloudTrack)
+        finalCloudTrack
+    }
+
+    /**
      * Generates real synced English CC directly from the episode's voice audio track,
-     * emitting progressive updates as each ~45-second audio chunk completes so captions
-     * appear quickly during playback while remaining tightly synchronized across 2-10 min episodes.
+     * emitting progressive updates as each audio pass completes so captions appear quickly
+     * during playback while remaining tightly synchronized across short and long episodes.
      */
     suspend fun generateEpisodeSubtitles(
         context: Context,
@@ -507,10 +730,23 @@ object VoiceSubtitleEngine {
             val cached = loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
             if (cached != null && cached.cues.isNotEmpty()) {
                 if (offlineEpisodeDir != null) {
-                    copyCachedSubtitleToOfflineDir(context, videoId, epNum, offlineEpisodeDir)
+                    val copied = copyCachedSubtitleToOfflineDir(context, videoId, epNum, offlineEpisodeDir)
+                    if (!copied) {
+                        saveSubtitlesToFile(
+                            offlineSubtitleFile(offlineEpisodeDir),
+                            cached.detectedLanguage,
+                            cached.cues
+                        )
+                    }
                 }
                 onProgress?.invoke(cached)
                 return@withContext cached
+            }
+            // Tier 2: Check shared Firebase Firestore cloud subtitle archive (~100ms, 0 AI calls)
+            val cloudTrack = tryRestoreFromCloudCache(context, videoId, epNum, offlineEpisodeDir)
+            if (cloudTrack != null) {
+                onProgress?.invoke(cloudTrack)
+                return@withContext cloudTrack
             }
         }
 
@@ -593,6 +829,7 @@ object VoiceSubtitleEngine {
 
         val stateLock = Any()
         val cuesByChunk = TreeMap<Int, List<SubtitleCue>>()
+        val completedChunkIndices = hashSetOf<Int>()
         val languageCounts = LinkedHashMap<String, Int>()
         val failedChunkIndices = linkedSetOf<Int>()
         val pendingSeededMissing = linkedSetOf<Int>()
@@ -607,9 +844,10 @@ object VoiceSubtitleEngine {
         var latestContextSnippet = ""
         if (checkpointToReuse != null) {
             cuesByChunk.putAll(checkpointToReuse.cuesByChunk)
+            completedChunkIndices.addAll(seededChunkIndices)
             languageCounts.putAll(checkpointToReuse.languageCounts)
             pendingSeededMissing.addAll(checkpointToReuse.missingChunkIndices)
-            maxKnownTotalChunks = maxOf(checkpointToReuse.totalChunks, cuesByChunk.size)
+            maxKnownTotalChunks = maxOf(checkpointToReuse.totalChunks, completedChunkIndices.size)
             latestContextSnippet = cuesByChunk.values.lastOrNull()
                 ?.takeLast(2)
                 ?.joinToString(" | ") { it.text.replace('\n', ' ') }
@@ -623,11 +861,21 @@ object VoiceSubtitleEngine {
             return sanitizeAndSortCues(all)
         }
 
+        fun snapshotCompletedCuesByChunkLocked(): Map<Int, List<SubtitleCue>> {
+            val out = LinkedHashMap<Int, List<SubtitleCue>>(completedChunkIndices.size)
+            for ((idx, list) in cuesByChunk) {
+                if (idx in completedChunkIndices) {
+                    out[idx] = list.toList()
+                }
+            }
+            return out
+        }
+
         fun publishProgressSnapshot(isGeneratingNow: Boolean, liveLangFallback: String = "") {
             val partialTrack = synchronized(stateLock) {
                 val mergedNow = snapshotMergedCuesLocked()
                 val dominantLang = selectDominantLanguage(languageCounts).ifBlank { liveLangFallback }
-                val completedNow = cuesByChunk.size
+                val completedNow = completedChunkIndices.size
                 EpisodeSubtitleTrack(
                     videoId = videoId,
                     epNum = epNum,
@@ -653,6 +901,7 @@ object VoiceSubtitleEngine {
                     languageCounts[normalizedLang] = (languageCounts[normalizedLang] ?: 0) + 1
                 }
                 cuesByChunk[chunk.index] = chunkCues
+                completedChunkIndices.add(chunk.index)
                 failedChunkIndices.remove(chunk.index)
                 pendingSeededMissing.remove(chunk.index)
                 if (chunkCues.isNotEmpty()) {
@@ -817,7 +1066,26 @@ object VoiceSubtitleEngine {
                                             chunk = chunk,
                                             knownLanguageHint = langHint,
                                             openingContext = ctxHint,
-                                            onLivePartial = null
+                                            onLivePartial = { liveLang, liveCues ->
+                                                val normalizedLive = if (liveLang.isNotBlank() &&
+                                                    !liveLang.equals("Unknown", ignoreCase = true) &&
+                                                    !liveLang.equals("None", ignoreCase = true)
+                                                ) {
+                                                    normalizeLanguageName(liveLang)
+                                                } else {
+                                                    ""
+                                                }
+                                                synchronized(stateLock) {
+                                                    if (liveCues.isNotEmpty()) {
+                                                        cuesByChunk[chunk.index] = liveCues
+                                                    }
+                                                    maxKnownTotalChunks = maxOf(maxKnownTotalChunks, chunk.totalChunks, chunk.index + 1)
+                                                }
+                                                publishProgressSnapshot(
+                                                    isGeneratingNow = true,
+                                                    liveLangFallback = normalizedLive
+                                                )
+                                            }
                                         )
                                         recordChunkCompletion(chunk, lang, chunkCues)
                                         break
@@ -831,9 +1099,14 @@ object VoiceSubtitleEngine {
                                             delay(if (attempt == 1) 900L else 2_200L)
                                         } else {
                                             Log.e(TAG, "Chunk ${chunk.index} voice CC generation failed", t)
-                                            synchronized(stateLock) {
+                                            val clearedStalePartial = synchronized(stateLock) {
                                                 failedChunkIndices.add(chunk.index)
+                                                completedChunkIndices.remove(chunk.index)
                                                 lastChunkError = formatUserFacingError(t)
+                                                cuesByChunk.remove(chunk.index) != null
+                                            }
+                                            if (clearedStalePartial) {
+                                                publishProgressSnapshot(isGeneratingNow = true)
                                             }
                                             break
                                         }
@@ -873,14 +1146,14 @@ object VoiceSubtitleEngine {
                     val cuesNow = snapshotMergedCuesLocked()
                     val langNow = selectDominantLanguage(languageCounts)
                     val remainingMissing = (failedChunkIndices + pendingSeededMissing).toSet()
-                    val completedNow = cuesByChunk.size
+                    val completedNow = completedChunkIndices.size
                     val totalNow = maxOf(maxKnownTotalChunks, completedNow + remainingMissing.size)
                     val hasPartialCues = cuesNow.isNotEmpty()
                     if (hasPartialCues && remainingMissing.isNotEmpty()) {
                         putPartialCheckpoint(
                             key,
                             PartialSubtitleCheckpoint(
-                                cuesByChunk = cuesByChunk.mapValues { (_, list) -> list.toList() },
+                                cuesByChunk = snapshotCompletedCuesByChunkLocked(),
                                 languageCounts = LinkedHashMap(languageCounts),
                                 missingChunkIndices = remainingMissing,
                                 totalChunks = totalNow
@@ -909,14 +1182,14 @@ object VoiceSubtitleEngine {
                 Quadruple(
                     snapshotMergedCuesLocked(),
                     selectDominantLanguage(languageCounts),
-                    maxOf(extractedChunkCount, cuesByChunk.size, maxKnownTotalChunks),
+                    maxOf(extractedChunkCount, completedChunkIndices.size, maxKnownTotalChunks),
                     lastChunkError
                 )
             }
             val missingIndicesSnapshot = synchronized(stateLock) {
                 (failedChunkIndices + pendingSeededMissing).toSet()
             }
-            val finalCompletedCount = synchronized(stateLock) { cuesByChunk.size }
+            val finalCompletedCount = synchronized(stateLock) { completedChunkIndices.size }
             val finalFailedCount = missingIndicesSnapshot.size
             if (finalCues.isEmpty()) {
                 val errMsg = when {
@@ -947,14 +1220,29 @@ object VoiceSubtitleEngine {
                 partialCheckpoints.remove(key)
                 val onlineFile = onlineSubtitleFile(context, videoId, epNum)
                 saveSubtitlesToFile(onlineFile, detectedLang, finalCues)
-                pruneOnlineSubtitleCache(context)
+                maybePruneOnlineSubtitleCache(context)
                 if (offlineEpisodeDir != null) {
                     saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), detectedLang, finalCues)
+                }
+                // Automatically archive complete tracks to shared Firestore cloud cache in background
+                // so future views, reinstalls, and other devices load in ~100ms with zero AI calls.
+                val appCtxForCloud = context.applicationContext
+                val cuesSnapshot = finalCues.toList()
+                cloudUploadScope.launch {
+                    runCatching {
+                        CloudSubtitleRepository.uploadSharedSubtitle(
+                            context = appCtxForCloud,
+                            videoId = videoId,
+                            epNum = epNum,
+                            detectedLanguage = detectedLang,
+                            cues = cuesSnapshot
+                        )
+                    }
                 }
             } else {
                 val checkpoint = synchronized(stateLock) {
                     PartialSubtitleCheckpoint(
-                        cuesByChunk = cuesByChunk.mapValues { (_, list) -> list.toList() },
+                        cuesByChunk = snapshotCompletedCuesByChunkLocked(),
                         languageCounts = LinkedHashMap(languageCounts),
                         missingChunkIndices = missingIndicesSnapshot,
                         totalChunks = resolvedTotalChunks
@@ -1005,6 +1293,9 @@ object VoiceSubtitleEngine {
         openingContext: String = "",
         onLivePartial: ((String, List<SubtitleCue>) -> Unit)? = null
     ): Pair<String, List<SubtitleCue>> {
+        testLiveChunkTranscriberOverride?.let { override ->
+            return override(chunk, onLivePartial)
+        }
         testChunkTranscriberOverride?.let { override ->
             return override(chunk)
         }
@@ -1047,6 +1338,11 @@ object VoiceSubtitleEngine {
         var lastEmitAtMs = 0L
         var lastEmittedCueCount = 0
         var lastEmittedLang = ""
+        fun resetLiveEmitCounters() {
+            lastEmitAtMs = 0L
+            lastEmittedCueCount = 0
+            lastEmittedLang = ""
+        }
         fun emitLiveIfAdvanced(currentPrefix: String) {
             if (onLivePartial == null) return
             val now = System.currentTimeMillis()
@@ -1068,6 +1364,7 @@ object VoiceSubtitleEngine {
         }
 
         suspend fun streamFromFirebaseModel(model: GenerativeModel): String {
+            resetLiveEmitCounters()
             val buffer = StringBuilder(2048)
             model.generateContentStream(inputContent).collect { part ->
                 val delta = part.text
@@ -1089,20 +1386,23 @@ object VoiceSubtitleEngine {
                 return out
             }
             var usedFallback = false
+            val isLongSinglePass = chunk.durationMs > 45_000L
+            val primaryTimeout = if (isLongSinglePass) PRIMARY_FULL_EPISODE_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
+            val fallbackTimeout = if (isLongSinglePass) FALLBACK_FULL_EPISODE_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
             val raw = try {
-                withTimeout(PRIMARY_TIMEOUT_MS) { streamFromFirebaseModel(primaryModel) }
+                withTimeout(primaryTimeout) { streamFromFirebaseModel(primaryModel) }
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 usedFallback = true
-                Log.w(TAG, "Primary CC model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-                withTimeout(FALLBACK_TIMEOUT_MS) { streamFromFirebaseModel(fallbackModel) }
+                Log.w(TAG, "Primary CC model timed out after ${primaryTimeout}ms; falling back", e)
+                withTimeout(fallbackTimeout) { streamFromFirebaseModel(fallbackModel) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (!isTransientAiFailure(e)) throw e
                 usedFallback = true
                 Log.w(TAG, "Primary CC model hit transient failure; falling back", e)
-                withTimeout(FALLBACK_TIMEOUT_MS) { streamFromFirebaseModel(fallbackModel) }
+                withTimeout(fallbackTimeout) { streamFromFirebaseModel(fallbackModel) }
             }
             // If primary returned 0 cues on a >=10s clip, double-check once with fallback model
             // so transient empty-array hiccups never leave silent holes in the middle of an episode.
@@ -1112,7 +1412,7 @@ object VoiceSubtitleEngine {
                 }.getOrNull()
                 if (parsedPrimary == null || parsedPrimary.second.isEmpty()) {
                     val verifyRaw = runCatching {
-                        withTimeout(FALLBACK_TIMEOUT_MS) { streamFromFirebaseModel(fallbackModel) }
+                        withTimeout(fallbackTimeout) { streamFromFirebaseModel(fallbackModel) }
                     }.getOrNull()
                     val parsedVerify = verifyRaw?.let {
                         runCatching { parseStructuredChunkJson(it, chunk.offsetMs, chunk.durationMs) }.getOrNull()
@@ -1129,6 +1429,7 @@ object VoiceSubtitleEngine {
         }
 
         suspend fun runApiKeyPoolEngine(): String {
+            resetLiveEmitCounters()
             val (raw, _) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
                 audioBytes = chunk.bytes,
                 mimeType = chunk.mimeType,
@@ -1900,6 +2201,70 @@ object VoiceSubtitleEngine {
         return sb.toString()
     }
 
+    /**
+     * Fast-path parser for locally persisted v2+ WebVTT files whose cues were already sanitized,
+     * balanced, and sorted when written. Skips redundant multi-regex cue sanitization and
+     * re-sorting when header + timestamp monotonicity + ASCII/Latin invariants hold, falling back
+     * seamlessly to full [parseWebVtt] for legacy or modified files.
+     */
+    internal fun parseLocalCachedWebVtt(vttText: String): Pair<String, List<SubtitleCue>> {
+        if (vttText.isBlank()) return "" to emptyList()
+        val lines = vttText.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        var isCurrentSchema = false
+        var detectedLanguage = ""
+        var headerLinesChecked = 0
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() && headerLinesChecked > 0) break
+            if (trimmed.startsWith("NOTE EngineVersion:", ignoreCase = true)) {
+                val ver = trimmed.substringAfter(':').trim().toIntOrNull() ?: 0
+                if (ver >= CURRENT_CC_CACHE_SCHEMA_VERSION) isCurrentSchema = true
+            } else if (trimmed.startsWith("NOTE Language:", ignoreCase = true)) {
+                detectedLanguage = trimmed.substringAfter(':').trim()
+            }
+            headerLinesChecked++
+            if (headerLinesChecked >= 8) break
+        }
+        if (!isCurrentSchema) {
+            return parseWebVtt(vttText)
+        }
+        val cues = ArrayList<SubtitleCue>(lines.size / 4 + 4)
+        var i = 0
+        var prevEndMs = -1L
+        var fastPathValid = true
+        while (i < lines.size) {
+            val line = lines[i].trim()
+            val match = VTT_TIMING_REGEX.find(line)
+            if (match != null) {
+                val startMs = parseVttTimeMatch(match, 1)
+                val endMs = parseVttTimeMatch(match, 5)
+                i++
+                val textBuilder = StringBuilder()
+                while (i < lines.size && lines[i].isNotBlank()) {
+                    if (textBuilder.isNotEmpty()) textBuilder.append('\n')
+                    textBuilder.append(lines[i].trim())
+                    i++
+                }
+                val text = textBuilder.toString()
+                if (text.isBlank() || endMs <= startMs || startMs < prevEndMs ||
+                    text.indexOf('<') >= 0 || FOREIGN_SCRIPT_CHAR_REGEX.containsMatchIn(text)
+                ) {
+                    fastPathValid = false
+                    break
+                }
+                cues.add(SubtitleCue(startMs = startMs, endMs = endMs, text = text))
+                prevEndMs = endMs
+            } else {
+                i++
+            }
+        }
+        return if (fastPathValid && cues.isNotEmpty()) {
+            detectedLanguage to cues
+        } else {
+            parseWebVtt(vttText)
+        }
+    }
+
     internal fun parseWebVtt(vttText: String): Pair<String, List<SubtitleCue>> {
         if (vttText.isBlank()) return "" to emptyList()
         var detectedLanguage = ""
@@ -2194,42 +2559,94 @@ object VoiceSubtitleEngine {
         }
     }
 
-    private fun pruneOnlineSubtitleCache(context: Context) {
+    private fun maybePruneOnlineSubtitleCache(context: Context) {
+        val count = savesSinceLastPrune.incrementAndGet()
+        if (count >= PRUNE_CHECK_INTERVAL || localDiskIndex.size > MAX_ONLINE_CACHE_FILES) {
+            savesSinceLastPrune.set(0)
+            pruneOnlineSubtitleCache(context)
+        }
+    }
+
+    internal fun pruneOnlineSubtitleCache(
+        context: Context,
+        maxFiles: Int = MAX_ONLINE_CACHE_FILES,
+        maxBytes: Long = MAX_ONLINE_CACHE_BYTES
+    ) {
         runCatching {
-            val dir = File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
+            val dir = durableSubtitleDir(context)
             if (!dir.isDirectory) return
-            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".vtt") } ?: return
-            if (files.size <= MAX_ONLINE_CACHE_FILES) return
-            files.sortedBy { it.lastModified() }
-                .take(files.size - MAX_ONLINE_CACHE_FILES)
-                .forEach { runCatching { it.delete() } }
+            val now = System.currentTimeMillis()
+            val vttFiles = mutableListOf<File>()
+            var totalBytes = 0L
+            dir.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val name = file.name
+                if (name.endsWith(".tmp")) {
+                    if (now - file.lastModified() > STALE_TMP_FILE_MAX_AGE_MS) {
+                        runCatching { file.delete() }
+                    }
+                } else if (name.endsWith(".vtt")) {
+                    vttFiles.add(file)
+                    totalBytes += file.length()
+                }
+            }
+            if (vttFiles.size <= maxFiles && totalBytes <= maxBytes) return
+            val oldestFirst = vttFiles.sortedBy { it.lastModified() }
+            var remainingFiles = vttFiles.size
+            for (file in oldestFirst) {
+                if (remainingFiles <= maxFiles && totalBytes <= maxBytes) break
+                val len = file.length()
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    remainingFiles--
+                    totalBytes -= len
+                    LOCAL_SUBTITLE_FILE_REGEX.matchEntire(file.name)?.let { match ->
+                        val vid = match.groupValues[1].toIntOrNull()
+                        val ep = match.groupValues[2].toIntOrNull()
+                        if (vid != null && ep != null) {
+                            localDiskIndex.remove(cacheKey(vid, ep))
+                        }
+                    }
+                }
+            }
         }
     }
 
     fun cacheStats(context: Context): Pair<Long, Int> {
-        val dir = File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
-        if (!dir.isDirectory) return 0L to 0
         var totalBytes = 0L
         var count = 0
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.endsWith(".vtt")) {
-                totalBytes += f.length()
-                count++
+        val seenNames = HashSet<String>()
+        listOf(durableSubtitleDir(context), legacyCacheSubtitleDir(context)).forEach { dir ->
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.length() > 12L && f.name.endsWith(".vtt") && seenNames.add(f.name)) {
+                        totalBytes += f.length()
+                        count++
+                    }
+                }
             }
         }
         return totalBytes to count
     }
 
     fun clearOnlineCache(context: Context): Long {
-        memoryCache.clear()
+        synchronized(memoryCacheLock) {
+            memoryCache.clear()
+        }
         partialCheckpoints.clear()
-        val dir = File(context.applicationContext.cacheDir, ONLINE_SUBTITLE_CACHE_DIR)
-        if (!dir.isDirectory) return 0L
+        localDiskIndex.clear()
+        localDiskIndexReady = false
+        localDiskIndexDirPath = null
+        migrationCheckedForSession = false
+        savesSinceLastPrune.set(0)
         var freedBytes = 0L
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile) {
-                val len = f.length()
-                if (f.delete()) freedBytes += len
+        listOf(durableSubtitleDir(context), legacyCacheSubtitleDir(context)).forEach { dir ->
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile) {
+                        val len = f.length()
+                        if (f.delete()) freedBytes += len
+                    }
+                }
             }
         }
         return freedBytes
@@ -2237,29 +2654,43 @@ object VoiceSubtitleEngine {
 
     fun evictFromMemory(videoId: Int, epNum: Int) {
         val key = cacheKey(videoId, epNum)
-        memoryCache.remove(key)
+        synchronized(memoryCacheLock) {
+            memoryCache.remove(key)
+        }
         partialCheckpoints.remove(key)
     }
 
     fun trimMemoryCache(maxEntries: Int = 0) {
-        if (maxEntries <= 0) {
-            memoryCache.clear()
-            return
-        }
-        val iter = memoryCache.keys.iterator()
-        while (iter.hasNext() && memoryCache.size > maxEntries) {
-            iter.next()
-            iter.remove()
+        synchronized(memoryCacheLock) {
+            if (maxEntries <= 0) {
+                memoryCache.clear()
+                return
+            }
+            val iter = memoryCache.entries.iterator()
+            while (iter.hasNext() && memoryCache.size > maxEntries) {
+                iter.next()
+                iter.remove()
+            }
         }
     }
 
     internal fun resetForTesting() {
-        memoryCache.clear()
+        synchronized(memoryCacheLock) {
+            memoryCache.clear()
+        }
         partialCheckpoints.clear()
+        localDiskIndex.clear()
+        localDiskIndexReady = false
+        localDiskIndexDirPath = null
+        migrationCheckedForSession = false
+        savesSinceLastPrune.set(0)
         inFlightGenerations.clear()
         inFlightJobs.clear()
         testChunkTranscriberOverride = null
+        testLiveChunkTranscriberOverride = null
         testFirebaseStreamOverride = null
         testAudioChunksOverride = null
+        EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = null
+        CloudSubtitleRepository.resetForTesting()
     }
 }

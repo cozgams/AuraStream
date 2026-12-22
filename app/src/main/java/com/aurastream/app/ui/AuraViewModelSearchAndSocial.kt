@@ -20,6 +20,7 @@ import com.aurastream.app.data.VideoScaleMode
 import com.aurastream.app.data.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -514,6 +515,7 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
     if (!online) return
 
     creatorLoadJob = viewModelScope.launch {
+        val currentJob = coroutineContext[Job]
         try {
             val remoteVideosDeferred = async { runSuspendCatching { api.searchVideos(cleanName) }.getOrDefault(emptyList()) }
             val remotePostsDeferred = async { runSuspendCatching { api.searchPosts(cleanName) }.getOrDefault(emptyList()) }
@@ -546,7 +548,9 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
             throw ce
         } catch (_: Throwable) {
         } finally {
-            _uiState.update { it.copy(isLoadingCreator = false, isRefreshingSubScreen = false) }
+            if (creatorLoadJob === currentJob) {
+                _uiState.update { it.copy(isLoadingCreator = false, isRefreshingSubScreen = false) }
+            }
         }
     }
 }
@@ -828,6 +832,7 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
     persistVault()
     if (!online) return
     searchJob = viewModelScope.launch {
+        val currentJob = coroutineContext[Job]
         try {
             val (videoResults, postResults) = executeUpstreamSearchImpl(cleaned, page = 1)
             indexVideos(videoResults)
@@ -859,7 +864,11 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
             throw ce
         } catch (_: Throwable) {
         } finally {
-            _uiState.update { it.copy(isSearching = false) }
+            if (searchJob === currentJob) {
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() == cleaned) cur.copy(isSearching = false) else cur
+                }
+            }
         }
     }
 }
@@ -873,6 +882,7 @@ internal fun AuraViewModel.loadMoreSearchVideosImpl() {
     val nextPage = state.searchVideoPage + 1
     searchLoadMoreJob?.cancel()
     searchLoadMoreJob = viewModelScope.launch {
+        val currentJob = coroutineContext[Job]
         _uiState.update { it.copy(isLoadingMoreSearchVideos = true) }
         try {
             val (videoResults, _) = executeUpstreamSearchImpl(q, page = nextPage)
@@ -895,7 +905,9 @@ internal fun AuraViewModel.loadMoreSearchVideosImpl() {
             throw ce
         } catch (_: Throwable) {
         } finally {
-            _uiState.update { it.copy(isLoadingMoreSearchVideos = false) }
+            if (searchLoadMoreJob === currentJob) {
+                _uiState.update { it.copy(isLoadingMoreSearchVideos = false) }
+            }
         }
     }
 }
@@ -909,6 +921,7 @@ internal fun AuraViewModel.loadMoreSearchPostsImpl() {
     val nextPage = state.searchPostPage + 1
     searchPostLoadMoreJob?.cancel()
     searchPostLoadMoreJob = viewModelScope.launch {
+        val currentJob = coroutineContext[Job]
         _uiState.update { it.copy(isLoadingMoreSearchPosts = true) }
         try {
             val (_, postResults) = executeUpstreamSearchImpl(q, page = nextPage)
@@ -930,7 +943,9 @@ internal fun AuraViewModel.loadMoreSearchPostsImpl() {
             throw ce
         } catch (_: Throwable) {
         } finally {
-            _uiState.update { it.copy(isLoadingMoreSearchPosts = false) }
+            if (searchPostLoadMoreJob === currentJob) {
+                _uiState.update { it.copy(isLoadingMoreSearchPosts = false) }
+            }
         }
     }
 }
@@ -1012,8 +1027,9 @@ internal fun AuraViewModel.runSystemHealthDiagnosticsImpl() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            _uiState.update { it.copy(isRunningSystemHealthCheck = false) }
             showToast("Health check failed: ${t.message?.take(60) ?: "unknown error"}")
+        } finally {
+            _uiState.update { it.copy(isRunningSystemHealthCheck = false) }
         }
     }
 }

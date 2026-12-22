@@ -30,12 +30,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.RankItem
 import com.aurastream.app.data.VideoCard
@@ -696,7 +698,8 @@ fun SearchScreen(
                     FilterChip(
                         selected = searchTab == "dramas",
                         onClick = { searchTab = "dramas" },
-                        label = { Text("Dramas (${uiState.searchResults.size})") },
+                        label = { Text(stringResource(R.string.tab_dramas_count, uiState.searchResults.size)) },
+                        modifier = Modifier.heightIn(min = 48.dp),
                         colors = FilterChipDefaults.filterChipColors(
                             containerColor = auraColors.surface1,
                             labelColor = auraColors.textSecondary,
@@ -713,7 +716,8 @@ fun SearchScreen(
                     FilterChip(
                         selected = searchTab == "posts",
                         onClick = { searchTab = "posts" },
-                        label = { Text("Community Posts (${uiState.searchPostResults.size})") },
+                        label = { Text(stringResource(R.string.tab_community_posts_count, uiState.searchPostResults.size)) },
+                        modifier = Modifier.heightIn(min = 48.dp),
                         colors = FilterChipDefaults.filterChipColors(
                             containerColor = auraColors.surface1,
                             labelColor = auraColors.textSecondary,

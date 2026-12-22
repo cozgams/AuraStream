@@ -169,7 +169,7 @@ class CloudUserSyncRepository(
         val path = "$COLLECTION_USERS/$uid"
         return db.collection(COLLECTION_USERS)
             .document(uid)
-            .snapshots(MetadataChanges.INCLUDE)
+            .snapshots(MetadataChanges.EXCLUDE)
             .map { snapshot ->
                 if (!snapshot.exists()) {
                     Result.success(null)
@@ -196,7 +196,7 @@ class CloudUserSyncRepository(
         return db.collection(COLLECTION_USERS)
             .document(uid)
             .collection(SUBCOLLECTION_API_KEYS)
-            .snapshots(MetadataChanges.INCLUDE)
+            .snapshots(MetadataChanges.EXCLUDE)
             .map { querySnap ->
                 val restored = querySnap.documents.mapNotNull { doc ->
                     val record = doc.toObject(
@@ -441,69 +441,77 @@ class CloudUserSyncRepository(
                 downloadQuality = validDownloadQuality,
                 themePreference = validTheme,
                 accentColor = validAccent,
-                autoSkipIntroSec = raw.autoSkipIntroSec.coerceIn(0, 180),
+                autoSkipIntroSec = raw.autoSkipIntroSec.coerceIn(0, 90),
                 videoScaleMode = validScaleMode
             )
         }
 
-        internal fun toCreateSettingsMap(s: CloudUserSettings): Map<String, Any> = mapOf(
-            "uid" to s.uid,
-            "email" to s.email,
-            "displayName" to s.displayName,
-            "routingMode" to s.routingMode,
-            "ccEnabled" to s.ccEnabled,
-            "ccTextSize" to s.ccTextSize,
-            "ccStyle" to s.ccStyle,
-            "ccPosX" to s.ccPosX,
-            "ccPosY" to s.ccPosY,
-            "playbackSpeed" to s.playbackSpeed,
-            "streamQualityMode" to s.streamQualityMode,
-            "downloadQuality" to s.downloadQuality,
-            "themePreference" to s.themePreference,
-            "accentColor" to s.accentColor,
-            "autoSkipIntroSec" to s.autoSkipIntroSec,
-            "fullEpisodePreCache" to s.fullEpisodePreCache,
-            "nextEpisodePreload" to s.nextEpisodePreload,
-            "stopAfterOneEp" to s.stopAfterOneEp,
-            "loopSingleEpisode" to s.loopSingleEpisode,
-            "muteOnStartup" to s.muteOnStartup,
-            "pictureInPictureEnabled" to s.pictureInPictureEnabled,
-            "wifiOnlyDownload" to s.wifiOnlyDownload,
-            "autoDownloadNext" to s.autoDownloadNext,
-            "autoDeleteWatched" to s.autoDeleteWatched,
-            "videoScaleMode" to s.videoScaleMode,
-            "onboardingCompleted" to s.onboardingCompleted,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
+        internal fun toCreateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
+            put("uid", s.uid)
+            put("email", s.email)
+            put("displayName", s.displayName)
+            put("routingMode", s.routingMode)
+            put("ccEnabled", s.ccEnabled)
+            put("ccTextSize", s.ccTextSize)
+            put("ccStyle", s.ccStyle)
+            put("ccPosX", s.ccPosX)
+            put("ccPosY", s.ccPosY)
+            s.ccTextScale?.takeIf { it.isFinite() }?.let { put("ccTextScale", it) }
+            s.ccBgOpacity?.takeIf { it.isFinite() }?.let { put("ccBgOpacity", it) }
+            s.ccPosXLandscape?.takeIf { it.isFinite() }?.let { put("ccPosXLandscape", it) }
+            s.ccPosYLandscape?.takeIf { it.isFinite() }?.let { put("ccPosYLandscape", it) }
+            put("playbackSpeed", s.playbackSpeed)
+            put("streamQualityMode", s.streamQualityMode)
+            put("downloadQuality", s.downloadQuality)
+            put("themePreference", s.themePreference)
+            put("accentColor", s.accentColor)
+            put("autoSkipIntroSec", s.autoSkipIntroSec)
+            put("fullEpisodePreCache", s.fullEpisodePreCache)
+            put("nextEpisodePreload", s.nextEpisodePreload)
+            put("stopAfterOneEp", s.stopAfterOneEp)
+            put("loopSingleEpisode", s.loopSingleEpisode)
+            put("muteOnStartup", s.muteOnStartup)
+            put("pictureInPictureEnabled", s.pictureInPictureEnabled)
+            put("wifiOnlyDownload", s.wifiOnlyDownload)
+            put("autoDownloadNext", s.autoDownloadNext)
+            put("autoDeleteWatched", s.autoDeleteWatched)
+            put("videoScaleMode", s.videoScaleMode)
+            put("onboardingCompleted", s.onboardingCompleted)
+            put("createdAt", FieldValue.serverTimestamp())
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
 
-        internal fun toUpdateSettingsMap(s: CloudUserSettings): Map<String, Any> = mapOf(
-            "email" to s.email,
-            "displayName" to s.displayName,
-            "routingMode" to s.routingMode,
-            "ccEnabled" to s.ccEnabled,
-            "ccTextSize" to s.ccTextSize,
-            "ccStyle" to s.ccStyle,
-            "ccPosX" to s.ccPosX,
-            "ccPosY" to s.ccPosY,
-            "playbackSpeed" to s.playbackSpeed,
-            "streamQualityMode" to s.streamQualityMode,
-            "downloadQuality" to s.downloadQuality,
-            "themePreference" to s.themePreference,
-            "accentColor" to s.accentColor,
-            "autoSkipIntroSec" to s.autoSkipIntroSec,
-            "fullEpisodePreCache" to s.fullEpisodePreCache,
-            "nextEpisodePreload" to s.nextEpisodePreload,
-            "stopAfterOneEp" to s.stopAfterOneEp,
-            "loopSingleEpisode" to s.loopSingleEpisode,
-            "muteOnStartup" to s.muteOnStartup,
-            "pictureInPictureEnabled" to s.pictureInPictureEnabled,
-            "wifiOnlyDownload" to s.wifiOnlyDownload,
-            "autoDownloadNext" to s.autoDownloadNext,
-            "autoDeleteWatched" to s.autoDeleteWatched,
-            "videoScaleMode" to s.videoScaleMode,
-            "onboardingCompleted" to s.onboardingCompleted,
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
+        internal fun toUpdateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
+            put("email", s.email)
+            put("displayName", s.displayName)
+            put("routingMode", s.routingMode)
+            put("ccEnabled", s.ccEnabled)
+            put("ccTextSize", s.ccTextSize)
+            put("ccStyle", s.ccStyle)
+            put("ccPosX", s.ccPosX)
+            put("ccPosY", s.ccPosY)
+            s.ccTextScale?.takeIf { it.isFinite() }?.let { put("ccTextScale", it) }
+            s.ccBgOpacity?.takeIf { it.isFinite() }?.let { put("ccBgOpacity", it) }
+            s.ccPosXLandscape?.takeIf { it.isFinite() }?.let { put("ccPosXLandscape", it) }
+            s.ccPosYLandscape?.takeIf { it.isFinite() }?.let { put("ccPosYLandscape", it) }
+            put("playbackSpeed", s.playbackSpeed)
+            put("streamQualityMode", s.streamQualityMode)
+            put("downloadQuality", s.downloadQuality)
+            put("themePreference", s.themePreference)
+            put("accentColor", s.accentColor)
+            put("autoSkipIntroSec", s.autoSkipIntroSec)
+            put("fullEpisodePreCache", s.fullEpisodePreCache)
+            put("nextEpisodePreload", s.nextEpisodePreload)
+            put("stopAfterOneEp", s.stopAfterOneEp)
+            put("loopSingleEpisode", s.loopSingleEpisode)
+            put("muteOnStartup", s.muteOnStartup)
+            put("pictureInPictureEnabled", s.pictureInPictureEnabled)
+            put("wifiOnlyDownload", s.wifiOnlyDownload)
+            put("autoDownloadNext", s.autoDownloadNext)
+            put("autoDeleteWatched", s.autoDeleteWatched)
+            put("videoScaleMode", s.videoScaleMode)
+            put("onboardingCompleted", s.onboardingCompleted)
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
     }
 }

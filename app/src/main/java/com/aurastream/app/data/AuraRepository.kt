@@ -10,6 +10,8 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
+import android.system.ErrnoException
+import android.system.OsConstants
 import androidx.core.content.edit
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -19,6 +21,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
+
+class StorageFullException(
+    val freeBytes: Long,
+    val requiredBytes: Long = 0L,
+    message: String
+) : IOException(message)
 
 @Serializable
 data class PersistedVaultState(
@@ -127,11 +136,15 @@ class AuraRepository internal constructor(
         return baseDir
     }
 
+    @Volatile
+    internal var testAvailableStorageBytesOverride: Long? = null
+
     fun availableStorageBytes(): Long {
+        testAvailableStorageBytesOverride?.let { return it.coerceAtLeast(0L) }
+        testAllocatableFreeBytesOverride?.let { return it.coerceAtLeast(0L) }
         return runCatching {
             val dir = offlineMediaDir()
-            val free = queryAllocatableFreeBytes(context, dir)
-            if (free > 0L) free else 4L * 1024L * 1024L * 1024L
+            queryAllocatableFreeBytesOrNull(context, dir) ?: 4L * 1024L * 1024L * 1024L
         }.getOrDefault(4L * 1024L * 1024L * 1024L)
     }
 
@@ -574,28 +587,79 @@ class AuraRepository internal constructor(
             val usedBytes: Long
         )
 
-        fun queryAllocatableFreeBytes(context: Context?, targetDir: File): Long {
+        @Volatile
+        internal var testAllocatableFreeBytesOverride: Long? = null
+
+        fun isStorageFullException(t: Throwable?): Boolean {
+            var cur = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is StorageFullException) return true
+                if (cur is ErrnoException && cur.errno == OsConstants.ENOSPC) return true
+                val msg = cur.message.orEmpty().lowercase()
+                if (msg.contains("enospc") ||
+                    msg.contains("no space left on device") ||
+                    msg.contains("low phone storage") ||
+                    msg.contains("storage full") ||
+                    msg.contains("disk full") ||
+                    msg.contains("not enough free phone storage")
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        /**
+         * Returns measurable free/allocatable bytes (including 0L when a real mounted partition is truly full),
+         * or null ONLY when StatFs, StorageManager, and File.totalSpace all report no mounted partition.
+         */
+        fun queryAllocatableFreeBytesOrNull(context: Context?, targetDir: File): Long? {
+            testAllocatableFreeBytesOverride?.let { return it.coerceAtLeast(0L) }
             val existingDir = targetDir.takeIf { it.exists() }
                 ?: targetDir.parentFile?.takeIf { it.exists() }
                 ?: context?.filesDir
                 ?: Environment.getDataDirectory()
-            val statAvailable = runCatching {
-                StatFs(existingDir.path).availableBytes
-            }.getOrDefault(0L)
-            val allocatable = if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val statAvailable: Long? = runCatching {
+                val stat = StatFs(existingDir.path)
+                // Only trust StatFs (including genuine 0L free!) when the partition reports totalBytes > 0.
+                if (stat.totalBytes > 0L) stat.availableBytes.coerceAtLeast(0L) else null
+            }.getOrNull()
+            val allocatable: Long? = if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching {
                     val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
                     if (sm != null) {
                         val uuid = sm.getUuidForPath(existingDir)
-                        sm.getAllocatableBytes(uuid)
+                        val bytes = sm.getAllocatableBytes(uuid).coerceAtLeast(0L)
+                        // Trust 0L from StorageManager only when StatFs confirmed a real mounted partition.
+                        if (bytes > 0L || statAvailable != null) bytes else null
                     } else {
-                        0L
+                        null
                     }
-                }.getOrDefault(0L)
+                }.getOrNull()
             } else {
-                0L
+                null
             }
-            return maxOf(allocatable, statAvailable).coerceAtLeast(0L)
+            val directUsable: Long? = if (statAvailable == null && allocatable == null) {
+                runCatching {
+                    if (existingDir.totalSpace > 0L) existingDir.usableSpace.coerceAtLeast(0L) else null
+                }.getOrNull()
+            } else {
+                null
+            }
+            return when {
+                allocatable != null && statAvailable != null -> maxOf(allocatable, statAvailable)
+                allocatable != null -> allocatable
+                statAvailable != null -> statAvailable
+                directUsable != null -> directUsable
+                else -> null
+            }
+        }
+
+        fun queryAllocatableFreeBytes(context: Context?, targetDir: File): Long {
+            return queryAllocatableFreeBytesOrNull(context, targetDir) ?: 0L
         }
 
         fun queryDeviceStorageInfo(context: Context, targetDir: File? = null): DeviceStorageInfo? {

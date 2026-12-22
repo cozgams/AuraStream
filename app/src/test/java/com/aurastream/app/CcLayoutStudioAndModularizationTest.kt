@@ -156,7 +156,7 @@ class CcLayoutStudioAndModularizationTest {
     }
 
     @Test
-    fun cloudSyncRepository_sanitizesOptionalCcLayoutFieldsWithoutSendingUndeployedWriteFields() {
+    fun cloudSyncRepository_sanitizesAndWritesDeployedCcLayoutFields() {
         val raw = CloudUserSettings(
             uid = "user_1",
             ccTextScale = 2.9, // exceeds max
@@ -174,12 +174,12 @@ class CcLayoutStudioAndModularizationTest {
         assertNotNull(sanitized.ccPosYLandscape)
         assertEquals(0.92, sanitized.ccPosYLandscape!!, 0.001)
 
-        // Outgoing maps must omit all 4 undeployed CC fields until firestore.rules are deployed
+        // Outgoing maps must include all 4 clamped CC Layout Studio fields now that firestore.rules are deployed
         val createMap = CloudUserSyncRepository.toCreateSettingsMap(sanitized)
         val updateMap = CloudUserSyncRepository.toUpdateSettingsMap(sanitized)
         listOf("ccTextScale", "ccBgOpacity", "ccPosXLandscape", "ccPosYLandscape").forEach { field ->
-            assertFalse("Create map must omit $field until rules deploy", createMap.containsKey(field))
-            assertFalse("Update map must omit $field until rules deploy", updateMap.containsKey(field))
+            assertTrue("Create map must include deployed $field", createMap.containsKey(field))
+            assertTrue("Update map must include deployed $field", updateMap.containsKey(field))
         }
 
         val nanSanitized = CloudUserSyncRepository.sanitizeSettings(
@@ -196,6 +196,12 @@ class CcLayoutStudioAndModularizationTest {
         assertNull(nanSanitized.ccBgOpacity)
         assertNull(nanSanitized.ccPosXLandscape)
         assertNull(nanSanitized.ccPosYLandscape)
+        val nanCreateMap = CloudUserSyncRepository.toCreateSettingsMap(nanSanitized)
+        val nanUpdateMap = CloudUserSyncRepository.toUpdateSettingsMap(nanSanitized)
+        listOf("ccTextScale", "ccBgOpacity", "ccPosXLandscape", "ccPosYLandscape").forEach { field ->
+            assertFalse("Create map must omit null $field", nanCreateMap.containsKey(field))
+            assertFalse("Update map must omit null $field", nanUpdateMap.containsKey(field))
+        }
     }
 
     @Test

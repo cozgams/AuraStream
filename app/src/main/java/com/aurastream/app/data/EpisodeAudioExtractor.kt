@@ -13,16 +13,26 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 internal data class ExtractedAudioChunk(
     val index: Int,
@@ -79,9 +89,14 @@ object EpisodeAudioExtractor {
     private const val TAG = "EpisodeAudioExtractor"
     internal const val FIRST_CHUNK_DURATION_MS = 12_000L
     internal const val TARGET_CHUNK_DURATION_MS = 20_000L
+    internal const val SINGLE_PASS_MAX_DURATION_MS = 155_000L // Full episode in 1 pass for short dramas (<= 2m35s)
+    internal const val LONG_EPISODE_CHUNK_DURATION_MS = 85_000L // Large seamless chunks for rare long episodes
     internal const val CHUNK_OVERLAP_MS = 1_500L
     private const val MAX_CHUNK_BYTES = 12 * 1024 * 1024 // Well below Gemini 20 MB inline limit
     private const val MAX_EPISODE_DURATION_MS = 20L * 60L * 1000L // Safety ceiling (20 min)
+
+    // Test hook allowing multi-chunk pipeline tests to exercise chunked extraction deterministically.
+    internal var testMaxSinglePassDurationMsOverride: Long? = null
 
     private val EXTINF_REGEX = Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
     private val MEDIA_SEQ_REGEX = Regex("""#EXT-X-MEDIA-SEQUENCE:\s*(\d+)""", RegexOption.IGNORE_CASE)
@@ -228,12 +243,96 @@ object EpisodeAudioExtractor {
         }
     }
 
+    internal suspend fun probeRemoteMp4SupportsRange(
+        streamUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Long = 5_000L
+    ): Boolean {
+        val cleanUrl = streamUrl.trim()
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
+            !cleanUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return false
+        }
+        return withTimeoutOrNull(timeoutMs) {
+            val probeClient = AuraApiClient.mediaStreamingHttpClient()
+                .newBuilder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            val reqBuilder = Request.Builder()
+                .url(cleanUrl)
+                .get()
+            headers.forEach { (k, v) ->
+                if (!k.equals("Range", ignoreCase = true)) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            reqBuilder.header("Range", "bytes=0-15")
+            val call = probeClient.newCall(reqBuilder.build())
+            try {
+                val response = suspendCancellableCoroutine<Response> { cont ->
+                    cont.invokeOnCancellation { call.cancel() }
+                    call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            if (cont.isActive) {
+                                cont.resume(response) { _, value, _ ->
+                                    runCatching { value.close() }
+                                }
+                            } else {
+                                runCatching { response.close() }
+                            }
+                        }
+                    })
+                }
+                response.use { resp ->
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (contentType.startsWith("text/") ||
+                        contentType.contains("html") ||
+                        contentType.contains("json") ||
+                        contentType.contains("xml")
+                    ) {
+                        return@use false
+                    }
+                    when (resp.code) {
+                        206 -> true
+                        200 -> resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                        else -> false
+                    }
+                }
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (_: Throwable) {
+                call.cancel()
+                false
+            }
+        } ?: false
+    }
+
     private suspend fun extractFromRemoteMp4Stream(
         context: Context,
         streamUrl: String,
         headers: Map<String, String>,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Mp4ExtractionResult = withContext(Dispatchers.IO) {
+        // MediaExtractor.setDataSource is a blocking JNI call that coroutine timeouts cannot interrupt.
+        // Fast-probe with a cancellable OkHttp Range request first so stalled or non-range servers
+        // bail out cleanly within seconds and fall back to the cancellable SimpleCache/copy path.
+        if (!probeRemoteMp4SupportsRange(streamUrl, headers)) {
+            Log.d(TAG, "Direct HTTP range MP4 preflight declined, falling back to cached copy")
+            return@withContext Mp4ExtractionResult(
+                emittedCount = 0,
+                completedToEof = false,
+                lastSampleTimeMs = 0L,
+                expectedDurationMs = 0L
+            )
+        }
         val extractor = MediaExtractor()
         try {
             withTimeout(12_000L) {
@@ -356,10 +455,15 @@ object EpisodeAudioExtractor {
             }.getOrDefault(0L).coerceAtMost(MAX_EPISODE_DURATION_MS * 1000L)
             val totalDurationMs = totalDurationUs / 1000L
             expectedDurationMs = totalDurationMs
+            val singlePassLimitMs = testMaxSinglePassDurationMsOverride ?: SINGLE_PASS_MAX_DURATION_MS
+            val useSinglePass = totalDurationMs in 1L..singlePassLimitMs
+            val longChunkMs = if (testMaxSinglePassDurationMsOverride != null) TARGET_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
+            val firstLongChunkMs = if (testMaxSinglePassDurationMsOverride != null) FIRST_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
             val estimatedChunks = when {
                 totalDurationMs <= 0L -> 1
-                totalDurationMs <= FIRST_CHUNK_DURATION_MS -> 1
-                else -> 1 + (((totalDurationMs - FIRST_CHUNK_DURATION_MS) + TARGET_CHUNK_DURATION_MS - 1L) / TARGET_CHUNK_DURATION_MS)
+                useSinglePass -> 1
+                totalDurationMs <= firstLongChunkMs -> 1
+                else -> 1 + (((totalDurationMs - firstLongChunkMs) + longChunkMs - 1L) / longChunkMs)
                     .toInt()
                     .coerceAtLeast(1)
             }
@@ -478,7 +582,13 @@ object EpisodeAudioExtractor {
                         break
                     }
 
-                    val activeTargetUs = (if (chunkIdx == 0) FIRST_CHUNK_DURATION_MS else TARGET_CHUNK_DURATION_MS) * 1000L
+                    val activeTargetUs = (
+                        when {
+                            useSinglePass -> singlePassLimitMs + 5_000L
+                            chunkIdx == 0 -> firstLongChunkMs
+                            else -> longChunkMs
+                        }
+                    ) * 1000L
                     if (chunkLogicalStartUs >= 0L && (sampleTimeUs - chunkLogicalStartUs) >= activeTargetUs) {
                         finishCurrentChunk()
                     }
@@ -685,11 +795,19 @@ object EpisodeAudioExtractor {
         readAsset: suspend (String) -> ByteArray?,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
-        val windows = groupSegmentsIntoWindows(
-            segments = segments,
-            targetWindowMs = TARGET_CHUNK_DURATION_MS,
-            firstWindowMs = FIRST_CHUNK_DURATION_MS
-        )
+        val singlePassLimitMs = testMaxSinglePassDurationMsOverride ?: SINGLE_PASS_MAX_DURATION_MS
+        val totalPlaylistMs = segments.sumOf { it.durationMs }
+        val windows = if (totalPlaylistMs in 1L..singlePassLimitMs) {
+            listOf(segments)
+        } else {
+            val targetWinMs = if (testMaxSinglePassDurationMsOverride != null) TARGET_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
+            val firstWinMs = if (testMaxSinglePassDurationMsOverride != null) FIRST_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
+            groupSegmentsIntoWindows(
+                segments = segments,
+                targetWindowMs = targetWinMs,
+                firstWindowMs = firstWinMs
+            )
+        }
         if (windows.isEmpty()) return 0
 
         val keyCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
@@ -711,11 +829,11 @@ object EpisodeAudioExtractor {
                     readAsset(kUri)?.let { keyCache[kUri] = it }
                 }
             }
-            // Fetch all segments in this window concurrently (up to 3 in parallel) while preserving exact order
+            // Fetch all segments in this window concurrently (up to 5 in parallel) while preserving exact order
             val fetchedSegments: List<Pair<HlsMediaSegment, ByteArray?>> = if (window.size <= 1) {
                 window.map { seg -> seg to (readAsset(seg.uri) ?: readAsset(seg.uri)) }
             } else {
-                val gate = Semaphore(permits = 3)
+                val gate = Semaphore(permits = 5)
                 coroutineScope {
                     window.map { seg ->
                         async(Dispatchers.IO) {
@@ -737,7 +855,6 @@ object EpisodeAudioExtractor {
 
             var firstIncludedStartMs = -1L
             var includedDurationMs = 0L
-            var includedAdtsDurationMs = 0L
             val aacOut = ByteArrayOutputStream(256 * 1024)
             var detectedAudioMime = "audio/aac"
             var fmp4FallbackNeeded = false
@@ -753,7 +870,6 @@ object EpisodeAudioExtractor {
                     aacOut.reset()
                     firstIncludedStartMs = -1L
                     includedDurationMs = 0L
-                    includedAdtsDurationMs = 0L
                     return
                 }
                 val effectiveStartMs = if (firstIncludedStartMs >= 0L) firstIncludedStartMs else window.first().startMs
@@ -764,15 +880,20 @@ object EpisodeAudioExtractor {
                 }
                 val rawChunkBytes = aacOut.toByteArray()
                 val adtsInfo = if (detectedAudioMime == "audio/aac") sanitizeAdtsFrames(rawChunkBytes) else null
-                val hasCleanAdtsStream = adtsInfo != null &&
+                val cleanAdtsInfo = if (adtsInfo != null &&
                     adtsInfo.frameCount >= 2 &&
                     adtsInfo.bytes.size * 2 >= rawChunkBytes.size
+                ) {
+                    adtsInfo
+                } else {
+                    null
+                }
                 // Use exact decoded ADTS frame duration when it closely agrees with #EXTINF (within 25%)
                 // to remove cumulative #EXTINF rounding drift without altering synthetic test payloads.
-                val effectiveDurationMs = if (hasCleanAdtsStream && adtsInfo != null && adtsInfo.durationMs >= 1_000L) {
-                    val delta = kotlin.math.abs(adtsInfo.durationMs - extinfDurMs)
+                val effectiveDurationMs = if (cleanAdtsInfo != null && cleanAdtsInfo.durationMs >= 1_000L) {
+                    val delta = kotlin.math.abs(cleanAdtsInfo.durationMs - extinfDurMs)
                     if (delta <= (extinfDurMs / 4L).coerceAtLeast(500L)) {
-                        adtsInfo.durationMs
+                        cleanAdtsInfo.durationMs
                     } else {
                         extinfDurMs
                     }
@@ -781,17 +902,16 @@ object EpisodeAudioExtractor {
                 }
                 // Wrap clean ADTS AAC into a standards-compliant .m4a container (exact sample timestamps
                 // and moov duration) so both Gemini and Groq Whisper decode with zero ADTS drift.
-                val m4aWrapped = if (hasCleanAdtsStream && adtsInfo != null) {
-                    muxCleanAdtsToM4aBytes(tempDir, adtsInfo)
+                val m4aWrapped = if (cleanAdtsInfo != null) {
+                    muxCleanAdtsToM4aBytes(tempDir, cleanAdtsInfo)
                 } else {
                     null
                 }
-                val finalBytes = m4aWrapped ?: if (hasCleanAdtsStream && adtsInfo != null) adtsInfo.bytes else rawChunkBytes
+                val finalBytes = m4aWrapped ?: cleanAdtsInfo?.bytes ?: rawChunkBytes
                 val finalMime = if (m4aWrapped != null) "audio/mp4" else detectedAudioMime
                 aacOut.reset()
                 firstIncludedStartMs = -1L
                 includedDurationMs = 0L
-                includedAdtsDurationMs = 0L
                 val emittedIdx = if (subChunkCounter == 0) windowIdx else (windows.size + emitted)
                 subChunkCounter++
                 onChunkReady(
@@ -921,15 +1041,18 @@ object EpisodeAudioExtractor {
                     } else {
                         null
                     }
-                    val hasCleanDemuxedAdts = sanitizedAdts != null &&
+                    val cleanDemuxedAdts = if (sanitizedAdts != null &&
                         sanitizedAdts.frameCount >= 2 &&
                         sanitizedAdts.bytes.size * 2 >= demuxed.bytes.size
-                    val alignedAudio = if (hasCleanDemuxedAdts && sanitizedAdts != null) {
-                        sanitizedAdts.bytes
-                    } else if (demuxed.mimeType == "audio/aac") {
-                        trimToFirstAdtsSync(demuxed.bytes)
+                    ) {
+                        sanitizedAdts
                     } else {
-                        demuxed.bytes
+                        null
+                    }
+                    val alignedAudio = when {
+                        cleanDemuxedAdts != null -> cleanDemuxedAdts.bytes
+                        demuxed.mimeType == "audio/aac" -> trimToFirstAdtsSync(demuxed.bytes)
+                        else -> demuxed.bytes
                     }
                     if (alignedAudio.isNotEmpty()) {
                         detectedAudioMime = demuxed.mimeType
@@ -950,9 +1073,6 @@ object EpisodeAudioExtractor {
                         if (aacOut.size() + alignedAudio.size <= MAX_CHUNK_BYTES) {
                             if (firstIncludedStartMs < 0L) firstIncludedStartMs = resolvedSegStartMs
                             includedDurationMs += seg.durationMs
-                            if (hasCleanDemuxedAdts && sanitizedAdts != null && sanitizedAdts.durationMs > 0L) {
-                                includedAdtsDurationMs += sanitizedAdts.durationMs
-                            }
                             aacOut.write(alignedAudio)
                         }
                     } else if (aacOut.size() > 0) {
@@ -969,9 +1089,6 @@ object EpisodeAudioExtractor {
                     if (aacOut.size() + cleanBytes.size <= MAX_CHUNK_BYTES) {
                         if (firstIncludedStartMs < 0L) firstIncludedStartMs = seg.startMs
                         includedDurationMs += seg.durationMs
-                        if (hasCleanRawAdts && sanitizedAdts.durationMs > 0L) {
-                            includedAdtsDurationMs += sanitizedAdts.durationMs
-                        }
                         aacOut.write(cleanBytes)
                     }
                 } else if (aacOut.size() == 0) {

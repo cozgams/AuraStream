@@ -531,9 +531,12 @@ fun SettingsScreen(
                             }
                         }
                         SettingsDivider()
+                        val publicMissingLiveKey = apiKeyPool.isPublicEdition && !apiKeyPool.hasMandatoryLiveKeyForPublic
                         val apiKeySubtitle = when {
-                            apiKeyPool.keys.isEmpty() && apiKeyPool.isPublicEdition ->
-                                "Public Edition · Add verified Gemini or Groq keys (no Firebase quota)"
+                            publicMissingLiveKey && apiKeyPool.keys.isEmpty() ->
+                                "Public Edition · Live verified Gemini or Groq key required"
+                            publicMissingLiveKey ->
+                                "Live key required · Replace revoked or invalid key"
                             apiKeyPool.isPublicEdition ->
                                 "Public Live Keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Zero Firebase"
                             apiKeyPool.keys.isEmpty() ->
@@ -547,8 +550,16 @@ fun SettingsScreen(
                             icon = Icons.Default.Key,
                             title = "AI API Keys & Live Tester",
                             subtitle = apiKeySubtitle,
-                            trailingText = if (apiKeyPool.keys.isEmpty()) "Add Keys" else "${apiKeyPool.keys.size} Keys",
-                            trailingColor = if (apiKeyPool.activeHealthyCount > 0) auraColors.success else auraColors.accent,
+                            trailingText = when {
+                                publicMissingLiveKey -> "Required"
+                                apiKeyPool.keys.isEmpty() -> "Add Keys"
+                                else -> "${apiKeyPool.keys.size} Keys"
+                            },
+                            trailingColor = when {
+                                publicMissingLiveKey -> auraColors.danger
+                                apiKeyPool.activeHealthyCount > 0 -> auraColors.success
+                                else -> auraColors.accent
+                            },
                             iconTint = Color(0xFF0EA5E9),
                             testTag = "settings_api_keys_row",
                             onClick = { showApiKeySheet = true }
@@ -935,8 +946,8 @@ fun SettingsScreen(
                             SettingsDivider()
                             SettingsCacheActionRow(
                                 icon = Icons.Default.ClosedCaption,
-                                title = "Voice CC Cache",
-                                subtitle = "Online translated WebVTT tracks · Offline CC stays saved",
+                                title = stringResource(R.string.settings_cc_cache_title),
+                                subtitle = stringResource(R.string.settings_cc_cache_subtitle),
                                 sizeLabel = if (breakdown.subtitleCacheCount > 0) {
                                     "${breakdown.subtitleCacheCount} eps · ${formatBytes(breakdown.subtitleCacheBytes)}"
                                 } else {
@@ -1239,6 +1250,8 @@ fun SettingsScreen(
             snapshot = apiKeyPool,
             authMode = uiState.authMode,
             isVerifyingNewKeys = uiState.isVerifyingNewApiKeys,
+            verifyFeedbackError = uiState.lastApiKeyVerifyError,
+            onClearVerifyError = { viewModel.clearApiKeyVerifyError() },
             onOpenSetupGuide = {
                 showApiKeySheet = false
                 viewModel.openApiKeyOnboarding()

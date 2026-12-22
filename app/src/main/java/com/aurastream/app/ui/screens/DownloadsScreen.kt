@@ -145,7 +145,12 @@ fun DownloadsStudioScreen(
     }
 
     var storageStats by remember { mutableStateOf<AuraRepository.Companion.DeviceStorageInfo?>(null) }
-    LaunchedEffect(storageContext, uiState.offlineEpisodes.size) {
+    LaunchedEffect(
+        storageContext,
+        uiState.offlineEpisodes.size,
+        uiState.activeDownloads.size,
+        uiState.cacheBreakdown.freeStorageBytes
+    ) {
         storageStats = withContext(Dispatchers.IO) { AuraRepository.queryDeviceStorageInfo(storageContext) }
     }
     val appBytes = remember(uiState.offlineEpisodes) {
@@ -555,13 +560,17 @@ fun DownloadsStudioScreen(
                             (freeBytes.toFloat() / safeTotal).takeIf { it.isFinite() }?.coerceIn(0.05f, 0.90f) ?: 0.50f
                         } else 0.50f
                         val systemFraction = (1f - appFraction - freeFraction).takeIf { it.isFinite() }?.coerceAtLeast(0.05f) ?: 0.20f
+                        val isStorageFull = storageStats != null && freeBytes < AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES
                         val isLowPhoneSpace = storageStats != null && freeBytes < AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES * 2L
 
                         Surface(
                             shape = RoundedCornerShape(20.dp),
                             color = auraColors.surface1,
                             shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
-                            border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+                            border = BorderStroke(
+                                0.85.dp,
+                                if (isStorageFull) auraColors.danger.copy(alpha = 0.55f) else auraColors.borderSubtle
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -578,23 +587,23 @@ fun DownloadsStudioScreen(
                                         modifier = Modifier
                                             .size(38.dp)
                                             .clip(RoundedCornerShape(11.dp))
-                                            .background(auraColors.accentSoft),
+                                            .background(if (isStorageFull) auraColors.danger.copy(alpha = 0.14f) else auraColors.accentSoft),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Storage,
+                                            imageVector = if (isStorageFull) Icons.Default.Warning else Icons.Default.Storage,
                                             contentDescription = "Storage",
-                                            tint = auraColors.accent,
+                                            tint = if (isStorageFull) auraColors.danger else auraColors.accent,
                                             modifier = Modifier.size(19.dp)
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Device Storage",
+                                            text = if (isStorageFull) "Storage Full Guard" else "Device Storage",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.ExtraBold,
-                                            color = auraColors.textPrimary
+                                            color = if (isStorageFull) auraColors.danger else auraColors.textPrimary
                                         )
                                         Text(
                                             text = if (storageStats != null) {
@@ -659,7 +668,7 @@ fun DownloadsStudioScreen(
                                             modifier = Modifier
                                                 .weight(freeFraction)
                                                 .fillMaxHeight()
-                                                .background(auraColors.success)
+                                                .background(if (isStorageFull) auraColors.danger else auraColors.success)
                                         )
                                     }
                                     Row(
@@ -668,10 +677,14 @@ fun DownloadsStudioScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text(
-                                            text = "Fits approx. $capacityHevc HEVC eps",
+                                            text = if (isStorageFull) {
+                                                "Downloads paused to protect device storage"
+                                            } else {
+                                                "Fits approx. $capacityHevc HEVC eps"
+                                            },
                                             fontFamily = JetBrainsMono,
                                             fontSize = 10.sp,
-                                            color = auraColors.textSecondary,
+                                            color = if (isStorageFull) auraColors.danger else auraColors.textSecondary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
@@ -683,6 +696,66 @@ fun DownloadsStudioScreen(
                                             fontSize = 10.sp,
                                             color = auraColors.textMuted
                                         )
+                                    }
+                                    if (isLowPhoneSpace) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (isStorageFull) {
+                                                auraColors.danger.copy(alpha = 0.11f)
+                                            } else {
+                                                auraColors.warning.copy(alpha = 0.12f)
+                                            },
+                                            border = BorderStroke(
+                                                0.75.dp,
+                                                if (isStorageFull) {
+                                                    auraColors.danger.copy(alpha = 0.35f)
+                                                } else {
+                                                    auraColors.warning.copy(alpha = 0.35f)
+                                                }
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("storage_guard_banner")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isStorageFull) {
+                                                        "Below 50 MB safety reserve. Clear cache or remove watched episodes to resume."
+                                                    } else {
+                                                        "Low space (${formatBytes(freeBytes)} free). Storage guard will pause downloads at 50 MB."
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = auraColors.textPrimary,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Surface(
+                                                    onClick = { viewModel.clearVideoPrebufferCache(storageContext) },
+                                                    shape = RoundedCornerShape(50),
+                                                    color = if (isStorageFull) auraColors.danger else auraColors.warning,
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("storage_guard_clear_cache_button")
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Text(
+                                                            text = "Clear Cache",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color.White
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -995,7 +1068,7 @@ fun DownloadsStudioScreen(
                                                 val missingCcCount = sortedEps.count { !it.hasOfflineSubtitles }
                                                 if (missingCcCount > 0) {
                                                     DropdownMenuItem(
-                                                        text = { Text("Generate Missing CC ($missingCcCount)") },
+                                                        text = { Text(stringResource(R.string.downloads_generate_missing_cc_count, missingCcCount)) },
                                                         leadingIcon = {
                                                             Icon(
                                                                 Icons.Default.ClosedCaption,
@@ -1403,9 +1476,9 @@ fun DownloadsStudioScreen(
     deleteEpisodeConfirm?.let { epItem ->
         AlertDialog(
             onDismissRequest = { deleteEpisodeConfirm = null },
-            title = { Text("Delete Episode ${epItem.epNum}?") },
+            title = { Text(stringResource(R.string.downloads_delete_episode_title, epItem.epNum)) },
             text = {
-                Text("Remove Episode ${epItem.epNum} (${formatBytes(epItem.sizeBytes)}) from your download folder?")
+                Text(stringResource(R.string.downloads_delete_episode_message, epItem.epNum, formatBytes(epItem.sizeBytes)))
             },
             confirmButton = {
                 Button(
@@ -1520,7 +1593,7 @@ fun DownloadsStudioScreen(
                                     onClick = {
                                         selectedEpNums = if (watchedSelected) emptySet() else watchedEpNums
                                     },
-                                    label = { Text("Watched (${watchedEpNums.size})") },
+                                    label = { Text(stringResource(R.string.downloads_watched_count, watchedEpNums.size)) },
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
                                         .testTag("manage_select_watched_chip")

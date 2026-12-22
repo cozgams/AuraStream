@@ -68,21 +68,27 @@ class CcLayoutEditorComposeUiTest {
         }
 
         composeRule.onNodeWithTag("cc_layout_editor_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("cc_editor_resize_handle").assertIsDisplayed()
         composeRule.onNodeWithTag("cc_editor_undo").assertIsNotEnabled()
         composeRule.onNodeWithTag("cc_editor_redo").assertIsNotEnabled()
 
-        // Expand HUD controls dock (starts collapsed so video preview fills the screen)
-        composeRule.onNodeWithTag("cc_editor_panel_toggle").performClick()
-
-        // Apply Upper preset + High Contrast style
+        // Open Move tab and apply Upper preset
+        composeRule.onNodeWithTag("cc_editor_tab_position").performClick()
         composeRule.onNodeWithTag("cc_editor_preset_upper_third").performScrollTo().performClick()
-        composeRule.onNodeWithTag("cc_editor_style_high_contrast").performScrollTo().performClick()
+
+        // Switch to Style tab and apply High Contrast style
+        composeRule.onNodeWithTag("cc_editor_tab_style").performClick()
+        composeRule.onNodeWithTag("cc_editor_style_high_contrast").performClick()
         composeRule.onNodeWithTag("cc_editor_undo").assertIsEnabled()
 
         // Undo reverts style, redo restores it
         composeRule.onNodeWithTag("cc_editor_undo").performClick()
         composeRule.onNodeWithTag("cc_editor_redo").assertIsEnabled()
         composeRule.onNodeWithTag("cc_editor_redo").performClick()
+
+        // Switch to Cover tab and enable 1-tap Cover Hardsubs solid matte backdrop
+        composeRule.onNodeWithTag("cc_editor_tab_backdrop").performClick()
+        composeRule.onNodeWithTag("cc_editor_cover_hardsubs").performClick()
 
         // Save persists changes and closes editor
         composeRule.onNodeWithTag("cc_editor_save").performClick()
@@ -91,6 +97,7 @@ class CcLayoutEditorComposeUiTest {
         assertTrue(closed)
         assertEquals(CcStyle.HIGH_CONTRAST, vm.uiState.value.ccStyle)
         assertEquals(0.24f, vm.uiState.value.ccPosY, 0.01f)
+        assertEquals(1.0f, vm.uiState.value.ccBgOpacity, 0.01f)
     }
 
     @Test
@@ -110,15 +117,16 @@ class CcLayoutEditorComposeUiTest {
             }
         }
 
-        // Expand HUD dock, switch orientation, apply preset, and toggle sample text
-        composeRule.onNodeWithTag("cc_editor_panel_toggle").performClick()
+        // Open Move tab, switch orientation, and apply preset
+        composeRule.onNodeWithTag("cc_editor_tab_position").performClick()
         composeRule.onNodeWithTag("cc_editor_orientation_landscape").performScrollTo().performClick()
         composeRule.onNodeWithTag("cc_editor_preset_bottom_safe").performScrollTo().performClick()
-        composeRule.onNodeWithTag("cc_editor_sample_short").performScrollTo().performClick()
 
-        // Collapse and re-expand HUD dock
-        composeRule.onNodeWithTag("cc_editor_panel_toggle").performClick()
-        composeRule.onNodeWithTag("cc_editor_panel_toggle").performClick()
+        // Open Style tab and toggle sample text, then collapse and re-open tab
+        composeRule.onNodeWithTag("cc_editor_tab_style").performClick()
+        composeRule.onNodeWithTag("cc_editor_sample_short").performClick()
+        composeRule.onNodeWithTag("cc_editor_tab_style").performClick()
+        composeRule.onNodeWithTag("cc_editor_tab_style").performClick()
 
         // Tapping Cancel with unsaved edits opens the discard confirmation dialog
         composeRule.onNodeWithTag("cc_editor_cancel").performClick()

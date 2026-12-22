@@ -206,6 +206,8 @@ fun InteractiveSubtitleOverlay(
     ) {
         val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val latestContainerWidthPx by rememberUpdatedState(containerWidthPx)
+        val latestContainerHeightPx by rememberUpdatedState(containerHeightPx)
         val adaptiveMaxWidth = remember(maxWidth, displayScale, cleanViewMode) {
             val baseRatio = if (cleanViewMode) 0.92f else 0.86f
             val scaleExpand = ((displayScale - 1f) * 0.14f).coerceIn(0f, 0.10f)
@@ -272,8 +274,8 @@ fun InteractiveSubtitleOverlay(
 
                                         fun applyPan(pan: Offset) {
                                             if (pan == Offset.Zero) return
-                                            val availW = (containerWidthPx - cueBoxSize.width).coerceAtLeast(1f)
-                                            val availH = (containerHeightPx - cueBoxSize.height).coerceAtLeast(1f)
+                                            val availW = (latestContainerWidthPx - cueBoxSize.width).coerceAtLeast(1f)
+                                            val availH = (latestContainerHeightPx - cueBoxSize.height).coerceAtLeast(1f)
                                             val (clampedRawX, clampedRawY) = VoiceSubtitleEngine.clampCcPosition(
                                                 rawX + pan.x / availW,
                                                 rawY + pan.y / availH
@@ -639,10 +641,11 @@ fun SubtitleCueSurface(
     val (fontSp, lineHeightSp) = VoiceSubtitleEngine.computeCcFontMetrics(safeScale)
     val isDialogueBlock = text.lines().any { it.trimStart().startsWith("- ") }
     val cueAlignment = if (isDialogueBlock) TextAlign.Start else TextAlign.Center
+    val isSolidHardsubMask = ccStyle != CcStyle.CINEMA && safeOpacity >= 0.98f
     val pillBg = when (ccStyle) {
         CcStyle.CINEMA -> Color.Transparent
-        CcStyle.HIGH_CONTRAST -> Color.Black.copy(alpha = (safeOpacity + 0.14f).coerceIn(0f, 1f))
-        CcStyle.STUDIO -> Color(0xFF06080E).copy(alpha = safeOpacity)
+        CcStyle.HIGH_CONTRAST -> if (isSolidHardsubMask) Color.Black else Color.Black.copy(alpha = (safeOpacity + 0.14f).coerceIn(0f, 1f))
+        CcStyle.STUDIO -> if (isSolidHardsubMask) Color(0xFF04060B) else Color(0xFF06080E).copy(alpha = safeOpacity)
     }
     val pillBorder = when (ccStyle) {
         CcStyle.CINEMA -> null
@@ -668,8 +671,8 @@ fun SubtitleCueSurface(
         )
     }
     val cornerDp = (6f * safeScale.coerceIn(0.85f, 1.35f)).dp
-    val padH = ((if (ccStyle == CcStyle.CINEMA) 6f else 11f) * safeScale.coerceIn(0.82f, 1.35f)).dp
-    val padV = ((if (ccStyle == CcStyle.CINEMA) 2f else 5f) * safeScale.coerceIn(0.82f, 1.35f)).dp
+    val padH = ((if (ccStyle == CcStyle.CINEMA) 6f else if (isSolidHardsubMask) 15f else 11f) * safeScale.coerceIn(0.82f, 1.35f)).dp
+    val padV = ((if (ccStyle == CcStyle.CINEMA) 2f else if (isSolidHardsubMask) 8f else 5f) * safeScale.coerceIn(0.82f, 1.35f)).dp
     val cueShape = RoundedCornerShape(cornerDp)
     val baseStyle = TextStyle(
         fontSize = fontSp.sp,

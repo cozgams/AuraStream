@@ -909,6 +909,24 @@ object AppUpdater {
             if (tempFile.exists()) tempFile.delete()
             if (tempMetaFile.exists()) tempMetaFile.delete()
         }
+        val existingPartLen = if (canResumeExistingPart && tempFile.exists()) tempFile.length() else 0L
+        val minUpdateFreeBytes = 25L * 1024L * 1024L // Reserve space for APK download + Android installer unpack
+        val estimatedRemainingApk = if (update.sizeBytes > 0L) {
+            (update.sizeBytes - existingPartLen).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val freeBytesBefore = AuraRepository.queryAllocatableFreeBytesOrNull(context, updatesDir)
+        if (freeBytesBefore != null && freeBytesBefore < minUpdateFreeBytes + estimatedRemainingApk) {
+            val freeMb = (freeBytesBefore / (1024L * 1024L)).coerceAtLeast(0L)
+            return@withContext Result.failure(
+                StorageFullException(
+                    freeBytes = freeBytesBefore,
+                    requiredBytes = minUpdateFreeBytes + estimatedRemainingApk,
+                    message = "Storage full (${freeMb} MB free) — free up space before downloading update"
+                )
+            )
+        }
         runCatching { tempMetaFile.writeText(expectedPartSig) }
 
         val mirrorUrls = buildList {
@@ -952,6 +970,7 @@ object AppUpdater {
                 val call = downloadClient.newCall(reqBuilder.build())
                 val finished = AtomicBoolean(false)
                 var bodyCancelWatcher: Job? = null
+                var mirrorIntegrityFailed = false
                 try {
                     val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
                         cont.invokeOnCancellation { call.cancel() }
@@ -1028,6 +1047,20 @@ object AppUpdater {
                             else -> update.sizeBytes
                         }
                         var downloaded = if (isAppend) existingBytes else 0L
+                        val remainingToWrite = if (expectedTotalBytes > 0L) {
+                            (expectedTotalBytes - downloaded).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        val freeBeforeWrite = AuraRepository.queryAllocatableFreeBytesOrNull(context, updatesDir)
+                        if (freeBeforeWrite != null && freeBeforeWrite < minUpdateFreeBytes + remainingToWrite) {
+                            val freeMb = (freeBeforeWrite / (1024L * 1024L)).coerceAtLeast(0L)
+                            throw StorageFullException(
+                                freeBytes = freeBeforeWrite,
+                                requiredBytes = minUpdateFreeBytes + remainingToWrite,
+                                message = "Storage full (${freeMb} MB free) — free up space before downloading update"
+                            )
+                        }
                         var lastEmitMs = (System.nanoTime() / 1_000_000L) - 150L
                         if (isAppend && expectedTotalBytes > 0L) {
                             val resumePct = ((downloaded * 100L) / expectedTotalBytes).toInt().coerceIn(1, 99)
@@ -1067,11 +1100,13 @@ object AppUpdater {
                         if (!verifyApkPackageMatches(context, tempFile)) {
                             tempFile.delete()
                             tempMetaFile.delete()
+                            if (!isAppend) mirrorIntegrityFailed = true
                             throw IllegalStateException("Downloaded APK failed integrity or edition check")
                         }
                         if (!verifyApkSha256(tempFile, expectedSha)) {
                             tempFile.delete()
                             tempMetaFile.delete()
+                            if (!isAppend) mirrorIntegrityFailed = true
                             throw SecurityException("Downloaded APK SHA-256 checksum mismatch")
                         }
                         if (!tempFile.renameTo(finalFile)) {
@@ -1097,6 +1132,16 @@ object AppUpdater {
                     call.cancel()
                     currentCoroutineContext().ensureActive()
                     lastError = t
+                    if (AuraRepository.isStorageFullException(t)) {
+                        tempFile.delete()
+                        tempMetaFile.delete()
+                        return@withContext Result.failure(t)
+                    }
+                    // If a fresh full download from this mirror failed integrity/SHA-256 verification,
+                    // fail over immediately to the next mirror instead of re-downloading the same stale APK.
+                    if (mirrorIntegrityFailed) {
+                        break
+                    }
                     attempt++
                     if (attempt < maxAttemptsPerUrl) {
                         kotlinx.coroutines.delay(500L * attempt)
