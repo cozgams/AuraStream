@@ -1048,25 +1048,45 @@ fun AuraStreamApp(
                         } else {
                             uiState.activeTab
                         }
-                        AuraBottomNavBar(
-                            activeTab = highlightedTab,
-                            isVideoOverlay = isOverVideo,
-                            profileBadgeColor = profileBadgeColor,
-                            activeDownloadCount = activeDownloads.size,
-                            onSelectTab = { tab -> viewModel.selectTab(tab) },
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .then(
-                                    if (isOverVideo) {
-                                        Modifier.fillMaxWidth()
-                                    } else {
-                                        Modifier
-                                            .widthIn(max = 520.dp)
-                                            .navigationBarsPadding()
-                                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                                    }
+                        if (isOverVideo) {
+                            AuraBottomNavBar(
+                                activeTab = highlightedTab,
+                                isVideoOverlay = true,
+                                profileBadgeColor = profileBadgeColor,
+                                activeDownloadCount = activeDownloads.size,
+                                onSelectTab = { tab -> viewModel.selectTab(tab) },
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                            )
+                        } else {
+                            val bottomDockScrim = remember(auraColors.background) {
+                                Brush.verticalGradient(
+                                    0.0f to Color.Transparent,
+                                    0.42f to auraColors.background.copy(alpha = 0.88f),
+                                    1.0f to auraColors.background.copy(alpha = 0.98f)
                                 )
-                        )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(bottomDockScrim),
+                                contentAlignment = Alignment.BottomCenter
+                            ) {
+                                AuraBottomNavBar(
+                                    activeTab = highlightedTab,
+                                    isVideoOverlay = false,
+                                    profileBadgeColor = profileBadgeColor,
+                                    activeDownloadCount = activeDownloads.size,
+                                    onSelectTab = { tab -> viewModel.selectTab(tab) },
+                                    modifier = Modifier
+                                        .widthIn(max = 520.dp)
+                                        .navigationBarsPadding()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
                     }
 
                     if (!isInPipMode) {

@@ -925,44 +925,44 @@ class DownloadForegroundService : Service() {
                 }
 
                 val now = monotonicNowMs()
-                val ccOnlyMode = displayItem == null && ccCount > 0
-                val notifTitle = if (ccOnlyMode) {
+                val activeItem = displayItem
+                val ccOnlyMode = activeItem == null
+                val notifTitle = if (activeItem == null) {
                     "Syncing Offline English CC"
                 } else {
-                    displayItem!!.title
+                    activeItem.title
                 }
-                val notifKey = if (ccOnlyMode) {
+                val notifKey = if (activeItem == null) {
                     "cc_sync:$ccCount:$ccLabel"
                 } else {
-                    "${displayItem!!.key}:cc$ccCount"
+                    "${activeItem.key}:cc$ccCount"
                 }
-                val notifProgress = if (ccOnlyMode) 0 else displayItem!!.progressPercent.coerceIn(0, 100)
+                val notifProgress = activeItem?.progressPercent?.coerceIn(0, 100) ?: 0
                 val notifCount = if (ccOnlyMode) ccCount.coerceAtLeast(1) else snapshotCopy.size.coerceAtLeast(1)
-                val isPaused = if (ccOnlyMode) false else displayItem!!.paused
-                val isFailed = if (ccOnlyMode) false else (displayItem!!.failedReason != null)
-                val waitingText = if (ccOnlyMode) {
+                val isPaused = activeItem?.paused ?: false
+                val isFailed = activeItem?.failedReason != null
+                val waitingText = if (activeItem == null) {
                     if (ccCount == 1 && ccLabel.isNotBlank()) {
                         "Generating CC for $ccLabel"
                     } else {
                         "Generating CC for $ccCount offline episodes"
                     }
                 } else {
-                    displayItem!!.waitingReason.orEmpty()
+                    activeItem.waitingReason.orEmpty()
                 }
                 val hasActiveDownloadTransfer = ccOnlyMode || activeWorkers.isNotEmpty() || values.any { dl ->
                     !dl.paused && dl.failedReason == null && !isNetworkWaitReason(dl.waitingReason)
                 }
                 val holdWifiNow = hasActiveDownloadTransfer || ccCount > 0
                 val holdLocksNow = hasActiveDownloadTransfer || ccCount > 0
-                val speedText = if (!ccOnlyMode) {
-                    val item = displayItem!!
+                val speedText = if (activeItem != null) {
                     val aggregateSpeed = activeWorkers.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
-                        .coerceAtLeast(item.speedBytesPerSec.coerceAtLeast(0L))
-                    val itemEtaSpeed = item.speedBytesPerSec.coerceAtLeast(0L).let {
+                        .coerceAtLeast(activeItem.speedBytesPerSec.coerceAtLeast(0L))
+                    val itemEtaSpeed = activeItem.speedBytesPerSec.coerceAtLeast(0L).let {
                         if (it > 0L) it else aggregateSpeed
                     }
-                    val remainingBytes = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
-                    val etaText = if (item.totalBytes > item.downloadedBytes && item.downloadedBytes > 0L) {
+                    val remainingBytes = (activeItem.totalBytes - activeItem.downloadedBytes).coerceAtLeast(0L)
+                    val etaText = if (activeItem.totalBytes > activeItem.downloadedBytes && activeItem.downloadedBytes > 0L) {
                         formatEtaText(remainingBytes, itemEtaSpeed)
                     } else ""
                     if (!isPaused && !isFailed && waitingText.isBlank() && aggregateSpeed > 0L) {

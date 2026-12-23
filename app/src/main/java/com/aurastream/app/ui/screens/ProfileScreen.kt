@@ -313,9 +313,9 @@ fun ProfileScreen(
                     start = 16.dp,
                     end = 16.dp,
                     top = 8.dp,
-                    bottom = navBottomPadding + 136.dp
+                    bottom = navBottomPadding + 148.dp
                 ),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 // 1. Minimalist YouTube-Style Top Utility Bar
                 item(key = "profile_header") {
@@ -411,7 +411,7 @@ fun ProfileScreen(
                     }
                 }
 
-                // 2. Borderless YouTube "You" Identity Header + Tonal Quick Pills
+                // 2. Unified Editorial Identity & Vault Stat Hero Card
                 item(key = "profile_identity_header") {
                     val profile = uiState.userProfile
                     val displayName = profile?.nickname?.ifBlank { null } ?: when (uiState.authMode) {
@@ -425,6 +425,9 @@ fun ProfileScreen(
                         AuthMode.EMAIL -> ProfileAvatarColorPreset.EMERALD.hex
                         AuthMode.GUEST -> ProfileAvatarColorPreset.OCEAN.hex
                     }
+                    val avatarPalette = remember(avatarColorHex) {
+                        ProfileAvatarColorPreset.fromHex(avatarColorHex)
+                    }
                     val rawBio = profile?.desc?.trim().orEmpty()
                     val customBio = rawBio.takeIf {
                         it.isNotBlank() && !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true)
@@ -432,111 +435,210 @@ fun ProfileScreen(
                     val subtitleText = customBio ?: when (uiState.authMode) {
                         AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
                         AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
-                        AuthMode.GUEST -> "Tap avatar to customize · ${uiState.authMode.label}"
+                        AuthMode.GUEST -> "Tap to edit profile & avatar"
+                    }
+                    val isSignedInBadge = uiState.authMode != AuthMode.GUEST
+                    val statusColor = when (uiState.authMode) {
+                        AuthMode.GOOGLE -> if (auraColors.isDark) auraColors.success else Color(0xFF047857)
+                        AuthMode.EMAIL -> auraColors.accent
+                        AuthMode.GUEST -> auraColors.textMuted
+                    }
+                    val statusLabel = when (uiState.authMode) {
+                        AuthMode.GOOGLE -> "SYNCED"
+                        AuthMode.EMAIL -> "MEMBER"
+                        AuthMode.GUEST -> "GUEST"
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = auraColors.surface1,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable { showAccountSheet = true }
-                                .padding(vertical = 4.dp)
-                                .testTag("open_login_button"),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            AuraProfileAvatar(
-                                displayName = displayName,
-                                avatarSpec = avatarSpec,
-                                avatarColorHex = avatarColorHex,
-                                size = 76.dp,
-                                showEditBadge = true,
-                                modifier = Modifier.testTag("profile_user_avatar")
-                            )
-
-                            Spacer(modifier = Modifier.width(14.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        text = displayName,
-                                        style = MaterialTheme.typography.headlineSmall,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = auraColors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    val isSignedInBadge = uiState.authMode != AuthMode.GUEST
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(
-                                                if (isSignedInBadge) auraColors.accentSoft
-                                                else auraColors.surface2
-                                            )
-                                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = uiState.authMode.label.uppercase(Locale.ROOT),
-                                            fontFamily = JetBrainsMono,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (isSignedInBadge) auraColors.accent else auraColors.textSecondary
+                                .drawBehind {
+                                    val haloColor = avatarPalette.ringColors.getOrElse(1) { auraColors.accent }
+                                    val glowRadius = size.width * 0.42f
+                                    if (glowRadius > 0f) {
+                                        drawCircle(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(
+                                                    haloColor.copy(alpha = if (auraColors.isDark) 0.22f else 0.12f),
+                                                    Color.Transparent
+                                                ),
+                                                center = Offset(58.dp.toPx(), 54.dp.toPx()),
+                                                radius = glowRadius
+                                            ),
+                                            radius = glowRadius,
+                                            center = Offset(58.dp.toPx(), 54.dp.toPx())
                                         )
                                     }
                                 }
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = subtitleText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = auraColors.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showAccountSheet = true }
+                                    .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 10.dp)
+                                    .testTag("open_login_button"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AuraProfileAvatar(
+                                    displayName = displayName,
+                                    avatarSpec = avatarSpec,
+                                    avatarColorHex = avatarColorHex,
+                                    size = 68.dp,
+                                    showEditBadge = true,
+                                    modifier = Modifier.testTag("profile_user_avatar")
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
+                                        Text(
+                                            text = displayName,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = auraColors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    if (isSignedInBadge) statusColor.copy(alpha = 0.14f)
+                                                    else auraColors.surface2
+                                                )
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(statusColor)
+                                            )
+                                            Text(
+                                                text = statusLabel,
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 8.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.5.sp,
+                                                color = if (isSignedInBadge) statusColor else auraColors.textMuted
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = subtitleText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(8.dp))
+
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = auraColors.surface2,
+                                    border = BorderStroke(0.7.dp, auraColors.borderSubtle)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "Edit profile",
+                                            tint = auraColors.textPrimary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = "Edit",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = auraColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(
+                                thickness = 0.7.dp,
+                                color = auraColors.borderSubtle,
+                                modifier = Modifier.padding(horizontal = 14.dp)
+                            )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ProfileStatCell(
+                                    count = watchedCount,
+                                    label = "Watched",
+                                    onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("history")) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vault_tab_history")
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.7.dp)
+                                        .height(26.dp)
+                                        .background(auraColors.borderSubtle)
+                                )
+                                ProfileStatCell(
+                                    count = favoriteCount,
+                                    label = "Favs",
+                                    onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("favorites")) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vault_tab_favorites")
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.7.dp)
+                                        .height(26.dp)
+                                        .background(auraColors.borderSubtle)
+                                )
+                                ProfileStatCell(
+                                    count = watchLaterCount,
+                                    label = "Later",
+                                    onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("watch_later")) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vault_tab_watch_later")
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.7.dp)
+                                        .height(26.dp)
+                                        .background(auraColors.borderSubtle)
+                                )
+                                ProfileStatCell(
+                                    count = downloadsCount,
+                                    label = "Offline",
+                                    onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vault_tab_downloads")
                                 )
                             }
-                        }
-
-                        // YouTube-Style Tonal Action & Vault Quick Pills
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            YouTubeStatPill(
-                                count = watchedCount,
-                                label = "Watched",
-                                onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("history")) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("vault_tab_history")
-                            )
-                            YouTubeStatPill(
-                                count = favoriteCount,
-                                label = "Favs",
-                                onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("favorites")) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("vault_tab_favorites")
-                            )
-                            YouTubeStatPill(
-                                count = watchLaterCount,
-                                label = "Later",
-                                onClick = { viewModel.pushSubScreen(SubScreen.ProfileCollection("watch_later")) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("vault_tab_watch_later")
-                            )
-                            YouTubeStatPill(
-                                count = downloadsCount,
-                                label = "Offline",
-                                onClick = { viewModel.pushSubScreen(SubScreen.Downloads(0)) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("vault_tab_downloads")
-                            )
                         }
                     }
                 }
@@ -699,13 +801,19 @@ fun ProfileScreen(
                         } / activeList.size).coerceIn(0, 100)
                     } else 0
                     val hasOnlyFailed = activeList.isNotEmpty() && failedQueueCount == activeList.size
-                    val vaultAccent = if (hasOnlyFailed) Color(0xFFE11D48) else auraColors.accent
+                    val vaultAccent = if (hasOnlyFailed) Color(0xFF9F1239) else Color(0xFF0F172A)
                     val vaultGradientColors = if (hasOnlyFailed) {
-                        listOf(Color(0xFFE11D48), Color(0xFFF97316))
+                        listOf(Color(0xFF9F1239), Color(0xFF4C0519))
+                    } else if (auraColors.isDark) {
+                        listOf(Color(0xFF1E293B), Color(0xFF0F172A))
                     } else {
-                        listOf(auraColors.accent, Color(0xFF0EA5E9))
+                        listOf(Color(0xFF1E3A8A), Color(0xFF0F172A))
                     }
-                    val vaultBorder = Color.White.copy(alpha = 0.28f)
+                    val vaultBorder = if (hasOnlyFailed) {
+                        Color(0xFFFDA4AF).copy(alpha = 0.28f)
+                    } else {
+                        auraColors.accent.copy(alpha = if (auraColors.isDark) 0.34f else 0.22f)
+                    }
                     val vaultSubtitle = when {
                         hasOnlyFailed -> "$failedQueueCount failed · Tap to retry"
                         activeWorkers.isNotEmpty() && totalSpeed > 0L ->
@@ -1009,42 +1117,52 @@ fun ProfileScreen(
                                 }
                             }
                         } else {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(uiState.history.distinctBy { it.id }.take(12), key = { it.id }) { item ->
-                                    val progressFraction = if (item.dur > 0) {
-                                        (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.05f, 1f)
-                                    } else 0.14f
-                                    val progressPct = (progressFraction * 100f).toInt().coerceIn(1, 100)
-
-                                    Column(
+                            val distinctHistory = remember(uiState.history) {
+                                uiState.history.distinctBy { it.id }.take(12)
+                            }
+                            if (distinctHistory.size == 1) {
+                                val item = distinctHistory.first()
+                                val progressFraction = if (item.dur > 0) {
+                                    (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.05f, 1f)
+                                } else 0.14f
+                                val progressPct = (progressFraction * 100f).toInt().coerceIn(1, 100)
+                                Surface(
+                                    onClick = {
+                                        val card = uiState.knownVideos[item.id]
+                                            ?: uiState.homeCatalog.firstOrNull { it.id == item.id }
+                                            ?: VideoCard(
+                                                id = item.id,
+                                                title = item.title,
+                                                cover = item.cover,
+                                                tags = item.tags,
+                                                episodeCount = item.episodeCount.coerceAtLeast(item.ep),
+                                                totalEpisodes = item.episodeCount.coerceAtLeast(item.ep),
+                                                isFinished = item.isFinished
+                                            )
+                                        val feedContext = if (uiState.homeCatalog.any { it.id == card.id }) {
+                                            uiState.homeCatalog
+                                        } else {
+                                            listOf(card) + uiState.homeCatalog
+                                        }
+                                        viewModel.openDramaInFeed(card, feedContext, item.ep)
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = auraColors.surface1,
+                                    shadowElevation = if (auraColors.isDark) 0.dp else 1.2.dp,
+                                    border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
                                         modifier = Modifier
-                                            .width(164.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                val card = uiState.knownVideos[item.id]
-                                                    ?: uiState.homeCatalog.firstOrNull { it.id == item.id }
-                                                    ?: VideoCard(
-                                                        id = item.id,
-                                                        title = item.title,
-                                                        cover = item.cover,
-                                                        tags = item.tags,
-                                                        episodeCount = item.episodeCount.coerceAtLeast(item.ep),
-                                                        totalEpisodes = item.episodeCount.coerceAtLeast(item.ep),
-                                                        isFinished = item.isFinished
-                                                    )
-                                                val feedContext = if (uiState.homeCatalog.any { it.id == card.id }) {
-                                                    uiState.homeCatalog
-                                                } else {
-                                                    listOf(card) + uiState.homeCatalog
-                                                }
-                                                viewModel.openDramaInFeed(card, feedContext, item.ep)
-                                            }
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth()
+                                                .width(128.dp)
                                                 .aspectRatio(16f / 9f)
-                                                .clip(RoundedCornerShape(12.dp))
+                                                .clip(RoundedCornerShape(10.dp))
                                                 .background(auraColors.surface2)
                                         ) {
                                             DecryptingCoverImage(
@@ -1054,66 +1172,182 @@ fun ProfileScreen(
                                                 maxDecodeDimensionPx = 320,
                                                 modifier = Modifier.fillMaxSize()
                                             )
-                                            val historyCardScrim = remember {
-                                                Brush.verticalGradient(
-                                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .align(Alignment.BottomCenter)
-                                                    .fillMaxWidth()
-                                                    .height(38.dp)
-                                                    .background(historyCardScrim)
-                                            )
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomEnd)
-                                                    .padding(end = 6.dp, bottom = 7.dp)
+                                                    .padding(end = 5.dp, bottom = 5.dp)
                                                     .clip(RoundedCornerShape(5.dp))
-                                                    .background(auraColors.accent.copy(alpha = 0.90f))
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    .background(auraColors.accent.copy(alpha = 0.92f))
+                                                    .padding(horizontal = 5.dp, vertical = 2.dp)
                                             ) {
                                                 Text(
                                                     text = "EP ${item.ep}",
                                                     fontFamily = JetBrainsMono,
-                                                    fontSize = 9.5.sp,
+                                                    fontSize = 9.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = auraColors.onAccent
                                                 )
                                             }
+                                        }
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = "CONTINUE WATCHING",
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.accent
+                                            )
+                                            Text(
+                                                text = item.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                             Box(
                                                 modifier = Modifier
-                                                    .align(Alignment.BottomStart)
                                                     .fillMaxWidth()
-                                                    .height(3.dp)
-                                                    .background(Color.White.copy(alpha = 0.28f))
+                                                    .height(4.dp)
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(auraColors.surface2)
                                             ) {
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxHeight()
                                                         .fillMaxWidth(progressFraction)
+                                                        .clip(RoundedCornerShape(50))
                                                         .background(auraColors.accent)
                                                 )
                                             }
+                                            Text(
+                                                text = "Ep ${item.ep} · $progressPct% watched",
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 10.sp,
+                                                color = auraColors.textSecondary,
+                                                maxLines = 1
+                                            )
                                         }
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                        Text(
-                                            text = item.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = auraColors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                            contentDescription = "Resume watching",
+                                            tint = auraColors.textMuted,
+                                            modifier = Modifier.size(18.dp)
                                         )
-                                        Text(
-                                            text = "Ep ${item.ep} · $progressPct% watched",
-                                            fontFamily = JetBrainsMono,
-                                            fontSize = 10.sp,
-                                            color = auraColors.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    }
+                                }
+                            } else {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    items(distinctHistory, key = { it.id }) { item ->
+                                        val progressFraction = if (item.dur > 0) {
+                                            (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.05f, 1f)
+                                        } else 0.14f
+                                        val progressPct = (progressFraction * 100f).toInt().coerceIn(1, 100)
+
+                                        Column(
+                                            modifier = Modifier
+                                                .width(168.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable {
+                                                    val card = uiState.knownVideos[item.id]
+                                                        ?: uiState.homeCatalog.firstOrNull { it.id == item.id }
+                                                        ?: VideoCard(
+                                                            id = item.id,
+                                                            title = item.title,
+                                                            cover = item.cover,
+                                                            tags = item.tags,
+                                                            episodeCount = item.episodeCount.coerceAtLeast(item.ep),
+                                                            totalEpisodes = item.episodeCount.coerceAtLeast(item.ep),
+                                                            isFinished = item.isFinished
+                                                        )
+                                                    val feedContext = if (uiState.homeCatalog.any { it.id == card.id }) {
+                                                        uiState.homeCatalog
+                                                    } else {
+                                                        listOf(card) + uiState.homeCatalog
+                                                    }
+                                                    viewModel.openDramaInFeed(card, feedContext, item.ep)
+                                                }
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(16f / 9f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(auraColors.surface2)
+                                            ) {
+                                                DecryptingCoverImage(
+                                                    coverUrl = item.cover,
+                                                    title = item.title,
+                                                    seedId = item.id,
+                                                    maxDecodeDimensionPx = 320,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                                val historyCardScrim = remember {
+                                                    Brush.verticalGradient(
+                                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomCenter)
+                                                        .fillMaxWidth()
+                                                        .height(38.dp)
+                                                        .background(historyCardScrim)
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(end = 6.dp, bottom = 7.dp)
+                                                        .clip(RoundedCornerShape(5.dp))
+                                                        .background(auraColors.accent.copy(alpha = 0.90f))
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "EP ${item.ep}",
+                                                        fontFamily = JetBrainsMono,
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = auraColors.onAccent
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomStart)
+                                                        .fillMaxWidth()
+                                                        .height(3.dp)
+                                                        .background(Color.White.copy(alpha = 0.28f))
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxHeight()
+                                                            .fillMaxWidth(progressFraction)
+                                                            .background(auraColors.accent)
+                                                    )
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = item.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "Ep ${item.ep} · $progressPct% watched",
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 10.sp,
+                                                color = auraColors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1162,7 +1396,7 @@ fun ProfileScreen(
                                             color = googleBtnText
                                         )
                                         Text(
-                                            text = "Sync API keys, CC & watchlist",
+                                            text = "Sync API keys & watchlist",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = auraColors.textSecondary,
                                             maxLines = 1,
@@ -1262,7 +1496,7 @@ fun ProfileScreen(
                                                 else -> "Tap the bell in Episodes to track new drops"
                                             },
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (totalNewEps > 0) auraColors.accent else auraColors.textMuted,
+                                            color = if (totalNewEps > 0) auraColors.accent else auraColors.textSecondary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1540,9 +1774,102 @@ fun ProfileScreen(
                     .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                val activeColorPreset = remember(selectedAvatarColor) {
+                    ProfileAvatarColorPreset.fromHex(selectedAvatarColor)
+                }
+                val isCustomPhotoSelected = remember(selectedAvatar) {
+                    selectedAvatar.isNotBlank() && !selectedAvatar.startsWith("preset:", ignoreCase = true)
+                }
+
+                // Sheet Header Bar
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Edit Profile",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = auraColors.textPrimary
+                        )
+                        Text(
+                            text = when (uiState.authMode) {
+                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
+                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email account"
+                                AuthMode.GUEST -> "Local guest profile"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = auraColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val sheetStatusColor = when (uiState.authMode) {
+                        AuthMode.GOOGLE -> auraColors.success
+                        AuthMode.EMAIL -> auraColors.accent
+                        AuthMode.GUEST -> auraColors.textMuted
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = sheetStatusColor.copy(alpha = 0.14f),
+                        border = BorderStroke(0.7.dp, sheetStatusColor.copy(alpha = 0.30f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(sheetStatusColor)
+                            )
+                            Text(
+                                text = when (uiState.authMode) {
+                                    AuthMode.GOOGLE -> "SYNCED"
+                                    AuthMode.EMAIL -> "MEMBER"
+                                    AuthMode.GUEST -> "GUEST"
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = sheetStatusColor
+                            )
+                        }
+                    }
+                }
+
+                // Centered Studio Avatar Preview + Photo Controls
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(auraColors.surface2)
+                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(20.dp))
+                        .drawBehind {
+                            val halo = activeColorPreset.ringColors.getOrElse(1) { auraColors.accent }
+                            val glowRadius = size.width * 0.45f
+                            if (glowRadius > 0f) {
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            halo.copy(alpha = if (auraColors.isDark) 0.24f else 0.14f),
+                                            Color.Transparent
+                                        ),
+                                        center = Offset(size.width / 2f, 62.dp.toPx()),
+                                        radius = glowRadius
+                                    ),
+                                    radius = glowRadius,
+                                    center = Offset(size.width / 2f, 62.dp.toPx())
+                                )
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -1561,64 +1888,66 @@ fun ProfileScreen(
                             displayName = dialogDisplayName,
                             avatarSpec = selectedAvatar,
                             avatarColorHex = selectedAvatarColor,
-                            size = 68.dp,
+                            size = 88.dp,
                             showEditBadge = true,
                             useCameraBadgeIcon = true
                         )
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = when (uiState.authMode) {
-                                AuthMode.GOOGLE -> "Google Account (Synced)"
-                                AuthMode.EMAIL -> "Email Account"
-                                AuthMode.GUEST -> "Guest Session"
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                runCatching {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
                             },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = auraColors.textPrimary
-                        )
-                        Text(
-                            text = when (uiState.authMode) {
-                                AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Auto-syncs keys & settings"
-                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email Account"
-                                AuthMode.GUEST -> "Tap avatar or choose a style below"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = auraColors.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            runCatching {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            enabled = !isPickingPhoto,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = auraColors.accentSoft,
+                                contentColor = auraColors.accent
+                            ),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("pick_avatar_photo_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PhotoLibrary,
+                                contentDescription = "Choose photo",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isPickingPhoto) "Loading..." else "Upload Photo",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (isCustomPhotoSelected) {
+                            OutlinedButton(
+                                onClick = { selectedAvatar = ProfileAvatarPreset.STUDIO.id },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(0.9.dp, auraColors.borderSubtle),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reset_avatar_photo_button")
+                            ) {
+                                Text(
+                                    text = "Use Studio",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
                                 )
                             }
-                        },
-                        enabled = !isPickingPhoto,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = auraColors.accentSoft,
-                            contentColor = auraColors.accent
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("pick_avatar_photo_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PhotoLibrary,
-                            contentDescription = "Choose photo",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isPickingPhoto) "Loading..." else "Photo",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
+                        }
                     }
                 }
 
@@ -1644,44 +1973,77 @@ fun ProfileScreen(
                     ) {
                         items(ProfileAvatarPreset.entries, key = { it.id }) { preset ->
                             val isSelected = selectedAvatar.equals(preset.id, ignoreCase = true)
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isSelected) auraColors.accentSoft else Color.Transparent)
+                                    .background(if (isSelected) auraColors.accentSoft else auraColors.surface1.copy(alpha = 0.5f))
                                     .border(
-                                        width = if (isSelected) 1.2.dp else 0.7.dp,
+                                        width = if (isSelected) 1.3.dp else 0.7.dp,
                                         color = if (isSelected) auraColors.accent else auraColors.borderSubtle,
                                         shape = RoundedCornerShape(14.dp)
                                     )
                                     .clickable { selectedAvatar = preset.id }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .padding(horizontal = 11.dp, vertical = 9.dp)
                                     .testTag("avatar_style_${preset.name.lowercase(Locale.ROOT)}")
                             ) {
-                                AuraProfileAvatar(
-                                    displayName = dialogDisplayName,
-                                    avatarSpec = preset.id,
-                                    avatarColorHex = selectedAvatarColor,
-                                    size = 44.dp
-                                )
-                                Text(
-                                    text = preset.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) auraColors.accent else auraColors.textSecondary,
-                                    maxLines = 1
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    AuraProfileAvatar(
+                                        displayName = dialogDisplayName,
+                                        avatarSpec = preset.id,
+                                        avatarColorHex = selectedAvatarColor,
+                                        size = 46.dp
+                                    )
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) auraColors.accent else auraColors.textSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                                if (isSelected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .background(auraColors.accent),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "Selected",
+                                            tint = auraColors.onAccent,
+                                            modifier = Modifier.size(11.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
-                    Text(
-                        text = "Halo Ring Color",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = auraColors.textSecondary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Halo Ring Color",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.textSecondary
+                        )
+                        Text(
+                            text = activeColorPreset.label,
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = activeColorPreset.ringColors.getOrElse(1) { auraColors.accent }
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -1701,8 +2063,8 @@ fun ProfileScreen(
                                     .testTag("avatar_color_${preset.name.lowercase(Locale.ROOT)}"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                val swatchBrush = remember(preset.fillColors) {
-                                    Brush.linearGradient(preset.fillColors)
+                                val swatchBrush = remember(preset.ringColors) {
+                                    Brush.linearGradient(preset.ringColors.take(2))
                                 }
                                 Box(
                                     modifier = Modifier
@@ -1754,6 +2116,22 @@ fun ProfileScreen(
                     value = nickname,
                     onValueChange = { nickname = it.take(60) },
                     label = { Text(stringResource(R.string.label_display_name)) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Person,
+                            contentDescription = null,
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    supportingText = {
+                        Text(
+                            text = "${nickname.length}/60",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            color = auraColors.textMuted
+                        )
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -1766,6 +2144,22 @@ fun ProfileScreen(
                     onValueChange = { bioText = it.take(80) },
                     label = { Text(stringResource(R.string.label_profile_tagline_optional)) },
                     placeholder = { Text(stringResource(R.string.placeholder_profile_tagline)) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.EditNote,
+                            contentDescription = null,
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    supportingText = {
+                        Text(
+                            text = "${bioText.length}/80",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            color = auraColors.textMuted
+                        )
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -1867,43 +2261,40 @@ private fun SheetStatMini(
 }
 
 @Composable
-private fun YouTubeStatPill(
+private fun ProfileStatCell(
     count: Int,
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(50),
-        color = auraColors.surface2,
-        border = BorderStroke(0.75.dp, auraColors.borderSubtle),
-        modifier = modifier.heightIn(min = 48.dp)
+    Column(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = count.toString(),
-                fontFamily = JetBrainsMono,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = if (count > 0) auraColors.textPrimary else auraColors.textSecondary,
-                maxLines = 1
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = auraColors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Text(
+            text = count.toString(),
+            fontFamily = JetBrainsMono,
+            fontSize = 16.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (count > 0) auraColors.textPrimary else auraColors.textSecondary,
+            maxLines = 1
+        )
+        Spacer(modifier = Modifier.height(1.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = auraColors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

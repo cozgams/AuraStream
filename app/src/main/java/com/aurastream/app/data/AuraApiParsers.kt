@@ -404,68 +404,200 @@ internal fun AuraApiClient.parsePlaybackJsonImpl(id: Int, epNum: Int, rawJson: S
 }
 
 private val HTML_VIDEO_ATTR_REGEX = Regex(
-    """<(?:video|source)\b[^>]*\b(?:src|data-src|data-url|data-video)\s*=\s*["']([^"']+)["']""",
+    """<(?:video|source)\b[^>]*\b(?:src|data-src|data-url|data-video|data-hls|data-m3u8)\s*=\s*(?:["']([^"']+)["']|([^\s>"']+))""",
     RegexOption.IGNORE_CASE
 )
 private val HTML_DIRECT_MEDIA_URL_REGEX = Regex(
-    """https?://[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""",
+    """https?:(?://|\\?/\\?/)[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""",
     RegexOption.IGNORE_CASE
 )
 private val HTML_IMG_SRC_REGEX = Regex(
-    """<img\b[^>]*\b(?:src|data-src|data-original)\s*=\s*["']([^"']+)["']""",
+    """<img\b[^>]*\b(?:src|data-src|data-original|data-lazy-src)\s*=\s*(?:["']([^"']+)["']|([^\s>"']+))""",
     RegexOption.IGNORE_CASE
 )
+private val POST_IMAGE_ARRAY_KEYS = arrayOf(
+    "images", "pics", "pic_list", "img_list", "gallery", "photos", "photo_list", "image_urls", "imgs"
+)
+private val VIDEO_URL_KEYS = arrayOf(
+    "video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "media_url", "video_src", "video_url_hevc"
+)
+private val IMAGE_URL_KEYS = arrayOf(
+    "url", "src", "img", "img_url", "image", "image_url", "pic", "pic_url", "path", "cover", "cover_url"
+)
+
+private fun isLikelyVideoMediaUrl(url: String): Boolean {
+    val lower = url.lowercase(Locale.ROOT).substringBefore('?')
+    return lower.endsWith(".m3u8") ||
+        lower.endsWith(".mp4") ||
+        lower.endsWith(".mov") ||
+        lower.endsWith(".webm") ||
+        lower.endsWith(".flv")
+}
+
+private fun isLikelyImageMediaUrl(url: String): Boolean {
+    val trimmed = url.trim()
+    if (trimmed.isBlank()) return false
+    val lower = trimmed.lowercase(Locale.ROOT)
+    if (lower.startsWith("data:image/svg") || lower.startsWith("javascript:")) return false
+    if (isLikelyVideoMediaUrl(lower)) return false
+    return lower.startsWith("http://") ||
+        lower.startsWith("https://") ||
+        lower.startsWith("/") ||
+        lower.startsWith("data:image/")
+}
 
 internal fun extractEmbeddedVideoUrlFromHtml(html: String): String {
     if (html.isBlank()) return ""
-    HTML_VIDEO_ATTR_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }?.let {
-        return it
+    HTML_VIDEO_ATTR_REGEX.find(html)?.let { match ->
+        val raw = match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: match.groupValues.getOrNull(2).orEmpty()
+        val unescaped = raw.replace("\\/", "/").trim()
+        if (unescaped.isNotBlank()) return unescaped
     }
-    HTML_DIRECT_MEDIA_URL_REGEX.find(html)?.value?.trim()?.takeIf { it.isNotBlank() }?.let {
+    HTML_DIRECT_MEDIA_URL_REGEX.find(html)?.value?.replace("\\/", "/")?.trim()?.takeIf { it.isNotBlank() }?.let {
         return it
     }
     return ""
 }
 
-internal fun extractEmbeddedImageUrlFromHtml(html: String): String {
-    if (html.isBlank()) return ""
-    return HTML_IMG_SRC_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+internal fun extractEmbeddedImageUrlsFromHtml(html: String): List<String> {
+    if (html.isBlank()) return emptyList()
+    val out = LinkedHashSet<String>()
+    for (match in HTML_IMG_SRC_REGEX.findAll(html)) {
+        val raw = match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: match.groupValues.getOrNull(2).orEmpty()
+        val unescaped = raw.replace("\\/", "/").trim()
+        if (isLikelyImageMediaUrl(unescaped)) {
+            out.add(unescaped)
+        }
+    }
+    return out.toList()
 }
 
-internal fun AuraApiClient.parsePostItemJson(item: JSONObject): PostItem? {
-    val id = item.optInt("id", 0)
+internal fun extractEmbeddedImageUrlFromHtml(html: String): String {
+    return extractEmbeddedImageUrlsFromHtml(html).firstOrNull().orEmpty()
+}
+
+private fun AuraApiClient.extractPostImageUrls(
+    item: JSONObject,
+    nestedVideo: JSONObject?,
+    mediaArrays: List<org.json.JSONArray>,
+    rawContent: String,
+    rawDesc: String
+): List<String> {
+    val out = LinkedHashSet<String>()
+    fun addIfImage(raw: String) {
+        val cleaned = raw.replace("\\/", "/").trim()
+        if (isLikelyImageMediaUrl(cleaned)) {
+            val resolved = resolveMediaUrl(cleaned)
+            if (resolved.isNotBlank()) out.add(resolved)
+        }
+    }
+    for (key in POST_IMAGE_ARRAY_KEYS) {
+        val arr = item.optJSONArray(key)
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                when (val entry = arr.opt(i)) {
+                    is String -> addIfImage(entry)
+                    is JSONObject -> {
+                        val candidate = entry.cleanStr(*IMAGE_URL_KEYS)
+                        if (candidate.isNotBlank()) addIfImage(candidate)
+                    }
+                }
+            }
+        } else {
+            val rawStr = item.cleanStr(key)
+            if (rawStr.isNotBlank()) {
+                rawStr.split(',', '，', ';').forEach { addIfImage(it) }
+            }
+        }
+    }
+    for (arr in mediaArrays) {
+        for (i in 0 until arr.length()) {
+            when (val entry = arr.opt(i)) {
+                is String -> addIfImage(entry)
+                is JSONObject -> {
+                    val mediaType = entry.cleanStr("type", "kind", "media_type", "mime", "format").lowercase(Locale.ROOT)
+                    if (mediaType.contains("video") || mediaType.contains("mp4") || mediaType.contains("m3u8")) continue
+                    val candidate = entry.cleanStr(*IMAGE_URL_KEYS)
+                    if (candidate.isNotBlank()) addIfImage(candidate)
+                }
+            }
+        }
+    }
+    nestedVideo?.let { extractCoverUrl(it) }?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+    extractEmbeddedImageUrlsFromHtml(rawContent).forEach { addIfImage(it) }
+    extractEmbeddedImageUrlsFromHtml(rawDesc).forEach { addIfImage(it) }
+    return out.toList()
+}
+
+internal fun AuraApiClient.parsePostItemJson(item: JSONObject, fallbackId: Int = 0): PostItem? {
+    val rawId = item.optInt("id", 0)
+    val id = if (rawId > 0) rawId else fallbackId
     val rawTitle = DramaTranslator.stripHtmlToCleanText(item.cleanStr("title", "name"))
     val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
     if (id <= 0 || title.isBlank()) return null
     val rawDesc = item.cleanStr("desc", "summary")
     val rawContent = item.cleanStr("content", "desc", "summary")
     val nestedVideo = item.optJSONObject("video") ?: item.optJSONObject("media")
-    val nestedArray = item.optJSONArray("videos")
-        ?: item.optJSONArray("attachments")
-        ?: item.optJSONArray("media_list")
-        ?: item.optJSONArray("video_urls")
-    val nestedArrayVideo = nestedArray?.optJSONObject(0)
-    val nestedArrayStringUrl = (0 until (nestedArray?.length() ?: 0))
-        .asSequence()
-        .mapNotNull { idx -> nestedArray?.optString(idx)?.trim() }
-        .firstOrNull { url ->
-            url.startsWith("http", ignoreCase = true) || url.startsWith("/")
-        }.orEmpty()
-    val rawVideoUrl = item.cleanStr(
-        "video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "media_url", "video_src", "video_url_hevc"
+    val mediaArrays = listOfNotNull(
+        item.optJSONArray("videos"),
+        item.optJSONArray("attachments"),
+        item.optJSONArray("media_list"),
+        item.optJSONArray("video_urls"),
+        item.optJSONArray("media")
     )
-        .ifBlank { nestedVideo?.cleanStr("video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "src", "url").orEmpty() }
-        .ifBlank { nestedArrayVideo?.cleanStr("video_url", "play_url", "hls_url", "m3u8_url", "m3u8", "mp4_url", "stream_url", "src", "url").orEmpty() }
-        .ifBlank { nestedArrayStringUrl }
+    var firstVideoObj: JSONObject? = null
+    var firstArrayVideoUrl = ""
+    for (arr in mediaArrays) {
+        for (i in 0 until arr.length()) {
+            when (val entry = arr.opt(i)) {
+                is JSONObject -> {
+                    val url = entry.cleanStr(*VIDEO_URL_KEYS, "src", "url")
+                    val mediaType = entry.cleanStr("type", "kind", "media_type", "mime").lowercase(Locale.ROOT)
+                    if (firstVideoObj == null && (url.isNotBlank() && isLikelyVideoMediaUrl(url) || mediaType.contains("video"))) {
+                        firstVideoObj = entry
+                    }
+                    if (firstArrayVideoUrl.isBlank() && url.isNotBlank() &&
+                        (isLikelyVideoMediaUrl(url) || mediaType.contains("video"))
+                    ) {
+                        firstArrayVideoUrl = url
+                    }
+                }
+                is String -> {
+                    val url = entry.trim()
+                    if (firstArrayVideoUrl.isBlank() && isLikelyVideoMediaUrl(url) &&
+                        (url.startsWith("http", ignoreCase = true) || url.startsWith("/"))
+                    ) {
+                        firstArrayVideoUrl = url
+                    }
+                }
+            }
+        }
+    }
+    val rawVideoUrl = item.cleanStr(*VIDEO_URL_KEYS)
+        .ifBlank { nestedVideo?.cleanStr(*VIDEO_URL_KEYS, "src", "url").orEmpty() }
+        .ifBlank { firstArrayVideoUrl }
         .ifBlank { extractEmbeddedVideoUrlFromHtml(rawContent) }
         .ifBlank { extractEmbeddedVideoUrlFromHtml(rawDesc) }
     val resolvedVideoId = item.optInt(
         "video_id",
-        item.optInt("drama_id", item.optInt("vid", nestedVideo?.optInt("id", nestedArrayVideo?.optInt("id", 0) ?: 0) ?: 0))
+        item.optInt("drama_id", item.optInt("vid", nestedVideo?.optInt("id", firstVideoObj?.optInt("id", 0) ?: 0) ?: 0))
+    )
+    val extractedImages = extractPostImageUrls(
+        item = item,
+        nestedVideo = nestedVideo,
+        mediaArrays = mediaArrays,
+        rawContent = rawContent,
+        rawDesc = rawDesc
     )
     val resolvedCover = extractCoverUrl(item)
         .ifBlank { nestedVideo?.let { extractCoverUrl(it) }.orEmpty() }
-        .ifBlank { resolveMediaUrl(extractEmbeddedImageUrlFromHtml(rawContent)) }
+        .ifBlank { extractedImages.firstOrNull().orEmpty() }
+    val orderedImages = (listOf(resolvedCover) + extractedImages)
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
     return PostItem(
         id = id,
         title = title,
@@ -480,6 +612,7 @@ internal fun AuraApiClient.parsePostItemJson(item: JSONObject): PostItem? {
         likeCount = item.optInt("like_count", item.optInt("likes", 0)),
         commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
         collectCount = item.optInt("collect_count", 0),
-        createdAt = DramaTranslator.formatRelativeTime(item.cleanStr("created_at"))
+        createdAt = DramaTranslator.formatRelativeTime(item.cleanStr("created_at")),
+        images = orderedImages
     )
 }

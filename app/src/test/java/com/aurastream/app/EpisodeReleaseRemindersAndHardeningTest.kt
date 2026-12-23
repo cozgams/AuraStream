@@ -381,7 +381,13 @@ class EpisodeReleaseRemindersAndHardeningTest {
             assertTrue(openedCard.isFinished)
             assertEquals(11, vm.getActiveEpisode(61001))
         } finally {
-            vm?.viewModelScope?.cancel()
+            runBlocking {
+                vm?.viewModelScope?.coroutineContext?.get(kotlinx.coroutines.Job)?.let { job ->
+                    job.cancel()
+                    job.join()
+                }
+            }
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             AuraApiClient.baseLineUrl = prevBase
             Dispatchers.resetMain()
         }

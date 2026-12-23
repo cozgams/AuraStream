@@ -107,16 +107,17 @@ fun SearchScreen(
     ) {
         // Large editorial header ("Search")
         Column(
-            modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 10.dp)
+            modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 8.dp)
         ) {
             Text(
                 text = "Search",
                 style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.ExtraBold,
                 color = auraColors.textPrimary
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "Find dramas, creators, tags, and trending charts",
+                text = "Dramas, genres, creators, and charts",
                 style = MaterialTheme.typography.bodyMedium,
                 color = auraColors.textSecondary
             )
@@ -149,9 +150,11 @@ fun SearchScreen(
                     onValueChange = { viewModel.updateSearchQuery(it) },
                     placeholder = {
                         Text(
-                            text = "Search dramas, actors...",
+                            text = "Search dramas, tags, creators...",
                             style = MaterialTheme.typography.bodyLarge,
-                            color = auraColors.textMuted
+                            color = auraColors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     singleLine = true,
@@ -257,8 +260,8 @@ fun SearchScreen(
                 LazyColumn(
                     state = exploreListState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = navBottomPadding + 128.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                 // Recent Searches (shown only when non-empty)
                 if (uiState.searchHist.isNotEmpty()) {
@@ -355,254 +358,285 @@ fun SearchScreen(
                     }
                 }
 
-                // Trending Searches White Card with Stacked Pill Rows (01..06)
+                // Trending Searches Unified Card with Clean Hairline-Divided Rows (01..06)
                 item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(26.dp))
-                            .background(auraColors.surface1)
-                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(26.dp))
-                            .padding(18.dp)
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = auraColors.surface1,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 1.5.dp,
+                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.LocalFireDepartment,
-                                    contentDescription = null,
-                                    tint = auraColors.accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Trending Searches",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = auraColors.textPrimary
-                                )
-                            }
-                            IconButton(
-                                onClick = { viewModel.refreshTrendingSearches() },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("refresh_trending_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Refresh trending",
-                                    tint = auraColors.textSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        val hotItems = remember(
-                            uiState.hotSearches,
-                            uiState.rankingItems,
-                            uiState.homeCatalog
-                        ) {
-                            when {
-                                uiState.hotSearches.isNotEmpty() -> uiState.hotSearches.take(6)
-                                uiState.rankingItems.isNotEmpty() -> uiState.rankingItems.take(6).map { r ->
-                                    com.aurastream.app.data.HotSearchVideo(
-                                        videoId = r.videoId,
-                                        title = r.title,
-                                        plays = if (r.playCount > 0) "${r.playCount}" else ""
-                                    )
-                                }
-                                else -> uiState.homeCatalog.take(6).map { c ->
-                                    com.aurastream.app.data.HotSearchVideo(
-                                        videoId = c.id,
-                                        title = c.title,
-                                        plays = if (c.hot > 0) "${c.hot}" else ""
-                                    )
-                                }
-                            }
-                        }
-                        if (hotItems.isEmpty()) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
+                                    .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "No trending titles loaded yet.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = auraColors.textMuted
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                TextButton(
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(auraColors.accentSoft),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.LocalFireDepartment,
+                                            contentDescription = null,
+                                            tint = auraColors.accent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Trending Searches",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                }
+                                IconButton(
                                     onClick = { viewModel.refreshTrendingSearches() },
-                                    modifier = Modifier.testTag("retry_trending_button")
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("refresh_trending_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Refresh trending",
+                                        tint = auraColors.textSecondary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+
+                            val hotItems = remember(
+                                uiState.hotSearches,
+                                uiState.rankingItems,
+                                uiState.homeCatalog
+                            ) {
+                                when {
+                                    uiState.hotSearches.isNotEmpty() -> uiState.hotSearches.take(6)
+                                    uiState.rankingItems.isNotEmpty() -> uiState.rankingItems.take(6).map { r ->
+                                        com.aurastream.app.data.HotSearchVideo(
+                                            videoId = r.videoId,
+                                            title = r.title,
+                                            plays = if (r.playCount > 0) "${r.playCount}" else ""
+                                        )
+                                    }
+                                    else -> uiState.homeCatalog.take(6).map { c ->
+                                        com.aurastream.app.data.HotSearchVideo(
+                                            videoId = c.id,
+                                            title = c.title,
+                                            plays = if (c.hot > 0) "${c.hot}" else ""
+                                        )
+                                    }
+                                }
+                            }
+                            if (hotItems.isEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "Retry",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = auraColors.accent
+                                        text = "No trending titles loaded yet.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textSecondary
                                     )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    TextButton(
+                                        onClick = { viewModel.refreshTrendingSearches() },
+                                        modifier = Modifier.testTag("retry_trending_button")
+                                    ) {
+                                        Text(
+                                            text = "Retry",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.accent
+                                        )
+                                    }
                                 }
-                            }
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                hotItems.forEachIndexed { idx, hot ->
-                                    val rank = idx + 1
-                                    val rankLabel = String.format(java.util.Locale.US, "%02d", rank)
-                                    val badgeBg = when (rank) {
-                                        1 -> Color(0x28F59E0B)
-                                        2 -> Color(0x2694A3B8)
-                                        3 -> Color(0x26D97706)
-                                        else -> auraColors.surface3
-                                    }
-                                    val rankColor = when (rank) {
-                                        1 -> Color(0xFFF59E0B)
-                                        2 -> if (auraColors.isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
-                                        3 -> Color(0xFFD97706)
-                                        else -> auraColors.textSecondary
-                                    }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    hotItems.forEachIndexed { idx, hot ->
+                                        val rank = idx + 1
+                                        val rankLabel = String.format(java.util.Locale.US, "%02d", rank)
+                                        val badgeBg = when (rank) {
+                                            1 -> Color(0x28F59E0B)
+                                            2 -> Color(0x2264748B)
+                                            3 -> Color(0x22D97706)
+                                            else -> Color.Transparent
+                                        }
+                                        val rankColor = when (rank) {
+                                            1 -> Color(0xFFD97706)
+                                            2 -> if (auraColors.isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
+                                            3 -> Color(0xFFB45309)
+                                            else -> auraColors.textMuted
+                                        }
+                                        val cleanPlays = hot.plays.trim()
 
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .background(auraColors.surface2)
-                                            .border(
-                                                width = if (rank <= 3) 0.9.dp else 0.7.dp,
-                                                color = if (rank == 1) auraColors.accent.copy(alpha = 0.42f) else auraColors.borderSubtle,
-                                                shape = RoundedCornerShape(16.dp)
-                                            )
-                                            .clickable {
-                                                focusManager.clearFocus()
-                                                keyboardController?.hide()
-                                                val rankMatch = uiState.rankingItems.firstOrNull { it.videoId == hot.videoId }
-                                                val card = uiState.knownVideos[hot.videoId]
-                                                    ?: uiState.homeCatalog.firstOrNull { it.id == hot.videoId }
-                                                    ?: uiState.shortDramas.firstOrNull { it.id == hot.videoId }
-                                                    ?: uiState.animeDramas.firstOrNull { it.id == hot.videoId }
-                                                    ?: rankMatch?.let { r ->
-                                                        VideoCard(
-                                                            id = r.videoId,
-                                                            title = r.title,
-                                                            cover = r.cover,
-                                                            score = r.score,
-                                                            hot = r.playCount,
-                                                            tags = r.tags,
-                                                            episodeCount = r.episodeCount,
-                                                            totalEpisodes = r.episodeCount,
-                                                            isFinished = r.isFinished
-                                                        )
-                                                    }
-                                                    ?: if (hot.videoId > 0) {
-                                                        VideoCard(
-                                                            id = hot.videoId,
-                                                            title = hot.title,
-                                                            cover = ""
-                                                        )
-                                                    } else null
-                                                if (card != null) {
-                                                    val feed = if (uiState.homeCatalog.any { it.id == card.id }) {
-                                                        uiState.homeCatalog
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 52.dp)
+                                                .clickable {
+                                                    focusManager.clearFocus()
+                                                    keyboardController?.hide()
+                                                    val rankMatch = uiState.rankingItems.firstOrNull { it.videoId == hot.videoId }
+                                                    val card = uiState.knownVideos[hot.videoId]
+                                                        ?: uiState.homeCatalog.firstOrNull { it.id == hot.videoId }
+                                                        ?: uiState.shortDramas.firstOrNull { it.id == hot.videoId }
+                                                        ?: uiState.animeDramas.firstOrNull { it.id == hot.videoId }
+                                                        ?: rankMatch?.let { r ->
+                                                            VideoCard(
+                                                                id = r.videoId,
+                                                                title = r.title,
+                                                                cover = r.cover,
+                                                                score = r.score,
+                                                                hot = r.playCount,
+                                                                tags = r.tags,
+                                                                episodeCount = r.episodeCount,
+                                                                totalEpisodes = r.episodeCount,
+                                                                isFinished = r.isFinished
+                                                            )
+                                                        }
+                                                        ?: if (hot.videoId > 0) {
+                                                            VideoCard(
+                                                                id = hot.videoId,
+                                                                title = hot.title,
+                                                                cover = ""
+                                                            )
+                                                        } else null
+                                                    if (card != null) {
+                                                        val feed = if (uiState.homeCatalog.any { it.id == card.id }) {
+                                                            uiState.homeCatalog
+                                                        } else {
+                                                            listOf(card) + uiState.homeCatalog
+                                                        }
+                                                        viewModel.openDramaInFeed(card, feed)
                                                     } else {
-                                                        listOf(card) + uiState.homeCatalog
+                                                        searchTab = "dramas"
+                                                        viewModel.submitSearch(hot.title)
                                                     }
-                                                    viewModel.openDramaInFeed(card, feed)
-                                                } else {
-                                                    searchTab = "dramas"
-                                                    viewModel.submitSearch(hot.title)
+                                                }
+                                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(30.dp)
+                                                    .height(24.dp)
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .background(badgeBg),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = rankLabel,
+                                                    fontFamily = JetBrainsMono,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = if (rank <= 3) FontWeight.ExtraBold else FontWeight.Bold,
+                                                    color = rankColor
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = hot.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = if (rank <= 3) FontWeight.Bold else FontWeight.SemiBold,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (cleanPlays.isNotEmpty()) {
+                                                    Spacer(modifier = Modifier.height(1.dp))
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.PlayArrow,
+                                                            contentDescription = null,
+                                                            tint = auraColors.textMuted,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(2.dp))
+                                                        Text(
+                                                            text = "$cleanPlays plays",
+                                                            fontFamily = JetBrainsMono,
+                                                            fontSize = 10.5.sp,
+                                                            color = auraColors.textSecondary
+                                                        )
+                                                    }
                                                 }
                                             }
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .width(32.dp)
-                                                .height(24.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(badgeBg),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = rankLabel,
-                                                fontFamily = JetBrainsMono,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                color = rankColor
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = hot.title,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = auraColors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Spacer(modifier = Modifier.width(8.dp))
                                             Icon(
-                                                imageVector = Icons.Default.PlayArrow,
+                                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                                 contentDescription = null,
                                                 tint = auraColors.textMuted,
-                                                modifier = Modifier.size(13.dp)
+                                                modifier = Modifier.size(18.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text(
-                                                text = if (hot.plays.isNotBlank()) "${hot.plays} plays" else "Trending",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = auraColors.textSecondary
+                                        }
+                                        if (idx < hotItems.lastIndex) {
+                                            androidx.compose.material3.HorizontalDivider(
+                                                modifier = Modifier.padding(start = 58.dp, end = 16.dp),
+                                                thickness = 0.6.dp,
+                                                color = auraColors.borderSubtle.copy(alpha = 0.72f)
                                             )
                                         }
                                     }
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = auraColors.textMuted,
-                                        modifier = Modifier.size(18.dp)
-                                    )
                                 }
-                            }
                             }
                         }
                     }
                 }
 
-                // Trending Genres White Card with "Full Rankings >" link & pill chips
+                // Trending Genres Card with "All Genres >" link & pill chips
                 item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(26.dp))
-                            .background(auraColors.surface1)
-                            .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(26.dp))
-                            .padding(18.dp)
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = auraColors.surface1,
+                        shadowElevation = if (auraColors.isDark) 0.dp else 1.5.dp,
+                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp)
+                        ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Style,
-                                    contentDescription = null,
-                                    tint = auraColors.accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(auraColors.accentSoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Style,
+                                        contentDescription = null,
+                                        tint = auraColors.accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
                                 Text(
                                     text = "Trending Genres",
-                                    style = MaterialTheme.typography.titleLarge,
+                                    style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = auraColors.textPrimary
                                 )
@@ -632,7 +666,7 @@ fun SearchScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
                         val flatTags = remember(uiState.tagGroups) {
                             uiState.tagGroups.flatMap { it.tags }
@@ -692,11 +726,12 @@ fun SearchScreen(
                                             style = MaterialTheme.typography.labelLarge,
                                             fontWeight = FontWeight.Medium,
                                             color = auraColors.textPrimary,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                            modifier = Modifier.padding(horizontal = 15.dp, vertical = 9.dp)
                                         )
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -786,7 +821,7 @@ fun SearchScreen(
                             LazyColumn(
                                 state = resultListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 128.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(
@@ -882,11 +917,12 @@ fun SearchScreen(
                             LazyColumn(
                                 state = postListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 128.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(uniqueSearchPosts, key = { it.id }) { post ->
                                     val postAuthorName = post.author.name.ifBlank { "AuraStream Studio" }
+                                    val galleryCount = post.galleryImages.size
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -901,15 +937,29 @@ fun SearchScreen(
                                             .padding(12.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        DecryptingCoverImage(
-                                            coverUrl = post.cover,
-                                            title = post.title,
-                                            seedId = post.id,
-                                            maxDecodeDimensionPx = 280,
+                                        Box(
                                             modifier = Modifier
                                                 .size(64.dp)
                                                 .clip(RoundedCornerShape(10.dp))
-                                        )
+                                        ) {
+                                            DecryptingCoverImage(
+                                                coverUrl = post.cover,
+                                                title = post.title,
+                                                seedId = post.id,
+                                                maxDecodeDimensionPx = 280,
+                                                contentAlignment = Alignment.TopCenter,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                            if (post.hasVideo || galleryCount > 1) {
+                                                CommunityMediaBadge(
+                                                    isVideo = post.hasVideo,
+                                                    photoCount = galleryCount,
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(3.dp)
+                                                )
+                                            }
+                                        }
                                         Spacer(modifier = Modifier.width(12.dp))
                                         Column(modifier = Modifier.weight(1f)) {
                                             Row(
@@ -945,9 +995,15 @@ fun SearchScreen(
                                                     )
                                                 }
                                             }
+                                            val safePostTitle = remember(post.id, post.title) {
+                                                formatCommunityCardTitle(post)
+                                            }
+                                            val safePostDesc = remember(post.desc) {
+                                                formatCommunityCardDesc(post.desc)
+                                            }
                                             Spacer(modifier = Modifier.height(2.dp))
                                             Text(
-                                                text = post.title,
+                                                text = safePostTitle,
                                                 style = MaterialTheme.typography.titleSmall,
                                                 color = auraColors.textPrimary,
                                                 maxLines = 1,
@@ -955,7 +1011,7 @@ fun SearchScreen(
                                             )
                                             Spacer(modifier = Modifier.height(4.dp))
                                             Text(
-                                                text = post.desc,
+                                                text = safePostDesc,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = auraColors.textSecondary,
                                                 maxLines = 2,

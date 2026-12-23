@@ -1252,11 +1252,16 @@ internal fun AuraViewModel.startSleepTimerImpl(minutes: Int) {
 }
 
 internal fun mergePostDetailsImpl(base: PostItem, remote: PostItem): PostItem {
+    val mergedCover = remote.cover.ifBlank { base.cover }
+    val mergedImages = (listOf(mergedCover) + remote.images + base.images)
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
     return base.copy(
         title = remote.title.ifBlank { base.title },
         desc = remote.desc.ifBlank { base.desc },
         content = remote.content.ifBlank { base.content },
-        cover = remote.cover.ifBlank { base.cover },
+        cover = mergedCover,
         tags = remote.tags.ifEmpty { base.tags },
         hot = maxOf(base.hot, remote.hot),
         videoUrl = remote.videoUrl.ifBlank { base.videoUrl },
@@ -1265,7 +1270,8 @@ internal fun mergePostDetailsImpl(base: PostItem, remote: PostItem): PostItem {
         likeCount = maxOf(base.likeCount, remote.likeCount),
         commentCount = maxOf(base.commentCount, remote.commentCount),
         collectCount = maxOf(base.collectCount, remote.collectCount),
-        createdAt = remote.createdAt.ifBlank { base.createdAt }
+        createdAt = remote.createdAt.ifBlank { base.createdAt },
+        images = mergedImages
     )
 }
 
@@ -1332,7 +1338,10 @@ internal suspend fun AuraViewModel.resolveCommunityPostTargetImpl(post: PostItem
         return card to null
     }
     val cleanTitle = resolved.title.trim()
-    if (cleanTitle.length >= 2) {
+    val canSearchByTitle = cleanTitle.length >= 2 &&
+        !cleanTitle.startsWith("Chinese Article #", ignoreCase = true) &&
+        !DramaTranslator.looksLikeUntranslatedPinyinWall(cleanTitle)
+    if (canSearchByTitle) {
         val normalizedTarget = cleanTitle.lowercase(Locale.ROOT)
         val candidates = runSuspendCatching { api.searchVideos(cleanTitle) }.getOrDefault(emptyList())
         val matched = candidates.firstOrNull { candidate ->

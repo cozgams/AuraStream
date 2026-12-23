@@ -118,7 +118,9 @@ object DramaTranslator {
         "黄瓜短剧" to "Emerald Short Drama",
         "冬情" to "Winter Passion",
         "妈妈陪儿高考" to "Mom Accompanies Son to College Exam",
+        "妈妈陪儿子高考" to "Mom Accompanies Son to College Exam",
         "陪儿高考" to "Accompanying Son to College Exam",
+        "陪儿子高考" to "Accompanying Son to College Exam",
         "艳风流" to "Passionate Romance",
         "恨风流" to "Bitter Romance",
         "风流" to "Passionate Romance",
@@ -141,7 +143,7 @@ object DramaTranslator {
         Regex("冬情") to "Winter Passion ",
         Regex("妈妈") to "Mom ",
         Regex("母亲") to "Mother ",
-        Regex("陪儿") to "Accompanies Son ",
+        Regex("陪儿子|陪儿") to "Accompanies Son ",
         Regex("高考") to "College Exam ",
         Regex("宁负苍天不负卿") to "Defying Heaven for You ",
         Regex("苍天") to "Heaven ",
@@ -436,7 +438,20 @@ object DramaTranslator {
         "双男主" to "Dual Male Leads",
         "双女主" to "Dual Female Leads",
         "暗黑" to "Dark Thriller",
-        "脑洞" to "Sci-Fi Twist"
+        "脑洞" to "Sci-Fi Twist",
+        "性转" to "Gender Swap",
+        "百合" to "Girls' Love",
+        "耽美" to "Boys' Love",
+        "女强" to "Strong Heroine",
+        "男频" to "Action",
+        "女频" to "Romance",
+        "虐渣" to "Revenge",
+        "校园恋爱" to "Campus Romance",
+        "都市异能" to "Urban Superpowers",
+        "现代言情" to "Modern Romance",
+        "古代言情" to "Historical Romance",
+        "乡村" to "Village",
+        "海岛" to "Island"
     )
 
     private val KNOWN_AUTHORS = mapOf(
@@ -627,6 +642,36 @@ object DramaTranslator {
         return base
     }
 
+    const val UNTRANSLATED_ARTICLE_NOTICE =
+        "Original article text is in Chinese. An offline English translation is not yet available."
+
+    private val COMMON_ENGLISH_STOPWORDS = setOf(
+        "the", "and", "to", "of", "in", "is", "it", "for", "with", "on", "at", "by",
+        "from", "this", "that", "was", "are", "be", "as", "you", "she", "he", "his",
+        "her", "they", "will", "have", "has", "had", "not", "but", "or", "an", "can", "all"
+    )
+
+    fun looksLikeUntranslatedPinyinWall(text: String): Boolean {
+        val tokens = text.trim()
+            .split(WHITESPACE_REGEX)
+            .map { it.trim { ch -> !ch.isLetter() } }
+            .filter { it.length >= 2 }
+        if (tokens.size < 14) return false
+        var titleCased = 0
+        var stopwords = 0
+        for (token in tokens) {
+            if (token[0].isUpperCase() && token.drop(1).all { it.isLowerCase() }) {
+                titleCased++
+            }
+            if (token.lowercase(Locale.ROOT) in COMMON_ENGLISH_STOPWORDS) {
+                stopwords++
+            }
+        }
+        val titleRatio = titleCased.toFloat() / tokens.size.toFloat()
+        val stopRatio = stopwords.toFloat() / tokens.size.toFloat()
+        return titleRatio >= 0.85f && stopRatio <= 0.08f
+    }
+
     fun formatDramaDesc(rawDesc: String?): String {
         if (rawDesc.isNullOrBlank()) return ""
         val plain = stripHtmlToCleanText(stripEmojis(rawDesc))
@@ -635,9 +680,22 @@ object DramaTranslator {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (paragraphs.size > 1) {
-            return paragraphs.mapNotNull { para ->
+            val formatted = paragraphs.mapNotNull { para ->
                 formatSingleDescParagraph(para).takeIf { it.isNotBlank() }
-            }.joinToString("\n\n")
+            }
+            val collapsed = mutableListOf<String>()
+            var addedNotice = false
+            for (item in formatted) {
+                if (item == UNTRANSLATED_ARTICLE_NOTICE) {
+                    if (!addedNotice) {
+                        collapsed.add(item)
+                        addedNotice = true
+                    }
+                } else {
+                    collapsed.add(item)
+                }
+            }
+            return collapsed.joinToString("\n\n")
         }
         return formatSingleDescParagraph(plain)
     }
@@ -660,13 +718,30 @@ object DramaTranslator {
         val remainingCjk = CJK_REGEX.findAll(translated).count()
         val totalCjk = CJK_REGEX.findAll(desc).count().coerceAtLeast(1)
         val fallback = if (remainingCjk.toFloat() / totalCjk.toFloat() > 0.55f) {
-            buildInstantTitleFallback(translated, alreadyKeywordMapped = true)
+            if (totalCjk >= 24 && estimateCharCoverage(translated, totalCjk) < 0.55f) {
+                UNTRANSLATED_ARTICLE_NOTICE
+            } else {
+                buildInstantTitleFallback(translated, alreadyKeywordMapped = true)
+            }
         } else {
             cleanPunctuation(CJK_REGEX.replace(translated, " "))
         }
         memoPut(fallbackDescMemo, desc, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, desc, fallback)
         return fallback
+    }
+
+    private fun estimateCharCoverage(phraseMappedText: String, originalTotalCjk: Int): Float {
+        if (originalTotalCjk <= 0) return 1f
+        val remainingMatches = CJK_REGEX.findAll(phraseMappedText).toList()
+        var matched = originalTotalCjk - remainingMatches.size
+        for (match in remainingMatches) {
+            val ch = match.value.firstOrNull() ?: continue
+            if (CHAR_MAP.containsKey(ch) || ch in STOPWORD_CHARS) {
+                matched++
+            }
+        }
+        return matched.toFloat() / originalTotalCjk.toFloat()
     }
 
     fun formatCommentText(rawText: String?): String {
@@ -845,7 +920,11 @@ object DramaTranslator {
         }
 
         // Avoid awkward half-pinyin + partial literal word mashups (e.g. "Hui Fu Shu Shi Zhong Qi Mortal Life"):
-        // when semantic coverage is low, emit clean full transliteration.
+        // for very long low-coverage headlines (e.g. untranslated Chinese gossip articles), avoid a raw Pinyin wall.
+        if (!alreadyKeywordMapped && totalCjk >= 20 && coverage < 0.45f) {
+            val shortCode = (title.hashCode().toLong() and 0xFFFFL).toString(16).uppercase(Locale.ROOT).padStart(4, '0')
+            return "Chinese Article #$shortCode"
+        }
         val pinyin = collapseDuplicateWords(transliterateHanToLatin(title))
         if (pinyin.isNotEmpty() && !CJK_REGEX.containsMatchIn(pinyin)) {
             return pinyin

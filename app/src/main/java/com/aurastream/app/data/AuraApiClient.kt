@@ -1391,7 +1391,7 @@ object AuraApiClient {
                 ?: remote.optJSONObject("post")
                 ?: remote.optJSONObject("item")
                 ?: remote
-            val parsed = parsePostItemJson(obj) ?: return@coalesceInFlight null
+            val parsed = parsePostItemJson(obj, fallbackId = postId) ?: return@coalesceInFlight null
             putMemoryCache(cacheKey, 5 * 60 * 1000L, parsed)
             parsed
         }
@@ -1433,8 +1433,12 @@ object AuraApiClient {
                     item.optInt("drama_id", item.optJSONObject("video")?.optInt("id", 0) ?: 0)
                 )
                 val rawTitle = item.cleanStr("title", "keyword", "word", "name")
-                val title = DramaTranslator.formatDramaTag(rawTitle).ifBlank {
+                val title = if (vid > 0) {
                     DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                } else {
+                    DramaTranslator.formatDramaTag(rawTitle).ifBlank {
+                        DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                    }
                 }
                 if (title.isBlank()) continue
                 val plays = item.optInt("play_count", item.optInt("hot", item.optInt("heat", item.optInt("views", 0))))

@@ -37,6 +37,7 @@ import android.graphics.Bitmap
 import android.media.ExifInterface
 import android.view.TextureView
 import com.aurastream.app.data.AuraApiClient
+import com.aurastream.app.data.parsePostItemJson
 import com.aurastream.app.data.ProxyMode
 import com.aurastream.app.ui.components.ProfileAvatarColorPreset
 import com.aurastream.app.ui.components.ProfileAvatarPreset
@@ -4793,4 +4794,122 @@ class EngineReliabilityAndUiHardeningTest {
             vm.lastWorkerProgressMs.isEmpty()
         )
     }
+
+    @Test
+    fun dramaTranslator_mapsMissingTagsAndSuppressesRawPinyinWalls() {
+        assertEquals("Gender Swap", com.aurastream.app.data.DramaTranslator.formatDramaTag("性转"))
+        assertEquals(
+            "Mom Accompanies Son to College Exam",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("妈妈陪儿子高考")
+        )
+
+        val longRawHeadline = "抖音网红直播事故突发曝光哭求删视频全网热议翻车实锤事件始末"
+        val formattedTitle = com.aurastream.app.data.DramaTranslator.formatDramaTitle(longRawHeadline)
+        assertTrue(
+            "Long low-coverage headline must become concise Chinese Article label, got: $formattedTitle",
+            formattedTitle.startsWith("Chinese Article #")
+        )
+
+        val longRawArticle =
+            "昨天晚上直播间突发尴尬状况引发大量围观讨论网友纷纷截图转发引起热议当事人至今没有正面回应" +
+                "\n\n" +
+                "事件持续发酵相关话题热度不断攀升不少博主发布评论视频分析来龙去脉大家都在等待后续声明"
+        val formattedDesc = com.aurastream.app.data.DramaTranslator.formatDramaDesc(longRawArticle)
+        assertEquals(com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE, formattedDesc)
+
+        val cachedPinyinWall =
+            "Dou Yin Nu Shen Nie Xiao Yu Zhi Bo Shi Gu Lu Dian Bai Hu Bao Liao Shi Chui Ku Qiu Shan Shi Pin Beng Ta Fan Cha"
+        assertTrue(com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(cachedPinyinWall))
+
+        val normalEnglish =
+            "After returning to the city, she uncovers a secret conspiracy behind her family's collapse and vows to reclaim everything she lost."
+        assertFalse(com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(normalEnglish))
+    }
+
+    @Test
+    fun parsePostItemJson_extractsMultiImageGalleriesVideosAfterImagesAndFallbackId() {
+        val rawJson = org.json.JSONObject(
+            """
+            {
+              "title": "Behind The Scenes Set Photos",
+              "desc": "Gallery teaser",
+              "content": "<p>Frame 1</p><img src=\"https:\/\/cdn.example.com\/gallery\/html1.jpg\" /><img src='https://cdn.example.com/gallery/html2.webp' />",
+              "images": [
+                "https:\/\/cdn.example.com\/gallery\/arr1.jpg",
+                "https://cdn.example.com/gallery/html1.jpg"
+              ],
+              "media": [
+                {
+                  "type": "image",
+                  "url": "https://cdn.example.com/gallery/media_img.png"
+                },
+                {
+                  "type": "video",
+                  "video_url": "https:\/\/cdn.example.com\/video\/clip.m3u8",
+                  "cover": "https://cdn.example.com/gallery/video_thumb.jpg"
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val parsed = with(AuraApiClient) { parsePostItemJson(rawJson, fallbackId = 4321) }
+        assertNotNull(parsed)
+        val post = parsed!!
+        assertEquals(4321, post.id)
+        assertTrue(post.hasVideo)
+        assertEquals("https://cdn.example.com/video/clip.m3u8", post.videoUrl)
+        assertTrue(
+            "Expected cover fallback to first extracted image, got: ${post.cover}",
+            post.cover.isNotBlank() && post.cover.startsWith("https://cdn.example.com/gallery/")
+        )
+        val gallery = post.galleryImages
+        assertTrue(gallery.contains("https://cdn.example.com/gallery/arr1.jpg"))
+        assertTrue(gallery.contains("https://cdn.example.com/gallery/media_img.png"))
+        assertTrue(gallery.contains("https://cdn.example.com/gallery/html1.jpg"))
+        assertTrue(gallery.contains("https://cdn.example.com/gallery/html2.webp"))
+        assertEquals(
+            "Duplicate image URLs should be removed in galleryImages",
+            gallery.distinct().size,
+            gallery.size
+        )
+    }
+
+    @Test
+    fun mergePostDetailsImpl_preservesAndDeduplicatesGalleryImages() {
+        val base = com.aurastream.app.data.PostItem(
+            id = 77,
+            title = "Photo Thread",
+            desc = "Base desc",
+            content = "Base content",
+            cover = "https://cdn.example.com/p1.jpg",
+            tags = listOf("Gallery"),
+            hot = 120,
+            images = listOf("https://cdn.example.com/p1.jpg", "https://cdn.example.com/p2.jpg")
+        )
+        val remote = com.aurastream.app.data.PostItem(
+            id = 77,
+            title = "Photo Thread Extended",
+            desc = "Remote desc",
+            content = "Remote content",
+            cover = "https://cdn.example.com/p0.jpg",
+            tags = listOf("Gallery", "BTS"),
+            hot = 250,
+            videoUrl = "https://cdn.example.com/reel.mp4",
+            images = listOf("https://cdn.example.com/p2.jpg", "https://cdn.example.com/p3.jpg")
+        )
+        val merged = com.aurastream.app.ui.mergePostDetailsImpl(base, remote)
+        assertEquals("https://cdn.example.com/p0.jpg", merged.cover)
+        assertEquals("https://cdn.example.com/reel.mp4", merged.videoUrl)
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/p0.jpg",
+                "https://cdn.example.com/p2.jpg",
+                "https://cdn.example.com/p3.jpg",
+                "https://cdn.example.com/p1.jpg"
+            ),
+            merged.images
+        )
+        assertEquals(4, merged.galleryImages.size)
+    }
 }
+

@@ -61,39 +61,39 @@ enum class ProfileAvatarColorPreset(
 ) {
     OCEAN(
         hex = "#2563EB",
-        label = "Ocean",
-        ringColors = listOf(Color(0xFF38BDF8), Color(0xFF2563EB), Color(0xFF6366F1)),
-        fillColors = listOf(Color(0xFF0EA5E9), Color(0xFF2563EB))
+        label = "Sapphire",
+        ringColors = listOf(Color(0xFF60A5FA), Color(0xFF2563EB), Color(0xFF1E3A8A)),
+        fillColors = listOf(Color(0xFF1D4ED8), Color(0xFF0F172A))
     ),
     VIOLET(
         hex = "#7C3AED",
-        label = "Violet",
-        ringColors = listOf(Color(0xFFA78BFA), Color(0xFF7C3AED), Color(0xFFEC4899)),
-        fillColors = listOf(Color(0xFF8B5CF6), Color(0xFFEC4899))
+        label = "Amethyst",
+        ringColors = listOf(Color(0xFFC4B5FD), Color(0xFF7C3AED), Color(0xFF4C1D95)),
+        fillColors = listOf(Color(0xFF6D28D9), Color(0xFF1E1B4B))
     ),
     EMERALD(
         hex = "#059669",
         label = "Emerald",
-        ringColors = listOf(Color(0xFF34D399), Color(0xFF10B981), Color(0xFF0EA5E9)),
-        fillColors = listOf(Color(0xFF10B981), Color(0xFF0D9488))
+        ringColors = listOf(Color(0xFF6EE7B7), Color(0xFF059669), Color(0xFF064E3B)),
+        fillColors = listOf(Color(0xFF047857), Color(0xFF022C22))
     ),
     CORAL(
         hex = "#EA580C",
-        label = "Coral",
-        ringColors = listOf(Color(0xFFFB923C), Color(0xFFF97316), Color(0xFFEC4899)),
-        fillColors = listOf(Color(0xFFF97316), Color(0xFFE11D48))
+        label = "Bronze",
+        ringColors = listOf(Color(0xFFFDBA74), Color(0xFFEA580C), Color(0xFF7C2D12)),
+        fillColors = listOf(Color(0xFFC2410C), Color(0xFF431407))
     ),
     AMBER(
         hex = "#D97706",
         label = "Gold",
-        ringColors = listOf(Color(0xFFFBBF24), Color(0xFFF59E0B), Color(0xFFEA580C)),
-        fillColors = listOf(Color(0xFFF59E0B), Color(0xFFD97706))
+        ringColors = listOf(Color(0xFFFDE68A), Color(0xFFD97706), Color(0xFF78350F)),
+        fillColors = listOf(Color(0xFFB45309), Color(0xFF451A03))
     ),
     ROSE(
         hex = "#E11D48",
-        label = "Rose",
-        ringColors = listOf(Color(0xFFFB7185), Color(0xFFE11D48), Color(0xFF8B5CF6)),
-        fillColors = listOf(Color(0xFFF43F5E), Color(0xFF8B5CF6))
+        label = "Crimson",
+        ringColors = listOf(Color(0xFFFDA4AF), Color(0xFFE11D48), Color(0xFF881337)),
+        fillColors = listOf(Color(0xFFBE123C), Color(0xFF4C0519))
     );
 
     companion object {
@@ -114,7 +114,7 @@ enum class ProfileAvatarPreset(
     val label: String,
     val icon: ImageVector?
 ) {
-    STUDIO("preset:studio", "3D Studio", null),
+    STUDIO("preset:studio", "Studio", null),
     INITIALS("preset:initials", "Monogram", null),
     CINEMA("preset:cinema", "Cinema", Icons.Default.MovieFilter),
     STAR("preset:star", "Spark", Icons.Default.AutoAwesome),
@@ -390,15 +390,28 @@ fun AuraProfileAvatar(
     val fillBrush = remember(palette) {
         Brush.linearGradient(palette.fillColors)
     }
-    val ringPadding = if (size >= 64.dp) 3.dp else 2.2.dp
-    val gapPadding = if (size >= 64.dp) 2.5.dp else 1.8.dp
-    val badgeSize = if (size >= 64.dp) 24.dp else 20.dp
+    val ringPadding = when {
+        size >= 80.dp -> 2.8.dp
+        size >= 64.dp -> 2.4.dp
+        else -> 1.8.dp
+    }
+    val gapPadding = when {
+        size >= 80.dp -> 2.6.dp
+        size >= 64.dp -> 2.2.dp
+        else -> 1.6.dp
+    }
+    val badgeSize = when {
+        size >= 80.dp -> 28.dp
+        size >= 64.dp -> 24.dp
+        else -> 20.dp
+    }
+    val innerRimColor = Color.White.copy(alpha = if (auraColors.isDark) 0.14f else 0.45f)
 
     Box(modifier = modifier.size(size)) {
         Surface(
             shape = CircleShape,
             color = Color.Transparent,
-            shadowElevation = if (auraColors.isDark) 2.dp else 6.dp,
+            shadowElevation = if (auraColors.isDark) 4.dp else 8.dp,
             modifier = Modifier.fillMaxSize()
         ) {
             Box(
@@ -408,9 +421,10 @@ fun AuraProfileAvatar(
                     .background(ringBrush)
                     .padding(ringPadding)
                     .clip(CircleShape)
-                    .background(if (auraColors.isDark) auraColors.background else Color.White)
+                    .background(if (auraColors.isDark) auraColors.surface1 else Color.White)
                     .padding(gapPadding)
-                    .clip(CircleShape),
+                    .clip(CircleShape)
+                    .border(0.7.dp, innerRimColor, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 val loadedPhoto = customBitmap?.takeUnless { it.isRecycled }
@@ -438,17 +452,17 @@ fun AuraProfileAvatar(
                                 .fillMaxSize()
                                 .background(fillBrush)
                                 .drawBehind {
-                                    // Subtle top-left specular glow for luminous depth
-                                    val glowRadius = this.size.width * 0.65f
+                                    // Subtle soft top studio sheen for refined depth
+                                    val glowRadius = this.size.width * 0.72f
                                     if (glowRadius > 0f) {
                                         drawCircle(
                                             brush = Brush.radialGradient(
-                                                colors = listOf(Color.White.copy(alpha = 0.34f), Color.Transparent),
-                                                center = Offset(this.size.width * 0.28f, this.size.height * 0.24f),
+                                                colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                                                center = Offset(this.size.width * 0.30f, this.size.height * 0.20f),
                                                 radius = glowRadius
                                             ),
                                             radius = glowRadius,
-                                            center = Offset(this.size.width * 0.28f, this.size.height * 0.24f)
+                                            center = Offset(this.size.width * 0.30f, this.size.height * 0.20f)
                                         )
                                     }
                                 },
@@ -459,17 +473,17 @@ fun AuraProfileAvatar(
                                 Icon(
                                     imageVector = iconVec,
                                     contentDescription = "$displayName avatar",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(size * 0.42f)
+                                    tint = Color.White.copy(alpha = 0.96f),
+                                    modifier = Modifier.size(size * 0.40f)
                                 )
                             } else {
                                 Text(
                                     text = monogram,
                                     style = MaterialTheme.typography.titleLarge,
-                                    fontSize = (size.value * 0.33f).sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.5.sp,
-                                    color = Color.White
+                                    fontSize = (size.value * 0.31f).sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp,
+                                    color = Color.White.copy(alpha = 0.98f)
                                 )
                             }
                         }
@@ -479,28 +493,28 @@ fun AuraProfileAvatar(
         }
 
         if (showEditBadge) {
-            Box(
+            Surface(
+                shape = CircleShape,
+                color = if (auraColors.isDark) auraColors.surface1 else Color.White,
+                shadowElevation = if (auraColors.isDark) 2.dp else 4.dp,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .size(badgeSize)
-                    .clip(CircleShape)
-                    .background(if (auraColors.isDark) auraColors.background else Color.White)
-                    .padding(2.dp),
-                contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .padding(2.dp)
                         .clip(CircleShape)
-                        .background(palette.fillColors.first())
-                        .border(0.5.dp, Color.White.copy(alpha = 0.45f), CircleShape),
+                        .background(palette.ringColors[1])
+                        .border(0.6.dp, Color.White.copy(alpha = 0.40f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = if (useCameraBadgeIcon) Icons.Default.CameraAlt else Icons.Default.Edit,
                         contentDescription = "Customize avatar",
                         tint = Color.White,
-                        modifier = Modifier.size(badgeSize * 0.50f)
+                        modifier = Modifier.size(badgeSize * 0.46f)
                     )
                 }
             }

@@ -29,6 +29,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -36,6 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.Author
@@ -128,7 +138,7 @@ fun CategoriesScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 640.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 128.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // Large Editorial Header ("Categories" + "Updated weekly with new series")
@@ -448,19 +458,37 @@ fun CategoriesScreen(
                                         viewModel.pushSubScreen(SubScreen.PostDetail(post))
                                     }
                             ) {
-                                DecryptingCoverImage(
-                                    coverUrl = post.cover,
-                                    title = post.title,
-                                    seedId = post.id,
+                                val cardTitle = remember(post.id, post.title) {
+                                    formatCommunityCardTitle(post)
+                                }
+                                val galleryCount = post.galleryImages.size
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .aspectRatio(0.75f)
                                         .clip(RoundedCornerShape(18.dp))
                                         .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
-                                )
+                                ) {
+                                    DecryptingCoverImage(
+                                        coverUrl = post.cover,
+                                        title = cardTitle,
+                                        seedId = post.id,
+                                        contentAlignment = Alignment.TopCenter,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (post.hasVideo || galleryCount > 1) {
+                                        CommunityMediaBadge(
+                                            isVideo = post.hasVideo,
+                                            photoCount = galleryCount,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(8.dp)
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = post.title,
+                                    text = cardTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = auraColors.textPrimary,
@@ -1836,18 +1864,76 @@ fun CommunityPostsScreen(
                                     )
                                 }
                             }
+                            val cardTitle = remember(post.id, post.title) {
+                                formatCommunityCardTitle(post)
+                            }
+                            val cardDesc = remember(post.desc) {
+                                formatCommunityCardDesc(post.desc)
+                            }
+                            val galleryCount = post.galleryImages.size
+                            if (post.cover.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                                ) {
+                                    DecryptingCoverImage(
+                                        coverUrl = post.cover,
+                                        title = cardTitle,
+                                        seedId = post.id,
+                                        maxDecodeDimensionPx = 640,
+                                        contentAlignment = Alignment.TopCenter,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (post.hasVideo) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.Center)
+                                                .size(46.dp)
+                                                .clip(CircleShape)
+                                                .background(auraColors.accent.copy(alpha = 0.90f))
+                                                .border(1.2.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.PlayArrow,
+                                                contentDescription = "Video thread",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(26.dp)
+                                            )
+                                        }
+                                    }
+                                    if (post.hasVideo || galleryCount > 1) {
+                                        CommunityMediaBadge(
+                                            isVideo = post.hasVideo,
+                                            photoCount = galleryCount,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(8.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = post.title,
+                                text = cardTitle,
                                 style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
                                 color = auraColors.textPrimary
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = post.desc,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = auraColors.textSecondary
-                            )
+                            if (cardDesc.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = cardDesc,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = auraColors.textSecondary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             if (post.tags.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 @OptIn(ExperimentalLayoutApi::class)
@@ -1934,14 +2020,44 @@ fun PostDetailScreen(
         val raw = resolvedPost.createdAt.trim()
         if (raw.length >= 10 && raw[4] == '-' && raw[7] == '-') raw.substring(0, 10) else raw
     }
-    val cleanTitle = remember(resolvedPost.title) {
+    val rawCleanTitle = remember(resolvedPost.title) {
         com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(resolvedPost.title)
             .ifBlank { resolvedPost.title }
     }
-    val cleanBody = remember(resolvedPost.content, resolvedPost.desc) {
+    val rawCleanBody = remember(resolvedPost.content, resolvedPost.desc) {
         val rawBody = resolvedPost.content.ifBlank { resolvedPost.desc }
         com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(rawBody)
     }
+    val isTitlePinyinWall = remember(rawCleanTitle) {
+        com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(rawCleanTitle)
+    }
+    val isBodyPinyinWall = remember(rawCleanBody) {
+        com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(rawCleanBody)
+    }
+    val cleanTitle = remember(rawCleanTitle, isTitlePinyinWall, resolvedPost.id) {
+        if (isTitlePinyinWall) {
+            "Chinese Article #${(resolvedPost.id and 0xFFFF).toString(16).uppercase(Locale.ROOT).padStart(4, '0')}"
+        } else {
+            rawCleanTitle
+        }
+    }
+    val cleanBody = remember(rawCleanBody, isBodyPinyinWall) {
+        if (isBodyPinyinWall) {
+            com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE
+        } else {
+            rawCleanBody
+        }
+    }
+    val galleryImages = remember(resolvedPost.cover, resolvedPost.images) {
+        resolvedPost.galleryImages
+    }
+    var lightboxInitialIndex by remember(post.id) { mutableStateOf<Int?>(null) }
+    val pagerState = rememberPagerState(pageCount = { galleryImages.size.coerceAtLeast(1) })
+    val pagerScope = rememberCoroutineScope()
+
+    val isUntranslatedNotice = isTitlePinyinWall ||
+        isBodyPinyinWall ||
+        cleanBody == com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE
 
     Column(
         modifier = Modifier
@@ -1959,88 +2075,202 @@ fun PostDetailScreen(
         LazyColumn(
             state = postListState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (resolvedPost.cover.isNotBlank()) {
-                item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(216.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .border(1.dp, auraColors.borderSubtle, RoundedCornerShape(18.dp))
-                            .then(
-                                if (hasPlayableVideo) {
-                                    Modifier.clickable { viewModel.watchCommunityPostVideo(resolvedPost) }
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .testTag("post_video_preview_card")
-                    ) {
-                        DecryptingCoverImage(
-                            coverUrl = resolvedPost.cover,
-                            title = cleanTitle,
-                            seedId = resolvedPost.id,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        val previewScrimBrush = remember(auraColors.isDark) {
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    if (auraColors.isDark) Color(0x66090D16) else Color(0x1E1E293B)
-                                )
-                            )
-                        }
+            if (galleryImages.isNotEmpty()) {
+                item(key = "post_media_gallery") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .background(previewScrimBrush)
-                        )
-                        if (hasPlayableVideo) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(56.dp)
-                                    .clip(CircleShape)
-                                    .background(auraColors.accent.copy(alpha = 0.92f))
-                                    .border(1.5.dp, Color.White.copy(alpha = 0.9f), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Play thread video",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(30.dp)
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 10f)
+                                .heightIn(min = 180.dp, max = 270.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .border(0.9.dp, auraColors.borderSubtle, RoundedCornerShape(20.dp))
+                                .testTag("post_video_preview_card")
+                        ) {
+                            if (galleryImages.size > 1) {
+                                HorizontalPager(
+                                    state = pagerState,
+                                    modifier = Modifier.fillMaxSize()
+                                ) { pageIndex ->
+                                    val imgUrl = galleryImages[pageIndex]
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clickable {
+                                                if (hasPlayableVideo && pageIndex == 0) {
+                                                    viewModel.watchCommunityPostVideo(resolvedPost)
+                                                } else {
+                                                    lightboxInitialIndex = pageIndex
+                                                }
+                                            }
+                                    ) {
+                                        DecryptingCoverImage(
+                                            coverUrl = imgUrl,
+                                            title = cleanTitle,
+                                            seedId = resolvedPost.id + pageIndex,
+                                            maxDecodeDimensionPx = 960,
+                                            contentAlignment = Alignment.TopCenter,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable {
+                                            if (hasPlayableVideo) {
+                                                viewModel.watchCommunityPostVideo(resolvedPost)
+                                            } else {
+                                                lightboxInitialIndex = 0
+                                            }
+                                        }
+                                ) {
+                                    DecryptingCoverImage(
+                                        coverUrl = galleryImages.first(),
+                                        title = cleanTitle,
+                                        seedId = resolvedPost.id,
+                                        maxDecodeDimensionPx = 960,
+                                        contentAlignment = Alignment.TopCenter,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                            val previewScrimBrush = remember(auraColors.isDark) {
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        if (auraColors.isDark) Color(0x66090D16) else Color(0x1E1E293B)
+                                    )
                                 )
                             }
-                        }
-                        if (isThreadSavedOffline) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            Box(
                                 modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(10.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color(0xFF059669).copy(alpha = 0.92f))
-                                    .border(0.8.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(50))
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .fillMaxSize()
+                                    .background(previewScrimBrush)
+                            )
+                            if (hasPlayableVideo && (galleryImages.size == 1 || pagerState.currentPage == 0)) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(auraColors.accent.copy(alpha = 0.92f))
+                                        .border(1.5.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = "Play thread video",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                            if (isThreadSavedOffline) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(10.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color(0xFF059669).copy(alpha = 0.92f))
+                                        .border(0.8.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(50))
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.OfflinePin,
+                                        contentDescription = "Saved offline",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "OFFLINE",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            if (galleryImages.size > 1) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(10.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.Black.copy(alpha = 0.68f))
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "${pagerState.currentPage + 1} / ${galleryImages.size}",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            if (!hasPlayableVideo) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(10.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.Black.copy(alpha = 0.62f))
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.OpenInFull,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = "Tap to expand",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+
+                        if (galleryImages.size > 1) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.OfflinePin,
-                                    contentDescription = "Saved offline",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = "OFFLINE",
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
+                                items(galleryImages.size) { index ->
+                                    val selected = pagerState.currentPage == index
+                                    Box(
+                                        modifier = Modifier
+                                            .size(62.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(
+                                                width = if (selected) 2.dp else 0.8.dp,
+                                                color = if (selected) auraColors.accent else auraColors.borderSubtle,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable {
+                                                pagerScope.launch { pagerState.animateScrollToPage(index) }
+                                            }
+                                    ) {
+                                        DecryptingCoverImage(
+                                            coverUrl = galleryImages[index],
+                                            title = "$cleanTitle photo ${index + 1}",
+                                            seedId = resolvedPost.id + index,
+                                            maxDecodeDimensionPx = 220,
+                                            contentAlignment = Alignment.TopCenter,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -2175,7 +2405,7 @@ fun PostDetailScreen(
                             Text(
                                 text = metaParts.joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = auraColors.textMuted,
+                                color = auraColors.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -2217,12 +2447,34 @@ fun PostDetailScreen(
                             .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = if (hasPlayableVideo) "VIDEO THREAD" else "ARTICLE THREAD",
+                            text = when {
+                                hasPlayableVideo -> "VIDEO THREAD"
+                                galleryImages.size > 1 -> "PHOTO GALLERY · ${galleryImages.size}"
+                                galleryImages.size == 1 -> "PHOTO THREAD"
+                                else -> "ARTICLE THREAD"
+                            },
                             fontFamily = JetBrainsMono,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = auraColors.accent
                         )
+                    }
+                    if (isUntranslatedNotice) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(auraColors.surface2)
+                                .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "CHINESE SOURCE",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.textSecondary
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -2230,16 +2482,44 @@ fun PostDetailScreen(
                     text = cleanTitle,
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
+                    lineHeight = 30.sp,
                     color = auraColors.textPrimary
                 )
                 if (cleanBody.isNotBlank()) {
                     Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = cleanBody,
-                        style = MaterialTheme.typography.bodyLarge,
-                        lineHeight = 25.sp,
-                        color = auraColors.textSecondary
-                    )
+                    if (isUntranslatedNotice) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = auraColors.surface1,
+                            border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Translation unavailable offline",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.textPrimary
+                                )
+                                Text(
+                                    text = cleanBody,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    lineHeight = 22.sp,
+                                    color = auraColors.textSecondary
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = cleanBody,
+                            style = MaterialTheme.typography.bodyLarge,
+                            lineHeight = 26.sp,
+                            color = auraColors.textSecondary
+                        )
+                    }
                 }
                 if (resolvedPost.tags.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(14.dp))
@@ -2337,6 +2617,206 @@ fun PostDetailScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    val openLightboxIdx = lightboxInitialIndex
+    if (openLightboxIdx != null && galleryImages.isNotEmpty()) {
+        CommunityPhotoLightboxDialog(
+            images = galleryImages,
+            initialIndex = openLightboxIdx.coerceIn(0, galleryImages.lastIndex),
+            title = cleanTitle,
+            seedId = resolvedPost.id,
+            onDismiss = { lightboxInitialIndex = null }
+        )
+    }
+}
+
+internal fun formatCommunityCardTitle(post: PostItem): String {
+    val clean = com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(post.title)
+        .ifBlank { post.title }
+    return if (com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(clean)) {
+        "Chinese Article #${(post.id and 0xFFFF).toString(16).uppercase(Locale.ROOT).padStart(4, '0')}"
+    } else {
+        clean
+    }
+}
+
+internal fun formatCommunityCardDesc(desc: String): String {
+    val clean = com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(desc)
+    return if (com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(clean)) {
+        com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE
+    } else {
+        clean
+    }
+}
+
+@Composable
+internal fun CommunityMediaBadge(
+    isVideo: Boolean,
+    photoCount: Int,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color.Black.copy(alpha = 0.68f))
+            .border(0.6.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(50))
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Icon(
+            imageVector = if (isVideo) Icons.Default.PlayArrow else Icons.Default.PhotoLibrary,
+            contentDescription = if (isVideo) "Video" else "Photos",
+            tint = Color.White,
+            modifier = Modifier.size(11.dp)
+        )
+        Text(
+            text = if (isVideo) "VIDEO" else "$photoCount",
+            fontFamily = JetBrainsMono,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun CommunityPhotoLightboxDialog(
+    images: List<String>,
+    initialIndex: Int,
+    title: String,
+    seedId: Int,
+    onDismiss: () -> Unit
+) {
+    if (images.isEmpty()) return
+    val safeInitialIndex = initialIndex.coerceIn(0, images.lastIndex)
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val pagerState = rememberPagerState(
+            initialPage = safeInitialIndex,
+            pageCount = { images.size }
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { pageIndex ->
+                var scale by remember(pageIndex) { mutableFloatStateOf(1f) }
+                var offsetX by remember(pageIndex) { mutableFloatStateOf(0f) }
+                var offsetY by remember(pageIndex) { mutableFloatStateOf(0f) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(pageIndex) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (scale > 1.05f) {
+                                        scale = 1f
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                    } else {
+                                        scale = 2.2f
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(pageIndex) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    if (pressedCount >= 2 || scale > 1.01f) {
+                                        val nextScale = (scale * zoomChange).coerceIn(1f, 3.5f)
+                                        if (nextScale <= 1.01f) {
+                                            scale = 1f
+                                            offsetX = 0f
+                                            offsetY = 0f
+                                        } else {
+                                            val maxOffsetX = (size.width * (nextScale - 1f)) / 2f
+                                            val maxOffsetY = (size.height * (nextScale - 1f)) / 2f
+                                            scale = nextScale
+                                            offsetX = (offsetX + panChange.x).coerceIn(-maxOffsetX, maxOffsetX)
+                                            offsetY = (offsetY + panChange.y).coerceIn(-maxOffsetY, maxOffsetY)
+                                        }
+                                        event.changes.forEach { change ->
+                                            if (change.pressed) change.consume()
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    DecryptingCoverImage(
+                        coverUrl = images[pageIndex],
+                        title = "$title photo ${pageIndex + 1}",
+                        seedId = seedId + pageIndex,
+                        maxDecodeDimensionPx = 1280,
+                        contentScale = ContentScale.Fit,
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offsetX
+                                translationY = offsetY
+                            }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "${pagerState.currentPage + 1} / ${images.size}",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .testTag("close_photo_lightbox_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close photo viewer",
+                        tint = Color.White
+                    )
                 }
             }
         }
@@ -2636,17 +3116,55 @@ fun CreatorProfileScreen(
                                 }
                                 .padding(14.dp)
                         ) {
+                            val creatorPostTitle = remember(post.id, post.title) {
+                                formatCommunityCardTitle(post)
+                            }
+                            val creatorPostDesc = remember(post.desc) {
+                                formatCommunityCardDesc(post.desc)
+                            }
+                            val creatorGalleryCount = post.galleryImages.size
+                            if (post.cover.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(12.dp))
+                                ) {
+                                    DecryptingCoverImage(
+                                        coverUrl = post.cover,
+                                        title = creatorPostTitle,
+                                        seedId = post.id,
+                                        maxDecodeDimensionPx = 560,
+                                        contentAlignment = Alignment.TopCenter,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (post.hasVideo || creatorGalleryCount > 1) {
+                                        CommunityMediaBadge(
+                                            isVideo = post.hasVideo,
+                                            photoCount = creatorGalleryCount,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(8.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                            }
                             Text(
-                                text = post.title,
+                                text = creatorPostTitle,
                                 style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
                                 color = auraColors.textPrimary
                             )
-                            if (post.desc.isNotBlank()) {
+                            if (creatorPostDesc.isNotBlank()) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = post.desc,
+                                    text = creatorPostDesc,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = auraColors.textSecondary
+                                    color = auraColors.textSecondary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (post.createdAt.isNotBlank()) {
@@ -2654,7 +3172,7 @@ fun CreatorProfileScreen(
                                 Text(
                                     text = post.createdAt,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = auraColors.textMuted
+                                    color = auraColors.textSecondary
                                 )
                             }
                         }

@@ -148,8 +148,18 @@ data class PostItem(
     val likeCount: Int = 0,
     val commentCount: Int = 0,
     val collectCount: Int = 0,
-    val createdAt: String = ""
-)
+    val createdAt: String = "",
+    val images: List<String> = emptyList()
+) {
+    val hasVideo: Boolean
+        get() = videoUrl.isNotBlank() || videoId > 0
+
+    val galleryImages: List<String>
+        get() = (listOf(cover) + images)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+}
 
 @Serializable
 data class TopicCard(

@@ -99,7 +99,9 @@ fun DecryptingCoverImage(
     seedId: Int = title.hashCode(),
     maxDecodeDimensionPx: Int = 480,
     showPlaceholderOverlay: Boolean = true,
-    allowNetwork: Boolean = true
+    allowNetwork: Boolean = true,
+    contentAlignment: Alignment = Alignment.Center,
+    contentScale: ContentScale = ContentScale.Crop
 ) {
     val resolvedUrl = remember(coverUrl, AuraApiClient.currentBase) {
         AuraApiClient.resolveMediaUrl(coverUrl)
@@ -171,7 +173,8 @@ fun DecryptingCoverImage(
             Image(
                 bitmap = imageBitmap,
                 contentDescription = title,
-                contentScale = ContentScale.Crop,
+                contentScale = contentScale,
+                alignment = contentAlignment,
                 filterQuality = FilterQuality.Medium,
                 modifier = Modifier
                     .fillMaxSize()
