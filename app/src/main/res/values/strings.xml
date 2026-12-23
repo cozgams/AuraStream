@@ -141,4 +141,5 @@
     <string name="apikey_action_paste">Paste</string>
     <string name="apikey_help_title">How to get a free live key (60s)</string>
     <string name="apikey_help_steps">1. Tap Get Key below on Google AI Studio or Groq Console.\n2. Sign in and tap Create API Key (100% free tier).\n3. Copy the key, tap Paste below, then tap Verify Live &amp; Unlock.</string>
+    <string name="hashtag_label">#%1$s</string>
 </resources>

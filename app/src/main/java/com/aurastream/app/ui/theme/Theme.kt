@@ -43,6 +43,16 @@ object GoogleBrandColors {
     val ButtonDarkText = Color(0xFFE3E3E3)
 }
 
+object ProviderColors {
+    val Groq = Color(0xFFF97316)
+}
+
+object DockColors {
+    val LightOverlay = Color(0xF7FFFFFF)
+    val DarkOverlay = Color(0xF005070B)
+    val LightCapsule = Color(0xFDFFFFFF)
+}
+
 @Immutable
 data class AuraExtendedColors(
     val isDark: Boolean,

@@ -728,7 +728,7 @@ private fun AdsterraWebBannerCard(
                     setSupportMultipleWindows(true)
                     allowFileAccess = false
                     allowContentAccess = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     cacheMode = WebSettings.LOAD_DEFAULT
                     userAgentString = AuraAdsManager.buildChromeCompatibleUserAgent(userAgentString)
                 }

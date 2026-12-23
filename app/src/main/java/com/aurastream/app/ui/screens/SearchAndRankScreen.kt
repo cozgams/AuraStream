@@ -49,6 +49,7 @@ import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.formatGenreTagLabel
 import com.aurastream.app.ui.components.InfiniteScrollTrigger
 import com.aurastream.app.ui.components.PaginatedListFooter
 import com.aurastream.app.ui.components.RankRowItem
@@ -678,16 +679,18 @@ fun SearchScreen(
                             uiState.shortDramas,
                             uiState.animeDramas
                         ) {
-                            when {
+                            val rawList = when {
                                 uiState.searchKeywords.isNotEmpty() -> uiState.searchKeywords
-                                flatTags.isNotEmpty() -> flatTags.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+                                flatTags.isNotEmpty() -> flatTags.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct().take(16)
                                 else -> (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas)
                                     .flatMap { it.tags }
                                     .map { it.trim() }
                                     .filter { it.isNotEmpty() }
-                                    .distinctBy { it.lowercase(Locale.ROOT) }
-                                    .take(12)
+                                    .take(16)
                             }
+                            rawList
+                                .distinctBy { formatGenreTagLabel(it).lowercase(Locale.ROOT) }
+                                .take(12)
                         }
                         if (displayKeywords.isEmpty()) {
                             Text(
@@ -697,37 +700,61 @@ fun SearchScreen(
                             )
                         } else {
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(0.dp)
                             ) {
                                 displayKeywords.forEach { kw ->
-                                    Surface(
-                                        onClick = {
-                                            focusManager.clearFocus()
-                                            keyboardController?.hide()
-                                            val matchedTag = flatTags.firstOrNull {
-                                                it.name.equals(kw, ignoreCase = true) ||
-                                                    it.slug.equals(kw, ignoreCase = true)
-                                            }
-                                            if (matchedTag != null) {
-                                                viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
-                                            } else {
-                                                searchTab = "dramas"
-                                                viewModel.submitSearch(kw)
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(50),
-                                        color = auraColors.surface2,
-                                        border = androidx.compose.foundation.BorderStroke(0.8.dp, auraColors.borderSubtle),
-                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    val label = remember(kw) { formatGenreTagLabel(kw) }
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                val matchedTag = flatTags.firstOrNull {
+                                                    it.name.equals(kw, ignoreCase = true) ||
+                                                        it.slug.equals(kw, ignoreCase = true) ||
+                                                        it.name.equals(label, ignoreCase = true)
+                                                }
+                                                if (matchedTag != null) {
+                                                    viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
+                                                } else {
+                                                    searchTab = "dramas"
+                                                    viewModel.submitSearch(kw)
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Text(
-                                            text = kw,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.Medium,
-                                            color = auraColors.textPrimary,
-                                            modifier = Modifier.padding(horizontal = 15.dp, vertical = 9.dp)
-                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = if (auraColors.isDark) auraColors.surface2 else auraColors.accentSoft.copy(alpha = 0.55f),
+                                            border = BorderStroke(
+                                                0.75.dp,
+                                                if (auraColors.isDark) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.18f)
+                                            )
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                            ) {
+                                                Text(
+                                                    text = "#",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = auraColors.accent
+                                                )
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1421,3 +1448,4 @@ private fun RankPodiumCard(
         )
     }
 }
+

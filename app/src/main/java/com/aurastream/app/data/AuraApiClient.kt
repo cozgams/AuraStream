@@ -1303,7 +1303,7 @@ object AuraApiClient {
                             TagItem(
                                 id = t.optInt("id", j + 1),
                                 name = name,
-                                slug = t.cleanStr("slug").ifBlank { name },
+                                slug = t.cleanStr("slug").ifBlank { rawTag.ifBlank { name } },
                                 hotScore = t.optInt("hot_score", t.optInt("hot", t.optInt("count", 0))),
                                 isHot = t.optBoolean("is_hot", t.optInt("is_hot", 0) == 1)
                             )
@@ -1328,7 +1328,7 @@ object AuraApiClient {
                             TagItem(
                                 id = item.optInt("id", i + 1),
                                 name = name,
-                                slug = item.cleanStr("slug").ifBlank { name },
+                                slug = item.cleanStr("slug").ifBlank { rawTag.ifBlank { name } },
                                 hotScore = item.optInt("hot_score", item.optInt("hot", item.optInt("count", 0))),
                                 isHot = item.optBoolean("is_hot", item.optInt("is_hot", 0) == 1)
                             )
@@ -1349,9 +1349,25 @@ object AuraApiClient {
 
     suspend fun fetchTagVideos(tagSlug: String, page: Int = 1): List<VideoCard> = withContext(Dispatchers.IO) {
         val enc = URLEncoder.encode(tagSlug, "UTF-8")
-        val remote = requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24")
-            ?: requestUpstream("GET", "/api/tags/$enc?page=$page&size=24")
-        parseVideoCards(remote)
+        val byQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24"))
+        if (byQuery.isNotEmpty()) return@withContext byQuery
+        val byPath = parseVideoCards(requestUpstream("GET", "/api/tags/$enc?page=$page&size=24"))
+        if (byPath.isNotEmpty()) return@withContext byPath
+        val rawCjkTag = DramaTranslator.reverseTagLookup(tagSlug)
+        if (!rawCjkTag.isNullOrBlank()) {
+            val rawEnc = URLEncoder.encode(rawCjkTag, "UTF-8")
+            val byRawQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$rawEnc&page=$page&size=24"))
+            if (byRawQuery.isNotEmpty()) return@withContext byRawQuery
+            val byRawPath = parseVideoCards(requestUpstream("GET", "/api/tags/$rawEnc?page=$page&size=24"))
+            if (byRawPath.isNotEmpty()) return@withContext byRawPath
+        }
+        if (page == 1) {
+            val searchQuery = rawCjkTag ?: tagSlug
+            val searchEnc = URLEncoder.encode(searchQuery, "UTF-8")
+            val bySearch = parseVideoCards(requestUpstream("GET", "/api/search?q=$searchEnc&page=1&size=24&type=video"))
+            if (bySearch.isNotEmpty()) return@withContext bySearch
+        }
+        emptyList()
     }
 
     // Post JSON parsing lives in AuraApiParsers.kt.

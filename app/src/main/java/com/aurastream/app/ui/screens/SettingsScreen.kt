@@ -549,7 +549,7 @@ fun SettingsScreen(
                         }
                         SettingsNavigationRow(
                             icon = Icons.Default.Key,
-                            title = "AI API Keys & Live Tester",
+                            title = "AI API Keys",
                             subtitle = apiKeySubtitle,
                             trailingText = when {
                                 publicMissingLiveKey -> "Required"
@@ -564,31 +564,6 @@ fun SettingsScreen(
                             iconTint = Color(0xFF0EA5E9),
                             testTag = "settings_api_keys_row",
                             onClick = { showApiKeySheet = true }
-                        )
-                        SettingsDivider()
-                        SettingsNavigationRow(
-                            icon = Icons.AutoMirrored.Filled.HelpOutline,
-                            title = "API Key Setup Guide",
-                            subtitle = if (uiState.authMode == AuthMode.GOOGLE) {
-                                "Get free Gemini / Groq keys · Auto-synced to Google Cloud"
-                            } else {
-                                "Step-by-step free Gemini & Groq setup links"
-                            },
-                            trailingText = "Guide",
-                            trailingColor = auraColors.accent,
-                            iconTint = Color(0xFFF97316),
-                            testTag = "settings_api_key_guide_row",
-                            onClick = { viewModel.openApiKeyOnboarding() }
-                        )
-                        SettingsDivider()
-                        SettingsToggleRow(
-                            icon = Icons.Default.OfflineBolt,
-                            title = "Auto-Cache Full Episodes",
-                            subtitle = "Cache full 2-10 min online videos for smooth replay",
-                            checked = uiState.fullEpisodePreCache,
-                            iconTint = Color(0xFF10B981),
-                            testTag = "settings_full_cache_switch",
-                            onCheckedChange = { viewModel.setFullEpisodePreCache(it) }
                         )
                         SettingsDivider()
                         SettingsToggleRow(
@@ -643,7 +618,7 @@ fun SettingsScreen(
                         SettingsNavigationRow(
                             icon = Icons.Default.HealthAndSafety,
                             title = "System Health Check",
-                            subtitle = "Test CDN mirror speed, failover nodes & local storage",
+                            subtitle = "Check CDN mirrors, failover & local storage",
                             trailingText = when {
                                 uiState.isRunningSystemHealthCheck -> "Testing..."
                                 uiState.systemHealthReport?.allHealthy == true -> "All Good"
@@ -794,6 +769,31 @@ fun SettingsScreen(
                         }
 
                         if (showAdvancedSettings) {
+                            SettingsDivider()
+                            SettingsToggleRow(
+                                icon = Icons.Default.OfflineBolt,
+                                title = "Auto-Cache Full Episodes",
+                                subtitle = "Cache full online videos for smoother replay",
+                                checked = uiState.fullEpisodePreCache,
+                                iconTint = Color(0xFF10B981),
+                                testTag = "settings_full_cache_switch",
+                                onCheckedChange = { viewModel.setFullEpisodePreCache(it) }
+                            )
+                            SettingsDivider()
+                            SettingsNavigationRow(
+                                icon = Icons.AutoMirrored.Filled.HelpOutline,
+                                title = "API Key Setup Guide",
+                                subtitle = if (uiState.authMode == AuthMode.GOOGLE) {
+                                    "Free Gemini / Groq keys · Synced to Google Cloud"
+                                } else {
+                                    "Step-by-step free Gemini & Groq setup links"
+                                },
+                                trailingText = "Guide",
+                                trailingColor = auraColors.accent,
+                                iconTint = Color(0xFFF97316),
+                                testTag = "settings_api_key_guide_row",
+                                onClick = { viewModel.openApiKeyOnboarding() }
+                            )
                             SettingsDivider()
                             SettingsToggleRow(
                                 icon = Icons.Default.DownloadForOffline,

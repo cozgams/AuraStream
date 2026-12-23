@@ -1118,7 +1118,14 @@ fun ProfileScreen(
                             }
                         } else {
                             val distinctHistory = remember(uiState.history) {
-                                uiState.history.distinctBy { it.id }.take(12)
+                                val seenIds = mutableSetOf<Int>()
+                                val seenTitles = mutableSetOf<String>()
+                                uiState.history.filter { item ->
+                                    val normTitle = item.title.trim().lowercase(java.util.Locale.ROOT)
+                                    val freshId = seenIds.add(item.id)
+                                    val freshTitle = normTitle.isEmpty() || seenTitles.add(normTitle)
+                                    freshId && freshTitle
+                                }.take(12)
                             }
                             if (distinctHistory.size == 1) {
                                 val item = distinctHistory.first()
@@ -2587,6 +2594,13 @@ fun ProfileCollectionDetailScreen(
         ) {
             val favoriteRows = remember(favoriteCards) { favoriteCards.chunked(2) }
             val watchLaterRows = remember(watchLaterCards) { watchLaterCards.chunked(2) }
+            val dedupedHistory = remember(uiState.history) {
+                val seenTitles = HashSet<String>()
+                uiState.history.distinctBy { it.id }.filter { entry ->
+                    val norm = entry.title.trim().lowercase(Locale.ROOT)
+                    norm.isEmpty() || seenTitles.add(norm)
+                }
+            }
             LazyColumn(
                 state = collectionListState,
                 modifier = Modifier.fillMaxSize(),
@@ -2803,7 +2817,7 @@ fun ProfileCollectionDetailScreen(
                                 )
                             }
                         } else {
-                            items(uiState.history.distinctBy { it.id }, key = { it.id }) { item ->
+                            items(dedupedHistory, key = { it.id }) { item ->
                                 val progress = if (item.dur > 0) {
                                     (item.t.toFloat() / item.dur.toFloat()).coerceIn(0.03f, 1f)
                                 } else 0.1f

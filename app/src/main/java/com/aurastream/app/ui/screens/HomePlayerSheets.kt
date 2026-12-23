@@ -148,6 +148,8 @@ import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.components.formatDurationSec
+import com.aurastream.app.ui.components.formatEpisodeCountLabel
+import com.aurastream.app.ui.components.formatGenreTagLabel
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.CoroutineScope
@@ -270,7 +272,8 @@ internal fun EpisodesBottomSheet(
                     val isDramaFinished = video.isFinished || (detail?.isFinished == true)
                     Text(
                         text = buildString {
-                            append(if (isDramaFinished) "Completed · All $total Episodes" else "Updating · $total Episodes")
+                            val epLabel = formatEpisodeCountLabel(total)
+                            append(if (isDramaFinished) "Completed · All $epLabel" else "Updating · $epLabel")
                             if (downloadedEpSet.isNotEmpty()) {
                                 append(" · ${downloadedEpSet.size} offline")
                             }
@@ -839,7 +842,7 @@ internal fun EpisodesBottomSheet(
                                     Text(
                                         text = buildString {
                                             if (isSeasonMatch) append("Related Season · ")
-                                            append("${item.episodeCount} Episodes")
+                                            append(formatEpisodeCountLabel(item.episodeCount))
                                             if (item.score > 0.0) {
                                                 append(" · ")
                                                 append(String.format(java.util.Locale.US, "%.1f", item.score))
@@ -852,7 +855,7 @@ internal fun EpisodesBottomSheet(
                                     )
                                     if (item.tags.isNotEmpty()) {
                                         Text(
-                                            text = item.tags.take(3).joinToString(" · "),
+                                            text = item.tags.take(3).map { formatGenreTagLabel(it) }.filter { it.isNotBlank() }.joinToString(" · "),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = auraColors.textMuted,
                                             maxLines = 1,

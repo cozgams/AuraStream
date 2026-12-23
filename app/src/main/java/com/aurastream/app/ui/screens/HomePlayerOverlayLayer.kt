@@ -20,6 +20,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -711,32 +712,34 @@ internal fun ActivePlayerOverlayLayer(
             } else {
                 timelineState.positionMs
             }
-            val isLandscapeNow = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-            InteractiveSubtitleOverlay(
-                subtitleTrack = subtitleTrack,
-                activePosMs = activeSubPosMs,
-                cleanViewMode = isClean,
-                cinemaShadow = PLAYER_CINEMA_SHADOW,
-                ccTextScale = ccTextScale,
-                ccStyle = ccStyle,
-                ccBgOpacity = ccBgOpacity,
-                ccPosX = ccPosX,
-                ccPosY = ccPosY,
-                bottomDockOffset = bottomDockOffset,
-                onGestureActiveChanged = { active ->
-                    bridge.isInteractingWithCcState.value = active
-                },
-                onCommitTransform = { x, y, scale ->
-                    if (isLandscapeNow) {
-                        viewModel.setCcLandscapeTransform(x, y, scale)
-                    } else {
-                        viewModel.setCcTransform(x, y, scale, persist = true)
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isLandscapeNow = maxWidth > maxHeight
+                InteractiveSubtitleOverlay(
+                    subtitleTrack = subtitleTrack,
+                    activePosMs = activeSubPosMs,
+                    cleanViewMode = isClean,
+                    cinemaShadow = PLAYER_CINEMA_SHADOW,
+                    ccTextScale = ccTextScale,
+                    ccStyle = ccStyle,
+                    ccBgOpacity = ccBgOpacity,
+                    ccPosX = ccPosX,
+                    ccPosY = ccPosY,
+                    bottomDockOffset = bottomDockOffset,
+                    onGestureActiveChanged = { active ->
+                        bridge.isInteractingWithCcState.value = active
+                    },
+                    onCommitTransform = { x, y, scale ->
+                        if (isLandscapeNow) {
+                            viewModel.setCcLandscapeTransform(x, y, scale)
+                        } else {
+                            viewModel.setCcTransform(x, y, scale, persist = true)
+                        }
+                    },
+                    onResetTransform = {
+                        viewModel.resetCcOrientationTransform(isLandscape = isLandscapeNow, showFeedback = false)
                     }
-                },
-                onResetTransform = {
-                    viewModel.resetCcOrientationTransform(isLandscape = isLandscapeNow, showFeedback = false)
-                }
-            )
+                )
+            }
         }
 
         // Clean Bottom Editorial Metadata (hidden in Clean View & Lock) + Hairline Scrubber (always active)

@@ -4652,25 +4652,31 @@ class EngineReliabilityAndUiHardeningTest {
     @Test
     fun auraViewModel_markOfflineEpisodeHasSubtitlesIsIdempotent() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val repo = AuraRepository(context, accountKey = "sub_flag_${System.nanoTime()}")
-        repo.saveVaultState(com.aurastream.app.data.PersistedVaultState())
-        val vm = AuraViewModel(repo)
-        val offlineEp = com.aurastream.app.data.OfflineEpisode(
-            videoId = 412,
-            epNum = 2,
-            title = "Test Drama",
-            epTitle = "Episode 2",
-            cover = "",
-            videoUrl = "file:///tmp/ep2.mp4",
-            sizeBytes = 1024L,
-            hasOfflineSubtitles = false
-        )
-        vm._uiState.value = vm._uiState.value.copy(offlineEpisodes = listOf(offlineEp))
+        val tempFile = java.io.File(context.cacheDir, "ep2_idempotent_${System.nanoTime()}.mp4")
+        tempFile.writeBytes(ByteArray(1024) { 1 })
+        try {
+            val repo = AuraRepository(context, accountKey = "sub_flag_${System.nanoTime()}")
+            val offlineEp = com.aurastream.app.data.OfflineEpisode(
+                videoId = 412,
+                epNum = 2,
+                title = "Test Drama",
+                epTitle = "Episode 2",
+                cover = "",
+                videoUrl = "file://${tempFile.absolutePath}",
+                sizeBytes = tempFile.length(),
+                hasOfflineSubtitles = false
+            )
+            repo.saveVaultState(com.aurastream.app.data.PersistedVaultState(offlineEpisodes = listOf(offlineEp)))
+            val vm = AuraViewModel(repo)
+            vm._uiState.value = vm._uiState.value.copy(offlineEpisodes = listOf(offlineEp))
 
-        vm.markOfflineEpisodeHasSubtitlesImpl(412, 2)
-        vm.markOfflineEpisodeHasSubtitlesImpl(412, 2)
-        val updated = vm.uiState.value.offlineEpisodes.first { it.videoId == 412 && it.epNum == 2 }
-        assertTrue(updated.hasOfflineSubtitles)
+            vm.markOfflineEpisodeHasSubtitlesImpl(412, 2)
+            vm.markOfflineEpisodeHasSubtitlesImpl(412, 2)
+            val updated = vm.uiState.value.offlineEpisodes.first { it.videoId == 412 && it.epNum == 2 }
+            assertTrue(updated.hasOfflineSubtitles)
+        } finally {
+            tempFile.delete()
+        }
     }
 
     @Test
@@ -4820,6 +4826,36 @@ class EngineReliabilityAndUiHardeningTest {
         val cachedPinyinWall =
             "Dou Yin Nu Shen Nie Xiao Yu Zhi Bo Shi Gu Lu Dian Bai Hu Bao Liao Shi Chui Ku Qiu Shan Shi Pin Beng Ta Fan Cha"
         assertTrue(com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(cachedPinyinWall))
+
+        assertEquals("Male Lead", com.aurastream.app.data.DramaTranslator.formatDramaTag("大男主"))
+        assertEquals("Male Lead", com.aurastream.app.data.DramaTranslator.formatDramaTag("Great Lord Master"))
+        assertEquals("Entertainment", com.aurastream.app.data.DramaTranslator.formatDramaTag("娱乐圈"))
+        assertEquals("Entertainment", com.aurastream.app.data.DramaTranslator.formatDramaTag("Yu Le Quan"))
+        assertEquals("NTR", com.aurastream.app.data.DramaTranslator.formatDramaTag("ntr"))
+        assertEquals("Female Lead", com.aurastream.app.data.DramaTranslator.formatDramaTag("大女主"))
+        assertEquals("娱乐圈", com.aurastream.app.data.DramaTranslator.reverseTagLookup("Entertainment"))
+        assertEquals("海岛", com.aurastream.app.data.DramaTranslator.reverseTagLookup("Island"))
+        assertEquals("1 Episode", com.aurastream.app.ui.components.formatEpisodeCountLabel(1))
+        assertEquals("5 Episodes", com.aurastream.app.ui.components.formatEpisodeCountLabel(5))
+        assertEquals(
+            "Top-Rated AI Short Drama Collection",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("精品高分AI短剧专辑")
+        )
+        assertEquals(
+            "Family Drama AI Short Drama Collection",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("家庭伦理AI短剧专辑")
+        )
+
+        val mixedArticleWithShortLines =
+            "昨天晚上直播间突发尴尬状况引发大量围观讨论网友纷纷截图转发引起热议当事人至今没有正面回应" +
+                "\n\n" +
+                "Shu Shi Ba Ca Bian Wan Dao Jin Tou Le" +
+                "\n\n" +
+                "Yi Shi AI He Cheng Shi Pin"
+        assertEquals(
+            com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE,
+            com.aurastream.app.data.DramaTranslator.formatDramaDesc(mixedArticleWithShortLines)
+        )
 
         val normalEnglish =
             "After returning to the city, she uncovers a secret conspiracy behind her family's collapse and vows to reclaim everything she lost."

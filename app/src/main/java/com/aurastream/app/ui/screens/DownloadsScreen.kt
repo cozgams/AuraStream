@@ -2057,7 +2057,7 @@ fun DownloadsStudioScreen(
                             color = auraColors.accent
                         )
                         Text(
-                            text = "${uiState.offlineEpisodes.size} Episodes",
+                            text = if (uiState.offlineEpisodes.size == 1) "1 Episode" else "${uiState.offlineEpisodes.size} Episodes",
                             style = MaterialTheme.typography.labelSmall,
                             color = auraColors.textMuted
                         )

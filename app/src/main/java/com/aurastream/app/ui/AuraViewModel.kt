@@ -420,6 +420,9 @@ class AuraViewModel(
                     (ep.videoId to ep.epNum) to hasCc
                 }
                 val startupKeys = offlineToVerify.map { ep -> ep.videoId to ep.epNum }.toSet()
+                val startupCcFlagsByKey = offlineToVerify.associate { ep ->
+                    (ep.videoId to ep.epNum) to ep.hasOfflineSubtitles
+                }
                 val prunedAny = verified.size < startupKeys.size
                 var ccFlagUpdated = false
                 _uiState.update { state ->
@@ -438,8 +441,10 @@ class AuraViewModel(
                         state.offlineEpisodes
                     }
                     val syncedEpisodes = filtered.map { ep ->
-                        val actualCc = subtitleFlagsByKey[ep.videoId to ep.epNum]
-                        if (actualCc != null && actualCc != ep.hasOfflineSubtitles) {
+                        val k = ep.videoId to ep.epNum
+                        val actualCc = subtitleFlagsByKey[k]
+                        val changedSinceStartup = startupCcFlagsByKey[k]?.let { it != ep.hasOfflineSubtitles } ?: false
+                        if (actualCc != null && actualCc != ep.hasOfflineSubtitles && (actualCc || !changedSinceStartup)) {
                             ccFlagUpdated = true
                             ep.copy(hasOfflineSubtitles = actualCc)
                         } else {

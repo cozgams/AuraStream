@@ -114,6 +114,7 @@ import com.aurastream.app.ui.screens.*
 import android.content.Intent
 import com.aurastream.app.data.EpisodeReleaseNotifier
 import com.aurastream.app.ui.theme.AuraStreamTheme
+import com.aurastream.app.ui.theme.DockColors
 import com.aurastream.app.ui.theme.LocalAuraColors
 import com.google.firebase.auth.FirebaseAuth
 import androidx.lifecycle.Lifecycle
@@ -1226,7 +1227,7 @@ private fun AuraBottomNavBar(
 
     if (isVideoOverlay) {
         val useLightDock = !auraColors.isDark
-        val dockBg = if (useLightDock) Color(0xF7FFFFFF) else Color(0xF005070B)
+        val dockBg = if (useLightDock) DockColors.LightOverlay else DockColors.DarkOverlay
         val dividerColor = if (useLightDock) auraColors.accent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.11f)
         Column(
             modifier = modifier
@@ -1330,7 +1331,7 @@ private fun AuraBottomNavBar(
     }
 
     val useDarkDock = auraColors.isDark
-    val capsuleBg = if (useDarkDock) auraColors.surface1.copy(alpha = 0.97f) else Color(0xFDFFFFFF)
+    val capsuleBg = if (useDarkDock) auraColors.surface1.copy(alpha = 0.97f) else DockColors.LightCapsule
     val capsuleBorder = if (useDarkDock) {
         Color.White.copy(alpha = 0.12f)
     } else {

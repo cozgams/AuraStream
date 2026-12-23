@@ -186,7 +186,8 @@ object VoiceSubtitleEngine {
         "quota",
         "rate limit",
         "too many requests",
-        "deadline exceeded"
+        "deadline exceeded",
+        "something unexpected happened"
     )
     private val VTT_TIMING_REGEX = Regex(
         """^\s*(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})"""
@@ -1497,7 +1498,11 @@ object VoiceSubtitleEngine {
             } catch (e: Exception) {
                 if (appCheckRefreshedAndFailed || (!isTransientAiFailure(e) && !isAppCheckOrAuthFailure(e))) throw e
                 usedFallback = true
-                Log.w(TAG, "Primary CC model failed (${GeminiApiKeyPool.redactSecrets(e.message)}); trying fallback models", e)
+                Log.w(
+                    TAG,
+                    "Primary CC model failed (${e.javaClass.simpleName}: ${GeminiApiKeyPool.redactSecrets(e.message)}, cause=${e.cause?.javaClass?.simpleName}: ${GeminiApiKeyPool.redactSecrets(e.cause?.message)}); trying fallback models",
+                    e
+                )
                 runFallbackModels()
             }
             // If primary returned 0 cues on a >=10s clip, double-check once with fallback model
@@ -1654,7 +1659,7 @@ object VoiceSubtitleEngine {
             return true
         }
         val clsName = e.javaClass.simpleName.lowercase(Locale.US)
-        if ("responsestopped" in clsName) {
+        if ("responsestopped" in clsName || clsName == "unknownexception") {
             return true
         }
         val message = e.message.orEmpty().lowercase(Locale.US)
@@ -2693,7 +2698,13 @@ object VoiceSubtitleEngine {
                     "Backup API keys hit rate limit or error. Check Settings > AI API Keys."
             }
         }
-        val msg = GeminiApiKeyPool.redactSecrets(e.localizedMessage.orEmpty())
+        val rawMsg = GeminiApiKeyPool.redactSecrets(e.localizedMessage.orEmpty())
+        val causeMsg = GeminiApiKeyPool.redactSecrets(e.cause?.localizedMessage ?: e.cause?.message.orEmpty())
+        val msg = when {
+            rawMsg.contains("something unexpected happened", ignoreCase = true) && causeMsg.isNotBlank() -> causeMsg
+            rawMsg.isNotBlank() -> rawMsg
+            else -> causeMsg
+        }
         val isExplicitAppCheck = msg.contains("app check", ignoreCase = true) ||
             msg.contains("appcheck", ignoreCase = true) ||
             msg.contains("recaptcha", ignoreCase = true) ||
@@ -2711,6 +2722,8 @@ object VoiceSubtitleEngine {
                 "AI CC timed out on this connection. Tap Retry CC or switch network."
             isMalformedMediaInputError(e) ->
                 "Could not decode this episode's audio for Voice CC. Tap Retry CC or try another episode."
+            msg.contains("something unexpected happened", ignoreCase = true) ->
+                "Voice CC hit an unexpected AI error. Tap Retry CC or add a free backup Gemini/Groq key in Settings."
             msg.isNotBlank() -> AuraSecurityGuard.maskSecretDomains(msg).take(120)
             else -> "Unable to generate English CC right now."
         }

@@ -164,7 +164,36 @@ object DramaTranslator {
         Regex("泰国") to "Thailand ",
         Regex("无间道|无奸道") to "Path of Deception ",
         Regex("黄瓜") to "Emerald ",
+        Regex("黄果短剧|黄果") to "Golden Shorts ",
+        Regex("原创爆款") to "Original Hits ",
+        Regex("爆款") to "Trending Hits ",
+        Regex("原创") to "Original ",
+        Regex("精品高分") to "Top-Rated ",
+        Regex("精品") to "Curated ",
+        Regex("高分") to "Top-Rated ",
+        Regex("家庭伦理") to "Family Drama ",
+        Regex("伦理") to "Family Drama ",
+        Regex("灵异鬼事") to "Supernatural Stories ",
+        Regex("灵异") to "Supernatural ",
+        Regex("鬼事|鬼故事") to "Ghost Stories ",
+        Regex("专辑|合集") to "Collection ",
+        Regex("AI短剧|ai短剧") to "AI Short Drama ",
+        Regex("直播带货王") to "Livestream Sales King ",
+        Regex("直播") to "Livestream ",
+        Regex("存在感") to "Presence ",
+        Regex("东京牛头人") to "Tokyo Rival ",
+        Regex("战国") to "Warring States ",
+        Regex("任意门") to "Dimension Door ",
+        Regex("欲望支付") to "Desire Payment ",
+        Regex("蜜桃") to "Peach ",
+        Regex("离异") to "Divorced ",
+        Regex("姨妈") to "Aunt ",
+        Regex("同学的") to "Classmate's ",
+        Regex("同学") to "Classmate ",
+        Regex("精神小妹") to "Rebel Girl ",
+        Regex("借钱给") to "Lending Money to ",
         Regex("短剧") to "Short Drama ",
+        Regex("家庭") to "Family ",
         Regex("第一季") to "Season 1 ",
         Regex("第二季") to "Season 2 ",
         Regex("第三季") to "Season 3 ",
@@ -405,7 +434,10 @@ object DramaTranslator {
         "神医" to "Miracle Doctor",
         "赘婿" to "Son-in-Law",
         "萌宝" to "Cute Baby",
-        "大女主" to "Strong Female Lead",
+        "大女主" to "Female Lead",
+        "大男主" to "Male Lead",
+        "男主" to "Male Lead",
+        "女主" to "Female Lead",
         "双强" to "Power Couple",
         "马甲" to "Secret Identity",
         "系统" to "System",
@@ -414,6 +446,17 @@ object DramaTranslator {
         "历史" to "Historical",
         "奇幻" to "Mythic Fantasy",
         "惊悚" to "Thriller",
+        "恐怖" to "Horror",
+        "冒险" to "Adventure",
+        "丧尸" to "Zombie",
+        "娱乐圈" to "Entertainment",
+        "解放" to "Liberation",
+        "医馆" to "Medical",
+        "霸总" to "CEO",
+        "伦理" to "Family Drama",
+        "鬼事" to "Ghost Stories",
+        "直播露点" to "Live Stream",
+        "露点" to "Highlight",
         "治愈" to "Heartwarming",
         "励志" to "Inspirational",
         "电竞" to "Esports",
@@ -452,6 +495,38 @@ object DramaTranslator {
         "古代言情" to "Historical Romance",
         "乡村" to "Village",
         "海岛" to "Island"
+    )
+
+    private val TAG_DISPLAY_ALIASES = mapOf(
+        "yu le quan" to "Entertainment",
+        "sang shi" to "Zombie",
+        "du shi" to "Urban",
+        "xian xia" to "Fantasy",
+        "xuan huan" to "Mythic",
+        "yan qing" to "Romance",
+        "gu zhuang" to "Costume",
+        "re xue" to "Action",
+        "hou gong" to "Harem",
+        "chuan yue" to "Time Travel",
+        "xi tong" to "System",
+        "zhong sheng" to "Rebirth",
+        "ni xi" to "Comeback",
+        "gao xiao" to "Comedy",
+        "kong bu" to "Horror",
+        "xuan yi" to "Mystery",
+        "ke huan" to "Sci-Fi",
+        "xiao yuan" to "Campus",
+        "mao xian" to "Adventure",
+        "jie fang" to "Liberation",
+        "zhi bo lu dian" to "Live Stream",
+        "lu dian" to "Highlight",
+        "doctor courtyard" to "Medical",
+        "great lord master" to "Male Lead",
+        "strong female lead" to "Female Lead",
+        "ntr" to "NTR",
+        "bl" to "Boys' Love",
+        "gl" to "Girls' Love",
+        "ai" to "AI"
     )
 
     private val KNOWN_AUTHORS = mapOf(
@@ -614,13 +689,22 @@ object DramaTranslator {
         if (rawTag.isNullOrBlank()) return ""
         val tag = stripEmojis(rawTag).trim()
         if (tag.isEmpty()) return ""
-        if (!CJK_REGEX.containsMatchIn(tag)) return cleanPunctuation(tag)
+        if (!CJK_REGEX.containsMatchIn(tag)) {
+            val cleaned = cleanPunctuation(tag)
+            return TAG_DISPLAY_ALIASES[cleaned.lowercase(Locale.ROOT)] ?: cleaned
+        }
 
-        HybridDramaTranslator.getCached(TranslationFieldKind.TAG, tag)?.let { return it }
         KNOWN_TAGS[tag]?.let { return it }
+        HybridDramaTranslator.getCached(TranslationFieldKind.TAG, tag)?.let { cached ->
+            return TAG_DISPLAY_ALIASES[cached.trim().lowercase(Locale.ROOT)] ?: cached
+        }
 
-        fallbackTagMemo[tag]?.let { return it }
-        val fallback = buildInstantTagFallback(tag)
+        fallbackTagMemo[tag]?.let { cached ->
+            return TAG_DISPLAY_ALIASES[cached.trim().lowercase(Locale.ROOT)] ?: cached
+        }
+        val fallback = buildInstantTagFallback(tag).let { raw ->
+            TAG_DISPLAY_ALIASES[raw.trim().lowercase(Locale.ROOT)] ?: raw
+        }
         memoPut(fallbackTagMemo, tag, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.TAG, tag, fallback)
         return fallback
@@ -672,6 +756,30 @@ object DramaTranslator {
         return titleRatio >= 0.85f && stopRatio <= 0.08f
     }
 
+    private val PINYIN_COLLIDING_STOPWORDS = setOf("he", "an", "in", "by", "as", "or", "to", "it", "is", "at", "on", "be")
+
+    private fun looksLikeShortPinyinLine(text: String): Boolean {
+        val tokens = text.trim()
+            .split(WHITESPACE_REGEX)
+            .map { it.trim { ch -> !ch.isLetter() } }
+            .filter { it.length >= 2 }
+        if (tokens.size < 4) return false
+        var titleCased = 0
+        var stopwords = 0
+        for (token in tokens) {
+            if (token.all { it.isUpperCase() } || (token[0].isUpperCase() && token.drop(1).all { it.isLowerCase() })) {
+                titleCased++
+            }
+            val lower = token.lowercase(Locale.ROOT)
+            if (lower in COMMON_ENGLISH_STOPWORDS && !(token[0].isUpperCase() && lower in PINYIN_COLLIDING_STOPWORDS)) {
+                stopwords++
+            }
+        }
+        val titleRatio = titleCased.toFloat() / tokens.size.toFloat()
+        val stopRatio = stopwords.toFloat() / tokens.size.toFloat()
+        return titleRatio >= 0.85f && stopRatio <= 0.12f
+    }
+
     fun formatDramaDesc(rawDesc: String?): String {
         if (rawDesc.isNullOrBlank()) return ""
         val plain = stripHtmlToCleanText(stripEmojis(rawDesc))
@@ -691,6 +799,8 @@ object DramaTranslator {
                         collapsed.add(item)
                         addedNotice = true
                     }
+                } else if (addedNotice && (looksLikeUntranslatedPinyinWall(item) || looksLikeShortPinyinLine(item))) {
+                    continue
                 } else {
                     collapsed.add(item)
                 }
@@ -1045,6 +1155,17 @@ object DramaTranslator {
         return matches.take(3)
     }
 
+    fun reverseTagLookup(englishOrSlugTag: String): String? {
+        val norm = englishOrSlugTag.trim().lowercase(Locale.ROOT)
+        if (norm.isEmpty() || containsCjk(norm)) return null
+        val alias = TAG_DISPLAY_ALIASES[norm]?.lowercase(Locale.ROOT)
+        KNOWN_TAGS.entries.firstOrNull { (_, en) ->
+            val enLower = en.lowercase(Locale.ROOT)
+            enLower == norm || (alias != null && enLower == alias)
+        }?.let { return it.key }
+        return null
+    }
+
     fun stripEmojis(text: String): String {
         if (text.isEmpty()) return ""
         var needsStrip = false
@@ -1116,6 +1237,7 @@ object DramaTranslator {
             .replace(COMMA_PUNCT_REGEX, ", ")
             .replace(PERIOD_PUNCT_REGEX, ". ")
             .replace(COLON_PUNCT_REGEX, ": ")
+            .replace("AIShort", "AI Short")
             .replace(WHITESPACE_REGEX, " ")
             .trim(' ', ':', '.', ',', ';', '-', '#', '(', ')', '（', '）')
     }

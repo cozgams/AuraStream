@@ -41,6 +41,7 @@ import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import com.aurastream.app.ui.theme.ProviderColors
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -499,7 +500,7 @@ fun ApiKeyManagerSheet(
                             }
                         },
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(0.75.dp, Color(0xFFF97316).copy(alpha = 0.5f)),
+                        border = BorderStroke(0.75.dp, ProviderColors.Groq.copy(alpha = 0.5f)),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -510,7 +511,7 @@ fun ApiKeyManagerSheet(
                             text = "Get Groq Key",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFF97316)
+                            color = ProviderColors.Groq
                         )
                     }
                 }
@@ -897,7 +898,7 @@ private fun ApiKeyEntryCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    val providerColor = if (entry.provider == AiKeyProvider.GROQ) Color(0xFFF97316) else auraColors.accent
+                    val providerColor = if (entry.provider == AiKeyProvider.GROQ) ProviderColors.Groq else auraColors.accent
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = providerColor.copy(alpha = 0.14f)
