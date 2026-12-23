@@ -60,6 +60,17 @@ fun isAppCheckConfigured(): Boolean = appCheckInstalled.get()
 
 fun lastAppCheckInitError(): String? = lastAppCheckError
 
+internal fun recordAppCheckInitError(error: String?) {
+    val clean = error?.trim()?.takeIf { it.isNotEmpty() }
+    if (clean != null) {
+        lastAppCheckError = clean
+    }
+}
+
+internal fun clearAppCheckInitError() {
+    lastAppCheckError = null
+}
+
 internal fun resetAppCheckStateForTests() {
     appCheckInstalled.set(false)
     lastAppCheckError = null

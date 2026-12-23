@@ -945,7 +945,8 @@ class DownloadForegroundService : Service() {
                     if (ccCount == 1 && ccLabel.isNotBlank()) {
                         "Generating CC for $ccLabel"
                     } else {
-                        "Generating CC for $ccCount offline episodes"
+                        val unit = if (ccCount <= 1) "1 offline episode" else "$ccCount offline episodes"
+                        "Generating CC for $unit"
                     }
                 } else {
                     activeItem.waitingReason.orEmpty()

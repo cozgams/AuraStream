@@ -34,6 +34,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 /**
  * Verifies closed-caption completeness, overlap deduplication, video-aligned PTS anchoring,
@@ -2625,7 +2626,7 @@ class CcAccuracyAndSyncTest {
                         "bytes 20-25/100" to "abcdef"
                     }
                     val bytes = payload.toByteArray(Charsets.US_ASCII)
-                    val body = okhttp3.ResponseBody.create(null, bytes)
+                    val body = bytes.toResponseBody(null)
                     return okhttp3.Response.Builder()
                         .request(request)
                         .protocol(okhttp3.Protocol.HTTP_1_1)
@@ -2778,6 +2779,290 @@ class CcAccuracyAndSyncTest {
             assertEquals(sampleSha, publicResult?.sha256)
         } finally {
             java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun firebaseAiHardening_failoverAuthDiagnosticsAndModelCascade() {
+        val prevIsPublic = GeminiApiKeyPool.testEditionOverride
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+
+            // 1. Model-level 400 / schema / thinking errors should fail over to fallback/tertiary models
+            assertTrue(
+                VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                    RuntimeException("HTTP 400 Invalid responseSchema definition")
+                )
+            )
+            assertTrue(
+                VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                    IllegalStateException("Unexpected thinking level for model")
+                )
+            )
+            assertFalse(
+                VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                    RuntimeException("API_KEY_INVALID")
+                )
+            )
+            assertFalse(
+                VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                    IllegalArgumentException("Unable to process input: the file or media data is empty, corrupted, or malformed.")
+                )
+            )
+            assertFalse(
+                VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                    RuntimeException("HTTP 403 PERMISSION_DENIED")
+                )
+            )
+
+            // 2. Auth detection catches UNAUTHENTICATED and word-bounded 401 without false positives
+            assertTrue(VoiceSubtitleEngine.isAppCheckOrAuthFailure(RuntimeException("UNAUTHENTICATED: missing token")))
+            assertTrue(VoiceSubtitleEngine.isAppCheckOrAuthFailure(RuntimeException("HTTP 401 Unauthorized")))
+            assertFalse(VoiceSubtitleEngine.isAppCheckOrAuthFailure(RuntimeException("Episode id 14010 failed")))
+            assertTrue(VoiceSubtitleEngine.isMalformedMediaInputError(RuntimeException("Cannot decode audio track")))
+
+            // 3. Recorded App Check pre-warm failure surfaces cleanly in formatUserFacingError
+            com.aurastream.app.data.recordAppCheckInitError("reCAPTCHA initialization failed")
+            val appCheckMsg = VoiceSubtitleEngine.formatUserFacingError(
+                RuntimeException("HTTP 403 PERMISSION_DENIED")
+            )
+            assertTrue("Expected 403 + hint in message: $appCheckMsg", appCheckMsg.contains("403") && appCheckMsg.contains("reCAPTCHA"))
+            val auth401Msg = VoiceSubtitleEngine.formatUserFacingError(
+                RuntimeException("HTTP 401 UNAUTHENTICATED")
+            )
+            assertTrue("Expected 401 wording in message: $auth401Msg", auth401Msg.contains("401"))
+            val unexpectedMsg = VoiceSubtitleEngine.formatUserFacingError(
+                RuntimeException("Something unexpected happened")
+            )
+            assertTrue("Expected App Check hint in unexpected error: $unexpectedMsg", unexpectedMsg.contains("reCAPTCHA"))
+
+            com.aurastream.app.data.clearAppCheckInitError()
+            org.junit.Assert.assertNull(com.aurastream.app.data.lastAppCheckInitError())
+
+            // 4. API key pool cascades exclude deprecated gemini-2.5 models
+            assertFalse(GeminiApiKeyPool.MODEL_CASCADE.any { it.modelName.startsWith("gemini-2.5") })
+            assertTrue(GeminiApiKeyPool.MODEL_CASCADE.any { it.modelName == "gemini-4-hydrogen" })
+            assertTrue(GeminiApiKeyPool.MODEL_CASCADE.any { it.modelName == "gemini-3.5-flash-lite" })
+        } finally {
+            com.aurastream.app.data.clearAppCheckInitError()
+            GeminiApiKeyPool.testEditionOverride = prevIsPublic
+        }
+    }
+
+    @Test
+    fun v01273_tagLookupAllCuratedPrecedenceAndCcReenableRecovery() {
+        // 1. Multi-synonym reverseTagLookupAll covers all mapped CJK genre variants cleanly
+        val medicalTerms = com.aurastream.app.data.DramaTranslator.reverseTagLookupAll("Medical")
+        assertTrue("Expected both 医馆 and 医疗 for Medical: $medicalTerms", medicalTerms.contains("医馆") && medicalTerms.contains("医疗"))
+        val comedyTerms = com.aurastream.app.data.DramaTranslator.reverseTagLookupAll("Comedy")
+        assertTrue("Expected both 喜剧 and 搞笑 for Comedy: $comedyTerms", comedyTerms.contains("喜剧") && comedyTerms.contains("搞笑"))
+        assertEquals(listOf("海岛"), com.aurastream.app.data.DramaTranslator.reverseTagLookupAll("Island"))
+
+        // 2. Newly added anthology & search titles translate to clean English instead of Pinyin
+        assertEquals(
+            "Sister Falling Into the Water",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("姐正在落水")
+        )
+        assertEquals(
+            "Supernatural Tales AI Short Drama Collection",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("灵异诡事AI短剧专辑")
+        )
+        assertEquals(
+            "RedBerry Original Trending Hits Collection",
+            com.aurastream.app.data.DramaTranslator.formatDramaTitle("红果短剧原创爆款专辑")
+        )
+        assertEquals("Ancient Style", com.aurastream.app.data.DramaTranslator.formatDramaTag("古风"))
+
+        // 3. Curated KNOWN_DRAMAS glossary overrides stale persisted cache entries
+        val hybrid = com.aurastream.app.data.HybridDramaTranslator
+        hybrid.resetForTesting()
+        try {
+            hybrid.putCached(
+                com.aurastream.app.data.TranslationFieldKind.TITLE,
+                "姐正在落水",
+                "Jie Zheng Zai Luo Shui"
+            )
+            assertEquals(
+                "Sister Falling Into the Water",
+                com.aurastream.app.data.DramaTranslator.formatDramaTitle("姐正在落水")
+            )
+        } finally {
+            hybrid.resetForTesting()
+        }
+
+        // 4. Re-enabling CC clears stale error-only subtitle tracks immediately
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "cc_reenable_test")
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+        val key = "9001_1"
+        val trackMapField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState").apply {
+            isAccessible = true
+        }
+        @Suppress("UNCHECKED_CAST")
+        val stateFlow = trackMapField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+        stateFlow.value = stateFlow.value.copy(
+            ccEnabled = false,
+            subtitleTracks = mapOf(
+                key to EpisodeSubtitleTrack(
+                    videoId = 9001,
+                    epNum = 1,
+                    detectedLanguage = "en",
+                    cues = emptyList(),
+                    isGenerating = false,
+                    errorMessage = "Previous generation failed"
+                )
+            )
+        )
+        vm.setCcEnabled(true)
+        assertTrue(vm.uiState.value.ccEnabled)
+        assertFalse(
+            "Error-only subtitle track should be cleared when CC is re-enabled",
+            vm.uiState.value.subtitleTracks.containsKey(key)
+        )
+    }
+
+    @Test
+    fun v01274_pcmFloatAndBitDepthConversionAndStreamingDownsamplerProduceValidWav() {
+        // 1. Float32 stereo samples (including out-of-range +1.5f clamp and NaN guard) -> PCM16 signed LE
+        val floatBytes = java.nio.ByteBuffer.allocate(16)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putFloat(0.5f)
+            .putFloat(-0.5f)
+            .putFloat(1.5f)
+            .putFloat(Float.NaN)
+            .array()
+        val fromFloat = EpisodeAudioExtractor.convertDecodedPcmTo16BitSignedLe(
+            floatBytes,
+            android.media.AudioFormat.ENCODING_PCM_FLOAT
+        )
+        assertEquals(8, fromFloat.size)
+        val floatShorts = java.nio.ByteBuffer.wrap(fromFloat).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertTrue(kotlin.math.abs(floatShorts.short.toInt() - 16383) <= 1)
+        assertTrue(kotlin.math.abs(floatShorts.short.toInt() + 16383) <= 1)
+        assertEquals(32767, floatShorts.short.toInt())
+        assertEquals(0, floatShorts.short.toInt())
+
+        // 2. Unsigned 8-bit PCM -> PCM16 signed LE
+        val pcm8 = byteArrayOf(0x00, 0x80.toByte(), 0xFF.toByte())
+        val from8 = EpisodeAudioExtractor.convertDecodedPcmTo16BitSignedLe(
+            pcm8,
+            android.media.AudioFormat.ENCODING_PCM_8BIT
+        )
+        assertEquals(6, from8.size)
+        val s8 = java.nio.ByteBuffer.wrap(from8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(-32768, s8.short.toInt())
+        assertEquals(0, s8.short.toInt())
+        assertEquals(32512, s8.short.toInt())
+
+        // 3. 24-bit packed LE -> PCM16 signed LE (preserves MSB 16 bits cleanly)
+        val pcm24 = byteArrayOf(0x00, 0x34, 0x12, 0x7F, 0xFF.toByte(), 0x7F)
+        val from24 = EpisodeAudioExtractor.convertDecodedPcmTo16BitSignedLe(pcm24, 21)
+        assertEquals(4, from24.size)
+        val s24 = java.nio.ByteBuffer.wrap(from24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0x1234, s24.short.toInt())
+        assertEquals(0x7FFF, s24.short.toInt())
+
+        // 4. Streaming 48kHz stereo -> 16kHz mono incremental WAV downsampler
+        val downsampler = EpisodeAudioExtractor.StreamingPcmMonoDownsampler(targetSampleRateHz = 16_000)
+        // Feed 100ms (4800 stereo frames = 19,200 bytes) split into 4 chunks
+        val totalFrames = 4800
+        val fullStereo48k = ByteArray(totalFrames * 4)
+        for (i in 0 until totalFrames) {
+            val sample = (kotlin.math.sin(i * 0.05) * 10_000.0).toInt().coerceIn(-32768, 32767)
+            val o = i * 4
+            fullStereo48k[o] = (sample and 0xFF).toByte()
+            fullStereo48k[o + 1] = ((sample ushr 8) and 0xFF).toByte()
+            fullStereo48k[o + 2] = (sample and 0xFF).toByte()
+            fullStereo48k[o + 3] = ((sample ushr 8) and 0xFF).toByte()
+        }
+        val chunkByteSize = fullStereo48k.size / 4
+        for (part in 0 until 4) {
+            val slice = fullStereo48k.copyOfRange(part * chunkByteSize, (part + 1) * chunkByteSize)
+            downsampler.appendPcm16(slice, channels = 2, srcSampleRateHz = 48_000)
+        }
+        val wav = downsampler.toWavBytes()
+        assertNotNull("Streaming downsampler must produce a valid WAV byte array", wav)
+        assertEquals("RIFF", String(wav!!, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+        assertTrue(EpisodeAudioExtractor.isValidAudioChunkPayload(wav, "audio/wav"))
+        // 100ms @ 16kHz mono 16-bit ~= 3200 bytes PCM + 44 header
+        assertTrue("Expected ~3244 WAV bytes, got ${wav.size}", wav.size in 3100..3300)
+    }
+
+    @Test
+    fun v01274_transient500And502AndMalformedMediaBackupKeyRescue() = runBlocking {
+        // 1. Transient HTTP 500/502 & socket timeout trigger model failover
+        assertTrue(
+            VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                IllegalStateException("HTTP 500 Internal Server Error")
+            )
+        )
+        assertTrue(
+            VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                IllegalStateException("502 Bad Gateway")
+            )
+        )
+        assertTrue(
+            VoiceSubtitleEngine.shouldFailoverFirebaseModelError(
+                IllegalStateException("Socket timeout while reading stream")
+            )
+        )
+
+        // 2. When local WAV repair returns null after malformed media error, Personal Edition rescues via backup API Key Pool
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99474
+        val epNum = 1
+        var backupCalls = 0
+        VoiceSubtitleEngine.resetForTesting()
+        GeminiApiKeyPool.resetForTesting(context)
+        val prevEdition = GeminiApiKeyPool.testEditionOverride
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+            GeminiApiKeyPool.initialize(context)
+            GeminiApiKeyPool.addKeys(context, "AI" + "zaTestBackupRescue0074", "BackupRescueKey")
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                backupCalls++
+                GeminiApiKeyPool.RestCallResult(
+                    httpCode = 200,
+                    responseText = """{"detectedLanguage":"Mandarin","cues":[{"startMs":200,"endMs":1800,"text":"Recovered via backup pool."}]}""",
+                    latencyMs = 20L
+                )
+            }
+            VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(
+                    ExtractedAudioChunk(
+                        index = 0,
+                        totalChunks = 1,
+                        offsetMs = 0L,
+                        durationMs = 4_000L,
+                        mimeType = "audio/mp4",
+                        bytes = ByteArray(1024) { 0x05 }
+                    )
+                )
+            }
+            VoiceSubtitleEngine.testWavTranscodeOverride = { null }
+            VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                throw IllegalArgumentException(
+                    "Unable to process input: the file or media data is empty, corrupted, or malformed."
+                )
+            }
+            val track = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "file:///nonexistent_backup_rescue.mp4",
+                offlineEpisodeDir = null,
+                forceRegenerate = true
+            )
+            assertEquals(1, backupCalls)
+            assertEquals(1, track.cues.size)
+            assertEquals("Recovered via backup pool.", track.cues.first().text)
+        } finally {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(context)
+            GeminiApiKeyPool.testEditionOverride = prevEdition
+            GeminiApiKeyPool.resetForTesting(context)
         }
     }
 }

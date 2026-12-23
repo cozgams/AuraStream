@@ -194,6 +194,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        com.aurastream.app.data.configureAppCheck(this, intent)
         handleReminderLaunchIntent(intent)
     }
 

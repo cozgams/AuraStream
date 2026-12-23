@@ -407,7 +407,7 @@ fun PaginatedListFooter(
     isLoading: Boolean,
     loadingLabel: String = "Loading more series...",
     loadMoreLabel: String = "Load More Series",
-    endLabel: String = "All $itemCount titles loaded",
+    endLabel: String = "All ${formatCountLabel(itemCount, "title")} loaded",
     buttonTestTag: String? = null,
     onLoadMore: () -> Unit,
     onBackToTop: (() -> Unit)? = null
@@ -516,10 +516,13 @@ fun videoEpisodeCountBadge(episodeCount: Int): String {
     return if (safe == 1) "1 Ep" else "$safe Eps"
 }
 
-fun formatEpisodeCountLabel(episodeCount: Int): String {
-    val safe = episodeCount.coerceAtLeast(1)
-    return if (safe == 1) "1 Episode" else "$safe Episodes"
+fun formatCountLabel(count: Int, singular: String, plural: String = "${singular}s"): String {
+    val safe = count.coerceAtLeast(0)
+    return if (safe == 1) "1 $singular" else "$safe $plural"
 }
+
+fun formatEpisodeCountLabel(episodeCount: Int): String =
+    formatCountLabel(episodeCount.coerceAtLeast(1), "Episode")
 
 private val PINYIN_GENRE_TAG_LABELS = mapOf(
     "yu le quan" to "Entertainment",

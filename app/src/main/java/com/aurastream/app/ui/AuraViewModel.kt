@@ -1174,7 +1174,7 @@ class AuraViewModel(
                 com.aurastream.app.data.AuraAdsManager.onBrowseActionTriggered()
             }
             is SubScreen.TagDetail -> {
-                loadTagVideos(screen.tag.slug)
+                loadTagVideos(slug = screen.tag.slug, tagName = screen.tag.name, tagId = screen.tag.id)
                 com.aurastream.app.data.AuraAdsManager.onBrowseActionTriggered()
             }
             is SubScreen.Rankings -> {
@@ -2114,7 +2114,12 @@ class AuraViewModel(
         }
     }
 
-    fun loadTagVideos(slug: String, pullRefresh: Boolean = false) {
+    fun loadTagVideos(
+        slug: String,
+        pullRefresh: Boolean = false,
+        tagName: String = "",
+        tagId: Int = 0
+    ) {
         tagLoadJob?.cancel()
         tagLoadMoreJob?.cancel()
         tagLoadJob = viewModelScope.launch {
@@ -2123,7 +2128,7 @@ class AuraViewModel(
             }
             try {
                 tagConsecutiveEmptyBySlug[slug] = 0
-                val items = api.fetchTagVideos(slug, page = 1)
+                val items = api.fetchTagVideos(slug, page = 1, tagName = tagName, tagId = tagId)
                 indexVideos(items)
                 _uiState.update {
                     it.copy(
@@ -2150,7 +2155,7 @@ class AuraViewModel(
         }
     }
 
-    fun loadMoreTagVideos(slug: String) {
+    fun loadMoreTagVideos(slug: String, tagName: String = "", tagId: Int = 0) {
         val state = _uiState.value
         val hasMore = state.tagHasMoreBySlug[slug] ?: true
         if (state.isLoadingMoreTag || !hasMore || !repository.isNetworkAvailable()) return
@@ -2159,7 +2164,7 @@ class AuraViewModel(
         tagLoadMoreJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreTag = true) }
             try {
-                val nextItems = api.fetchTagVideos(slug, page = nextPage)
+                val nextItems = api.fetchTagVideos(slug, page = nextPage, tagName = tagName, tagId = tagId)
                 indexVideos(nextItems)
                 _uiState.update { cur ->
                     val existing = cur.tagVideos[slug].orEmpty()
@@ -3345,6 +3350,9 @@ class AuraViewModel(
 
     fun setCcEnabled(enabled: Boolean) {
         _uiState.update { it.copy(ccEnabled = enabled) }
+        if (enabled) {
+            clearErrorOnlySubtitleTracks()
+        }
         saveLocalOnly()
         scheduleCloudSettingsSync()
         if (enabled && GeminiApiKeyPool.currentIsPublicEdition() && !GeminiApiKeyPool.hasVerifiedLiveKeys()) {

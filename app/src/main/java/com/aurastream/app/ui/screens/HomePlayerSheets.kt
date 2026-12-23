@@ -147,6 +147,7 @@ import com.aurastream.app.ui.HomeFeedFilter
 import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.formatBytes
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.components.formatDurationSec
 import com.aurastream.app.ui.components.formatEpisodeCountLabel
 import com.aurastream.app.ui.components.formatGenreTagLabel
@@ -1196,7 +1197,7 @@ fun DownloadAndBatchSheet(
                     text = when {
                         freeBytes == null -> "Checking phone storage..."
                         measuredFreeBytes == null -> "Phone free: unavailable"
-                        else -> "Phone free: ${formatBytes(measuredFreeBytes)} · Fits ~${capacityCount ?: 0} episodes"
+                        else -> "Phone free: ${formatBytes(measuredFreeBytes)} · Fits ~${formatCountLabel(capacityCount ?: 0, "episode")}"
                     },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
@@ -1669,20 +1670,25 @@ internal fun MoreControlsSheet(
                                 subtitleTrack.errorMessage
                             }
                             subtitleTrack.cues.isNotEmpty() -> {
+                                val cueLabel = formatCountLabel(subtitleTrack.cues.size, "cue")
                                 val sourceNote = when {
+                                    subtitleTrack.isPartial && subtitleTrack.missingChunkIndices.isNotEmpty() ->
+                                        "Partial (${subtitleTrack.missingChunkIndices.size} missing)"
+                                    subtitleTrack.isPartial -> "Partial"
                                     subtitleTrack.isFromOfflineBundle -> "Offline"
                                     subtitleTrack.sourceLabel.startsWith("API Key") -> subtitleTrack.sourceLabel
                                     isFullyCached -> "Cached"
                                     subtitleTrack.sourceLabel.isNotBlank() -> subtitleTrack.sourceLabel
                                     else -> "Synced"
                                 }
-                                "${subtitleTrack.cues.size} cues · $sourceNote"
+                                "$cueLabel · $sourceNote"
                             }
                             else -> "Ready for auto voice translation"
                         }
-                        val isCcError = !subtitleTrack?.errorMessage.isNullOrBlank() &&
-                            (subtitleTrack?.cues?.isEmpty() != false) &&
-                            subtitleTrack?.isGenerating != true
+                        val isCcError = subtitleTrack?.isGenerating != true && (
+                            (!subtitleTrack?.errorMessage.isNullOrBlank() && subtitleTrack?.cues?.isEmpty() != false) ||
+                                (subtitleTrack?.isPartial == true && subtitleTrack.missingChunkIndices.isNotEmpty())
+                            )
                         Text(
                             text = ccStatusText,
                             style = MaterialTheme.typography.bodySmall,
@@ -1870,8 +1876,7 @@ internal fun MoreControlsSheet(
                     // Sleek Settings Row for AI API Keys & Guide (replaces heavy 4th box button)
                     val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
                     val needsPublicLiveKey = apiKeyPool.isPublicEdition && !apiKeyPool.hasMandatoryLiveKeyForPublic
-                    val keyNeedsAttention = needsPublicLiveKey ||
-                        (!apiKeyPool.isPublicEdition && uiState.authMode == AuthMode.GUEST && apiKeyPool.keys.isEmpty())
+                    val keyNeedsAttention = needsPublicLiveKey
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1901,8 +1906,8 @@ internal fun MoreControlsSheet(
                             Text(
                                 text = when {
                                     needsPublicLiveKey -> "Add Live Gemini / Groq Key"
-                                    uiState.authMode == AuthMode.GUEST && apiKeyPool.keys.isEmpty() -> "Sign in for AI Keys & Guide"
-                                    else -> "AI API Keys & Guide"
+                                    apiKeyPool.isPublicEdition -> "AI API Keys & Guide"
+                                    else -> "Backup AI API Keys & Guide"
                                 },
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1918,7 +1923,7 @@ internal fun MoreControlsSheet(
                             Text(
                                 text = when {
                                     needsPublicLiveKey -> "Required"
-                                    apiKeyPool.keys.isEmpty() -> "Setup"
+                                    apiKeyPool.keys.isEmpty() -> if (apiKeyPool.isPublicEdition) "Setup" else "Optional"
                                     else -> "${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
                                 },
                                 fontFamily = JetBrainsMono,

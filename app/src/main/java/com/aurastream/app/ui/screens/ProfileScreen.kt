@@ -62,6 +62,7 @@ import com.aurastream.app.ui.components.EmptyStateBox
 import com.aurastream.app.ui.components.ProfileAvatarColorPreset
 import com.aurastream.app.ui.components.ProfileAvatarPreset
 import com.aurastream.app.ui.components.formatBytes
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.components.pruneUnusedAvatarFiles
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.components.savePickedAvatarToLocalFile
@@ -2758,9 +2759,9 @@ fun ProfileCollectionDetailScreen(
                                                 reminder.hasNewEpisodes ->
                                                     "New: Episodes $nextEp-${reminder.lastKnownEpisodeCount} ready"
                                                 reminder.isFinished ->
-                                                    "Completed · All ${reminder.lastKnownEpisodeCount} episodes"
+                                                    "Completed · All ${formatCountLabel(reminder.lastKnownEpisodeCount, "episode")}"
                                                 else ->
-                                                    "Updating · ${reminder.lastKnownEpisodeCount} episodes tracked"
+                                                    "Updating · ${formatCountLabel(reminder.lastKnownEpisodeCount, "episode")} tracked"
                                             }
                                             Text(
                                                 text = statusLine,
@@ -2943,11 +2944,18 @@ fun ProfileCollectionDetailScreen(
             "reminders" -> "Clear Release Reminders?"
             else -> "Clear Watch History?"
         }
+        val historyClearCount = remember(uiState.history) {
+            val seenTitles = HashSet<String>()
+            uiState.history.distinctBy { it.id }.count { entry ->
+                val norm = entry.title.trim().lowercase(Locale.ROOT)
+                norm.isEmpty() || seenTitles.add(norm)
+            }
+        }
         val bodyText = when (targetSection) {
-            "favorites" -> "Remove all ${favoriteCards.size} saved dramas from Favorites?"
-            "watch_later" -> "Remove all ${watchLaterCards.size} dramas from Watch Later?"
-            "reminders" -> "Stop tracking episode releases for all ${uiState.episodeReminders.size} dramas?"
-            else -> "Clear all ${uiState.history.size} dramas from Watch History?"
+            "favorites" -> "Remove all ${formatCountLabel(favoriteCards.size, "saved drama", "saved dramas")} from Favorites?"
+            "watch_later" -> "Remove all ${formatCountLabel(watchLaterCards.size, "drama")} from Watch Later?"
+            "reminders" -> "Stop tracking episode releases for all ${formatCountLabel(uiState.episodeReminders.size, "drama")}?"
+            else -> "Clear all ${formatCountLabel(historyClearCount, "drama")} from Watch History?"
         }
         AlertDialog(
             onDismissRequest = { confirmClearSection = null },

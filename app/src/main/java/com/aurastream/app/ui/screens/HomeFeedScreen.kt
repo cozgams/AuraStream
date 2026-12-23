@@ -336,7 +336,9 @@ fun HomeFeedScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (uiState.offlineEpisodes.isNotEmpty()) {
-                            "Check your internet connection to refresh the live feed, or watch your ${uiState.offlineEpisodes.size} downloaded episodes offline."
+                            val count = uiState.offlineEpisodes.size
+                            val epLabel = if (count == 1) "1 downloaded episode" else "$count downloaded episodes"
+                            "Check your internet connection to refresh the live feed, or watch your $epLabel offline."
                         } else {
                             "Check your internet connection and tap Retry or Auto-Recover."
                         },
@@ -1018,61 +1020,66 @@ fun HomeFeedScreen(
 
         // Dedicated Top-Level Player Overlay Layer above VerticalPager so AndroidView/TextureView
         // can NEVER occlude or swallow the action rail, metadata, episodes bar, or scrubber.
-        ActivePlayerOverlayLayer(
-            video = currentVideo,
-            epNum = currentEp,
-            totalEpisodes = currentTotalEps,
-            detail = currentDetail,
-            verifiedOfflineUrl = currentVerifiedOfflineUrl,
-            isFav = uiState.favs.contains(currentVideo.id),
-            commentsCount = uiState.commentsByVideo[currentVideo.id]?.size ?: 0,
-            activeEpisodeDownload = uiState.activeDownloads[currentPlayKey],
-            isDownloadQueuePaused = uiState.isDownloadQueuePaused,
-            hasAnyOfflineEpisodes = uiState.offlineEpisodes.isNotEmpty(),
-            isProbingLines = uiState.isProbingLines,
-            isContextFeed = contextItems != null,
-            playbackLocked = uiState.playbackLocked,
-            cleanViewMode = uiState.playbackLocked,
-            ccEnabled = uiState.ccEnabled,
-            ccTextScale = uiState.ccTextScale,
-            ccStyle = uiState.ccStyle,
-            ccBgOpacity = uiState.ccBgOpacity,
-            ccPosX = if (androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) uiState.ccPosXLandscape else uiState.ccPosX,
-            ccPosY = if (androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) uiState.ccPosYLandscape else uiState.ccPosY,
-            subtitleTrack = uiState.subtitleTracks[currentPlayKey],
-            isInPipMode = isInPipMode,
-            pagerOverlayAlpha = pagerOverlayAlpha,
-            bridge = activeBridge,
-            viewModel = viewModel,
-            onOpenEpisodes = { activeSheet = ActivePlayerSheet.EPISODES },
-            onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
-            onOpenDownload = { activeSheet = ActivePlayerSheet.DOWNLOAD },
-            onOpenMore = { activeSheet = ActivePlayerSheet.MORE },
-            onSelectEpisode = { targetEp ->
-                if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
-                    val targetIdx = contextEpisodeNumbers.indexOf(targetEp)
-                    if (targetIdx in feedItems.indices) {
-                        coroutineScope.launch {
-                            try {
-                                if (targetIdx in 0 until pagerState.pageCount) {
-                                    pagerState.animateScrollToPage(targetIdx)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(2f)
+        ) {
+            val isLandscapeContainer = maxWidth > maxHeight
+            ActivePlayerOverlayLayer(
+                video = currentVideo,
+                epNum = currentEp,
+                totalEpisodes = currentTotalEps,
+                detail = currentDetail,
+                verifiedOfflineUrl = currentVerifiedOfflineUrl,
+                isFav = uiState.favs.contains(currentVideo.id),
+                commentsCount = uiState.commentsByVideo[currentVideo.id]?.size ?: 0,
+                activeEpisodeDownload = uiState.activeDownloads[currentPlayKey],
+                isDownloadQueuePaused = uiState.isDownloadQueuePaused,
+                hasAnyOfflineEpisodes = uiState.offlineEpisodes.isNotEmpty(),
+                isProbingLines = uiState.isProbingLines,
+                isContextFeed = contextItems != null,
+                playbackLocked = uiState.playbackLocked,
+                cleanViewMode = uiState.playbackLocked,
+                ccEnabled = uiState.ccEnabled,
+                ccTextScale = uiState.ccTextScale,
+                ccStyle = uiState.ccStyle,
+                ccBgOpacity = uiState.ccBgOpacity,
+                ccPosX = if (isLandscapeContainer) uiState.ccPosXLandscape else uiState.ccPosX,
+                ccPosY = if (isLandscapeContainer) uiState.ccPosYLandscape else uiState.ccPosY,
+                subtitleTrack = uiState.subtitleTracks[currentPlayKey],
+                isInPipMode = isInPipMode,
+                pagerOverlayAlpha = pagerOverlayAlpha,
+                bridge = activeBridge,
+                viewModel = viewModel,
+                onOpenEpisodes = { activeSheet = ActivePlayerSheet.EPISODES },
+                onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
+                onOpenDownload = { activeSheet = ActivePlayerSheet.DOWNLOAD },
+                onOpenMore = { activeSheet = ActivePlayerSheet.MORE },
+                onSelectEpisode = { targetEp ->
+                    if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
+                        val targetIdx = contextEpisodeNumbers.indexOf(targetEp)
+                        if (targetIdx in feedItems.indices) {
+                            coroutineScope.launch {
+                                try {
+                                    if (targetIdx in 0 until pagerState.pageCount) {
+                                        pagerState.animateScrollToPage(targetIdx)
+                                    }
+                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
                                 }
-                            } catch (ce: kotlinx.coroutines.CancellationException) {
-                                throw ce
-                            } catch (_: Throwable) {
                             }
+                        } else {
+                            viewModel.selectEpisode(currentVideo, targetEp)
                         }
                     } else {
                         viewModel.selectEpisode(currentVideo, targetEp)
                     }
-                } else {
-                    viewModel.selectEpisode(currentVideo, targetEp)
-                }
-            },
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(2f)
-        )
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         // Bottom-most feed load-more indicator or retry banner when user reaches end of loaded pages
         if (!isInPipMode &&

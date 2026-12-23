@@ -49,6 +49,7 @@ import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.DramaPosterCard
 import com.aurastream.app.ui.components.EmptyStateBox
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.components.formatGenreTagLabel
 import com.aurastream.app.ui.components.InfiniteScrollTrigger
 import com.aurastream.app.ui.components.PaginatedListFooter
@@ -718,7 +719,7 @@ fun SearchScreen(
                                                         it.name.equals(label, ignoreCase = true)
                                                 }
                                                 if (matchedTag != null) {
-                                                    viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag))
+                                                    viewModel.pushSubScreen(SubScreen.TagDetail(matchedTag.copy(name = label)))
                                                 } else {
                                                     searchTab = "dramas"
                                                     viewModel.submitSearch(kw)
@@ -886,7 +887,7 @@ fun SearchScreen(
                                         isLoading = uiState.isLoadingMoreSearchVideos,
                                         loadingLabel = "Loading more matches...",
                                         loadMoreLabel = "Load More Results",
-                                        endLabel = "All ${uiState.searchResults.size} matches shown",
+                                        endLabel = "All ${formatCountLabel(uiState.searchResults.size, "match", "matches")} shown",
                                         onLoadMore = { viewModel.loadMoreSearchVideos() },
                                         onBackToTop = {
                                             scope.launch { resultListState.animateScrollToItem(0) }
@@ -1015,7 +1016,7 @@ fun SearchScreen(
                                                 )
                                                 if (post.hot > 0) {
                                                     Text(
-                                                        text = if (post.hot >= 1000) "· ${post.hot / 1000}K views" else "· ${post.hot} views",
+                                                        text = if (post.hot >= 1000) "· ${post.hot / 1000}K views" else "· ${formatCountLabel(post.hot, "view")}",
                                                         fontFamily = JetBrainsMono,
                                                         fontSize = 10.sp,
                                                         color = auraColors.textMuted
@@ -1056,7 +1057,7 @@ fun SearchScreen(
                                         isLoading = uiState.isLoadingMoreSearchPosts,
                                         loadingLabel = "Loading more posts...",
                                         loadMoreLabel = "Load More Posts",
-                                        endLabel = "All ${uiState.searchPostResults.size} posts shown",
+                                        endLabel = "All ${formatCountLabel(uiState.searchPostResults.size, "post")} shown",
                                         onLoadMore = { viewModel.loadMoreSearchPosts() },
                                         onBackToTop = {
                                             scope.launch { postListState.animateScrollToItem(0) }

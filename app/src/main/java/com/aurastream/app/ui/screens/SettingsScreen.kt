@@ -51,6 +51,7 @@ import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.formatBytes
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 
@@ -973,7 +974,7 @@ fun SettingsScreen(
                                 icon = Icons.Default.CloudDone,
                                 title = "API Metadata Cache",
                                 subtitle = "Cached feed lists and stream lookups",
-                                sizeLabel = "${breakdown.apiCacheEntries} items",
+                                sizeLabel = formatCountLabel(breakdown.apiCacheEntries, "item"),
                                 actionLabel = "Clear",
                                 testTag = "clear_api_cache_button",
                                 onAction = { viewModel.clearApiMetadataCache(context) }

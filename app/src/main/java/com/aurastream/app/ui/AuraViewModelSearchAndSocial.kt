@@ -685,7 +685,7 @@ internal suspend fun AuraViewModel.executeUpstreamSearchImpl(
                 it.name.contains(cleaned, ignoreCase = true)
         }
     val tagVideos = if (matchingTag != null) {
-        api.fetchTagVideos(matchingTag.slug, page = page)
+        api.fetchTagVideos(matchingTag.slug, page = page, tagName = matchingTag.name, tagId = matchingTag.id)
     } else {
         emptyList()
     }

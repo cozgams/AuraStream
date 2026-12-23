@@ -74,6 +74,7 @@ import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.ui.components.PaginatedListFooter
 import com.aurastream.app.ui.components.ShimmerPosterGridSkeleton
 import com.aurastream.app.ui.components.ShimmerPosterSkeletonRow
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.components.formatGenreTagLabel
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.components.videoEpisodeCountBadge
@@ -501,8 +502,8 @@ fun CategoriesScreen(
                                 Spacer(modifier = Modifier.height(3.dp))
                                 val metaText = when {
                                     post.hot >= 1000 -> String.format(java.util.Locale.US, "%.1fK views", post.hot / 1000.0)
-                                    post.hot > 0 -> "${post.hot} views"
-                                    post.likeCount > 0 -> "${post.likeCount} likes"
+                                    post.hot > 0 -> formatCountLabel(post.hot, "view")
+                                    post.likeCount > 0 -> formatCountLabel(post.likeCount, "like")
                                     post.author.name.isNotBlank() -> "@${post.author.name}"
                                     else -> ""
                                 }
@@ -1152,7 +1153,7 @@ fun ChannelDetailScreen(
     ) {
         SubScreenTopBar(
             title = title,
-            subtitle = if (uiState.isLoadingChannel && filtered.isEmpty()) "Loading series..." else "${filtered.size} titles available",
+            subtitle = if (uiState.isLoadingChannel && filtered.isEmpty()) "Loading series..." else "${formatCountLabel(filtered.size, "title")} available",
             onBack = onBack
         )
 
@@ -1294,7 +1295,7 @@ fun ChannelDetailScreen(
                                 isLoading = uiState.isLoadingMoreChannel,
                                 loadingLabel = "Loading more series...",
                                 loadMoreLabel = "Load More Series",
-                                endLabel = "All ${filtered.size} titles loaded",
+                                endLabel = "All ${formatCountLabel(filtered.size, "title")} loaded",
                                 buttonTestTag = "channel_load_more_button",
                                 onLoadMore = { viewModel.loadMoreChannelVideos(cate, sortMode) },
                                 onBackToTop = {
@@ -1433,7 +1434,7 @@ fun TopicsScreen(
                                             trimmed.contains("offline English translation is not yet available", ignoreCase = true) ||
                                             trimmed.contains("Original article text is in Chinese", ignoreCase = true)
                                         ) {
-                                            "Tap to browse ${topic.videoCount} curated series"
+                                            "Tap to browse ${formatCountLabel(topic.videoCount, "curated series", "curated series")}"
                                         } else {
                                             trimmed
                                         }
@@ -1466,6 +1467,21 @@ fun TopicDetailScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val listState = rememberPreservedLazyListState("sub:topic:${topic.slug}")
+    val cleanTopicTitle = remember(topic.title) {
+        topic.title.replace(Regex("(?i)\\bAIShort\\b"), "AI Short")
+            .replace(Regex("(?i)AIShort"), "AI Short")
+    }
+    val cleanTopicSubtitle = remember(topic.intro, topic.videoCount) {
+        val trimmed = topic.intro.trim()
+        if (trimmed.isEmpty() ||
+            trimmed.contains("offline English translation is not yet available", ignoreCase = true) ||
+            trimmed.contains("Original article text is in Chinese", ignoreCase = true)
+        ) {
+            formatCountLabel(topic.videoCount, "curated series", "curated series")
+        } else {
+            trimmed
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1474,8 +1490,8 @@ fun TopicDetailScreen(
             .navigationBarsPadding()
     ) {
         SubScreenTopBar(
-            title = topic.title,
-            subtitle = topic.intro,
+            title = cleanTopicTitle,
+            subtitle = cleanTopicSubtitle,
             onBack = onBack
         )
         if (AuraAdsManager.isAdsEnabled) {
@@ -1498,7 +1514,7 @@ fun TopicDetailScreen(
                 EmptyStateBox(
                     icon = Icons.Default.CollectionsBookmark,
                     title = "Collection Empty",
-                    subtitle = "Series for \"${topic.title}\" could not be loaded right now.",
+                    subtitle = "Series for \"$cleanTopicTitle\" could not be loaded right now.",
                     ctaLabel = "Retry",
                     onCtaClick = { viewModel.loadTopicVideos(topic.slug, pullRefresh = true) }
                 )
@@ -1693,16 +1709,25 @@ fun TagDetailScreen(
         when {
             loadedTagList == null -> emptyList()
             loadedTagList.isNotEmpty() -> loadedTagList
-            else -> (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
-                .distinctBy { it.id }
-                .filter { card ->
-                    val targetLabel = formatGenreTagLabel(tag.name)
-                    card.tags.any {
-                        it.contains(tag.name, ignoreCase = true) ||
-                            formatGenreTagLabel(it).equals(targetLabel, ignoreCase = true) ||
-                            it.equals(tag.slug, ignoreCase = true)
+            else -> {
+                val targetLabel = formatGenreTagLabel(tag.name)
+                val reversedTerms = (
+                    com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(tag.name) +
+                        com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(targetLabel) +
+                        com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(tag.slug)
+                    ).distinct()
+                (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
+                    .distinctBy { it.id }
+                    .filter { card ->
+                        card.tags.any { t ->
+                            t.contains(tag.name, ignoreCase = true) ||
+                                formatGenreTagLabel(t).equals(targetLabel, ignoreCase = true) ||
+                                t.equals(tag.slug, ignoreCase = true) ||
+                                reversedTerms.any { cn -> t.contains(cn, ignoreCase = true) }
+                        } || (tag.name.length >= 3 && card.title.contains(tag.name, ignoreCase = true)) ||
+                            reversedTerms.any { cn -> card.title.contains(cn, ignoreCase = true) }
                     }
-                }
+            }
         }
     }
     val rows = remember(matches) { matches.distinctBy { it.id }.chunked(2) }
@@ -1713,7 +1738,7 @@ fun TagDetailScreen(
         enabled = hasMoreTag,
         isLoading = uiState.isLoadingMoreTag,
         itemCount = rows.size,
-        onLoadMore = { viewModel.loadMoreTagVideos(tag.slug) }
+        onLoadMore = { viewModel.loadMoreTagVideos(tag.slug, tagName = tag.name, tagId = tag.id) }
     )
 
     Column(
@@ -1741,7 +1766,7 @@ fun TagDetailScreen(
         }
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,
-            onRefresh = { viewModel.loadTagVideos(tag.slug, pullRefresh = true) },
+            onRefresh = { viewModel.loadTagVideos(tag.slug, pullRefresh = true, tagName = tag.name, tagId = tag.id) },
             modifier = Modifier.fillMaxSize()
         ) {
             if (isLoading && matches.isEmpty()) {
@@ -1752,7 +1777,7 @@ fun TagDetailScreen(
                     title = "No Dramas Found for #${tag.name}",
                     subtitle = "Unable to load series tagged with #${tag.name} right now.",
                     ctaLabel = "Retry",
-                    onCtaClick = { viewModel.loadTagVideos(tag.slug, pullRefresh = true) }
+                    onCtaClick = { viewModel.loadTagVideos(tag.slug, pullRefresh = true, tagName = tag.name, tagId = tag.id) }
                 )
             } else {
                 LazyColumn(
@@ -1791,9 +1816,9 @@ fun TagDetailScreen(
                             isLoading = uiState.isLoadingMoreTag,
                             loadingLabel = "Loading more series...",
                             loadMoreLabel = "Load More Series",
-                            endLabel = "All ${matches.size} tagged titles loaded",
+                            endLabel = "All ${formatCountLabel(matches.size, "tagged title")} loaded",
                             buttonTestTag = "tag_load_more_button",
-                            onLoadMore = { viewModel.loadMoreTagVideos(tag.slug) },
+                            onLoadMore = { viewModel.loadMoreTagVideos(tag.slug, tagName = tag.name, tagId = tag.id) },
                             onBackToTop = {
                                 coroutineScope.launch { listState.animateScrollToItem(0) }
                             }
@@ -1841,7 +1866,7 @@ fun CreatorProfileScreen(
     ) {
         SubScreenTopBar(
             title = displayName,
-            subtitle = "Creator Studio · ${creatorDramas.size} series · ${creatorPosts.size} threads",
+            subtitle = "Creator Studio · ${creatorDramas.size} series · ${formatCountLabel(creatorPosts.size, "thread")}",
             onBack = onBack
         )
         if (AuraAdsManager.isAdsEnabled) {

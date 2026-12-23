@@ -53,6 +53,7 @@ import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.EmptyStateBox
 import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.ui.components.formatBytes
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
@@ -1754,7 +1755,7 @@ fun DownloadsStudioScreen(
                         )
                         Text(
                             text = if (selectedEpNums.isEmpty()) {
-                                "${folderEps.size} downloaded episodes · Select to remove"
+                                "${formatCountLabel(folderEps.size, "downloaded episode")} · Select to remove"
                             } else {
                                 "${selectedEpNums.size} selected · ${formatBytes(selectedBytes)}"
                             },
@@ -2136,8 +2137,10 @@ fun DownloadsStudioScreen(
             textContentColor = auraColors.textSecondary,
             title = { Text(stringResource(R.string.downloads_clear_folder_title)) },
             text = {
+                val count = uiState.offlineEpisodes.size
+                val episodeLabel = if (count == 1) "1 downloaded episode" else "all $count downloaded episodes"
                 Text(
-                    "Delete all ${uiState.offlineEpisodes.size} downloaded episodes (${formatBytes(appBytes)}) and cancel any queued downloads? This cannot be undone."
+                    "Delete $episodeLabel (${formatBytes(appBytes)}) and cancel any queued downloads? This cannot be undone."
                 )
             },
             confirmButton = {
@@ -2259,7 +2262,7 @@ private fun LiveDownloadBanner(
                 Text(
                     text = when {
                         onlyFailed -> "$failedCount failed · Tap to retry"
-                        isQueuePaused -> "Queue paused · $count items"
+                        isQueuePaused -> "Queue paused · ${formatCountLabel(count, "item")}"
                         activeWorkers.size >= 2 -> "${activeWorkers.size} downloading · ${formatBytes(totalSpeed)}/s"
                         primary.waitingReason != null -> "${primary.waitingReason} · EP ${primary.epNum}"
                         else -> "Downloading EP ${primary.epNum} · ${formatBytes(totalSpeed.coerceAtLeast(primary.speedBytesPerSec))}/s"

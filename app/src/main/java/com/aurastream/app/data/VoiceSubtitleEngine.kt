@@ -80,9 +80,9 @@ object VoiceSubtitleEngine {
     private const val STALE_TMP_FILE_MAX_AGE_MS = 5L * 60_000L
     private const val PRUNE_CHECK_INTERVAL = 20
     private const val PRIMARY_TIMEOUT_MS = 24_000L
-    private const val PRIMARY_FULL_EPISODE_TIMEOUT_MS = 38_000L
+    private const val PRIMARY_FULL_EPISODE_TIMEOUT_MS = 55_000L
     private const val FALLBACK_TIMEOUT_MS = 35_000L
-    private const val FALLBACK_FULL_EPISODE_TIMEOUT_MS = 48_000L
+    private const val FALLBACK_FULL_EPISODE_TIMEOUT_MS = 65_000L
     private const val PARALLEL_TRANSCRIPTION_WORKERS = 3
     private const val MAX_CHUNK_TRANSIENT_ATTEMPTS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
@@ -175,8 +175,9 @@ object VoiceSubtitleEngine {
         }
     }
 
-    private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+    private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
     private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+    private val HTTP_401_REGEX = Regex("\\b401\\b")
     private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
         "unavailable",
         "overloaded",
@@ -187,6 +188,13 @@ object VoiceSubtitleEngine {
         "rate limit",
         "too many requests",
         "deadline exceeded",
+        "internal",
+        "timeout",
+        "timed out",
+        "connection",
+        "socket",
+        "broken pipe",
+        "reset",
         "something unexpected happened"
     )
     private val VTT_TIMING_REGEX = Regex(
@@ -1347,16 +1355,21 @@ object VoiceSubtitleEngine {
 
         var activeChunk = chunk
         val hasMockTransport = testFirebaseStreamOverride != null || testChunkTranscriberOverride != null
-        if (!hasMockTransport &&
-            !activeChunk.mimeType.equals("audio/wav", ignoreCase = true) &&
-            !EpisodeAudioExtractor.isValidAudioChunkPayload(activeChunk.bytes, activeChunk.mimeType)
-        ) {
+        val isMp4ContainerMime = activeChunk.mimeType.equals("audio/mp4", ignoreCase = true) ||
+            activeChunk.mimeType.equals("audio/m4a", ignoreCase = true)
+        val isPayloadValidForDeclaredMime = EpisodeAudioExtractor.isValidAudioChunkPayload(
+            activeChunk.bytes,
+            activeChunk.mimeType
+        )
+        val shouldProactivelyConvertToWav = (!hasMockTransport && testWavTranscodeOverride == null && isMp4ContainerMime) ||
+            (!hasMockTransport && !activeChunk.mimeType.equals("audio/wav", ignoreCase = true) && !isPayloadValidForDeclaredMime)
+        if (shouldProactivelyConvertToWav) {
             val repairedWav = testWavTranscodeOverride?.invoke(activeChunk)
                 ?: EpisodeAudioExtractor.transcodeAudioChunkToWav16kMono(context, activeChunk.bytes, activeChunk.mimeType)
             if (repairedWav != null && EpisodeAudioExtractor.isValidAudioChunkPayload(repairedWav, "audio/wav")) {
-                Log.w(TAG, "Repaired invalid ${activeChunk.mimeType} chunk ${activeChunk.index} -> audio/wav (${repairedWav.size} bytes)")
+                Log.w(TAG, "Normalized ${activeChunk.mimeType} chunk ${activeChunk.index} -> audio/wav (${repairedWav.size} bytes)")
                 activeChunk = activeChunk.copy(bytes = repairedWav, mimeType = "audio/wav")
-            } else {
+            } else if (!isPayloadValidForDeclaredMime) {
                 throw IllegalArgumentException(
                     "Unable to process input: the file or media data is empty, corrupted, or malformed."
                 )
@@ -1469,17 +1482,19 @@ object VoiceSubtitleEngine {
 
             suspend fun runFallbackModels(): String {
                 return try {
-                    withTimeout(fallbackTimeout) { streamFromFirebaseModel(fallbackModel) }
+                    tryModelWithAppCheckRecovery(fallbackModel, fallbackTimeout)
                 } catch (timeoutErr: TimeoutCancellationException) {
                     currentCoroutineContext().ensureActive()
                     Log.w(TAG, "Secondary CC model timed out; trying tertiary model", timeoutErr)
-                    withTimeout(fallbackTimeout) { streamFromFirebaseModel(tertiaryModel) }
+                    tryModelWithAppCheckRecovery(tertiaryModel, fallbackTimeout)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (fallbackErr: Exception) {
-                    if (isTransientAiFailure(fallbackErr) || (isAppCheckOrAuthFailure(fallbackErr) && !appCheckRefreshedAndFailed)) {
+                    if (shouldFailoverFirebaseModelError(fallbackErr) ||
+                        (isAppCheckOrAuthFailure(fallbackErr) && !appCheckRefreshedAndFailed)
+                    ) {
                         Log.w(TAG, "Secondary CC model failed; trying tertiary model", fallbackErr)
-                        withTimeout(fallbackTimeout) { streamFromFirebaseModel(tertiaryModel) }
+                        tryModelWithAppCheckRecovery(tertiaryModel, fallbackTimeout)
                     } else {
                         throw fallbackErr
                     }
@@ -1496,7 +1511,11 @@ object VoiceSubtitleEngine {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (appCheckRefreshedAndFailed || (!isTransientAiFailure(e) && !isAppCheckOrAuthFailure(e))) throw e
+                val canTryFallback = !appCheckRefreshedAndFailed && (
+                    shouldFailoverFirebaseModelError(e) ||
+                        isAppCheckOrAuthFailure(e)
+                    )
+                if (!canTryFallback) throw e
                 usedFallback = true
                 Log.w(
                     TAG,
@@ -1505,8 +1524,8 @@ object VoiceSubtitleEngine {
                 )
                 runFallbackModels()
             }
-            // If primary returned 0 cues on a >=10s clip, double-check once with fallback model
-            // so transient empty-array hiccups never leave silent holes in the middle of an episode.
+            // If primary returned 0 cues or truncated/unparseable JSON on a >=10s clip, verify
+            // with fallback and tertiary models so transient hiccups never leave empty CC tracks.
             val finalRaw = if (!usedFallback && chunk.durationMs >= 10_000L) {
                 val parsedPrimary = runCatching {
                     parseStructuredChunkJson(raw, chunk.offsetMs, chunk.durationMs)
@@ -1518,7 +1537,19 @@ object VoiceSubtitleEngine {
                     val parsedVerify = verifyRaw?.let {
                         runCatching { parseStructuredChunkJson(it, chunk.offsetMs, chunk.durationMs) }.getOrNull()
                     }
-                    if (parsedVerify != null && parsedVerify.second.isNotEmpty()) verifyRaw else raw
+                    if (parsedVerify != null && parsedVerify.second.isNotEmpty()) {
+                        verifyRaw
+                    } else if (parsedPrimary == null || parsedVerify == null) {
+                        val tertiaryRaw = runSuspendCatching {
+                            withTimeoutOrNull(fallbackTimeout) { streamFromFirebaseModel(tertiaryModel) }
+                        }.getOrNull()
+                        val parsedTertiary = tertiaryRaw?.let {
+                            runCatching { parseStructuredChunkJson(it, chunk.offsetMs, chunk.durationMs) }.getOrNull()
+                        }
+                        if (parsedTertiary != null && parsedTertiary.second.isNotEmpty()) tertiaryRaw else raw
+                    } else {
+                        raw
+                    }
                 } else {
                     raw
                 }
@@ -1607,15 +1638,27 @@ object VoiceSubtitleEngine {
             val repairedWav = testWavTranscodeOverride?.invoke(activeChunk)
                 ?: EpisodeAudioExtractor.transcodeAudioChunkToWav16kMono(context, activeChunk.bytes, activeChunk.mimeType)
             if (repairedWav == null || !EpisodeAudioExtractor.isValidAudioChunkPayload(repairedWav, "audio/wav")) {
-                throw mediaErr
+                if (!isPublicEdition && !preferApiKeysFirst && GeminiApiKeyPool.hasUsableKeys()) {
+                    Log.w(TAG, "Local WAV repair unavailable for ${activeChunk.mimeType}; falling back to backup API Key Pool")
+                    try {
+                        runApiKeyPoolEngine()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        throw mediaErr
+                    }
+                } else {
+                    throw mediaErr
+                }
+            } else {
+                Log.w(
+                    TAG,
+                    "Server rejected ${activeChunk.mimeType} chunk ${activeChunk.index}; retrying as clean audio/wav (${repairedWav.size} bytes)"
+                )
+                activeChunk = activeChunk.copy(bytes = repairedWav, mimeType = "audio/wav")
+                resetLiveEmitCounters()
+                runSelectedEngines()
             }
-            Log.w(
-                TAG,
-                "Server rejected ${activeChunk.mimeType} chunk ${activeChunk.index}; retrying as clean audio/wav (${repairedWav.size} bytes)"
-            )
-            activeChunk = activeChunk.copy(bytes = repairedWav, mimeType = "audio/wav")
-            resetLiveEmitCounters()
-            runSelectedEngines()
         }
 
         if (rawJson.isBlank()) {
@@ -1636,6 +1679,9 @@ object VoiceSubtitleEngine {
             "empty, corrupted, or malformed" in combined ||
             "file_error_parsing" in combined ||
             "avcodec" in combined ||
+            "cannot decode" in combined ||
+            "failed to decode" in combined ||
+            "invalid media" in combined ||
             ("malformed" in combined && ("media" in combined || "audio" in combined || "file" in combined || "input" in combined)) ||
             ("corrupted" in combined && ("media" in combined || "audio" in combined || "file" in combined || "input" in combined)) ||
             "unsupported mime" in combined ||
@@ -1651,7 +1697,32 @@ object VoiceSubtitleEngine {
             "recaptcha" in combined ||
             "attestation" in combined ||
             "permission_denied" in combined ||
+            "unauthenticated" in combined ||
+            HTTP_401_REGEX.containsMatchIn(combined) ||
             "403" in combined
+    }
+
+    /**
+     * Determines whether a Firebase AI model call failure should automatically fail over to the
+     * secondary/tertiary Gemini model (for example, HTTP 400 schema/thinking mismatches,
+     * serialization/empty-stream errors, or transient 429/503 errors) while still letting fatal
+     * API-key/auth errors and malformed-media errors take their dedicated recovery paths first.
+     */
+    internal fun shouldFailoverFirebaseModelError(e: Exception): Boolean {
+        if (isTransientAiFailure(e)) return true
+        if (isMalformedMediaInputError(e)) return false
+        val message = e.message.orEmpty().lowercase(Locale.US)
+        if ("api key not valid" in message || "api_key_invalid" in message) return false
+        if (isAppCheckOrAuthFailure(e)) return false
+        val clsName = e.javaClass.simpleName.lowercase(Locale.US)
+        return "serialization" in clsName ||
+            "invalidstate" in clsName ||
+            "promptblocked" in clsName ||
+            "response" in clsName ||
+            "schema" in message ||
+            "thinking" in message ||
+            "model" in message ||
+            "400" in message
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -1680,7 +1751,8 @@ object VoiceSubtitleEngine {
                 isThinkingMismatch ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
-        return "404" in message ||
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+            "404" in message ||
             "not found" in message ||
             "not supported" in message ||
             "thinkingconfig" in message ||
@@ -2709,13 +2781,27 @@ object VoiceSubtitleEngine {
             msg.contains("appcheck", ignoreCase = true) ||
             msg.contains("recaptcha", ignoreCase = true) ||
             msg.contains("attestation", ignoreCase = true)
+        val appCheckHint = GeminiApiKeyPool.redactSecrets(lastAppCheckInitError().orEmpty())
+            .trim()
+            .take(56)
+            .takeIf { it.isNotBlank() }
         return when {
             msg.contains("api key not valid", ignoreCase = true) || msg.contains("api_key_invalid", ignoreCase = true) ->
-                "Firebase API key is invalid in this build. Refresh google-services.json secret or add a backup API key."
+                "Firebase API key is invalid in this build. Refresh Firebase config or add a backup API key."
             isExplicitAppCheck ->
-                "Voice CC App Check failed. Tap Retry CC or add a free backup Gemini/Groq key in Settings."
+                if (appCheckHint != null) {
+                    "Voice CC App Check failed ($appCheckHint). Tap Retry CC or add a backup Gemini/Groq key in Settings."
+                } else {
+                    "Voice CC App Check failed. Tap Retry CC or add a free backup Gemini/Groq key in Settings."
+                }
             !isPublic && (msg.contains("403") || msg.contains("permission_denied", ignoreCase = true)) ->
-                "Voice CC permission denied (403). Tap Retry CC or add a free Gemini/Groq key in Settings."
+                if (appCheckHint != null) {
+                    "Voice CC permission denied (403 · $appCheckHint). Tap Retry CC or add a Gemini/Groq key in Settings."
+                } else {
+                    "Voice CC permission denied (403). Tap Retry CC or add a free Gemini/Groq key in Settings."
+                }
+            !isPublic && (msg.contains("unauthenticated", ignoreCase = true) || HTTP_401_REGEX.containsMatchIn(msg)) ->
+                "Voice CC authentication failed (401). Tap Retry CC or add a free Gemini/Groq key in Settings."
             msg.contains("quota", ignoreCase = true) || msg.contains("429") ->
                 "AI quota reached. Add or test Gemini/Groq API keys in Settings."
             msg.contains("timeout", ignoreCase = true) || msg.contains("deadline", ignoreCase = true) ->
@@ -2723,7 +2809,11 @@ object VoiceSubtitleEngine {
             isMalformedMediaInputError(e) ->
                 "Could not decode this episode's audio for Voice CC. Tap Retry CC or try another episode."
             msg.contains("something unexpected happened", ignoreCase = true) ->
-                "Voice CC hit an unexpected AI error. Tap Retry CC or add a free backup Gemini/Groq key in Settings."
+                if (appCheckHint != null) {
+                    "Voice CC hit an unexpected AI error ($appCheckHint). Tap Retry CC or add a backup Gemini/Groq key."
+                } else {
+                    "Voice CC hit an unexpected AI error. Tap Retry CC or add a free backup Gemini/Groq key in Settings."
+                }
             msg.isNotBlank() -> AuraSecurityGuard.maskSecretDomains(msg).take(120)
             else -> "Unable to generate English CC right now."
         }

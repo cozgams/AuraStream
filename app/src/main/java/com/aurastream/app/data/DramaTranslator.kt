@@ -129,7 +129,15 @@ object DramaTranslator {
         "催眠系统" to "Hypnosis System",
         "时停" to "Time-Stop",
         "催眠时停" to "Hypnosis & Time-Stop",
-        "母子" to "Mother and Son"
+        "母子" to "Mother and Son",
+        "姐正在落水" to "Sister Falling Into the Water",
+        "红果短剧原创爆款专辑" to "RedBerry Original Trending Hits Collection",
+        "黄果短剧原创爆款专辑" to "Golden Shorts Original Trending Hits Collection",
+        "皇果短剧原创爆款专辑" to "Imperial Shorts Original Trending Hits Collection",
+        "精品高分AI短剧专辑" to "Top-Rated AI Short Drama Collection",
+        "家庭伦理AI短剧专辑" to "Family Drama AI Short Drama Collection",
+        "灵异诡事AI短剧专辑" to "Supernatural Tales AI Short Drama Collection",
+        "灵异鬼事AI短剧专辑" to "Supernatural Tales AI Short Drama Collection"
     )
 
     private val KEYWORD_MAP: List<Pair<Regex, String>> = listOf(
@@ -164,18 +172,27 @@ object DramaTranslator {
         Regex("泰国") to "Thailand ",
         Regex("无间道|无奸道") to "Path of Deception ",
         Regex("黄瓜") to "Emerald ",
+        Regex("红果短剧|红果") to "RedBerry ",
+        Regex("皇果短剧|皇果") to "Imperial Shorts ",
         Regex("黄果短剧|黄果") to "Golden Shorts ",
         Regex("原创爆款") to "Original Hits ",
         Regex("爆款") to "Trending Hits ",
         Regex("原创") to "Original ",
+        Regex("精选") to "Curated ",
+        Regex("热门") to "Trending ",
         Regex("精品高分") to "Top-Rated ",
         Regex("精品") to "Curated ",
         Regex("高分") to "Top-Rated ",
         Regex("家庭伦理") to "Family Drama ",
         Regex("伦理") to "Family Drama ",
+        Regex("灵异诡事|奇闻异事") to "Supernatural Tales ",
         Regex("灵异鬼事") to "Supernatural Stories ",
         Regex("灵异") to "Supernatural ",
+        Regex("诡事") to "Supernatural Tales ",
         Regex("鬼事|鬼故事") to "Ghost Stories ",
+        Regex("古风") to "Ancient Style ",
+        Regex("落水") to "Falling Into Water ",
+        Regex("正在") to " ",
         Regex("专辑|合集") to "Collection ",
         Regex("AI短剧|ai短剧") to "AI Short Drama ",
         Regex("直播带货王") to "Livestream Sales King ",
@@ -394,7 +411,12 @@ object DramaTranslator {
         '莲' to "Lotus", '瓜' to "Melon", '榨' to "Drain", '干' to "Dry",
         '艳' to "Passionate", '妈' to "Mom", '陪' to "Accompany", '考' to "Exam",
         '宁' to "Rather", '负' to "Betray", '苍' to "Azure", '卿' to "Beloved",
-        '停' to "Stop", '儿' to "Son", '闺' to "Boudoir"
+        '停' to "Stop", '儿' to "Son", '闺' to "Boudoir",
+        '落' to "Falling", '水' to "Water", '正' to "Just", '诡' to "Uncanny", '事' to "Tales",
+        '精' to "Fine", '品' to "Work", '伦' to "Ethics", '理' to "Reason",
+        '原' to "Original", '创' to "Creation", '爆' to "Hit", '款' to "Edition",
+        '专' to "Special", '辑' to "Collection", '果' to "Berry", '古' to "Ancient",
+        '选' to "Select", '热' to "Hot"
     )
 
     private val STOPWORD_CHARS = setOf('在', '的', '了', '吧', '呢', '啊', '呀', '吗', '之', '与', '和', '是', '我', '你', '他', '她')
@@ -494,7 +516,13 @@ object DramaTranslator {
         "现代言情" to "Modern Romance",
         "古代言情" to "Historical Romance",
         "乡村" to "Village",
-        "海岛" to "Island"
+        "海岛" to "Island",
+        "古风" to "Ancient Style",
+        "国风" to "Traditional Style",
+        "诡事" to "Supernatural Tales",
+        "异事" to "Supernatural Tales",
+        "精选" to "Curated",
+        "热门" to "Trending"
     )
 
     private val TAG_DISPLAY_ALIASES = mapOf(
@@ -670,12 +698,12 @@ object DramaTranslator {
         if (title.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(title)) return cleanPunctuation(title)
 
+        // Tier 1: Curated glossary always takes precedence over stale disk cache entries
+        KNOWN_DRAMAS[title]?.let { return it }
         // Tier 0: Cached local glossary translation
         HybridDramaTranslator.getCached(TranslationFieldKind.TITLE, title)?.let { cached ->
             if (!isGenericPlaceholderTitle(cached, title)) return cached
         }
-        // Tier 1: Curated glossary
-        KNOWN_DRAMAS[title]?.let { return it }
 
         fallbackTitleMemo[title]?.let { return it }
         // Tier 4: Instant semantic English fallback (prioritizing meaning over Pinyin) while queueing Tier 2+3 async translation
@@ -1155,15 +1183,31 @@ object DramaTranslator {
         return matches.take(3)
     }
 
-    fun reverseTagLookup(englishOrSlugTag: String): String? {
+    fun reverseTagLookup(englishOrSlugTag: String): String? =
+        reverseTagLookupAll(englishOrSlugTag).firstOrNull()
+
+    fun reverseTagLookupAll(englishOrSlugTag: String): List<String> {
         val norm = englishOrSlugTag.trim().lowercase(Locale.ROOT)
-        if (norm.isEmpty() || containsCjk(norm)) return null
+        if (norm.isEmpty() || containsCjk(norm)) return emptyList()
         val alias = TAG_DISPLAY_ALIASES[norm]?.lowercase(Locale.ROOT)
-        KNOWN_TAGS.entries.firstOrNull { (_, en) ->
+        val matches = linkedSetOf<String>()
+        KNOWN_TAGS.entries.forEach { (cn, en) ->
             val enLower = en.lowercase(Locale.ROOT)
-            enLower == norm || (alias != null && enLower == alias)
-        }?.let { return it.key }
-        return null
+            if (enLower == norm || (alias != null && enLower == alias)) {
+                matches.add(cn)
+            }
+        }
+        TAG_DISPLAY_ALIASES.entries.forEach { (pinyinKey, en) ->
+            if (pinyinKey == norm && !containsCjk(pinyinKey)) {
+                val targetEn = en.lowercase(Locale.ROOT)
+                KNOWN_TAGS.entries.forEach { (cn, knownEn) ->
+                    if (knownEn.lowercase(Locale.ROOT) == targetEn) {
+                        matches.add(cn)
+                    }
+                }
+            }
+        }
+        return matches.toList()
     }
 
     fun stripEmojis(text: String): String {

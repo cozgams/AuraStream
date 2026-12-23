@@ -1347,25 +1347,60 @@ object AuraApiClient {
         }
     }
 
-    suspend fun fetchTagVideos(tagSlug: String, page: Int = 1): List<VideoCard> = withContext(Dispatchers.IO) {
-        val enc = URLEncoder.encode(tagSlug, "UTF-8")
-        val byQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24"))
-        if (byQuery.isNotEmpty()) return@withContext byQuery
-        val byPath = parseVideoCards(requestUpstream("GET", "/api/tags/$enc?page=$page&size=24"))
-        if (byPath.isNotEmpty()) return@withContext byPath
-        val rawCjkTag = DramaTranslator.reverseTagLookup(tagSlug)
-        if (!rawCjkTag.isNullOrBlank()) {
+    suspend fun fetchTagVideos(
+        tagSlug: String,
+        page: Int = 1,
+        tagName: String = "",
+        tagId: Int = 0
+    ): List<VideoCard> = withContext(Dispatchers.IO) {
+        val candidates = linkedSetOf<String>()
+        if (tagSlug.isNotBlank()) candidates.add(tagSlug.trim())
+        if (tagName.isNotBlank()) candidates.add(tagName.trim())
+
+        for (candidate in candidates) {
+            val enc = URLEncoder.encode(candidate, "UTF-8")
+            val byQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24"))
+            if (byQuery.isNotEmpty()) return@withContext byQuery
+            val byPath = parseVideoCards(requestUpstream("GET", "/api/tags/$enc?page=$page&size=24"))
+            if (byPath.isNotEmpty()) return@withContext byPath
+        }
+
+        if (tagId > 0) {
+            val byIdQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag_id=$tagId&page=$page&size=24"))
+            if (byIdQuery.isNotEmpty()) return@withContext byIdQuery
+            if (tagSlug.trim() != tagId.toString()) {
+                val byIdPath = parseVideoCards(requestUpstream("GET", "/api/tags/$tagId?page=$page&size=24"))
+                if (byIdPath.isNotEmpty()) return@withContext byIdPath
+            }
+        }
+
+        val cjkCandidates = linkedSetOf<String>()
+        candidates.forEach { term ->
+            if (DramaTranslator.containsCjk(term)) {
+                cjkCandidates.add(term)
+            } else {
+                cjkCandidates.addAll(DramaTranslator.reverseTagLookupAll(term))
+            }
+        }
+
+        for (rawCjkTag in cjkCandidates) {
             val rawEnc = URLEncoder.encode(rawCjkTag, "UTF-8")
             val byRawQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$rawEnc&page=$page&size=24"))
             if (byRawQuery.isNotEmpty()) return@withContext byRawQuery
             val byRawPath = parseVideoCards(requestUpstream("GET", "/api/tags/$rawEnc?page=$page&size=24"))
             if (byRawPath.isNotEmpty()) return@withContext byRawPath
         }
+
         if (page == 1) {
-            val searchQuery = rawCjkTag ?: tagSlug
-            val searchEnc = URLEncoder.encode(searchQuery, "UTF-8")
-            val bySearch = parseVideoCards(requestUpstream("GET", "/api/search?q=$searchEnc&page=1&size=24&type=video"))
-            if (bySearch.isNotEmpty()) return@withContext bySearch
+            val searchCandidates = linkedSetOf<String>()
+            searchCandidates.addAll(cjkCandidates)
+            if (tagName.isNotBlank()) searchCandidates.add(tagName.trim())
+            if (tagSlug.isNotBlank()) searchCandidates.add(tagSlug.trim())
+            for (searchQuery in searchCandidates) {
+                val searchEnc = URLEncoder.encode(searchQuery, "UTF-8")
+                val bySearch = parseVideoCards(requestUpstream("GET", "/api/search?q=$searchEnc&page=1&size=24&type=video"))
+                if (bySearch.isNotEmpty()) return@withContext bySearch
+            }
         }
         emptyList()
     }

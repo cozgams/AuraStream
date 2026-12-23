@@ -1431,12 +1431,15 @@ internal fun AuraViewModel.batchDownloadEpisodesImpl(
     syncBackgroundServiceNotification(_uiState.value)
     saveLocalOnly()
 
+    val epText = if (toQueue.size == 1) "1 episode" else "${toQueue.size} episodes"
     if (initialWaitReason != null) {
-        showToast("Queued ${toQueue.size} episodes · $initialWaitReason")
+        showToast("Queued $epText · $initialWaitReason")
     } else if (toQueue.size < pending.size) {
         showToast("Phone storage fits ${toQueue.size} of ${pending.size} selected · Queued ${toQueue.size}")
+    } else if (toQueue.size == 1) {
+        showToast("Queued 1 episode")
     } else {
-        showToast("Queued ${toQueue.size} episodes (2 parallel downloads)")
+        showToast("Queued $epText (2 parallel downloads)")
     }
     scheduleDownloadWorkers()
 }

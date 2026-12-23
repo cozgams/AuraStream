@@ -73,6 +73,7 @@ import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.ui.components.PaginatedListFooter
 import com.aurastream.app.ui.components.ShimmerPosterGridSkeleton
 import com.aurastream.app.ui.components.ShimmerPosterSkeletonRow
+import com.aurastream.app.ui.components.formatCountLabel
 import com.aurastream.app.ui.components.formatEpisodeCountLabel
 import com.aurastream.app.ui.components.formatGenreTagLabel
 import com.aurastream.app.ui.components.rememberPreservedLazyListState
@@ -198,7 +199,7 @@ fun CommunityPostsScreen(
                                 }
                                 if (post.hot > 0) {
                                     Text(
-                                        text = if (post.hot >= 1000) "${post.hot / 1000}K views" else "${post.hot} views",
+                                        text = if (post.hot >= 1000) "${post.hot / 1000}K views" else formatCountLabel(post.hot, "view"),
                                         fontFamily = JetBrainsMono,
                                         fontSize = 11.sp,
                                         color = auraColors.accent
@@ -743,9 +744,9 @@ fun PostDetailScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         val metaParts = buildList {
-                            if (resolvedPost.author.followers > 0) add("${resolvedPost.author.followers} followers")
+                            if (resolvedPost.author.followers > 0) add(formatCountLabel(resolvedPost.author.followers, "follower"))
                             if (resolvedPost.hot > 0) {
-                                add(if (resolvedPost.hot >= 1000) "${resolvedPost.hot / 1000}K views" else "${resolvedPost.hot} views")
+                                add(if (resolvedPost.hot >= 1000) "${resolvedPost.hot / 1000}K views" else formatCountLabel(resolvedPost.hot, "view"))
                             }
                             if (conciseDate.isNotBlank()) add(conciseDate)
                         }

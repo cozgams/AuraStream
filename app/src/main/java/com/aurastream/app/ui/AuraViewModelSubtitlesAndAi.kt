@@ -375,6 +375,18 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
     if (activeJob != null && activeJob.isActive) {
         activeJob.cancel()
     }
+    if (forceRegenerate && !effectiveRetryMissingOnly) {
+        val immediateLoading = EpisodeSubtitleTrack(
+            videoId = videoId,
+            epNum = epNum,
+            isGenerating = true,
+            sourceLabel = "Voice Auto",
+            errorMessage = null
+        )
+        _uiState.update { st ->
+            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, immediateLoading, 24))
+        }
+    }
 
     var jobRef: Job? = null
     val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {

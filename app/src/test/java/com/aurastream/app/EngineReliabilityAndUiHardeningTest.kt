@@ -4837,6 +4837,11 @@ class EngineReliabilityAndUiHardeningTest {
         assertEquals("海岛", com.aurastream.app.data.DramaTranslator.reverseTagLookup("Island"))
         assertEquals("1 Episode", com.aurastream.app.ui.components.formatEpisodeCountLabel(1))
         assertEquals("5 Episodes", com.aurastream.app.ui.components.formatEpisodeCountLabel(5))
+        assertEquals("0 views", com.aurastream.app.ui.components.formatCountLabel(0, "view"))
+        assertEquals("1 view", com.aurastream.app.ui.components.formatCountLabel(1, "view"))
+        assertEquals("12 views", com.aurastream.app.ui.components.formatCountLabel(12, "view"))
+        assertEquals("1 match", com.aurastream.app.ui.components.formatCountLabel(1, "match", "matches"))
+        assertEquals("3 matches", com.aurastream.app.ui.components.formatCountLabel(3, "match", "matches"))
         assertEquals(
             "Top-Rated AI Short Drama Collection",
             com.aurastream.app.data.DramaTranslator.formatDramaTitle("精品高分AI短剧专辑")

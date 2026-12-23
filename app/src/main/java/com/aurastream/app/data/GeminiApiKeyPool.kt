@@ -252,9 +252,7 @@ object GeminiApiKeyPool {
         ModelSpec("gemini-4-hydrogen", "LOW"),
         ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
         ModelSpec("gemini-3.8-flash", "LOW"),
-        ModelSpec("gemini-flash-latest", null),
-        ModelSpec("gemini-2.5-flash", null),
-        ModelSpec("gemini-2.5-flash-lite", null)
+        ModelSpec("gemini-flash-latest", null)
     )
 
     // Probe lightweight low-latency model first for quick key verification on mobile networks.
@@ -262,9 +260,7 @@ object GeminiApiKeyPool {
         ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
         ModelSpec("gemini-4-hydrogen", "LOW"),
         ModelSpec("gemini-3.8-flash", "LOW"),
-        ModelSpec("gemini-flash-latest", null),
-        ModelSpec("gemini-2.5-flash-lite", null),
-        ModelSpec("gemini-2.5-flash", null)
+        ModelSpec("gemini-flash-latest", null)
     )
 
     internal data class RestCallResult(
