@@ -168,9 +168,12 @@ object AesImageDecryptor {
             val interval = lruPromoteIntervalMs
             val lastPromoted = lastLruPromoteMs[resolved] ?: 0L
             if (interval <= 0L || now < lastPromoted || now - lastPromoted >= interval) {
-                lastLruPromoteMs[resolved] = now
                 synchronized(cacheLock) {
-                    bitmapCache.get(resolved)
+                    if (bitmapCache.get(resolved) != null) {
+                        lastLruPromoteMs[resolved] = now
+                    } else {
+                        lastLruPromoteMs.remove(resolved)
+                    }
                 }
             }
             return fast
@@ -254,6 +257,7 @@ object AesImageDecryptor {
             cipher.init(Cipher.DECRYPT_MODE, AES_KEY_SPEC, AES_IV_SPEC)
             cipher.doFinal(raw)
         } catch (_: Exception) {
+            pkcs5CipherLocal.remove()
             null
         }
         if (pkcs5Result != null && isStandardImageHeader(pkcs5Result)) {
@@ -269,6 +273,7 @@ object AesImageDecryptor {
                 stripPkcs7Padding(cipher.doFinal(raw))
             }
         } catch (_: Exception) {
+            noPadCipherLocal.remove()
             null
         }
         if (noPadResult != null && isStandardImageHeader(noPadResult)) {

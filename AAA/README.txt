@@ -1,32 +1,35 @@
-AuraStream v0.1.262 Release Bundle
+AuraStream v0.1.264 Release Bundle
 This App Created by AAA. All rights reserved.
 
 Build Info
-- Version: 0.1.262 (versionCode 362)
-- Release Tag: v0.1.262
+- Version: 0.1.264 (versionCode 364)
+- Release Tag: v0.1.264
 - Signing: APK Signature Scheme v2 verified
 - Signer SHA-256: 8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1
-- Unit Tests: 363 passed, 0 failed, 0 errors (Personal and Public editions)
+- Unit Tests: 372 passed, 0 failed, 0 errors (Personal and Public editions)
 - Release App Check Guard: DebugAppCheckProvider count 0 (both editions)
 
 Included Release APKs (strictly two editions)
-1. AuraStream_v0.1.262_personal_release.apk (Ad-Free, com.aurastream.app)
-   Size: 9,653,476 bytes
-   SHA-256: e0f88c320f0bd64b4a3fb0b9babc51ae23173d8702ffbb77806e392cd731c2a5
+1. AuraStream_v0.1.264_personal_release.apk (Ad-Free, com.aurastream.app)
+   Size: 9,654,512 bytes
+   SHA-256: 744d357fdbbb61c42bbcc4af762d7d80fe6ad15889111ab8abdf7f64bb086a6a
 
-2. AuraStream_v0.1.262_public_ads_release.apk (Adsterra, com.aurastream.publicapp)
-   Size: 9,653,352 bytes
-   SHA-256: 3aa7bc3e7f3b1e28537ea90eea3d11e4c0bd72fb8f96c44242110bd1867da90d
+2. AuraStream_v0.1.264_public_ads_release.apk (Adsterra, com.aurastream.publicapp)
+   Size: 9,654,700 bytes
+   SHA-256: ed982ef77fb5926381e667f06e62adac72bc81293c307d75eacf061892d78c66
 
 Included Checksums and Documentation
 - SHA256SUMS.txt
 - README.txt
 
-Changelog (v0.1.262)
-- Excluded large AAA/*.zip release bundles and .aistudio artifact directories in .gitignore and marked binary asset extensions in .gitattributes so AI Studio GitHub Push stays within RPC payload limits.
-- Replaced runCatching with runSuspendCatching in VoiceSubtitleEngine App Check refresh and zero-cue verification, AuraViewModel key probing, and AuraViewModelSubtitlesAndAi next-episode PlayInfo prefetch so coroutine cancellation propagates cleanly.
-- Scoped EpisodeAudioExtractor remote MP4 setDataSource timeout strictly with withTimeoutOrNull so outer timeouts are never swallowed.
-- Ordered activeCcKeys state update ahead of activeCcLabels removal in OfflineMediaPipeline so parallel CC notifications always resolve active episode labels cleanly.
-- Added 2 regression unit tests covering runSuspendCatching cancellation propagation and VoiceSubtitleEngine App Check refresh cancellation isolation.
+Changelog (v0.1.264)
+- Fixed AuraApiClient.buildHttpClient concurrency race against client reconfiguration by synchronizing lookup/creation, coercing timeouts to 1-120s, and capping cached timeout buckets at 16.
+- Bounded AuraApiClient.dxHandshakeLocks via unlocked-only pruning (max 32 during normal use, cleared on proxy reset and full API cache clear).
+- Made AuraApiClient.resolveMediaUrl scheme checks case-insensitive for HTTPS/HTTP/FILE URLs.
+- Keyed Adsterra WebView mainHandler on placement, provider, and HTML payload so disposing an old WebView cannot cancel callbacks for a newly created WebView.
+- Cleared stale lastWorkerProgressMs entries on download failure, pause, cancel, delete, and clear operations, and self-removed completed retryWakeJobs entries safely.
+- Deduplicated offline series episodes by epNum before computing Downloads folder size, cover selection, episode badge count, and CC ratio so headers always match the episode shelf.
+- Isolated shared foreground-start failure cooldown in AppUpdaterAndPlaybackTests.backgroundServiceEtaAndSignedUrlExpiryWorkEndToEnd.
+- Added 4 Robolectric regression tests covering buildHttpClient bounds and thread safety, dxHandshakeLocks pruning, uppercase media URL schemes, and download progress timestamp cleanup.
 
 This App Created by AAA. All rights reserved.

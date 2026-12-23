@@ -905,12 +905,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     rethrowIfStorageFull(e)
                     val savedSoFar = totalDownloadedParts.get()
                     if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
-                        if (streamHost.isNotEmpty()) {
-                            if (parallelRangeDisabledHosts.size >= 64) {
-                                parallelRangeDisabledHosts.clear()
-                            }
-                            parallelRangeDisabledHosts.add(streamHost)
-                        }
+                        recordParallelRangeDisabledHost(streamHost)
                         ranges.forEach { it.file.delete() }
                         partsMetaFile.delete()
                         false
@@ -962,7 +957,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                             tempFile.delete()
                         }
                     } else {
-                        if (streamHost.isNotEmpty()) parallelRangeDisabledHosts.add(streamHost)
+                        recordParallelRangeDisabledHost(streamHost)
                         ranges.forEach { it.file.delete() }
                         partsMetaFile.delete()
                         tempFile.delete()

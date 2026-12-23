@@ -664,42 +664,47 @@ private fun FeaturedHeroCarousel(
         }
 
         if (items.size > 1) {
-            Row(
+            Box(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
+                contentAlignment = Alignment.Center
             ) {
-                items.indices.forEach { dotIdx ->
-                    val selected = pagerState.currentPage == dotIdx
-                    val dotWidth by animateDpAsState(
-                        targetValue = if (selected) 22.dp else 7.dp,
-                        animationSpec = tween(durationMillis = 220),
-                        label = "heroDotWidth"
-                    )
-                    Box(
-                        modifier = Modifier
-                            .height(48.dp)
-                            .widthIn(min = 24.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                coroutineScope.launch {
-                                    runCatching { pagerState.animateScrollToPage(dotIdx) }
-                                }
-                            }
-                            .padding(horizontal = 4.dp)
-                            .testTag("hero_dot_$dotIdx"),
-                        contentAlignment = Alignment.Center
-                    ) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items.indices.forEach { dotIdx ->
+                        val selected = pagerState.currentPage == dotIdx
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (selected) 22.dp else 7.dp,
+                            animationSpec = tween(durationMillis = 220),
+                            label = "heroDotWidth"
+                        )
                         Box(
                             modifier = Modifier
-                                .width(dotWidth)
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (selected) auraColors.accent
-                                    else auraColors.textMuted.copy(alpha = 0.35f)
-                                )
-                        )
+                                .height(48.dp)
+                                .widthIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    coroutineScope.launch {
+                                        runCatching { pagerState.animateScrollToPage(dotIdx) }
+                                    }
+                                }
+                                .padding(horizontal = 4.dp)
+                                .testTag("hero_dot_$dotIdx"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(dotWidth)
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (selected) auraColors.accent
+                                        else auraColors.textMuted.copy(alpha = 0.35f)
+                                    )
+                            )
+                        }
                     }
                 }
             }

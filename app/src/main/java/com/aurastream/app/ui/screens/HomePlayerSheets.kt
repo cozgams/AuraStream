@@ -1248,7 +1248,7 @@ fun DownloadAndBatchSheet(
             }
 
             LazyVerticalGrid(
-                columns = GridCells.Fixed(6),
+                columns = GridCells.Adaptive(minSize = 48.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 190.dp),

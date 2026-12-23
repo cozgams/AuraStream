@@ -215,7 +215,7 @@ fun CcLayoutEditorScreen(
     // Resolve preview video metadata
     val previewVideoId = config.previewVideoId
     val previewEpNum = config.previewEpNum.coerceAtLeast(1)
-    val previewKey = previewVideoId?.let { "${it}_$previewEpNum" }
+    val previewKey = ccPreviewPlayCacheKey(previewVideoId, previewEpNum)
     val cachedPlayInfo = previewKey?.let { uiState.playInfoCache[it] }
     val resolvedOfflineUrl = remember(previewVideoId, previewEpNum, uiState.offlineEpisodes) {
         if (previewVideoId == null) null
@@ -1558,4 +1558,7 @@ private fun formatEditorTimeMs(ms: Long): String {
     val seconds = totalSec % 60
     return "$minutes:${seconds.toString().padStart(2, '0')}"
 }
+
+internal fun ccPreviewPlayCacheKey(videoId: Int?, epNum: Int): String? =
+    videoId?.let { "${it}:${epNum.coerceAtLeast(1)}" }
 

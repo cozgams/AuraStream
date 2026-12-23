@@ -651,7 +651,7 @@ private fun AdsterraWebBannerCard(
     var adFailed by remember(placementKey, provider, htmlPayload) { mutableStateOf(false) }
     val webViewDisposed = remember(placementKey, provider, htmlPayload) { AtomicBoolean(false) }
     val trackedPopups = remember(placementKey, provider, htmlPayload) { mutableListOf<WebView>() }
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val mainHandler = remember(placementKey, provider, htmlPayload) { Handler(Looper.getMainLooper()) }
     val baseUrl = remember { com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL }
 
     LaunchedEffect(placementKey, provider) {

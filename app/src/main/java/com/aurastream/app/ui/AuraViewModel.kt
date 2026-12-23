@@ -423,6 +423,7 @@ class AuraViewModel(
                 val prunedAny = verified.size < startupKeys.size
                 var ccFlagUpdated = false
                 _uiState.update { state ->
+                    ccFlagUpdated = false
                     // Preserve any episodes newly completed since startup while pruning broken ones
                     val newlyAdded = state.offlineEpisodes
                         .filter { ep -> (ep.videoId to ep.epNum) !in startupKeys }
@@ -467,6 +468,7 @@ class AuraViewModel(
                 val key = VoiceSubtitleEngine.cacheKey(event.videoId, event.epNum)
                 var updatedOfflineFlag = false
                 _uiState.update { st ->
+                    updatedOfflineFlag = false
                     val nextOffline = st.offlineEpisodes.map { ep ->
                         if (ep.videoId == event.videoId && ep.epNum == event.epNum && !ep.hasOfflineSubtitles) {
                             updatedOfflineFlag = true
@@ -2384,6 +2386,7 @@ class AuraViewModel(
                 val detail = api.fetchDetail(videoId) ?: return@launch
                 var offlineMetadataUpdated = false
                 _uiState.update { state ->
+                    offlineMetadataUpdated = false
                     val nextDetail = boundedMapPut(state.detailCache, videoId, detail, maxEntries)
                     fun enrichCard(existing: VideoCard): VideoCard {
                         val resolvedEps = maxOf(existing.episodeCount, detail.episodeCount, detail.episodes.size, 1)
@@ -2536,6 +2539,7 @@ class AuraViewModel(
                 val detailTitle = detail.title.trim()
                 var updatedAnyPersisted = false
                 _uiState.update { state ->
+                    updatedAnyPersisted = false
                     val updatedOffline = if (state.offlineEpisodes.any { it.videoId == videoId && (it.cover.isBlank() || isGenericDramaTitle(it.title)) }) {
                         state.offlineEpisodes.map { ep ->
                             if (ep.videoId == videoId) {

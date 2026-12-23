@@ -978,10 +978,14 @@ fun DownloadsStudioScreen(
                                 }
                             }
 
-                            val totalSeriesBytes = remember(epList) {
-                                epList.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                            val sortedEps = remember(epList) {
+                                epList.sortedByDescending { it.downloadedAt }
+                                    .distinctBy { it.epNum }
+                                    .sortedBy { it.epNum }
                             }
-                            val sortedEps = remember(epList) { epList.sortedBy { it.epNum } }
+                            val totalSeriesBytes = remember(sortedEps) {
+                                sortedEps.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                            }
                             val seriesHistory = remember(uiState.history, videoId) {
                                 uiState.history.firstOrNull { it.id == videoId }
                             }
@@ -1021,11 +1025,11 @@ fun DownloadsStudioScreen(
                                             .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        val resolvedFolderCover = remember(videoId, displayCover, epList.size, thumbVersion) {
+                                        val resolvedFolderCover = remember(videoId, displayCover, sortedEps.size, thumbVersion) {
                                             OfflineMediaPipeline.resolveBestOfflineFolderCover(
                                                 offlineMediaRoot = offlineMediaRoot,
                                                 videoId = videoId,
-                                                episodes = epList,
+                                                episodes = sortedEps,
                                                 remoteCover = displayCover
                                             )
                                         }
@@ -1052,7 +1056,7 @@ fun DownloadsStudioScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    text = "${epList.size} EP",
+                                                    text = "${sortedEps.size} EP",
                                                     fontFamily = JetBrainsMono,
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.Bold,
@@ -1245,7 +1249,7 @@ fun DownloadsStudioScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                                             ) {
                                                 items(
-                                                    items = sortedEps.distinctBy { it.epNum },
+                                                    items = sortedEps,
                                                     key = { "${it.videoId}_${it.epNum}" }
                                                 ) { epItem ->
                                                     val hist = seriesHistory

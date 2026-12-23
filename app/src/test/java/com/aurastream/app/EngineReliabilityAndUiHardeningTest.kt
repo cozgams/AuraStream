@@ -29,6 +29,10 @@ import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.data.WifiTurboController
 import com.aurastream.app.ui.AuraViewModel
+import com.aurastream.app.ui.cancelActiveDownloadImpl
+import com.aurastream.app.ui.cancelAllActiveDownloadsImpl
+import com.aurastream.app.ui.markDownloadFailedImpl
+import com.aurastream.app.ui.markOfflineEpisodeHasSubtitlesImpl
 import android.graphics.Bitmap
 import android.media.ExifInterface
 import android.view.TextureView
@@ -4589,10 +4593,204 @@ class EngineReliabilityAndUiHardeningTest {
             com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
         }
     }
+
+    @Test
+    fun hybridDramaTranslator_descTitlecaseUsesLocaleRootUnderTurkishLocale() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+            val result = HybridDramaTranslator.sanitizeOutput(
+                TranslationFieldKind.DESC,
+                "in the quiet night"
+            )
+            assertEquals("In the quiet night", result)
+            assertFalse(
+                "Locale.ROOT titlecase must never emit Turkish dotted uppercase I",
+                result.startsWith("\u0130")
+            )
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun auraApiClient_recordParallelRangeDisabledHostIsBounded() {
+        AuraApiClient.parallelRangeDisabledHosts.clear()
+        AuraApiClient.recordParallelRangeDisabledHost("   ")
+        assertTrue(AuraApiClient.parallelRangeDisabledHosts.isEmpty())
+
+        for (idx in 1..90) {
+            AuraApiClient.recordParallelRangeDisabledHost("cdn-$idx.example.com")
+        }
+        assertTrue(
+            "parallelRangeDisabledHosts must stay bounded at <= 64 entries, was ${AuraApiClient.parallelRangeDisabledHosts.size}",
+            AuraApiClient.parallelRangeDisabledHosts.size <= 64
+        )
+        assertTrue(AuraApiClient.parallelRangeDisabledHosts.contains("cdn-90.example.com"))
+        AuraApiClient.parallelRangeDisabledHosts.clear()
+    }
+
+    @Test
+    fun aesImageDecryptor_corruptPayloadDoesNotPoisonSubsequentDecryptsOrCache() {
+        // Repeatedly feed invalid block sizes / garbage so ThreadLocal Cipher error recovery is exercised
+        val corruptNonBlock = ByteArray(19) { 0x55 }
+        val corruptBlock = ByteArray(32) { 0x1A }
+        assertTrue(AesImageDecryptor.decryptCoverBytes(corruptNonBlock).contentEquals(corruptNonBlock))
+        AesImageDecryptor.decryptCoverBytes(corruptBlock)
+
+        // Subsequent standard JPEG payload must still pass cleanly untouched
+        val jpegHeader = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01
+        )
+        assertTrue(AesImageDecryptor.isStandardImageHeader(jpegHeader))
+        assertTrue(AesImageDecryptor.decryptCoverBytes(jpegHeader).contentEquals(jpegHeader))
+        assertNull(AesImageDecryptor.getCachedBitmap("   "))
+    }
+
+    @Test
+    fun auraViewModel_markOfflineEpisodeHasSubtitlesIsIdempotent() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, accountKey = "sub_flag_${System.nanoTime()}")
+        repo.saveVaultState(com.aurastream.app.data.PersistedVaultState())
+        val vm = AuraViewModel(repo)
+        val offlineEp = com.aurastream.app.data.OfflineEpisode(
+            videoId = 412,
+            epNum = 2,
+            title = "Test Drama",
+            epTitle = "Episode 2",
+            cover = "",
+            videoUrl = "file:///tmp/ep2.mp4",
+            sizeBytes = 1024L,
+            hasOfflineSubtitles = false
+        )
+        vm._uiState.value = vm._uiState.value.copy(offlineEpisodes = listOf(offlineEp))
+
+        vm.markOfflineEpisodeHasSubtitlesImpl(412, 2)
+        vm.markOfflineEpisodeHasSubtitlesImpl(412, 2)
+        val updated = vm.uiState.value.offlineEpisodes.first { it.videoId == 412 && it.epNum == 2 }
+        assertTrue(updated.hasOfflineSubtitles)
+    }
+
+    @Test
+    fun auraApiClient_buildHttpClientCoercesTimeoutsAndIsThreadSafe() {
+        val negClient = AuraApiClient.buildHttpClient(-5L)
+        val zeroClient = AuraApiClient.buildHttpClient(0L)
+        val hugeClient = AuraApiClient.buildHttpClient(999L)
+        assertEquals(1_000, negClient.connectTimeoutMillis)
+        assertEquals(1_000, zeroClient.readTimeoutMillis)
+        assertEquals(negClient, zeroClient)
+        assertEquals(120_000, hugeClient.connectTimeoutMillis)
+        assertEquals(120_000, hugeClient.writeTimeoutMillis)
+
+        // Race multiple threads building clients while toggling Wi-Fi turbo mode
+        val failures = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (0 until 6).map { idx ->
+            Thread {
+                try {
+                    repeat(12) { step ->
+                        val c = AuraApiClient.buildHttpClient(((idx * 5 + step) % 20 + 1).toLong())
+                        assertTrue(c.connectTimeoutMillis in 1_000..120_000)
+                        if (idx == 0 && step % 4 == 0) {
+                            AuraApiClient.setWifiTurboEnabled(step % 8 == 0)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    failures.add(t)
+                }
+            }.apply { start() }
+        }
+        threads.forEach { it.join(5_000L) }
+        AuraApiClient.setWifiTurboEnabled(true)
+        assertTrue("Concurrent buildHttpClient calls must never throw: $failures", failures.isEmpty())
+    }
+
+    @Test
+    fun auraApiClient_dxHandshakeLocksPrunesOnlyUnlockedEntries() = runBlocking {
+        AuraApiClient.clearApiCache(preserveActiveSessions = false)
+        val pinnedKey = "https://locked.example.com"
+        val pinnedLock = AuraApiClient.getOrCreateDxHandshakeLock(pinnedKey)
+        pinnedLock.lock()
+        try {
+            for (i in 1..48) {
+                AuraApiClient.getOrCreateDxHandshakeLock("https://mirror-$i.example.com")
+            }
+            assertTrue(
+                "dxHandshakeLocks should stay bounded at <= 32 entries, got ${AuraApiClient.dxHandshakeLocks.size}",
+                AuraApiClient.dxHandshakeLocks.size <= 32
+            )
+            assertTrue("Locked handshake mutex must never be evicted while held", AuraApiClient.dxHandshakeLocks.containsKey(pinnedKey))
+            assertTrue("Latest requested mirror lock must be preserved", AuraApiClient.dxHandshakeLocks.containsKey("https://mirror-48.example.com"))
+
+            AuraApiClient.clearApiCache(preserveActiveSessions = false)
+            assertTrue("clearApiCache must keep currently locked mutex", AuraApiClient.dxHandshakeLocks.containsKey(pinnedKey))
+            assertEquals("clearApiCache must evict all unlocked mutexes", 1, AuraApiClient.dxHandshakeLocks.size)
+        } finally {
+            pinnedLock.unlock()
+            AuraApiClient.clearApiCache(preserveActiveSessions = false)
+        }
+        assertEquals(0, AuraApiClient.dxHandshakeLocks.size)
+    }
+
+    @Test
+    fun auraApiClient_resolveMediaUrlHandlesUppercaseSchemes() {
+        val base = "https://cdn.example.com"
+        assertEquals("HTTPS://media.other.com/a.mp4", AuraApiClient.resolveMediaUrl("HTTPS://media.other.com/a.mp4", base))
+        assertEquals("HTTP://media.other.com/b.jpg", AuraApiClient.resolveMediaUrl("HTTP://media.other.com/b.jpg", base))
+        assertEquals("FILE:///data/user/0/ep1.mp4", AuraApiClient.resolveMediaUrl("FILE:///data/user/0/ep1.mp4", base))
+        assertEquals("https://cdn.example.com/path/img.jpg", AuraApiClient.resolveMediaUrl("/path/img.jpg", base))
+    }
+
+    @Test
+    fun auraViewModel_cancelAndFailDownloadsClearStaleLastWorkerProgressMs() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = AuraRepository(context, accountKey = "progress_cleanup_${System.nanoTime()}")
+        repo.saveVaultState(com.aurastream.app.data.PersistedVaultState())
+        val vm = AuraViewModel(repo)
+
+        val item1 = com.aurastream.app.data.ActiveDownload(
+            key = "901:1",
+            videoId = 901,
+            epNum = 1,
+            title = "Drama One - EP 1",
+            cover = "",
+            progressPercent = 25,
+            speedBytesPerSec = 1024L,
+            totalBytes = 4096L,
+            downloadedBytes = 1024L,
+            paused = false,
+            isActivelyDownloading = true
+        )
+        val item2 = item1.copy(key = "901:2", epNum = 2, title = "Drama One - EP 2")
+        vm._uiState.value = vm._uiState.value.copy(
+            activeDownloads = linkedMapOf(item1.key to item1, item2.key to item2)
+        )
+        vm.lastWorkerProgressMs[item1.key] = 1024L to 10_000L
+        vm.lastWorkerProgressMs[item2.key] = 1024L to 10_000L
+
+        vm.markDownloadFailedImpl(
+            key = item1.key,
+            partialBytes = 1024L,
+            reason = "Timeout",
+            silentQueue = true
+        )
+        assertFalse(
+            "markDownloadFailedImpl must clear stale lastWorkerProgressMs entry",
+            vm.lastWorkerProgressMs.containsKey(item1.key)
+        )
+        assertTrue(vm.lastWorkerProgressMs.containsKey(item2.key))
+
+        vm.cancelActiveDownloadImpl(key = item2.key)
+        assertFalse(
+            "cancelActiveDownloadImpl must clear stale lastWorkerProgressMs entry",
+            vm.lastWorkerProgressMs.containsKey(item2.key)
+        )
+
+        vm.lastWorkerProgressMs["902:1"] = 512L to 12_000L
+        vm.cancelAllActiveDownloadsImpl()
+        assertTrue(
+            "cancelAllActiveDownloadsImpl must clear all lastWorkerProgressMs entries",
+            vm.lastWorkerProgressMs.isEmpty()
+        )
+    }
 }
-
-
-
-
-
-

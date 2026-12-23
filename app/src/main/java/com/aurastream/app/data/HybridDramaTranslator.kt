@@ -399,7 +399,7 @@ object HybridDramaTranslator {
             TranslationFieldKind.AUTHOR -> cleaned.replace(SANITIZE_AUTHOR_REGEX, "").take(28)
             TranslationFieldKind.TAG -> toDramaTitleCase(cleaned).take(36)
             TranslationFieldKind.TITLE -> toDramaTitleCase(cleaned).take(120)
-            TranslationFieldKind.DESC -> cleaned.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }.take(400)
+            TranslationFieldKind.DESC -> cleaned.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }.take(400)
             TranslationFieldKind.COMMENT -> cleaned.take(300)
         }
     }

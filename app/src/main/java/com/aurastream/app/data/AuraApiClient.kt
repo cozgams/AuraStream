@@ -124,6 +124,37 @@ object AuraApiClient {
     internal val dxHandshakeLocks = ConcurrentHashMap<String, Mutex>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
     internal val parallelRangeDisabledHosts = ConcurrentHashMap.newKeySet<String>()
+    private val parallelRangeDisabledHostLock = Any()
+
+    internal fun recordParallelRangeDisabledHost(host: String) {
+        val clean = host.trim()
+        if (clean.isEmpty()) return
+        synchronized(parallelRangeDisabledHostLock) {
+            if (parallelRangeDisabledHosts.size >= 64 && !parallelRangeDisabledHosts.contains(clean)) {
+                parallelRangeDisabledHosts.clear()
+            }
+            parallelRangeDisabledHosts.add(clean)
+        }
+    }
+
+    internal fun getOrCreateDxHandshakeLock(base: String): Mutex {
+        val lock = dxHandshakeLocks.computeIfAbsent(base) { Mutex() }
+        if (dxHandshakeLocks.size > 32) {
+            pruneDxHandshakeLocks(keepKey = base, maxEntries = 32)
+        }
+        return lock
+    }
+
+    internal fun pruneDxHandshakeLocks(keepKey: String? = null, maxEntries: Int = 32) {
+        if (dxHandshakeLocks.size <= maxEntries) return
+        val iterator = dxHandshakeLocks.entries.iterator()
+        while (dxHandshakeLocks.size > maxEntries && iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key != keepKey && !entry.value.isLocked) {
+                iterator.remove()
+            }
+        }
+    }
 
     private val monotonicOriginNs: Long = System.nanoTime()
     internal fun monotonicMs(): Long =
@@ -304,12 +335,21 @@ object AuraApiClient {
     }
 
     fun buildHttpClient(timeoutSec: Long = 10L): OkHttpClient {
-        return timeoutClients.getOrPut(timeoutSec) {
-            sharedBaseClient.newBuilder()
-                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
-                .readTimeout(timeoutSec, TimeUnit.SECONDS)
-                .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+        val safeTimeoutSec = timeoutSec.coerceIn(1L, 120L)
+        synchronized(this) {
+            timeoutClients[safeTimeoutSec]?.let { return it }
+            if (timeoutClients.size >= 16) {
+                val oldestKey = timeoutClients.keys.firstOrNull()
+                if (oldestKey != null) {
+                    timeoutClients.remove(oldestKey)
+                }
+            }
+            return sharedBaseClient.newBuilder()
+                .connectTimeout(safeTimeoutSec, TimeUnit.SECONDS)
+                .readTimeout(safeTimeoutSec, TimeUnit.SECONDS)
+                .writeTimeout(safeTimeoutSec, TimeUnit.SECONDS)
                 .build()
+                .also { timeoutClients[safeTimeoutSec] = it }
         }
     }
 
@@ -553,6 +593,7 @@ object AuraApiClient {
             timeoutClients.clear()
             memoryCache.clear()
             dxSessions.clear()
+            pruneDxHandshakeLocks(maxEntries = 0)
             hostCooldownUntilMs.clear()
         }
         cancelAndClearInFlightRequests()
@@ -572,6 +613,7 @@ object AuraApiClient {
             val size = memoryCache.size
             memoryCache.clear()
             dxSessions.clear()
+            pruneDxHandshakeLocks(maxEntries = 0)
             hostCooldownUntilMs.clear()
             cancelAndClearInFlightRequests()
             return size
@@ -636,7 +678,9 @@ object AuraApiClient {
         }
         val cleaned = trimmed.replace("\\/", "/").replace(" ", "%20")
         return when {
-            cleaned.startsWith("https://") || cleaned.startsWith("http://") || cleaned.startsWith("file://") -> cleaned
+            cleaned.startsWith("https://", ignoreCase = true) ||
+                cleaned.startsWith("http://", ignoreCase = true) ||
+                cleaned.startsWith("file://", ignoreCase = true) -> cleaned
             cleaned.startsWith("//") -> "https:$cleaned"
             cleaned.startsWith("/") -> "${base.trimEnd('/')}$cleaned"
             else -> "${base.trimEnd('/')}/$cleaned"

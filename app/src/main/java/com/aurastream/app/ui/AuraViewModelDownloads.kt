@@ -463,6 +463,7 @@ internal fun AuraViewModel.markDownloadFailedImpl(
     retryAttemptByKey.remove(key)
     retryCooldownUntilMs.remove(key)
     retryWakeJobs.remove(key)?.cancel()
+    lastWorkerProgressMs.remove(key)
     val friendlyReason = AuraViewModel.formatFriendlyDownloadError(reason)
     updateActiveDownloadItem(key) { cur ->
         val mergedBytes = maxOf(cur.downloadedBytes, partialBytes)
@@ -1118,14 +1119,21 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                     saveLocalOnly()
                     retryWakeJobs.remove(key)?.cancel()
                     retryWakeJobs[key] = viewModelScope.launch(Dispatchers.IO) {
-                        delay(backoffSec * 1000L)
-                        retryCooldownUntilMs.remove(key)
-                        updateActiveDownloadItem(key) { cur ->
-                            if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
-                                cur.copy(waitingReason = null)
-                            } else cur
+                        val selfWake = currentCoroutineContext()[Job]
+                        try {
+                            delay(backoffSec * 1000L)
+                            retryCooldownUntilMs.remove(key)
+                            updateActiveDownloadItem(key) { cur ->
+                                if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
+                                    cur.copy(waitingReason = null)
+                                } else cur
+                            }
+                            scheduleDownloadWorkers()
+                        } finally {
+                            if (selfWake != null) {
+                                retryWakeJobs.remove(key, selfWake)
+                            }
                         }
-                        scheduleDownloadWorkers()
                     }
                 }
             } else {
@@ -1476,6 +1484,7 @@ internal fun AuraViewModel.togglePauseAllDownloadsImpl() {
         runningJobs.forEach { it.cancel() }
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()
+        lastWorkerProgressMs.clear()
     } else {
         pausedDownloadKeys.clear()
         retryAttemptByKey.clear()
@@ -1556,6 +1565,7 @@ internal fun AuraViewModel.togglePauseDownloadImpl(key: String) {
         pausedDownloadKeys.add(key)
         retryWakeJobs.remove(key)?.cancel()
         retryCooldownUntilMs.remove(key)
+        lastWorkerProgressMs.remove(key)
         val activeJob = synchronized(downloadSchedulerLock) {
             downloadJobs.remove(key)
         }
@@ -1589,6 +1599,7 @@ internal fun AuraViewModel.cancelActiveDownloadImpl(key: String) {
     retryAttemptByKey.remove(key)
     retryCooldownUntilMs.remove(key)
     retryWakeJobs.remove(key)?.cancel()
+    lastWorkerProgressMs.remove(key)
     _uiState.update { state ->
         state.copy(activeDownloads = state.activeDownloads - key)
     }
@@ -1629,6 +1640,7 @@ internal fun AuraViewModel.cancelAllActiveDownloadsImpl() {
     retryCooldownUntilMs.clear()
     retryWakeJobs.values.forEach { it.cancel() }
     retryWakeJobs.clear()
+    lastWorkerProgressMs.clear()
     activeItems.forEach { autoQueuedNextKeys.remove(it.key) }
     _uiState.update { state ->
         state.copy(
@@ -1728,6 +1740,7 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
             retryAttemptByKey.remove(key)
             retryCooldownUntilMs.remove(key)
             retryWakeJobs.remove(key)?.cancel()
+            lastWorkerProgressMs.remove(key)
             downloadJobs.remove(key)?.also { it.cancel() }
         }
     }
@@ -1799,6 +1812,7 @@ internal fun AuraViewModel.clearAllOfflineDownloadsImpl() {
     retryCooldownUntilMs.clear()
     retryWakeJobs.values.forEach { it.cancel() }
     retryWakeJobs.clear()
+    lastWorkerProgressMs.clear()
     _uiState.update {
         it.copy(
             activeDownloads = emptyMap(),

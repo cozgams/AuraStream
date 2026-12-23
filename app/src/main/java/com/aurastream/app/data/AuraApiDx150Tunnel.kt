@@ -128,7 +128,7 @@ internal suspend fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClie
     if (existing != null && existing.expiresAtMs > System.currentTimeMillis() + 15_000L) {
         return existing
     }
-    val baseLock = dxHandshakeLocks.computeIfAbsent(base) { Mutex() }
+    val baseLock = getOrCreateDxHandshakeLock(base)
     return baseLock.withLock {
         val rechecked = dxSessions[base]
         if (rechecked != null && rechecked.expiresAtMs > System.currentTimeMillis() + 15_000L) {

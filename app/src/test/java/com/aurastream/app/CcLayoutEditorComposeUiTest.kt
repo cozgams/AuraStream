@@ -186,4 +186,43 @@ class CcLayoutEditorComposeUiTest {
         assertFalse("Cancelled drag must not fire a spurious seek", endCalled)
         assertTrue("Cancelled drag must invoke onScrubCancel", cancelCalled)
     }
+
+    @Test
+    fun ccLayoutEditor_usesColonKeyForPlayInfoCacheLookup() {
+        assertEquals("777:3", com.aurastream.app.ui.screens.ccPreviewPlayCacheKey(777, 3))
+        assertEquals("777:1", com.aurastream.app.ui.screens.ccPreviewPlayCacheKey(777, 0))
+        assertEquals(null, com.aurastream.app.ui.screens.ccPreviewPlayCacheKey(null, 2))
+
+        val vm = buildTestVm("cc_colon_cache")
+        val cachedPlay = com.aurastream.app.data.PlayInfo(
+            id = 777,
+            epNum = 3,
+            duration = 95,
+            title = "Cached Preview Drama",
+            videoUrl = "https://cdn.example.com/ep3.mp4"
+        )
+        vm.uiState.value.let { st ->
+            vm._uiState.value = st.copy(
+                playInfoCache = mapOf("777:3" to cachedPlay)
+            )
+        }
+
+        composeRule.setContent {
+            val state by vm.uiState.collectAsState()
+            AuraStreamTheme {
+                CcLayoutEditorScreen(
+                    config = SubScreen.CcLayoutEditor(
+                        previewVideoId = 777,
+                        previewEpNum = 3
+                    ),
+                    uiState = state,
+                    viewModel = vm,
+                    onClose = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("cc_layout_editor_screen").assertIsDisplayed()
+        assertEquals(cachedPlay, vm.uiState.value.playInfoCache[com.aurastream.app.ui.screens.ccPreviewPlayCacheKey(777, 3)])
+    }
 }

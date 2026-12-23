@@ -3660,6 +3660,7 @@ class AppUpdaterAndPlaybackTests {
 
         // 2. DownloadForegroundService holds active lock while downloading and releases when cleared
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
+        com.aurastream.app.data.DownloadForegroundService.clearForegroundStartCooldown()
         val sampleDl = ActiveDownload(
             key = "901:1",
             videoId = 901,

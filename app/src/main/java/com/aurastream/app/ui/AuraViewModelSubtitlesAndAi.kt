@@ -5,6 +5,7 @@ import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.CloudSubtitleRepository
+import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.GeminiApiKeyPool
@@ -707,7 +708,14 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
             val playInfo = liveState.playInfoCache[playCacheKey]
                 ?: runSuspendCatching { api.fetchPlayInfo(targetVideoId, targetEpNum, forceRefresh = false) }.getOrNull()?.also { fetched ->
                     _uiState.update { st ->
-                        st.copy(playInfoCache = boundedMapPut(st.playInfoCache, playCacheKey, fetched, 48))
+                        st.copy(
+                            playInfoCache = boundedMapPut(
+                                st.playInfoCache,
+                                playCacheKey,
+                                fetched,
+                                DeviceMemoryProfile.current().maxVideoCacheEntries
+                            )
+                        )
                     }
                 }
             val nextUrl = offlineUrl
@@ -745,6 +753,7 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
 internal fun AuraViewModel.markOfflineEpisodeHasSubtitlesImpl(videoId: Int, epNum: Int) {
     var updatedFlag = false
     _uiState.update { st ->
+        updatedFlag = false
         val nextOffline = st.offlineEpisodes.map { ep ->
             if (ep.videoId == videoId && ep.epNum == epNum && !ep.hasOfflineSubtitles) {
                 updatedFlag = true

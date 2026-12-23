@@ -1089,6 +1089,7 @@ fun HomeFeedScreen(
                     .zIndex(3f)
                     .statusBarsPadding()
                     .padding(top = 56.dp)
+                    .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(50))
                     .background(chromePillBg)
                     .border(0.8.dp, chromePillBorder, RoundedCornerShape(50))
