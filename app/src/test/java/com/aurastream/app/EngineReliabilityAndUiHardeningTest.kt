@@ -1777,11 +1777,18 @@ class EngineReliabilityAndUiHardeningTest {
         val mediaDir = File(workDir, "hls_media").apply { mkdirs() }
 
         // Build a valid local ADTS AAC HLS segment (>= 1024 bytes) + local index.m3u8
-        val adts = ByteArray(2048) { 0x55 }
-        adts[0] = 0xFF.toByte()
-        adts[1] = 0xF1.toByte()
-        adts[2] = 0x50
-        adts[3] = 0x80.toByte()
+        val adts = ByteArray(32 * 64) { 0x33 }.apply {
+            for (frameIdx in 0 until 32) {
+                val o = frameIdx * 64
+                this[o] = 0xFF.toByte()
+                this[o + 1] = 0xF1.toByte()
+                this[o + 2] = 0x50
+                this[o + 3] = 0x80.toByte()
+                this[o + 4] = (64 ushr 3).toByte()
+                this[o + 5] = (((64 and 0x07) shl 5) or 0x1F).toByte()
+                this[o + 6] = 0xFC.toByte()
+            }
+        }
         File(mediaDir, "seg0.aac").writeBytes(adts)
         val playlistFile = File(mediaDir, "index.m3u8").apply {
             writeText("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.aac\n#EXT-X-ENDLIST\n")
@@ -2037,11 +2044,18 @@ class EngineReliabilityAndUiHardeningTest {
         val mediaDir = File(workDir, "hls_media").apply { mkdirs() }
 
         // Build 12 local ADTS AAC segments (6s each = 72s -> 12s chunk 0 + 30s chunk 1 + 30s chunk 2)
-        val adts = ByteArray(2048) { 0x55 }
-        adts[0] = 0xFF.toByte()
-        adts[1] = 0xF1.toByte()
-        adts[2] = 0x50
-        adts[3] = 0x80.toByte()
+        val adts = ByteArray(32 * 64) { 0x33 }.apply {
+            for (frameIdx in 0 until 32) {
+                val o = frameIdx * 64
+                this[o] = 0xFF.toByte()
+                this[o + 1] = 0xF1.toByte()
+                this[o + 2] = 0x50
+                this[o + 3] = 0x80.toByte()
+                this[o + 4] = (64 ushr 3).toByte()
+                this[o + 5] = (((64 and 0x07) shl 5) or 0x1F).toByte()
+                this[o + 6] = 0xFC.toByte()
+            }
+        }
         val playlistText = buildString {
             appendLine("#EXTM3U")
             appendLine("#EXT-X-VERSION:3")
@@ -2360,11 +2374,17 @@ class EngineReliabilityAndUiHardeningTest {
     fun voiceSubtitleEngine_routesPersonalBackupAndPublicMainEndToEnd() = kotlinx.coroutines.runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val workDir = File(context.cacheDir, "cc_edition_routing_${System.nanoTime()}").apply { mkdirs() }
-        val adts = ByteArray(1024) { 0x55 }.apply {
-            this[0] = 0xFF.toByte()
-            this[1] = 0xF1.toByte()
-            this[2] = 0x50
-            this[3] = 0x80.toByte()
+        val adts = ByteArray(16 * 64) { 0x33 }.apply {
+            for (frameIdx in 0 until 16) {
+                val o = frameIdx * 64
+                this[o] = 0xFF.toByte()
+                this[o + 1] = 0xF1.toByte()
+                this[o + 2] = 0x50
+                this[o + 3] = 0x80.toByte()
+                this[o + 4] = (64 ushr 3).toByte()
+                this[o + 5] = (((64 and 0x07) shl 5) or 0x1F).toByte()
+                this[o + 6] = 0xFC.toByte()
+            }
         }
         File(workDir, "seg_0.aac").writeBytes(adts)
         val playlistFile = File(workDir, "index.m3u8").apply {
@@ -3295,10 +3315,10 @@ class EngineReliabilityAndUiHardeningTest {
     }
 
     @Test
-    fun downloadHttpClientSharesConnectionPoolWithDedicatedDispatcher() {
+    fun downloadHttpClientUsesIsolatedConnectionPoolAndDedicatedDispatcher() {
         val base = com.aurastream.app.data.AuraApiClient.buildHttpClient()
         val download = com.aurastream.app.data.AuraApiClient.downloadHttpClient()
-        assertTrue(base.connectionPool === download.connectionPool)
+        assertTrue(base.connectionPool !== download.connectionPool)
         assertTrue(base.dispatcher !== download.dispatcher)
     }
 
@@ -4311,6 +4331,263 @@ class EngineReliabilityAndUiHardeningTest {
             androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL,
             com.aurastream.app.ui.screens.resolveEditorResizeMode(VideoScaleMode.FILL)
         )
+    }
+
+    @Test
+    fun localeRoot_helpersAndRankerRemainDeterministicUnderTurkishLocale() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr"))
+        try {
+            assertTrue(com.aurastream.app.ui.AuraViewModelHelpers.isGenericDramaTitle("SHORT DRAMA"))
+            assertEquals(
+                "iloveyou",
+                com.aurastream.app.ui.AuraViewModelHelpers.normalizeSeriesKey("I Love You")
+            )
+            assertEquals(
+                ProfileAvatarColorPreset.EMERALD,
+                ProfileAvatarColorPreset.fromHex("#2e7d32")
+            )
+            val wavPayload = com.aurastream.app.data.EpisodeAudioExtractor.encodePcm16MonoToWav(
+                ByteArray(3200) { 0x01 },
+                16_000
+            )
+            assertTrue(
+                com.aurastream.app.data.EpisodeAudioExtractor.isValidAudioChunkPayload(
+                    wavPayload,
+                    "AUDIO/WAV"
+                )
+            )
+
+            val liked = VideoCard(
+                id = 101,
+                title = "Inspector Story",
+                cover = "https://cdn.example.com/101.jpg",
+                tags = listOf("inspector", "mystery"),
+                author = Author(id = 1, name = "studio iris", avatar = "")
+            )
+            val other = VideoCard(
+                id = 102,
+                title = "Comedy Reel",
+                cover = "https://cdn.example.com/102.jpg",
+                tags = listOf("comedy"),
+                author = Author(id = 2, name = "Other", avatar = "")
+            )
+            val filler = VideoCard(
+                id = 104,
+                title = "Sci-Fi Short",
+                cover = "https://cdn.example.com/104.jpg",
+                tags = listOf("scifi"),
+                author = Author(id = 3, name = "Third Studio", avatar = "")
+            )
+            val matching = VideoCard(
+                id = 103,
+                title = "Inspector Sequel",
+                cover = "https://cdn.example.com/103.jpg",
+                tags = listOf("INSPECTOR", "MYSTERY"),
+                author = Author(id = 1, name = "STUDIO IRIS", avatar = "")
+            )
+            val ranked = LocalTasteRanker.rankForYou(
+                catalog = listOf(other, filler, matching),
+                favIds = setOf(101),
+                likeIds = emptySet(),
+                history = emptyList(),
+                knownVideos = mapOf(101 to liked, 102 to other, 104 to filler, 103 to matching)
+            )
+            assertEquals("Turkish I case folding must not break taste affinity matching", 103, ranked.first().id)
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun voiceSubtitleEngine_malformedNonWavTriggersWavRepairBeforeBackupKeyFailover() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99812
+        val epNum = 1
+        val seenMimes = mutableListOf<String>()
+        var backupKeyCallCount = 0
+        val wavPayload = com.aurastream.app.data.EpisodeAudioExtractor.encodePcm16MonoToWav(
+            ByteArray(3200) { 0x04 },
+            16_000
+        )
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        val prevEdition = com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.GeminiApiKeyPool.initialize(context)
+            com.aurastream.app.data.GeminiApiKeyPool.addKeys(
+                context,
+                "AI" + "zaTestBackupKeyOnly0001",
+                "BackupTestKey"
+            )
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                backupKeyCallCount++
+                com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
+                    httpCode = 200,
+                    responseText = """{"detectedLanguage":"Mandarin","cues":[{"startMs":100,"endMs":1200,"text":"Backup should not run."}]}""",
+                    latencyMs = 15L
+                )
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(
+                    com.aurastream.app.data.ExtractedAudioChunk(
+                        index = 0,
+                        totalChunks = 1,
+                        offsetMs = 0L,
+                        durationMs = 4_000L,
+                        mimeType = "audio/mp4",
+                        bytes = ByteArray(1024) { 0x05 }
+                    )
+                )
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testWavTranscodeOverride = { wavPayload }
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = { chunk ->
+                seenMimes.add(chunk.mimeType)
+                if (chunk.mimeType.equals("audio/mp4", ignoreCase = true)) {
+                    throw IllegalArgumentException(
+                        "Unable to process input: the file or media data is empty, corrupted, or malformed."
+                    )
+                }
+                """{"detectedLanguage":"Mandarin","cues":[{"startMs":150,"endMs":2400,"text":"Wait for me."}]}"""
+            }
+
+            val track = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "file:///nonexistent_wav_repair_first.mp4",
+                offlineEpisodeDir = null,
+                forceRegenerate = true
+            )
+            assertEquals(listOf("audio/mp4", "audio/wav"), seenMimes)
+            assertEquals("Backup API key pool must not be consumed before WAV transcode repair", 0, backupKeyCallCount)
+            assertEquals(1, track.cues.size)
+            assertEquals("Wait for me.", track.cues.first().text)
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = prevEdition
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun voiceSubtitleEngine_resetForTestingClearsAllOverridesAndDetectsMalformedErrors() {
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { _ ->
+                "" to emptyList()
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testLiveChunkTranscriberOverride = { _, _ ->
+                "" to emptyList()
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = { "{}" }
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = { emptyList() }
+            com.aurastream.app.data.VoiceSubtitleEngine.testAppCheckRefreshOverride = { true }
+            com.aurastream.app.data.VoiceSubtitleEngine.testWavTranscodeOverride = { null }
+            com.aurastream.app.data.EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = 12_345L
+
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+
+            assertNull(com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride)
+            assertNull(com.aurastream.app.data.VoiceSubtitleEngine.testLiveChunkTranscriberOverride)
+            assertNull(com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride)
+            assertNull(com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride)
+            assertNull(com.aurastream.app.data.VoiceSubtitleEngine.testAppCheckRefreshOverride)
+            assertNull(com.aurastream.app.data.VoiceSubtitleEngine.testWavTranscodeOverride)
+            assertNull(com.aurastream.app.data.EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride)
+
+            assertTrue(
+                com.aurastream.app.data.VoiceSubtitleEngine.isMalformedMediaInputError(
+                    IllegalArgumentException("Unable to process input: corrupted audio")
+                )
+            )
+            assertFalse(
+                com.aurastream.app.data.VoiceSubtitleEngine.isMalformedMediaInputError(
+                    IllegalStateException("503 Service Unavailable")
+                )
+            )
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        }
+    }
+
+    @Test
+    fun runSuspendCatching_rethrowsCancellationAndReturnsFailureForNormalErrors() = runBlocking {
+        var threwCancellation = false
+        try {
+            com.aurastream.app.data.runSuspendCatching {
+                throw CancellationException("job cancelled")
+            }
+        } catch (_: CancellationException) {
+            threwCancellation = true
+        }
+        assertTrue("runSuspendCatching must rethrow CancellationException", threwCancellation)
+
+        val errResult = com.aurastream.app.data.runSuspendCatching<Int> {
+            throw IllegalStateException("normal failure")
+        }
+        assertTrue("Normal exceptions should wrap in Result.failure", errResult.isFailure)
+    }
+
+    @Test
+    fun voiceSubtitleEngine_cancellationDuringAppCheckRefreshPropagatesWithoutCaching() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99813
+        val epNum = 1
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        val prevEdition = com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(
+                    com.aurastream.app.data.ExtractedAudioChunk(
+                        index = 0,
+                        totalChunks = 1,
+                        offsetMs = 0L,
+                        durationMs = 4_000L,
+                        mimeType = "audio/wav",
+                        bytes = com.aurastream.app.data.EpisodeAudioExtractor.encodePcm16MonoToWav(
+                            ByteArray(3200) { 0x02 },
+                            16_000
+                        )
+                    )
+                )
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                throw IllegalStateException("403 App Check token invalid")
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testAppCheckRefreshOverride = {
+                throw CancellationException("User swiped away")
+            }
+
+            var cancelled = false
+            try {
+                com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = context,
+                    videoId = videoId,
+                    epNum = epNum,
+                    mediaUrl = "file:///nonexistent_appcheck_cancel.mp4",
+                    offlineEpisodeDir = null,
+                    forceRegenerate = true
+                )
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            assertTrue("Cancellation during App Check refresh must propagate cleanly", cancelled)
+            assertNull(
+                "Cancelled generation must not write a failed track into cache",
+                com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum)
+            )
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(context)
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = prevEdition
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
+        }
     }
 }
 

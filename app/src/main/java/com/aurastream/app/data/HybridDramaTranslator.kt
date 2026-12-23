@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -168,12 +169,12 @@ object HybridDramaTranslator {
     }
 
     fun reverseLookupChineseTerms(englishQuery: String, limit: Int = 3): List<String> {
-        val q = englishQuery.trim().lowercase()
+        val q = englishQuery.trim().lowercase(Locale.ROOT)
         if (q.length < 2) return emptyList()
         val results = linkedSetOf<String>()
         for ((k, cached) in cache) {
             if (!k.startsWith("t:") && !k.startsWith("g:")) continue
-            val enLower = cached.text.lowercase()
+            val enLower = cached.text.lowercase(Locale.ROOT)
             if (enLower.contains(q) || q.contains(enLower)) {
                 val raw = k.substringAfter(':')
                 if (raw.isNotBlank() && DramaTranslator.containsCjk(raw)) {
@@ -196,7 +197,7 @@ object HybridDramaTranslator {
     ): List<String> {
         val cleaned = englishQuery.trim()
         if (cleaned.length < 2 || DramaTranslator.containsCjk(cleaned)) return emptyList()
-        val normKey = cleaned.lowercase()
+        val normKey = cleaned.lowercase(Locale.ROOT)
         searchExpansionCache[normKey]?.let { return it.take(limit) }
 
         testSearchExpanderOverride?.let { override ->
@@ -246,7 +247,7 @@ object HybridDramaTranslator {
     )
 
     internal fun expandEnglishSearchLocally(normalizedQuery: String, limit: Int = 3): List<String> {
-        val q = normalizedQuery.trim().lowercase()
+        val q = normalizedQuery.trim().lowercase(Locale.ROOT)
         if (q.length < 2) return emptyList()
         val matched = linkedSetOf<String>()
         matched.addAll(reverseLookupChineseTerms(q, limit))
@@ -370,13 +371,13 @@ object HybridDramaTranslator {
         val words = input.split(' ').filter { it.isNotBlank() }
         if (words.isEmpty()) return ""
         return words.mapIndexed { idx, word ->
-            val lower = word.lowercase()
+            val lower = word.lowercase(Locale.ROOT)
             if (word.length >= 2 && word.all { it.isUpperCase() } && word in setOf("CEO", "VIP", "DNA", "TV", "MD")) {
                 word
             } else if (idx > 0 && idx < words.lastIndex && lower in TITLE_LOWERCASE_STOPWORDS) {
                 lower
             } else {
-                lower.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                lower.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
             }
         }.joinToString(" ")
     }
@@ -462,7 +463,7 @@ object HybridDramaTranslator {
             val snapshot = cache.entries.toList()
             val trimmed = if (snapshot.size > MAX_CACHE_ENTRIES) {
                 val sorted = snapshot.sortedByDescending { it.value.updatedAt }
-                sorted.drop(MAX_CACHE_ENTRIES).forEach { cache.remove(it.key) }
+                sorted.drop(MAX_CACHE_ENTRIES).forEach { cache.remove(it.key, it.value) }
                 sorted.take(MAX_CACHE_ENTRIES)
             } else {
                 snapshot

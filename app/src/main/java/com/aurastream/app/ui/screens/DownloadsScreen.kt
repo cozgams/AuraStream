@@ -38,11 +38,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aurastream.app.R
 import com.aurastream.app.data.ActiveDownload
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.DownloadQuality
 import com.aurastream.app.data.OfflineEpisode
+import com.aurastream.app.data.OfflineMediaPipeline
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
@@ -56,6 +58,7 @@ import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 
 private fun isGenericFolderTitle(title: String): Boolean {
@@ -142,6 +145,19 @@ fun DownloadsStudioScreen(
     BackHandler(enabled = searchVisible) {
         searchVisible = false
         searchQuery = ""
+    }
+
+    val offlineMediaRoot = remember(viewModel) { viewModel.offlineMediaRootDir() }
+    val thumbVersion by OfflineMediaPipeline.thumbnailVersion.collectAsStateWithLifecycle()
+    val activeParallelCcKeys by OfflineMediaPipeline.activeCcKeys.collectAsStateWithLifecycle()
+    val failedParallelCcErrors by OfflineMediaPipeline.failedCcErrors.collectAsStateWithLifecycle()
+    val missingOfflineCcCount = remember(uiState.offlineEpisodes) {
+        uiState.offlineEpisodes.count { !it.hasOfflineSubtitles }
+    }
+    LaunchedEffect(uiState.offlineEpisodes.size) {
+        if (uiState.offlineEpisodes.isNotEmpty()) {
+            viewModel.backfillOfflineMediaIfNeeded()
+        }
     }
 
     var storageStats by remember { mutableStateOf<AuraRepository.Companion.DeviceStorageInfo?>(null) }
@@ -288,7 +304,7 @@ fun DownloadsStudioScreen(
             raw.sortedByDescending { (_, eps) -> eps.maxOfOrNull { it.downloadedAt } ?: 0L }
         } else {
             raw.sortedBy { (vid, eps) ->
-                (resolvedCardByVideo[vid]?.title ?: eps.firstOrNull()?.title.orEmpty()).lowercase()
+                (resolvedCardByVideo[vid]?.title ?: eps.firstOrNull()?.title.orEmpty()).lowercase(Locale.ROOT)
             }
         }
     }
@@ -762,6 +778,109 @@ fun DownloadsStudioScreen(
                         }
                     }
 
+                    if (activeParallelCcKeys.isNotEmpty()) {
+                        item(key = "parallel_cc_status_bar") {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = auraColors.accentSoft,
+                                border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.30f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("downloads_parallel_cc_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = auraColors.accent
+                                    )
+                                    Text(
+                                        text = "Parallel English CC · Syncing ${activeParallelCcKeys.size} offline ${if (activeParallelCcKeys.size == 1) "episode" else "episodes"}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = auraColors.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    } else if (missingOfflineCcCount > 0 || failedParallelCcErrors.isNotEmpty()) {
+                        item(key = "missing_cc_recovery_bar") {
+                            val hasError = failedParallelCcErrors.isNotEmpty()
+                            val summaryText = if (hasError) {
+                                val sampleErr = failedParallelCcErrors.values.firstOrNull().orEmpty()
+                                "$missingOfflineCcCount offline ${if (missingOfflineCcCount == 1) "ep" else "eps"} missing CC · ${sampleErr.ifBlank { "Tap Sync CC to retry" }}"
+                            } else {
+                                "$missingOfflineCcCount offline ${if (missingOfflineCcCount == 1) "episode" else "episodes"} missing English CC"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (hasError) auraColors.warning.copy(alpha = 0.12f) else auraColors.surface1,
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (hasError) auraColors.warning.copy(alpha = 0.35f) else auraColors.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("downloads_missing_cc_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ClosedCaption,
+                                        contentDescription = null,
+                                        tint = if (hasError) auraColors.warning else auraColors.accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = summaryText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = auraColors.textPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Surface(
+                                        onClick = {
+                                            com.aurastream.app.data.CloudSubtitleRepository.clearRecentMisses()
+                                            viewModel.backfillOfflineMediaIfNeeded()
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                        color = auraColors.accent,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("downloads_sync_missing_cc_button")
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "Sync CC",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Filter & Sort Toolbar
                     item(key = "filter_sort_bar") {
                         Row(
@@ -902,26 +1021,34 @@ fun DownloadsStudioScreen(
                                             .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        val resolvedFolderCover = remember(videoId, displayCover, epList.size, thumbVersion) {
+                                            OfflineMediaPipeline.resolveBestOfflineFolderCover(
+                                                offlineMediaRoot = offlineMediaRoot,
+                                                videoId = videoId,
+                                                episodes = epList,
+                                                remoteCover = displayCover
+                                            )
+                                        }
                                         Box(
                                             modifier = Modifier
-                                                .width(54.dp)
-                                                .height(74.dp)
+                                                .width(60.dp)
+                                                .height(82.dp)
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(12.dp))
                                         ) {
                                             DecryptingCoverImage(
-                                                coverUrl = displayCover,
+                                                coverUrl = resolvedFolderCover,
                                                 title = displayTitle,
                                                 seedId = videoId,
-                                                maxDecodeDimensionPx = 280,
+                                                maxDecodeDimensionPx = 320,
                                                 modifier = Modifier.fillMaxSize()
                                             )
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomCenter)
                                                     .fillMaxWidth()
-                                                    .background(auraColors.accent.copy(alpha = 0.90f))
-                                                    .padding(vertical = 2.dp),
+                                                    .background(auraColors.accent.copy(alpha = 0.92f))
+                                                    .padding(horizontal = 2.dp, vertical = 2.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
@@ -929,7 +1056,9 @@ fun DownloadsStudioScreen(
                                                     fontFamily = JetBrainsMono,
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = auraColors.onAccent
+                                                    color = auraColors.onAccent,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
                                         }
@@ -1153,11 +1282,20 @@ fun DownloadsStudioScreen(
                                                                     shape = RoundedCornerShape(10.dp)
                                                                 )
                                                         ) {
+                                                            val epKey = "${epItem.videoId}:${epItem.epNum}"
+                                                            val isGeneratingCc = activeParallelCcKeys.contains(epKey)
+                                                            val resolvedEpThumb = remember(epItem.videoId, epItem.epNum, epItem.cover, displayCover, thumbVersion) {
+                                                                OfflineMediaPipeline.resolveBestOfflineEpisodeThumb(
+                                                                    offlineMediaRoot = offlineMediaRoot,
+                                                                    episode = epItem,
+                                                                    fallbackRemoteCover = displayCover
+                                                                )
+                                                            }
                                                             DecryptingCoverImage(
-                                                                coverUrl = epItem.cover.ifBlank { displayCover },
+                                                                coverUrl = resolvedEpThumb,
                                                                 title = displayTitle,
                                                                 seedId = epItem.videoId + epItem.epNum,
-                                                                maxDecodeDimensionPx = 280,
+                                                                maxDecodeDimensionPx = 320,
                                                                 modifier = Modifier.fillMaxSize()
                                                             )
                                                             Box(
@@ -1173,7 +1311,9 @@ fun DownloadsStudioScreen(
                                                                     fontFamily = JetBrainsMono,
                                                                     fontSize = 8.5.sp,
                                                                     fontWeight = FontWeight.Bold,
-                                                                    color = auraColors.onAccent
+                                                                    color = auraColors.onAccent,
+                                                                    maxLines = 1,
+                                                                    softWrap = false
                                                                 )
                                                             }
                                                             if (isWatchedEp || isResumeEp) {
@@ -1192,7 +1332,35 @@ fun DownloadsStudioScreen(
                                                                         fontFamily = JetBrainsMono,
                                                                         fontSize = 8.sp,
                                                                         fontWeight = FontWeight.Bold,
-                                                                        color = if (isWatchedEp) Color.White else auraColors.onAccent
+                                                                        color = if (isWatchedEp) Color.White else auraColors.onAccent,
+                                                                        maxLines = 1,
+                                                                        softWrap = false
+                                                                    )
+                                                                }
+                                                            }
+                                                            if (epItem.hasOfflineSubtitles || isGeneratingCc) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .align(Alignment.BottomEnd)
+                                                                        .padding(end = 5.dp, bottom = if (progressFraction > 0f) 6.dp else 5.dp)
+                                                                        .clip(RoundedCornerShape(4.dp))
+                                                                        .background(
+                                                                            if (epItem.hasOfflineSubtitles) {
+                                                                                Color(0xFF059669).copy(alpha = 0.92f)
+                                                                            } else {
+                                                                                Color.Black.copy(alpha = 0.72f)
+                                                                            }
+                                                                        )
+                                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                                ) {
+                                                                    Text(
+                                                                        text = if (epItem.hasOfflineSubtitles) "CC" else "CC...",
+                                                                        fontFamily = JetBrainsMono,
+                                                                        fontSize = 7.5.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        color = Color.White,
+                                                                        maxLines = 1,
+                                                                        softWrap = false
                                                                     )
                                                                 }
                                                             }
@@ -1372,6 +1540,35 @@ fun DownloadsStudioScreen(
                                                     .clip(RoundedCornerShape(50))
                                                     .background(auraColors.accentSoft)
                                                     .padding(horizontal = 9.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+
+                                    if (activeCount > 0 && !uiState.isDownloadQueuePaused) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.55f else 0.72f))
+                                                .border(0.7.dp, auraColors.accent.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                                                .padding(horizontal = 11.dp, vertical = 7.dp)
+                                                .testTag("downloads_background_engine_badge"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Bolt,
+                                                contentDescription = "Full-speed background downloads active",
+                                                tint = auraColors.accent,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Text(
+                                                text = "Full-speed background engine active · Keeps downloading if you exit or minimize",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.textPrimary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }

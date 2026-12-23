@@ -27,6 +27,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -291,7 +292,7 @@ object EpisodeAudioExtractor {
                     })
                 }
                 response.use { resp ->
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
                     if (contentType.startsWith("text/") ||
                         contentType.contains("html") ||
                         contentType.contains("json") ||
@@ -335,8 +336,13 @@ object EpisodeAudioExtractor {
         }
         val extractor = MediaExtractor()
         try {
-            withTimeout(12_000L) {
+            val opened = withTimeoutOrNull(12_000L) {
                 extractor.setDataSource(streamUrl, headers)
+                true
+            } ?: false
+            if (!opened) {
+                Log.d(TAG, "Direct HTTP range MP4 audio stream timed out, falling back to cached copy")
+                return@withContext Mp4ExtractionResult(0, completedToEof = false, lastSampleTimeMs = 0L, expectedDurationMs = 0L)
             }
             extractFromConfiguredMediaExtractor(
                 context = context,
@@ -345,12 +351,7 @@ object EpisodeAudioExtractor {
                 onChunkReady = onChunkReady
             )
         } catch (ce: CancellationException) {
-            if (ce is kotlinx.coroutines.TimeoutCancellationException) {
-                Log.d(TAG, "Direct HTTP range MP4 audio stream timed out, falling back to cached copy")
-                Mp4ExtractionResult(0, completedToEof = false, lastSampleTimeMs = 0L, expectedDurationMs = 0L)
-            } else {
-                throw ce
-            }
+            throw ce
         } catch (t: Throwable) {
             Log.d(TAG, "Direct HTTP range MP4 audio stream unavailable, falling back to cached copy: ${t.message}")
             Mp4ExtractionResult(0, completedToEof = false, lastSampleTimeMs = 0L, expectedDurationMs = 0L)
@@ -486,6 +487,8 @@ object EpisodeAudioExtractor {
             var chunkSamples = 0
             val overlapUs = CHUNK_OVERLAP_MS * 1000L
             val overlapRing = ArrayDeque<BufferedAudioSample>(96)
+            val sourceAudioMime = audioFormat.getString(MediaFormat.KEY_MIME).orEmpty().lowercase(Locale.ROOT)
+            val needsDirectWavDecode = !sourceAudioMime.contains("mp4a") && !sourceAudioMime.contains("aac")
 
             fun writeSampleToActiveMuxer(data: ByteBuffer, size: Int, sampleTimeUs: Long, flags: Int) {
                 val activeMuxer = muxer ?: return
@@ -498,11 +501,14 @@ object EpisodeAudioExtractor {
                 bufferInfo.offset = 0
                 bufferInfo.size = size
                 bufferInfo.presentationTimeUs = safePtsUs
-                bufferInfo.flags = flags
-                activeMuxer.writeSampleData(muxTrack, data, bufferInfo)
-                lastWrittenPtsUs = safePtsUs
-                chunkLastUs = maxOf(chunkLastUs, sampleTimeUs)
-                chunkSamples++
+                // Never pass EOS or codec-config flags blindly into MediaMuxer sample writes
+                bufferInfo.flags = flags and (MediaCodec.BUFFER_FLAG_KEY_FRAME or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)
+                runCatching {
+                    activeMuxer.writeSampleData(muxTrack, data, bufferInfo)
+                    lastWrittenPtsUs = safePtsUs
+                    chunkLastUs = maxOf(chunkLastUs, sampleTimeUs)
+                    chunkSamples++
+                }
             }
 
             suspend fun finishCurrentChunk() {
@@ -511,29 +517,47 @@ object EpisodeAudioExtractor {
                 muxer = null
                 chunkFile = null
                 muxTrack = -1
+                var muxStopOk = false
                 if (activeMuxer != null) {
-                    if (chunkSamples > 0) runCatching { activeMuxer.stop() }
+                    if (chunkSamples > 0) {
+                        muxStopOk = runCatching { activeMuxer.stop() }.isSuccess
+                    }
                     runCatching { activeMuxer.release() }
                 }
                 val finishedIdx = chunkIdx
                 val shouldEmit = finishedIdx >= skipBeforeChunkIndex
                 if (activeFile != null && activeFile.exists()) {
                     try {
-                        if (shouldEmit && chunkSamples > 0 && activeFile.length() in 512L..MAX_CHUNK_BYTES.toLong()) {
-                            val bytes = activeFile.readBytes()
-                            val offsetMs = (chunkStartUs.coerceAtLeast(0L)) / 1000L
-                            val durMs = ((chunkLastUs - chunkStartUs).coerceAtLeast(1_000_000L)) / 1000L
-                            onChunkReady(
-                                ExtractedAudioChunk(
-                                    index = finishedIdx,
-                                    totalChunks = maxOf(estimatedChunks, finishedIdx + 1),
-                                    offsetMs = offsetMs,
-                                    durationMs = durMs,
-                                    mimeType = "audio/mp4",
-                                    bytes = bytes
+                        if (shouldEmit && muxStopOk && chunkSamples > 0 && activeFile.length() in 512L..MAX_CHUNK_BYTES.toLong()) {
+                            val rawBytes = activeFile.readBytes()
+                            val validMp4 = !needsDirectWavDecode && isValidAudioChunkPayload(rawBytes, "audio/mp4")
+                            val finalPair = if (validMp4) {
+                                rawBytes to "audio/mp4"
+                            } else {
+                                val wav = transcodeAudioChunkToWav16kMono(context, rawBytes, "audio/mp4")
+                                if (wav != null && isValidAudioChunkPayload(wav, "audio/wav")) {
+                                    wav to "audio/wav"
+                                } else {
+                                    null
+                                }
+                            }
+                            if (finalPair != null) {
+                                val offsetMs = (chunkStartUs.coerceAtLeast(0L)) / 1000L
+                                val durMs = ((chunkLastUs - chunkStartUs).coerceAtLeast(1_000_000L)) / 1000L
+                                onChunkReady(
+                                    ExtractedAudioChunk(
+                                        index = finishedIdx,
+                                        totalChunks = maxOf(estimatedChunks, finishedIdx + 1),
+                                        offsetMs = offsetMs,
+                                        durationMs = durMs,
+                                        mimeType = finalPair.second,
+                                        bytes = finalPair.first
+                                    )
                                 )
-                            )
-                            emitted++
+                                emitted++
+                            } else {
+                                Log.w(TAG, "Dropped malformed audio chunk $finishedIdx (${rawBytes.size} bytes)")
+                            }
                         }
                     } finally {
                         runCatching { activeFile.delete() }
@@ -902,16 +926,28 @@ object EpisodeAudioExtractor {
                 }
                 // Wrap clean ADTS AAC into a standards-compliant .m4a container (exact sample timestamps
                 // and moov duration) so both Gemini and Groq Whisper decode with zero ADTS drift.
+                // Never emit raw unvalidated or LATM bytes labeled as audio/aac.
                 val m4aWrapped = if (cleanAdtsInfo != null) {
                     muxCleanAdtsToM4aBytes(tempDir, cleanAdtsInfo)
+                        ?.takeIf { isValidAudioChunkPayload(it, "audio/mp4") }
                 } else {
                     null
                 }
-                val finalBytes = m4aWrapped ?: cleanAdtsInfo?.bytes ?: rawChunkBytes
-                val finalMime = if (m4aWrapped != null) "audio/mp4" else detectedAudioMime
+                val finalPair: Pair<ByteArray, String>? = when {
+                    m4aWrapped != null -> m4aWrapped to "audio/mp4"
+                    cleanAdtsInfo != null && isValidAudioChunkPayload(cleanAdtsInfo.bytes, "audio/aac") ->
+                        cleanAdtsInfo.bytes to "audio/aac"
+                    detectedAudioMime == "audio/mpeg" && isValidAudioChunkPayload(rawChunkBytes, "audio/mpeg") ->
+                        rawChunkBytes to "audio/mpeg"
+                    else -> null
+                }
                 aacOut.reset()
                 firstIncludedStartMs = -1L
                 includedDurationMs = 0L
+                if (finalPair == null) {
+                    Log.w(TAG, "Skipped invalid HLS audio chunk (mime=$detectedAudioMime, raw=${rawChunkBytes.size} bytes)")
+                    return
+                }
                 val emittedIdx = if (subChunkCounter == 0) windowIdx else (windows.size + emitted)
                 subChunkCounter++
                 onChunkReady(
@@ -920,8 +956,8 @@ object EpisodeAudioExtractor {
                         totalChunks = maxOf(windows.size, emitted + 1),
                         offsetMs = effectiveStartMs,
                         durationMs = effectiveDurationMs,
-                        mimeType = finalMime,
-                        bytes = finalBytes
+                        mimeType = finalPair.second,
+                        bytes = finalPair.first
                     )
                 )
                 emitted++
@@ -1049,10 +1085,14 @@ object EpisodeAudioExtractor {
                     } else {
                         null
                     }
+                    val isLatmStream = demuxed.streamType == 0x11
                     val alignedAudio = when {
                         cleanDemuxedAdts != null -> cleanDemuxedAdts.bytes
-                        demuxed.mimeType == "audio/aac" -> trimToFirstAdtsSync(demuxed.bytes)
-                        else -> demuxed.bytes
+                        demuxed.mimeType == "audio/aac" && !isLatmStream ->
+                            trimToFirstAdtsSync(demuxed.bytes).takeIf { isValidAdtsHeaderAt(it, 0) } ?: ByteArray(0)
+                        demuxed.mimeType == "audio/mpeg" ->
+                            demuxed.bytes.takeIf { isValidAudioChunkPayload(it, "audio/mpeg") } ?: ByteArray(0)
+                        else -> ByteArray(0)
                     }
                     if (alignedAudio.isNotEmpty()) {
                         detectedAudioMime = demuxed.mimeType
@@ -1075,6 +1115,12 @@ object EpisodeAudioExtractor {
                             includedDurationMs += seg.durationMs
                             aacOut.write(alignedAudio)
                         }
+                    } else if (isLatmStream && aacOut.size() == 0) {
+                        // LATM AAC cannot be sent raw as audio/aac — remux via fMP4/MediaExtractor fallback
+                        fmp4FallbackNeeded = true
+                        fmp4FirstStartMs = seg.startMs
+                        fmp4IncludedDurationMs = seg.durationMs
+                        fmp4RawSegments = ArrayList<ByteArray>(fetchedSegments.size).apply { add(raw) }
                     } else if (aacOut.size() > 0) {
                         flushContiguousAacRun()
                     }
@@ -1169,10 +1215,15 @@ object EpisodeAudioExtractor {
                 samples++
                 extractor.advance()
             }
-            if (samples > 0) muxer.stop()
+            val muxStopOk = if (samples > 0) runCatching { muxer.stop() }.isSuccess else false
             muxer.release()
             muxer = null
-            if (samples > 0 && outFile.exists() && outFile.length() > 512L) outFile.readBytes() else null
+            if (muxStopOk && samples > 0 && outFile.exists() && outFile.length() in 512L..MAX_CHUNK_BYTES.toLong()) {
+                val bytes = outFile.readBytes()
+                if (isValidAudioChunkPayload(bytes, "audio/mp4")) bytes else null
+            } else {
+                null
+            }
         } catch (_: Throwable) {
             null
         } finally {
@@ -1413,7 +1464,8 @@ object EpisodeAudioExtractor {
                 val ch = ((b2 and 0x01) shl 2) or ((b3 ushr 6) and 0x03)
                 detectedAot = (profile + 1).coerceIn(1, 4)
                 detectedSr = ADTS_SAMPLE_RATES.getOrElse(srIdx) { 44100 }
-                detectedChannels = ch.coerceIn(1, 6)
+                // channel_config == 0 signals PCE; default to stereo (standard for dramas) rather than mono
+                detectedChannels = if (ch == 0) 2 else ch.coerceIn(1, 6)
             }
             val rawBlocks = (aligned[pos + 6].toInt() and 0x03) + 1
             totalRawBlocks += rawBlocks.toLong()
@@ -1490,11 +1542,12 @@ object EpisodeAudioExtractor {
                 writtenFrames++
                 pos += frameLen
             }
-            if (writtenFrames > 0) muxer.stop()
+            val muxStopOk = if (writtenFrames > 0) runCatching { muxer.stop() }.isSuccess else false
             muxer.release()
             muxer = null
-            if (writtenFrames > 0 && outFile.exists() && outFile.length() in 512L..MAX_CHUNK_BYTES.toLong()) {
-                outFile.readBytes()
+            if (muxStopOk && writtenFrames > 0 && outFile.exists() && outFile.length() in 512L..MAX_CHUNK_BYTES.toLong()) {
+                val bytes = outFile.readBytes()
+                if (isValidAudioChunkPayload(bytes, "audio/mp4")) bytes else null
             } else {
                 null
             }
@@ -1503,6 +1556,307 @@ object EpisodeAudioExtractor {
         } finally {
             runCatching { muxer?.release() }
             runCatching { outFile.delete() }
+        }
+    }
+
+    /**
+     * Strictly verifies that an audio chunk payload matches its declared MIME container
+     * so empty, truncated, moov-less, or mislabeled bytes are never sent to Gemini/Firebase AI.
+     */
+    internal fun isValidAudioChunkPayload(bytes: ByteArray, mimeType: String): Boolean {
+        val lower = mimeType.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("wav") -> {
+                bytes.size >= 44 + 320 &&
+                    bytes[0] == 'R'.code.toByte() &&
+                    bytes[1] == 'I'.code.toByte() &&
+                    bytes[2] == 'F'.code.toByte() &&
+                    bytes[3] == 'F'.code.toByte() &&
+                    bytes[8] == 'W'.code.toByte() &&
+                    bytes[9] == 'A'.code.toByte() &&
+                    bytes[10] == 'V'.code.toByte() &&
+                    bytes[11] == 'E'.code.toByte()
+            }
+            lower.contains("mp4") || lower.contains("m4a") -> {
+                if (bytes.size < 512) return false
+                if (bytes[4] != 'f'.code.toByte() ||
+                    bytes[5] != 't'.code.toByte() ||
+                    bytes[6] != 'y'.code.toByte() ||
+                    bytes[7] != 'p'.code.toByte()
+                ) {
+                    return false
+                }
+                var hasMoov = false
+                var hasNonEmptyMdat = false
+                var offset = 0
+                while (offset + 8 <= bytes.size) {
+                    val size32 = ((bytes[offset].toLong() and 0xFFL) shl 24) or
+                        ((bytes[offset + 1].toLong() and 0xFFL) shl 16) or
+                        ((bytes[offset + 2].toLong() and 0xFFL) shl 8) or
+                        (bytes[offset + 3].toLong() and 0xFFL)
+                    val boxType = String(bytes, offset + 4, 4, Charsets.US_ASCII)
+                    val headerSize: Long
+                    val boxSize: Long
+                    when (size32) {
+                        0L -> {
+                            headerSize = 8L
+                            boxSize = (bytes.size - offset).toLong()
+                        }
+                        1L -> {
+                            if (offset + 16 > bytes.size) return false
+                            var size64 = 0L
+                            for (i in 0 until 8) {
+                                size64 = (size64 shl 8) or (bytes[offset + 8 + i].toLong() and 0xFFL)
+                            }
+                            headerSize = 16L
+                            boxSize = size64
+                        }
+                        else -> {
+                            headerSize = 8L
+                            boxSize = size32
+                        }
+                    }
+                    if (boxSize < headerSize || offset + boxSize > bytes.size.toLong()) {
+                        return false
+                    }
+                    if (boxType == "moov" && boxSize > headerSize + 8L) {
+                        hasMoov = true
+                    } else if (boxType == "mdat" && boxSize > headerSize + 16L) {
+                        hasNonEmptyMdat = true
+                    }
+                    if (hasMoov && hasNonEmptyMdat) return true
+                    offset += boxSize.toInt()
+                }
+                hasMoov && hasNonEmptyMdat
+            }
+            lower.contains("aac") -> {
+                if (bytes.size < 256) return false
+                val check = sanitizeAdtsFrames(bytes)
+                check.frameCount >= 2 && check.bytes.size * 2 >= bytes.size
+            }
+            lower.contains("mpeg") || lower.contains("mp3") -> {
+                if (bytes.size < 256) return false
+                val isId3 = bytes[0] == 'I'.code.toByte() &&
+                    bytes[1] == 'D'.code.toByte() &&
+                    bytes[2] == '3'.code.toByte()
+                val isMpegSync = (bytes[0].toInt() and 0xFF) == 0xFF &&
+                    (bytes[1].toInt() and 0xE0) == 0xE0
+                isId3 || isMpegSync
+            }
+            lower.contains("ogg") -> {
+                bytes.size >= 256 &&
+                    bytes[0] == 'O'.code.toByte() &&
+                    bytes[1] == 'g'.code.toByte() &&
+                    bytes[2] == 'g'.code.toByte() &&
+                    bytes[3] == 'S'.code.toByte()
+            }
+            else -> bytes.size >= 512
+        }
+    }
+
+    /**
+     * Wraps 16-bit little-endian signed mono PCM samples into a universally decodable
+     * standard RIFF/WAVE header (`audio/wav`) accepted by every Gemini & Groq model.
+     */
+    internal fun encodePcm16MonoToWav(pcmBytes: ByteArray, sampleRateHz: Int = 16_000): ByteArray {
+        val alignedLen = pcmBytes.size and 0x7FFFFFFE.toInt()
+        val byteRate = sampleRateHz * 2 // mono * 16-bit (2 bytes/sample)
+        val totalDataLen = alignedLen + 36
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        writeIntLe(header, 4, totalDataLen)
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        writeIntLe(header, 16, 16) // PCM fmt chunk size
+        writeShortLe(header, 20, 1) // AudioFormat = 1 (PCM)
+        writeShortLe(header, 22, 1) // NumChannels = 1 (mono)
+        writeIntLe(header, 24, sampleRateHz)
+        writeIntLe(header, 28, byteRate)
+        writeShortLe(header, 32, 2) // BlockAlign = 2
+        writeShortLe(header, 34, 16) // BitsPerSample = 16
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        writeIntLe(header, 40, alignedLen)
+        val wav = ByteArray(44 + alignedLen)
+        System.arraycopy(header, 0, wav, 0, 44)
+        if (alignedLen > 0) {
+            System.arraycopy(pcmBytes, 0, wav, 44, alignedLen)
+        }
+        return wav
+    }
+
+    private fun writeIntLe(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        buf[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+        buf[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+    }
+
+    private fun writeShortLe(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    /**
+     * Downmixes interleaved 16-bit LE PCM to mono and resamples cleanly to [targetSampleRateHz].
+     */
+    internal fun resamplePcm16ToMono(
+        srcPcm: ByteArray,
+        channels: Int,
+        srcSampleRateHz: Int,
+        targetSampleRateHz: Int = 16_000
+    ): ByteArray {
+        val safeChannels = channels.coerceAtLeast(1)
+        val frameSize = safeChannels * 2
+        val srcFrames = srcPcm.size / frameSize
+        if (srcFrames <= 0 || srcSampleRateHz <= 0 || targetSampleRateHz <= 0) return ByteArray(0)
+        val dstFrames = ((srcFrames.toLong() * targetSampleRateHz.toLong()) / srcSampleRateHz.toLong())
+            .coerceAtLeast(1L)
+            .toInt()
+        val out = ByteArray(dstFrames * 2)
+        val ratio = srcSampleRateHz.toDouble() / targetSampleRateHz.toDouble()
+        for (i in 0 until dstFrames) {
+            val srcPos = i * ratio
+            val idx0 = srcPos.toInt().coerceIn(0, srcFrames - 1)
+            val idx1 = (idx0 + 1).coerceAtMost(srcFrames - 1)
+            val frac = srcPos - idx0
+            var sum0 = 0
+            var sum1 = 0
+            val base0 = idx0 * frameSize
+            val base1 = idx1 * frameSize
+            for (c in 0 until safeChannels) {
+                val o0 = base0 + c * 2
+                val o1 = base1 + c * 2
+                val s0 = ((srcPcm[o0 + 1].toInt() shl 8) or (srcPcm[o0].toInt() and 0xFF)).toShort().toInt()
+                val s1 = ((srcPcm[o1 + 1].toInt() shl 8) or (srcPcm[o1].toInt() and 0xFF)).toShort().toInt()
+                sum0 += s0
+                sum1 += s1
+            }
+            val mono0 = sum0 / safeChannels
+            val mono1 = sum1 / safeChannels
+            val interp = (mono0 + (mono1 - mono0) * frac).toInt().coerceIn(-32768, 32767)
+            writeShortLe(out, i * 2, interp)
+        }
+        return out
+    }
+
+    /**
+     * Decodes any Android-supported compressed audio chunk (M4A, AAC, MP3, OGG, etc.) into a
+     * guaranteed-decodable 16kHz (or 8kHz if >10MB) mono 16-bit PCM WAV (`audio/wav`) payload
+     * using MediaExtractor + MediaCodec. Used automatically as recovery whenever container
+     * validation fails or Gemini reports "Unable to process input: empty, corrupted, or malformed".
+     */
+    internal fun transcodeAudioChunkToWav16kMono(
+        context: Context,
+        inputBytes: ByteArray,
+        inputMimeType: String
+    ): ByteArray? {
+        if (inputBytes.size < 256) return null
+        val lower = inputMimeType.lowercase(Locale.ROOT)
+        val ext = when {
+            lower.contains("wav") -> return inputBytes.takeIf { isValidAudioChunkPayload(it, "audio/wav") }
+            lower.contains("mp4") || lower.contains("m4a") -> "m4a"
+            lower.contains("aac") -> "aac"
+            lower.contains("mpeg") || lower.contains("mp3") -> "mp3"
+            lower.contains("ogg") -> "ogg"
+            else -> "m4a"
+        }
+        val tempDir = File(context.applicationContext.cacheDir, AUDIO_TMP_DIR_NAME).apply { mkdirs() }
+        val tmpFile = File(tempDir, "wav_src_${System.nanoTime()}.$ext")
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        return try {
+            tmpFile.writeBytes(inputBytes)
+            extractor.setDataSource(tmpFile.absolutePath)
+            var audioIdx = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/", ignoreCase = true)) {
+                    audioIdx = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+            if (audioIdx < 0 || audioFormat == null) return null
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            extractor.selectTrack(audioIdx)
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(audioFormat, null, null, 0)
+            decoder.start()
+
+            var sampleRate = runCatching { audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44_100)
+            var channelCount = runCatching { audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(2)
+            val pcmOut = ByteArrayOutputStream(256 * 1024)
+            val maxRawPcmBytes = 32 * 1024 * 1024
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var idleRetries = 0
+            while (!outputDone && idleRetries < 200) {
+                if (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val pts = extractor.sampleTime.coerceAtLeast(0L)
+                                decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+                val outIdx = decoder.dequeueOutputBuffer(info, 10_000L)
+                when {
+                    outIdx >= 0 -> {
+                        idleRetries = 0
+                        val outBuf = decoder.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0 && pcmOut.size() < maxRawPcmBytes) {
+                            val chunk = ByteArray(info.size)
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            outBuf.get(chunk)
+                            val remaining = maxRawPcmBytes - pcmOut.size()
+                            pcmOut.write(chunk, 0, minOf(chunk.size, remaining))
+                        }
+                        decoder.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val newFmt = decoder.outputFormat
+                        sampleRate = runCatching { newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(sampleRate)
+                        channelCount = runCatching { newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channelCount)
+                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) idleRetries++
+                    }
+                }
+            }
+            val rawPcm = pcmOut.toByteArray()
+            if (rawPcm.size < 320) return null
+            val mono16k = resamplePcm16ToMono(rawPcm, channelCount, sampleRate, targetSampleRateHz = 16_000)
+            val finalWav = if (mono16k.size + 44 <= MAX_CHUNK_BYTES) {
+                encodePcm16MonoToWav(mono16k, 16_000)
+            } else {
+                val mono8k = resamplePcm16ToMono(rawPcm, channelCount, sampleRate, targetSampleRateHz = 8_000)
+                if (mono8k.size + 44 <= MAX_CHUNK_BYTES) encodePcm16MonoToWav(mono8k, 8_000) else null
+            }
+            finalWav?.takeIf { isValidAudioChunkPayload(it, "audio/wav") }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { extractor.release() }
+            runCatching { tmpFile.delete() }
         }
     }
 
@@ -1693,16 +2047,20 @@ object EpisodeAudioExtractor {
         val progInfoLen = ((buf[idx + 10].toInt() and 0x0F) shl 8) or (buf[idx + 11].toInt() and 0xFF)
         val sectionEnd = minOf(end, idx + 3 + sectionLen - 4)
         var cursor = idx + 12 + progInfoLen
+        var fallbackLatm: Pair<Int, Int>? = null
         while (cursor + 5 <= sectionEnd) {
             val streamType = buf[cursor].toInt() and 0xFF
             val esPid = ((buf[cursor + 1].toInt() and 0x1F) shl 8) or (buf[cursor + 2].toInt() and 0xFF)
             val esInfoLen = ((buf[cursor + 3].toInt() and 0x0F) shl 8) or (buf[cursor + 4].toInt() and 0xFF)
-            if (streamType == 0x0F || streamType == 0x11 || streamType == 0x03 || streamType == 0x04) {
+            // Prefer ADTS AAC (0x0F) and MPEG audio (0x03/0x04) over LATM AAC (0x11)
+            if (streamType == 0x0F || streamType == 0x03 || streamType == 0x04) {
                 return esPid to streamType
+            } else if (streamType == 0x11 && fallbackLatm == null) {
+                fallbackLatm = esPid to streamType
             }
             cursor += 5 + esInfoLen
         }
-        return null
+        return fallbackLatm
     }
 
     internal fun resolveDecryptedHlsSegmentBytes(

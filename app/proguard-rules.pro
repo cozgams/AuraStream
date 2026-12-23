@@ -64,17 +64,21 @@
 # Firebase AI Logic, Ktor Client, reCAPTCHA Enterprise & App Check (prevents R8 release crashes)
 -keep class com.google.firebase.ai.** { *; }
 -keep class com.google.firebase.appcheck.** { *; }
+-keep class com.google.firebase.appcheck.recaptcha.** { *; }
 -keep class com.google.firebase.FirebaseApp { *; }
 -keep class com.google.firebase.FirebaseOptions { *; }
 -keep class com.google.firebase.components.ComponentRegistrar
 -keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
 -keep class com.google.android.recaptcha.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-keep class com.google.android.play.core.integrity.** { *; }
 -keep class io.ktor.** { *; }
 -keep class * implements io.ktor.client.HttpClientEngineContainer { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep,includedescriptorclasses class kotlinx.serialization.** { *; }
 -dontwarn com.google.firebase.**
 -dontwarn com.google.android.recaptcha.**
+-dontwarn com.google.android.play.core.integrity.**
 -dontwarn io.ktor.**
 -dontwarn org.slf4j.**
 

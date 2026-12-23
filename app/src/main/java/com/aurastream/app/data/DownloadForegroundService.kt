@@ -10,7 +10,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -39,7 +41,20 @@ class DownloadForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lowLatencyWifiLock: WifiManager.WifiLock? = null
     private var lastWakeLockAcquireMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            val shouldKeepHolding = synchronized(stateLock) {
+                isServiceRunning && lastHoldLocksState == true && (lastActiveCount > 0 || parallelCcActiveCount > 0)
+            }
+            if (shouldKeepHolding) {
+                val needWifi = synchronized(stateLock) { lastHoldWifiState == true }
+                acquireLocks(needWifiLock = needWifi)
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -145,8 +160,11 @@ class DownloadForegroundService : Service() {
             }
             ACTION_CMD_CANCEL -> {
                 _commands.tryEmit(DownloadNotificationCommand.CANCEL_ALL)
+                runCatching { OfflineMediaPipeline.cancelAll() }
                 val needsDummyForeground = synchronized(stateLock) {
                     shouldStopAfterForeground = false
+                    parallelCcActiveCount = 0
+                    parallelCcLabel = ""
                     val needed = pendingForegroundStart && !isServiceRunning
                     pendingForegroundStart = false
                     pendingForegroundStartAtMs = 0L
@@ -157,7 +175,7 @@ class DownloadForegroundService : Service() {
                     ensureChannel(this)
                     val dummy = buildNotification(
                         context = this,
-                        title = "Stopping downloads",
+                        title = "Stopping background tasks",
                         progress = 0,
                         activeCount = 1,
                         speedText = "",
@@ -179,7 +197,7 @@ class DownloadForegroundService : Service() {
             ACTION_STOP -> {
                 val actionPlan = synchronized(stateLock) {
                     shouldStopAfterForeground = false
-                    if (lastActiveCount > 0) {
+                    if (lastActiveCount > 0 || parallelCcActiveCount > 0) {
                         val activeNotif = lastNotification ?: buildNotification(
                             context = this,
                             title = lastItemTitle.ifBlank { "AuraStream Downloads" },
@@ -247,7 +265,7 @@ class DownloadForegroundService : Service() {
             }
             ACTION_UPDATE, null -> {
                 val shouldStopNow = synchronized(stateLock) {
-                    val stop = shouldStopAfterForeground && lastActiveCount == 0
+                    val stop = shouldStopAfterForeground && lastActiveCount == 0 && parallelCcActiveCount == 0
                     shouldStopAfterForeground = false
                     if (stop) {
                         pendingForegroundStart = false
@@ -285,6 +303,8 @@ class DownloadForegroundService : Service() {
                     ?: (!paused && !failed && !isNetworkWaitReason(waitingReason))
                 val holdWifi = intent?.getBooleanExtra(EXTRA_HOLD_WIFI_LOCK, holdLocks)
                     ?: holdLocks
+                val ccOnlyMode = intent?.getBooleanExtra(EXTRA_CC_ONLY_MODE, false) ?: false
+                val parallelCcCount = intent?.getIntExtra(EXTRA_PARALLEL_CC_COUNT, 0)?.coerceAtLeast(0) ?: 0
 
                 ensureChannel(this)
                 val fallbackNotification = buildNotification(
@@ -295,7 +315,9 @@ class DownloadForegroundService : Service() {
                     speedText = speedText,
                     paused = paused,
                     waitingReason = waitingReason,
-                    failed = failed
+                    failed = failed,
+                    ccOnlyMode = ccOnlyMode,
+                    parallelCcCount = parallelCcCount
                 )
                 val intentGeneration = intent?.getLongExtra(EXTRA_SYNC_GENERATION, -1L) ?: -1L
                 val effectivePlan = synchronized(stateLock) {
@@ -342,7 +364,11 @@ class DownloadForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val shouldStop = synchronized(stateLock) {
-            lastActiveCount <= 0 && lastHoldLocksState != true
+            lastActiveCount <= 0 &&
+                parallelCcActiveCount <= 0 &&
+                lastHoldLocksState != true &&
+                !BackgroundDownloadRunner.hasActiveTasks() &&
+                !OfflineMediaPipeline.hasActiveCcTasks()
         }
         if (shouldStop) {
             releaseLocks()
@@ -363,11 +389,14 @@ class DownloadForegroundService : Service() {
 
     private fun handleTimeout(startId: Int) {
         _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
+        runCatching { OfflineMediaPipeline.cancelAll() }
         synchronized(stateLock) {
             pendingForegroundStart = false
             pendingForegroundStartAtMs = 0L
             shouldStopAfterForeground = false
             isServiceRunning = false
+            parallelCcActiveCount = 0
+            parallelCcLabel = ""
             lastHoldLocksState = null
             lastHoldWifiState = null
             lastNotification = null
@@ -443,22 +472,45 @@ class DownloadForegroundService : Service() {
                     if (!wfl.isHeld) {
                         wfl.acquire()
                     }
+                    // On Android 10–16 (API 29+), WIFI_MODE_FULL_HIGH_PERF is deprecated and ignored by
+                    // modern Wi-Fi HALs; also hold WIFI_MODE_FULL_LOW_LATENCY alongside HIGH_PERF so
+                    // background FGS downloads sustain full foreground throughput without DTIM sleep.
+                    if (usesDualLowLatencyWifiLock()) {
+                        val llLock = lowLatencyWifiLock ?: wm.createWifiLock(
+                            WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                            "AuraStream:OfflineDownloadLowLatencyWifiLock"
+                        ).apply {
+                            setReferenceCounted(false)
+                        }.also { lowLatencyWifiLock = it }
+                        if (!llLock.isHeld) {
+                            llLock.acquire()
+                        }
+                    }
                 }
             }
         } else {
             runCatching {
                 if (wifiLock?.isHeld == true) wifiLock?.release()
             }
+            runCatching {
+                if (lowLatencyWifiLock?.isHeld == true) lowLatencyWifiLock?.release()
+            }
         }
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+        mainHandler.postDelayed(wakeLockRenewRunnable, WAKELOCK_RENEWAL_INTERVAL_MS)
     }
 
     private fun releaseLocks() {
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
         lastWakeLockAcquireMs = 0L
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
         runCatching {
             if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        runCatching {
+            if (lowLatencyWifiLock?.isHeld == true) lowLatencyWifiLock?.release()
         }
     }
 
@@ -490,6 +542,8 @@ class DownloadForegroundService : Service() {
         private const val EXTRA_HOLD_LOCKS = "extra_hold_locks"
         private const val EXTRA_HOLD_WIFI_LOCK = "extra_hold_wifi_lock"
         private const val EXTRA_SYNC_GENERATION = "extra_sync_generation"
+        private const val EXTRA_CC_ONLY_MODE = "extra_cc_only_mode"
+        private const val EXTRA_PARALLEL_CC_COUNT = "extra_parallel_cc_count"
 
         private val _commands = MutableSharedFlow<DownloadNotificationCommand>(extraBufferCapacity = 8)
         val commands: SharedFlow<DownloadNotificationCommand> = _commands.asSharedFlow()
@@ -586,15 +640,41 @@ class DownloadForegroundService : Service() {
         @Volatile
         private var syncGeneration: Long = 0L
 
+        @Volatile
+        private var parallelCcActiveCount: Int = 0
+
+        @Volatile
+        private var parallelCcLabel: String = ""
+
+        @Volatile
+        private var lastActiveDownloadsSnapshot: Map<String, ActiveDownload> = emptyMap()
+
         @Suppress("DEPRECATION")
         internal fun backgroundWifiLockMode(): Int = WifiManager.WIFI_MODE_FULL_HIGH_PERF
 
+        internal fun usesDualLowLatencyWifiLock(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+            sdkInt >= Build.VERSION_CODES.Q
+
         fun hasActiveDownloads(): Boolean {
             synchronized(stateLock) {
+                val activeCc = parallelCcActiveCount > 0 && OfflineMediaPipeline.hasActiveCcTasks()
                 return (isServiceRunning || pendingForegroundStart) &&
-                    lastActiveCount > 0 &&
+                    (lastActiveCount > 0 || activeCc) &&
                     lastHoldLocksState == true
             }
+        }
+
+        fun syncParallelCc(context: Context, activeCount: Int, currentLabel: String = "") {
+            val safeCount = activeCount.coerceAtLeast(0)
+            val safeLabel = currentLabel.trim()
+            val snapshot = synchronized(stateLock) {
+                val changed = safeCount != parallelCcActiveCount || safeLabel != parallelCcLabel
+                parallelCcActiveCount = safeCount
+                parallelCcLabel = safeLabel
+                if (!changed) return
+                lastActiveDownloadsSnapshot
+            }
+            sync(context, snapshot)
         }
 
         internal fun formatEtaText(remainingBytes: Long, speedBytesPerSec: Long): String {
@@ -685,7 +765,9 @@ class DownloadForegroundService : Service() {
             speedText: String,
             paused: Boolean,
             waitingReason: String,
-            failed: Boolean
+            failed: Boolean,
+            ccOnlyMode: Boolean = false,
+            parallelCcCount: Int = 0
         ): Notification {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -697,29 +779,39 @@ class DownloadForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val statusLine = buildString {
-                when {
-                    paused -> {
-                        append("Paused · $progress%")
-                    }
-                    failed -> {
-                        append(waitingReason.ifBlank { "Failed · Tap Retry" })
-                        if (progress > 0) append(" · $progress%")
-                    }
-                    waitingReason.isNotBlank() -> {
-                        append(waitingReason)
-                        if (progress > 0) append(" · $progress%")
-                    }
-                    else -> {
-                        append("$progress%")
-                        if (speedText.isNotBlank()) {
-                            append(" · ")
-                            append(speedText)
+            val statusLine = if (ccOnlyMode) {
+                waitingReason.ifBlank {
+                    if (parallelCcCount <= 1) "Generating offline English CC in background"
+                    else "Generating offline English CC · $parallelCcCount episodes"
+                }
+            } else {
+                buildString {
+                    when {
+                        paused -> {
+                            append("Paused · $progress%")
+                        }
+                        failed -> {
+                            append(waitingReason.ifBlank { "Failed · Tap Retry" })
+                            if (progress > 0) append(" · $progress%")
+                        }
+                        waitingReason.isNotBlank() -> {
+                            append(waitingReason)
+                            if (progress > 0) append(" · $progress%")
+                        }
+                        else -> {
+                            append("$progress%")
+                            if (speedText.isNotBlank()) {
+                                append(" · ")
+                                append(speedText)
+                            }
                         }
                     }
-                }
-                if (activeCount > 1) {
-                    append(" · $activeCount in queue")
+                    if (activeCount > 1) {
+                        append(" · $activeCount in queue")
+                    }
+                    if (parallelCcCount > 0) {
+                        append(" · CC syncing ($parallelCcCount)")
+                    }
                 }
             }
 
@@ -735,31 +827,33 @@ class DownloadForegroundService : Service() {
                 .setProgress(
                     100,
                     progress,
-                    progress <= 0 && !paused && !failed && waitingReason.isBlank()
+                    ccOnlyMode || (progress <= 0 && !paused && !failed && waitingReason.isBlank())
                 )
                 .setContentIntent(contentIntent)
 
-            val toggleAction = when {
-                failed -> NotificationCompat.Action.Builder(
-                    0,
-                    "Retry",
-                    actionPendingIntent(context, ACTION_CMD_RESUME, 101)
-                ).build()
-                paused -> NotificationCompat.Action.Builder(
-                    0,
-                    "Resume",
-                    actionPendingIntent(context, ACTION_CMD_RESUME, 101)
-                ).build()
-                else -> NotificationCompat.Action.Builder(
-                    0,
-                    "Pause",
-                    actionPendingIntent(context, ACTION_CMD_PAUSE, 102)
-                ).build()
+            if (!ccOnlyMode) {
+                val toggleAction = when {
+                    failed -> NotificationCompat.Action.Builder(
+                        0,
+                        "Retry",
+                        actionPendingIntent(context, ACTION_CMD_RESUME, 101)
+                    ).build()
+                    paused -> NotificationCompat.Action.Builder(
+                        0,
+                        "Resume",
+                        actionPendingIntent(context, ACTION_CMD_RESUME, 101)
+                    ).build()
+                    else -> NotificationCompat.Action.Builder(
+                        0,
+                        "Pause",
+                        actionPendingIntent(context, ACTION_CMD_PAUSE, 102)
+                    ).build()
+                }
+                builder.addAction(toggleAction)
             }
-            builder.addAction(toggleAction)
             val cancelAction = NotificationCompat.Action.Builder(
                 0,
-                "Cancel",
+                if (ccOnlyMode) "Stop" else "Cancel",
                 actionPendingIntent(context, ACTION_CMD_CANCEL, 103)
             ).build()
             builder.addAction(cancelAction)
@@ -772,8 +866,18 @@ class DownloadForegroundService : Service() {
             activeDownloads: Map<String, ActiveDownload>
         ) {
             runCatching {
-                val appCtx = context.applicationContext
-                val values = activeDownloads.values
+                val appCtx = context.applicationContext ?: context
+                val snapshotCopy = HashMap(activeDownloads)
+                val pipelineHasCc = OfflineMediaPipeline.hasActiveCcTasks()
+                val (ccCount, ccLabel) = synchronized(stateLock) {
+                    lastActiveDownloadsSnapshot = snapshotCopy
+                    if (!pipelineHasCc && parallelCcActiveCount > 0) {
+                        parallelCcActiveCount = 0
+                        parallelCcLabel = ""
+                    }
+                    parallelCcActiveCount to parallelCcLabel
+                }
+                val values = snapshotCopy.values
                 val activeWorkers = values.filter {
                     it.isActivelyDownloading && !it.paused && it.failedReason == null && !isNetworkWaitReason(it.waitingReason)
                 }
@@ -782,7 +886,7 @@ class DownloadForegroundService : Service() {
                     ?: values.firstOrNull { !it.paused && it.failedReason == null }
                     ?: values.firstOrNull { it.failedReason != null }
                     ?: values.firstOrNull()
-                if (displayItem == null) {
+                if (displayItem == null && ccCount <= 0) {
                     val stopAction = synchronized(stateLock) {
                         lastUpdateSentMs = 0L
                         lastLockRefreshSyncMs = 0L
@@ -821,36 +925,55 @@ class DownloadForegroundService : Service() {
                 }
 
                 val now = monotonicNowMs()
-                val item = displayItem
-                val notifTitle = item.title
-                val notifKey = item.key
-                val notifProgress = item.progressPercent.coerceIn(0, 100)
-                val notifCount = activeDownloads.size.coerceAtLeast(1)
-                val isPaused = item.paused
-                val isFailed = item.failedReason != null
-                val waitingText = item.waitingReason.orEmpty()
-                val hasActiveDownloadTransfer = activeWorkers.isNotEmpty() || values.any { dl ->
+                val ccOnlyMode = displayItem == null && ccCount > 0
+                val notifTitle = if (ccOnlyMode) {
+                    "Syncing Offline English CC"
+                } else {
+                    displayItem!!.title
+                }
+                val notifKey = if (ccOnlyMode) {
+                    "cc_sync:$ccCount:$ccLabel"
+                } else {
+                    "${displayItem!!.key}:cc$ccCount"
+                }
+                val notifProgress = if (ccOnlyMode) 0 else displayItem!!.progressPercent.coerceIn(0, 100)
+                val notifCount = if (ccOnlyMode) ccCount.coerceAtLeast(1) else snapshotCopy.size.coerceAtLeast(1)
+                val isPaused = if (ccOnlyMode) false else displayItem!!.paused
+                val isFailed = if (ccOnlyMode) false else (displayItem!!.failedReason != null)
+                val waitingText = if (ccOnlyMode) {
+                    if (ccCount == 1 && ccLabel.isNotBlank()) {
+                        "Generating CC for $ccLabel"
+                    } else {
+                        "Generating CC for $ccCount offline episodes"
+                    }
+                } else {
+                    displayItem!!.waitingReason.orEmpty()
+                }
+                val hasActiveDownloadTransfer = ccOnlyMode || activeWorkers.isNotEmpty() || values.any { dl ->
                     !dl.paused && dl.failedReason == null && !isNetworkWaitReason(dl.waitingReason)
                 }
-                val holdWifiNow = hasActiveDownloadTransfer
-                val holdLocksNow = hasActiveDownloadTransfer
-                val aggregateSpeed = activeWorkers.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
-                    .coerceAtLeast(item.speedBytesPerSec.coerceAtLeast(0L))
-                val itemEtaSpeed = item.speedBytesPerSec.coerceAtLeast(0L).let {
-                    if (it > 0L) it else aggregateSpeed
-                }
-                val remainingBytes = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
-                val etaText = if (item.totalBytes > item.downloadedBytes && item.downloadedBytes > 0L) {
-                    formatEtaText(remainingBytes, itemEtaSpeed)
-                } else ""
-                val speedText = if (!isPaused && !isFailed && waitingText.isBlank() && aggregateSpeed > 0L) {
-                    buildString {
-                        append("${AuraApiClient.formatBytes(aggregateSpeed)}/s")
-                        if (etaText.isNotBlank()) {
-                            append(" · ")
-                            append(etaText)
-                        }
+                val holdWifiNow = hasActiveDownloadTransfer || ccCount > 0
+                val holdLocksNow = hasActiveDownloadTransfer || ccCount > 0
+                val speedText = if (!ccOnlyMode) {
+                    val item = displayItem!!
+                    val aggregateSpeed = activeWorkers.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
+                        .coerceAtLeast(item.speedBytesPerSec.coerceAtLeast(0L))
+                    val itemEtaSpeed = item.speedBytesPerSec.coerceAtLeast(0L).let {
+                        if (it > 0L) it else aggregateSpeed
                     }
+                    val remainingBytes = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
+                    val etaText = if (item.totalBytes > item.downloadedBytes && item.downloadedBytes > 0L) {
+                        formatEtaText(remainingBytes, itemEtaSpeed)
+                    } else ""
+                    if (!isPaused && !isFailed && waitingText.isBlank() && aggregateSpeed > 0L) {
+                        buildString {
+                            append("${AuraApiClient.formatBytes(aggregateSpeed)}/s")
+                            if (etaText.isNotBlank()) {
+                                append(" · ")
+                                append(etaText)
+                            }
+                        }
+                    } else ""
                 } else ""
 
                 // Determine under stateLock whether to throttle, update notification, startService, or startForegroundService
@@ -869,12 +992,13 @@ class DownloadForegroundService : Service() {
                     val lockRefreshElapsed = now - lastLockRefreshSyncMs
                     val needsWakeLockRefresh = holdLocksNow &&
                         (lockRefreshElapsed < 0L || lockRefreshElapsed >= WAKELOCK_RENEWAL_INTERVAL_MS)
+                    val effectiveDownloadCount = if (ccOnlyMode) 0 else notifCount
                     val stateChanged = isPaused != lastPausedState ||
                         isFailed != lastFailedState ||
                         waitingText != lastWaitingState ||
                         holdLocksNow != lastHoldLocksState ||
                         holdWifiNow != lastHoldWifiState ||
-                        notifCount != lastActiveCount ||
+                        effectiveDownloadCount != lastActiveCount ||
                         notifKey != lastItemKey ||
                         notifTitle != lastItemTitle
                     val updateElapsed = now - lastUpdateSentMs
@@ -892,7 +1016,7 @@ class DownloadForegroundService : Service() {
                         lastWaitingState = waitingText
                         lastHoldLocksState = holdLocksNow
                         lastHoldWifiState = holdWifiNow
-                        lastActiveCount = notifCount
+                        lastActiveCount = effectiveDownloadCount
                         lastItemKey = notifKey
                         lastItemTitle = notifTitle
                         syncGeneration++
@@ -933,7 +1057,9 @@ class DownloadForegroundService : Service() {
                     speedText = speedText,
                     paused = isPaused,
                     waitingReason = waitingText,
-                    failed = isFailed
+                    failed = isFailed,
+                    ccOnlyMode = ccOnlyMode,
+                    parallelCcCount = ccCount
                 )
                 synchronized(stateLock) {
                     if (intentSyncGeneration == syncGeneration) {
@@ -961,6 +1087,8 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                             putExtra(EXTRA_HOLD_WIFI_LOCK, holdWifiNow)
                             putExtra(EXTRA_SYNC_GENERATION, intentSyncGeneration)
+                            putExtra(EXTRA_CC_ONLY_MODE, ccOnlyMode)
+                            putExtra(EXTRA_PARALLEL_CC_COUNT, ccCount)
                         }
                         runCatching { appCtx.startService(syncLockIntent) }
                             .onFailure {
@@ -1005,6 +1133,8 @@ class DownloadForegroundService : Service() {
                             putExtra(EXTRA_HOLD_LOCKS, holdLocksNow)
                             putExtra(EXTRA_HOLD_WIFI_LOCK, holdWifiNow)
                             putExtra(EXTRA_SYNC_GENERATION, intentSyncGeneration)
+                            putExtra(EXTRA_CC_ONLY_MODE, ccOnlyMode)
+                            putExtra(EXTRA_PARALLEL_CC_COUNT, ccCount)
                         }
                         val started = runCatching {
                             ContextCompat.startForegroundService(appCtx, intent)

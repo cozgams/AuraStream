@@ -255,20 +255,20 @@ internal suspend fun AuraApiClient.tryDx150Call(
         executeCancellable(client.newCall(req)) { resp ->
             if (!resp.isSuccessful) {
                 if (resp.code == 401 || resp.code == 403 || resp.code >= 500) {
-                    dxSessions.remove(base)
+                    dxSessions.remove(base, session)
                 }
                 return@executeCancellable null
             }
             val raw = resp.body?.string()?.trim().orEmpty()
             if (!raw.startsWith("{")) {
-                dxSessions.remove(base)
+                dxSessions.remove(base, session)
                 return@executeCancellable null
             }
             val respObj = JSONObject(raw)
             val ctStr = respObj.optString("ciphertext", "")
             if (ctStr.isBlank()) {
                 val parsed = parseEnvelopeData(raw)
-                if (parsed == null) dxSessions.remove(base)
+                if (parsed == null) dxSessions.remove(base, session)
                 return@executeCancellable parsed
             }
             val ivField = respObj.optString("iv", "")
@@ -277,7 +277,7 @@ internal suspend fun AuraApiClient.tryDx150Call(
                 base64UrlDecode(ivField) to ctBytes
             } else {
                 if (ctBytes.size <= 12) {
-                    dxSessions.remove(base)
+                    dxSessions.remove(base, session)
                     return@executeCancellable null
                 }
                 ctBytes.copyOfRange(0, 12) to ctBytes.copyOfRange(12, ctBytes.size)
@@ -286,13 +286,13 @@ internal suspend fun AuraApiClient.tryDx150Call(
             dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(session.resKey, "AES"), GCMParameterSpec(128, resIv))
             val plain = String(dec.doFinal(resCipher), Charsets.UTF_8)
             val parsed = parseEnvelopeData(plain)
-            if (parsed == null) dxSessions.remove(base)
+            if (parsed == null) dxSessions.remove(base, session)
             parsed
         }
     } catch (ce: CancellationException) {
         throw ce
     } catch (_: Exception) {
-        dxSessions.remove(base)
+        dxSessions.remove(base, session)
         null
     }
 }

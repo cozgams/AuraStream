@@ -34,6 +34,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,10 +56,10 @@ object EpisodePrebufferManager {
     private const val TAG = "EpisodePrebuffer"
     private const val CACHE_DIR_NAME = "aura_video_prebuffer"
     private const val LOW_RAM_CACHE_BYTES = 160L * 1024L * 1024L
-    private const val STANDARD_CACHE_BYTES = 512L * 1024L * 1024L
+    private const val STANDARD_CACHE_BYTES = 640L * 1024L * 1024L
     private const val LOW_RAM_MP4_PREBUFFER_BYTES = 1024L * 1024L // 1.0 MB
-    private const val STANDARD_MP4_PREBUFFER_BYTES = 1_536L * 1024L // 1.5 MB
-    private const val TURBO_MP4_PREBUFFER_BYTES = 2_560L * 1024L // 2.5 MB under Wi-Fi Turbo Mode
+    private const val STANDARD_MP4_PREBUFFER_BYTES = 2_048L * 1024L // 2.0 MB for instant scrubbing & zero startup stall
+    private const val TURBO_MP4_PREBUFFER_BYTES = 3_072L * 1024L // 3.0 MB under Wi-Fi Turbo Mode
     private const val MAX_SINGLE_HLS_SEGMENT_BYTES = 6L * 1024L * 1024L // 6.0 MB cap per segment
     private const val MAX_FULL_EPISODE_CACHE_BYTES = 160L * 1024L * 1024L // 160 MB cap per 2-10 min episode
     internal const val MAX_FULL_HLS_SEGMENTS = 300
@@ -382,8 +383,8 @@ object EpisodePrebufferManager {
                         if (cached) warmedKeys.add(assetUrl)
                     }
                 } else {
-                    // Pipeline up to 2 HLS assets concurrently (each with its own CacheDataSource instance)
-                    val concurrencyGate = Semaphore(permits = 2)
+                    // Pipeline up to 3 HLS assets concurrently under Wi-Fi Turbo (2 standard)
+                    val concurrencyGate = Semaphore(permits = if (turboActive) 3 else 2)
                     coroutineScope {
                         plan.assetUrls.map { assetUrl ->
                             async(Dispatchers.IO) {
@@ -547,7 +548,11 @@ object EpisodePrebufferManager {
                 val warmedKeys = Collections.synchronizedList(mutableListOf<String>())
                 val completedCount = AtomicInteger(0)
                 val totalCount = assets.size.coerceAtLeast(1)
-                val permits = if (conserve) 1 else 3
+                val permits = when {
+                    conserve -> 1
+                    AuraApiClient.wifiTurboMode -> 4
+                    else -> 3
+                }
                 val gate = Semaphore(permits = permits)
                 coroutineScope {
                     assets.map { assetUrl ->
@@ -1038,7 +1043,7 @@ object EpisodePrebufferManager {
     }
 
     internal fun isHlsUrl(url: String): Boolean {
-        val lower = url.lowercase()
+        val lower = url.lowercase(Locale.ROOT)
         return lower.contains(".m3u8") || lower.contains("/hls/") || lower.contains("format=hls")
     }
 

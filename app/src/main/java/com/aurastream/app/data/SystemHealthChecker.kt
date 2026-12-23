@@ -142,11 +142,11 @@ object SystemHealthChecker {
                 downloadsDir.mkdirs()
             }
             val writable = downloadsDir.isDirectory && downloadsDir.canWrite()
-            val freeBytes = AuraRepository.queryAllocatableFreeBytes(context, downloadsDir)
-            val freeGb = if (freeBytes > 0L) {
-                String.format(java.util.Locale.US, "%.1f GB", freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
-            } else {
-                "Available"
+            val freeBytesOrNull = AuraRepository.queryAllocatableFreeBytesOrNull(context, downloadsDir)
+            val freeLabel = when {
+                freeBytesOrNull == null -> "Available"
+                freeBytesOrNull < 1024L * 1024L * 1024L -> AuraApiClient.formatBytes(freeBytesOrNull)
+                else -> String.format(java.util.Locale.US, "%.1f GB", freeBytesOrNull.toDouble() / (1024.0 * 1024.0 * 1024.0))
             }
             when {
                 !writable -> HealthCheckItem(
@@ -154,15 +154,20 @@ object SystemHealthChecker {
                     status = HealthCheckStatus.FAIL,
                     detail = "Local download directory is not writable"
                 )
-                freeBytes in 1L..(300L * 1024L * 1024L) -> HealthCheckItem(
+                freeBytesOrNull != null && freeBytesOrNull < AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES -> HealthCheckItem(
+                    title = "Offline Media Vault",
+                    status = HealthCheckStatus.FAIL,
+                    detail = "Phone storage full ($freeLabel free) · Clear space to resume downloads"
+                )
+                freeBytesOrNull != null && freeBytesOrNull <= 300L * 1024L * 1024L -> HealthCheckItem(
                     title = "Offline Media Vault",
                     status = HealthCheckStatus.WARN,
-                    detail = "Low device storage ($freeGb free)"
+                    detail = "Low device storage ($freeLabel free)"
                 )
                 else -> HealthCheckItem(
                     title = "Offline Media Vault",
                     status = HealthCheckStatus.PASS,
-                    detail = "Protected local media directory ready ($freeGb free)"
+                    detail = "Protected local media directory ready ($freeLabel free)"
                 )
             }
         }.getOrElse { err ->
@@ -212,6 +217,8 @@ object SystemHealthChecker {
             val invalid = snap.invalidCount
             val verifiedLive = snap.verifiedLiveCount
             val primaryLabel = if (snap.effectiveApiKeysPrimary()) "API Key Pool" else "Firebase AI Logic"
+            val appCheckError = lastAppCheckInitError()?.takeIf { it.isNotBlank() }
+            val appCheckStatus = if (isAppCheckConfigured()) "App Check ready" else "App Check pending"
             when {
                 snap.isPublicEdition && verifiedLive == 0 -> HealthCheckItem(
                     title = "AI Closed Captions",
@@ -223,20 +230,30 @@ object SystemHealthChecker {
                     status = HealthCheckStatus.PASS,
                     detail = "Public Edition · $verifiedLive live API key(s) verified ($enabled enabled)"
                 )
+                !snap.isPublicEdition && appCheckError != null && ready == 0 -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.WARN,
+                    detail = "Firebase App Check issue (${appCheckError.take(48)}) · Add backup API key in Settings"
+                )
+                !snap.isPublicEdition && appCheckError != null -> HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.WARN,
+                    detail = "Firebase App Check issue (${appCheckError.take(48)}) · $ready/$enabled backup API keys ready"
+                )
                 enabled > 0 && ready == 0 -> HealthCheckItem(
                     title = "AI Closed Captions",
                     status = HealthCheckStatus.WARN,
-                    detail = "$invalid invalid / ${snap.coolingDownCount} cooling down of $enabled keys · Firebase backup active"
+                    detail = "$invalid invalid / ${snap.coolingDownCount} cooling down of $enabled keys · Firebase backup active ($appCheckStatus)"
                 )
                 enabled > 0 -> HealthCheckItem(
                     title = "AI Closed Captions",
                     status = HealthCheckStatus.PASS,
-                    detail = "Main: $primaryLabel · $ready/$enabled API keys ready (${snap.routingMode.label})"
+                    detail = "Main: $primaryLabel · $ready/$enabled API keys ready (${snap.routingMode.label}, $appCheckStatus)"
                 )
                 else -> HealthCheckItem(
                     title = "AI Closed Captions",
                     status = HealthCheckStatus.PASS,
-                    detail = "Main: Firebase AI Logic · Add backup Gemini or Groq keys in Settings"
+                    detail = "Main: Firebase AI Logic ($appCheckStatus) · Add backup Gemini or Groq keys in Settings"
                 )
             }
         }.getOrElse { err ->

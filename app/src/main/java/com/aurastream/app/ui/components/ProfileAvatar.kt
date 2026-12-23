@@ -51,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 enum class ProfileAvatarColorPreset(
     val hex: String,
@@ -99,7 +100,7 @@ enum class ProfileAvatarColorPreset(
         fun fromHex(raw: String?): ProfileAvatarColorPreset {
             val cleaned = raw.orEmpty().trim()
             return entries.firstOrNull { it.hex.equals(cleaned, ignoreCase = true) }
-                ?: when (cleaned.uppercase()) {
+                ?: when (cleaned.uppercase(Locale.ROOT)) {
                     "#2E7D32" -> EMERALD
                     "#1A73E8", "#0068E6" -> OCEAN
                     else -> OCEAN
@@ -138,7 +139,7 @@ internal fun extractAvatarMonogram(displayName: String): String {
         "${cleanWords[0].first().uppercaseChar()}${cleanWords[1].first().uppercaseChar()}"
     } else {
         val single = cleanWords[0].filter { it.isLetterOrDigit() }.ifEmpty { cleanWords[0] }
-        single.take(2).uppercase()
+        single.take(2).uppercase(Locale.ROOT)
     }
 }
 

@@ -179,6 +179,7 @@ object GoogleCredentialAuthHelper {
             }
             GoogleInteractiveOutcome.Error(friendly)
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             Log.e(TAG, "Google sign-in failed", e)
             val msg = e.message.orEmpty()
             val friendly = when {

@@ -14,6 +14,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -125,6 +126,11 @@ class AuraOkHttpDataSource private constructor(
         this.bytesRead = 0L
         this.bytesToRead = 0L
         transferInitializing(dataSpec)
+        if (dataSpec.length == 0L) {
+            opened = true
+            transferStarted(dataSpec)
+            return 0L
+        }
 
         val request = try {
             buildRequest(dataSpec)
@@ -222,8 +228,34 @@ class AuraOkHttpDataSource private constructor(
             )
         }
 
-        val contentLength = body?.contentLength() ?: -1L
-        val bytesToSkip = if (code == 200 && dataSpec.position != 0L) dataSpec.position else 0L
+        val rawContentLength = body?.contentLength() ?: -1L
+        val contentLength = if (rawContentLength != -1L) {
+            rawContentLength
+        } else if (code == 206) {
+            parseContentRangeSpanLength(executedResponse.header("Content-Range"))
+        } else {
+            -1L
+        }
+        val bytesToSkip = when {
+            code == 200 && dataSpec.position != 0L -> dataSpec.position
+            code == 206 && dataSpec.position > 0L -> {
+                val startOffset = parseContentRangeStartOffset(executedResponse.header("Content-Range"))
+                when {
+                    startOffset in 0L until dataSpec.position -> dataSpec.position - startOffset
+                    startOffset > dataSpec.position -> {
+                        closeConnectionQuietly()
+                        throw HttpDataSource.HttpDataSourceException(
+                            IOException("Unexpected Content-Range start $startOffset for requested position ${dataSpec.position}"),
+                            dataSpec,
+                            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                            HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                        )
+                    }
+                    else -> 0L
+                }
+            }
+            else -> 0L
+        }
         val remainingFromContent = if (contentLength != -1L) {
             (contentLength - bytesToSkip).coerceAtLeast(0L)
         } else {
@@ -317,14 +349,7 @@ class AuraOkHttpDataSource private constructor(
         }
 
         if (dataSpec.position != 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            val rangeStart = dataSpec.position.coerceAtLeast(0L)
-            val rangeHeader = if (dataSpec.length > 0L) {
-                val rangeEnd = rangeStart + dataSpec.length - 1L
-                "bytes=$rangeStart-$rangeEnd"
-            } else {
-                "bytes=$rangeStart-"
-            }
-            builder.header("Range", rangeHeader)
+            builder.header("Range", formatRangeHeader(dataSpec.position, dataSpec.length))
         }
 
         if (!dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
@@ -393,6 +418,9 @@ class AuraOkHttpDataSource private constructor(
         val read = ins.read(buffer, offset, length)
         if (read == -1) {
             if (cancelled) throw InterruptedIOException("Stream read cancelled")
+            if (bytesToRead != C.LENGTH_UNSET.toLong() && bytesRead < bytesToRead) {
+                throw EOFException("Premature end of stream: read $bytesRead of $bytesToRead bytes")
+            }
             return C.RESULT_END_OF_INPUT
         }
         bytesRead += read
@@ -419,7 +447,52 @@ class AuraOkHttpDataSource private constructor(
         return header.substring(slashIdx + 1).trim().toLongOrNull() ?: C.LENGTH_UNSET.toLong()
     }
 
+    private fun parseContentRangeSpanLength(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        val trimmed = header.trim()
+        val spaceIdx = trimmed.indexOf(' ')
+        val rangePart = if (spaceIdx >= 0) trimmed.substring(spaceIdx + 1) else trimmed
+        val slashIdx = rangePart.indexOf('/')
+        val span = if (slashIdx >= 0) rangePart.substring(0, slashIdx) else rangePart
+        val dashIdx = span.indexOf('-')
+        if (dashIdx <= 0 || dashIdx + 1 >= span.length) return -1L
+        val start = span.substring(0, dashIdx).trim().toLongOrNull() ?: return -1L
+        val end = span.substring(dashIdx + 1).trim().toLongOrNull() ?: return -1L
+        return if (end >= start) (end - start + 1L) else -1L
+    }
+
     companion object {
+        internal fun formatRangeHeader(position: Long, length: Long): String {
+            val rangeStart = position.coerceAtLeast(0L)
+            return if (length > 0L && rangeStart <= Long.MAX_VALUE - length) {
+                val rangeEnd = rangeStart + length - 1L
+                "bytes=$rangeStart-$rangeEnd"
+            } else {
+                "bytes=$rangeStart-"
+            }
+        }
+
+        internal fun parseContentRangeStartOffset(header: String?): Long {
+            if (header.isNullOrBlank()) return -1L
+            val trimmed = header.trim()
+            val spaceIdx = trimmed.indexOf(' ')
+            val rangePart = if (spaceIdx >= 0) {
+                val unit = trimmed.substring(0, spaceIdx)
+                if (!unit.equals("bytes", ignoreCase = true)) return -1L
+                trimmed.substring(spaceIdx + 1).trim()
+            } else {
+                trimmed
+            }
+            if (rangePart.startsWith("*")) return -1L
+            val slashIdx = rangePart.indexOf('/')
+            val span = if (slashIdx >= 0) rangePart.substring(0, slashIdx) else rangePart
+            val dashIdx = span.indexOf('-')
+            if (dashIdx <= 0 || dashIdx + 1 >= span.length) return -1L
+            val start = span.substring(0, dashIdx).trim().toLongOrNull() ?: return -1L
+            val end = span.substring(dashIdx + 1).trim().toLongOrNull() ?: return -1L
+            return if (start >= 0L && end >= start) start else -1L
+        }
+
         internal fun mergeHeadersCaseInsensitive(vararg sources: Map<String, String>?): LinkedHashMap<String, String> {
             val result = LinkedHashMap<String, String>()
             val canonicalKeyByLower = HashMap<String, String>()

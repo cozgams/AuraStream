@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -628,7 +629,20 @@ object DramaTranslator {
 
     fun formatDramaDesc(rawDesc: String?): String {
         if (rawDesc.isNullOrBlank()) return ""
-        val desc = stripEmojis(rawDesc).trim()
+        val plain = stripHtmlToCleanText(stripEmojis(rawDesc))
+        if (plain.isEmpty()) return ""
+        val paragraphs = plain.split(PARAGRAPH_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (paragraphs.size > 1) {
+            return paragraphs.mapNotNull { para ->
+                formatSingleDescParagraph(para).takeIf { it.isNotBlank() }
+            }.joinToString("\n\n")
+        }
+        return formatSingleDescParagraph(plain)
+    }
+
+    private fun formatSingleDescParagraph(desc: String): String {
         if (desc.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(desc)) return cleanPunctuation(desc)
 
@@ -657,7 +671,7 @@ object DramaTranslator {
 
     fun formatCommentText(rawText: String?): String {
         if (rawText.isNullOrBlank()) return ""
-        val text = stripEmojis(rawText).trim()
+        val text = stripHtmlToCleanText(stripEmojis(rawText)).replace(WHITESPACE_REGEX, " ").trim()
         if (text.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(text)) return cleanPunctuation(text)
 
@@ -680,12 +694,64 @@ object DramaTranslator {
     private val REL_YEAR_REGEX = Regex("""(\d+)\s*年前""")
     private val NON_ALNUM_REGEX = Regex("[^A-Za-z0-9]")
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private val PARAGRAPH_SPLIT_REGEX = Regex("\\n{2,}")
+    private val HTML_SCRIPT_STYLE_REGEX = Regex("<(script|style)[^>]*>.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val HTML_BLOCK_BREAK_REGEX = Regex("</?(?:p|div|br|li|h[1-6]|blockquote|tr|section|article)\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val HTML_TAG_REGEX = Regex("<[^>]+>")
+    private val HTML_NUMERIC_ENTITY_REGEX = Regex("&#(?:x([0-9a-fA-F]+)|(\\d+));")
+    private val ALPHA_DIGIT_BOUNDARY_REGEX = Regex("([A-Za-z])(\\d)|(\\d)([A-Za-z])")
+    private val ASCII_PERIOD_NO_SPACE_REGEX = Regex("([A-Za-z])\\.([A-Za-z])")
     private val BRACKET_PUNCT_REGEX = Regex("[《》【】\\[\\]]")
     private val DOUBLE_QUOTE_REGEX = Regex("[“”]")
     private val SINGLE_QUOTE_REGEX = Regex("[‘’]")
     private val COMMA_PUNCT_REGEX = Regex("\\s*[、，,]+\\s*")
     private val PERIOD_PUNCT_REGEX = Regex("\\s*[。]+\\s*")
     private val COLON_PUNCT_REGEX = Regex("\\s*[:：]+\\s*")
+
+    fun stripHtmlToCleanText(raw: String): String {
+        if (raw.isEmpty()) return ""
+        var text = raw
+        if (text.indexOf('<') >= 0) {
+            text = HTML_SCRIPT_STYLE_REGEX.replace(text, " ")
+            text = HTML_BLOCK_BREAK_REGEX.replace(text, "\n\n")
+            text = HTML_TAG_REGEX.replace(text, " ")
+        }
+        if (text.indexOf('&') >= 0) {
+            text = text
+                .replace("&nbsp;", " ", ignoreCase = true)
+                .replace("&amp;", "&", ignoreCase = true)
+                .replace("&lt;", "<", ignoreCase = true)
+                .replace("&gt;", ">", ignoreCase = true)
+                .replace("&quot;", "\"", ignoreCase = true)
+                .replace("&apos;", "'", ignoreCase = true)
+                .replace("&#39;", "'")
+                .replace("&mdash;", " - ", ignoreCase = true)
+                .replace("&ndash;", "-", ignoreCase = true)
+                .replace("&hellip;", "...", ignoreCase = true)
+            text = HTML_NUMERIC_ENTITY_REGEX.replace(text) { m ->
+                val hex = m.groupValues[1]
+                val dec = m.groupValues[2]
+                val codePoint = when {
+                    hex.isNotEmpty() -> hex.toIntOrNull(16)
+                    dec.isNotEmpty() -> dec.toIntOrNull()
+                    else -> null
+                }
+                if (codePoint != null && codePoint in 32..0x10FFFF) {
+                    runCatching { String(Character.toChars(codePoint)) }.getOrDefault(" ")
+                } else {
+                    " "
+                }
+            }
+        }
+        return text
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .split('\n')
+            .map { line -> line.replace(WHITESPACE_REGEX, " ").trim() }
+            .joinToString("\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
 
     fun formatRelativeTime(rawTime: String?): String {
         if (rawTime.isNullOrBlank()) return "Recently"
@@ -787,7 +853,7 @@ object DramaTranslator {
 
         val partial = cleanPunctuation(CJK_REGEX.replace(mappedPass, " "))
         if (partial.isNotEmpty() && !isGenericPlaceholderTitle(partial, title)) return partial
-        val shortCode = (title.hashCode().toLong() and 0xFFFFL).toString(16).uppercase().padStart(4, '0')
+        val shortCode = (title.hashCode().toLong() and 0xFFFFL).toString(16).uppercase(Locale.ROOT).padStart(4, '0')
         return "Drama #$shortCode"
     }
 
@@ -820,7 +886,7 @@ object DramaTranslator {
         if (titleFallback.isNotBlank() && !titleFallback.equals("ShortDrama", ignoreCase = true)) {
             return titleFallback
         }
-        val shortCode = (author.hashCode().toLong() and 0xFFFFL).toString(16).uppercase().padStart(4, '0')
+        val shortCode = (author.hashCode().toLong() and 0xFFFFL).toString(16).uppercase(Locale.ROOT).padStart(4, '0')
         return "Creator$shortCode"
     }
 
@@ -834,7 +900,11 @@ object DramaTranslator {
                     hanLatinTransliterator.set(it)
                 }
             val raw = transliterator.transliterate(text).orEmpty()
-            val cleaned = cleanPunctuation(CJK_REGEX.replace(raw, " "))
+            val spaced = ALPHA_DIGIT_BOUNDARY_REGEX.replace(raw) { m ->
+                if (m.groupValues[1].isNotEmpty()) "${m.groupValues[1]} ${m.groupValues[2]}"
+                else "${m.groupValues[3]} ${m.groupValues[4]}"
+            }
+            val cleaned = cleanPunctuation(CJK_REGEX.replace(spaced, " "))
             cleaned.split(WHITESPACE_REGEX)
                 .filter { it.isNotBlank() }
                 .joinToString(" ") { token ->
@@ -868,18 +938,19 @@ object DramaTranslator {
     fun containsCjk(text: String): Boolean = CJK_REGEX.containsMatchIn(text)
 
     fun reverseSearchKeywords(englishQuery: String): List<String> {
-        val q = englishQuery.trim().lowercase()
+        val q = englishQuery.trim().lowercase(Locale.ROOT)
         if (q.length < 2 || containsCjk(q)) return emptyList()
         val matches = linkedSetOf<String>()
         // Include learned local glossary translations so searching any translated title works.
         HybridDramaTranslator.reverseLookupChineseTerms(q, limit = 3).forEach { matches.add(it) }
         KNOWN_DRAMAS.forEach { (cn, en) ->
-            if (en.lowercase().contains(q) || q.contains(en.lowercase())) {
+            val enLower = en.lowercase(Locale.ROOT)
+            if (enLower.contains(q) || q.contains(enLower)) {
                 matches.add(cn)
             }
         }
         KNOWN_TAGS.forEach { (cn, en) ->
-            val enLower = en.lowercase()
+            val enLower = en.lowercase(Locale.ROOT)
             if (enLower == q || enLower.contains(q) || q.contains(enLower)) {
                 matches.add(cn)
             }
@@ -887,7 +958,7 @@ object DramaTranslator {
         val words = q.split(WHITESPACE_REGEX).filter { it.length >= 3 }
         for (word in words) {
             KNOWN_TAGS.forEach { (cn, en) ->
-                if (en.lowercase().contains(word)) {
+                if (en.lowercase(Locale.ROOT).contains(word)) {
                     matches.add(cn)
                 }
             }
@@ -933,8 +1004,8 @@ object DramaTranslator {
         if (tokens.size <= 1) return text
         val result = ArrayList<String>(tokens.size)
         for (token in tokens) {
-            val normCur = token.trim(':', '.', ',', ';', '-', '!', '?').lowercase()
-            val prevNorm = result.lastOrNull()?.trim(':', '.', ',', ';', '-', '!', '?')?.lowercase()
+            val normCur = token.trim(':', '.', ',', ';', '-', '!', '?').lowercase(Locale.ROOT)
+            val prevNorm = result.lastOrNull()?.trim(':', '.', ',', ';', '-', '!', '?')?.lowercase(Locale.ROOT)
             if (normCur.isNotEmpty() && normCur == prevNorm) continue
             result.add(token)
         }
@@ -958,7 +1029,8 @@ object DramaTranslator {
     }
 
     private fun cleanPunctuation(text: String): String {
-        return text
+        val withSpacedPeriods = ASCII_PERIOD_NO_SPACE_REGEX.replace(text, "$1. $2")
+        return withSpacedPeriods
             .replace(BRACKET_PUNCT_REGEX, "")
             .replace(DOUBLE_QUOTE_REGEX, "\"")
             .replace(SINGLE_QUOTE_REGEX, "'")

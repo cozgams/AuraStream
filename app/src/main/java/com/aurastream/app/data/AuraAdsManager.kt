@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -456,7 +457,7 @@ object AuraAdsManager {
 
     fun directLinkBannerCopy(placementKey: String): DirectLinkBannerCopy {
         val partnerTag = "SPONSORED • ADSTERRA"
-        return when (placementKey.lowercase()) {
+        return when (placementKey.lowercase(Locale.ROOT)) {
             "categories" -> DirectLinkBannerCopy(
                 badge = partnerTag,
                 title = "Discover Trending Drama & Entertainment Deals",
@@ -562,7 +563,7 @@ object AuraAdsManager {
         val admobNativeProvider = if (admobNativeAvailable) AdProvider.ADMOB_NATIVE else AdProvider.NONE
         val adsterraSmartlinkProvider = if (adsterraSmartlinkAvailable) AdProvider.ADSTERRA_SMARTLINK else AdProvider.NONE
 
-        val slotLower = placementKey.lowercase()
+        val slotLower = placementKey.lowercase(Locale.ROOT)
         val preferNativeCard = when (slotLower) {
             "profile", "downloads", "tags", "rankings", "topics" -> true
             else -> false

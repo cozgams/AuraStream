@@ -29,6 +29,7 @@ import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.VideoScaleMode
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -207,7 +208,7 @@ internal fun buildAuraMediaSource(
 ): MediaSource {
     val mediaItem = buildAuraMediaItem(streamUrl)
     val mime = mediaItem.localConfiguration?.mimeType
-    val lower = streamUrl.lowercase()
+    val lower = streamUrl.lowercase(Locale.ROOT)
     val isLocalFile = streamUrl.startsWith("file://")
     val hls = if (isLocalFile) bundle.localHlsFactory else bundle.hlsFactory
     val prog = if (isLocalFile) bundle.localProgressiveFactory else bundle.progressiveFactory
@@ -243,7 +244,7 @@ private fun buildAuraMediaItem(streamUrl: String): MediaItem {
         }
     } else {
         builder.setUri(streamUrl)
-        val lower = streamUrl.lowercase()
+        val lower = streamUrl.lowercase(Locale.ROOT)
         when {
             lower.contains(".m3u8") || lower.contains("/hls/") || lower.contains("format=hls") ->
                 builder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -289,6 +290,8 @@ internal fun buildLowRamExoPlayer(
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
                 .setAllowMultipleAdaptiveSelections(true)
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowVideoNonSeamlessAdaptiveness(true)
                 .setForceHighestSupportedBitrate(false)
             if (budget.isLowRamDevice) {
                 paramsBuilder.setMaxVideoSize(1280, 1920)
@@ -319,6 +322,7 @@ internal fun buildLowRamExoPlayer(
             .setAllowChunklessPreparation(true)
             .setLoadErrorHandlingPolicy(retryPolicy)
         val progressiveFactory = ProgressiveMediaSource.Factory(dataSourceFactory)
+            .setContinueLoadingCheckIntervalBytes(512 * 1024)
             .setLoadErrorHandlingPolicy(retryPolicy)
         val defaultFactory = DefaultMediaSourceFactory(dataSourceFactory)
             .setLoadErrorHandlingPolicy(retryPolicy)
@@ -343,6 +347,7 @@ internal fun buildLowRamExoPlayer(
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(defaultFactory)
+            .setUseLazyPreparation(false)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)

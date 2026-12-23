@@ -120,7 +120,7 @@ object AppUpdater {
             ?.removePrefix("sha256:")
             ?.removePrefix("SHA256:")
             ?.trim()
-            ?.lowercase()
+            ?.lowercase(java.util.Locale.ROOT)
             .orEmpty()
         return cleaned.takeIf { SHA256_HEX_REGEX.matches(it) }.orEmpty()
     }
@@ -209,7 +209,7 @@ object AppUpdater {
     ): SelectedApkAsset? {
         var bestAsset: SelectedApkAsset? = null
         var bestScore = Int.MIN_VALUE
-        val normalizedAbis = supportedAbis.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val normalizedAbis = supportedAbis.map { it.trim().lowercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }
 
         for (element in assets) {
             val obj = element as? JsonObject ?: continue
@@ -223,7 +223,7 @@ object AppUpdater {
             if (!name.endsWith(".apk", ignoreCase = true) || !url.startsWith("https://", ignoreCase = true)) {
                 continue
             }
-            val lower = name.lowercase()
+            val lower = name.lowercase(java.util.Locale.ROOT)
             val isDebug = lower.contains("debug")
             val isUniversal = lower.contains("universal")
             val abiTag = if (isUniversal) null else detectApkAbiTag(lower)
@@ -339,10 +339,10 @@ object AppUpdater {
                 ?: root["url"]?.jsonPrimitive?.contentOrNull)
                 ?.trim()
                 .orEmpty()
-            val channel = root["channel"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            val channel = root["channel"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
             val manifestFilename = (root["asset_name"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: root["filename"]?.jsonPrimitive?.contentOrNull?.trim()).orEmpty()
-            val filenameLower = manifestFilename.lowercase()
+            val filenameLower = manifestFilename.lowercase(java.util.Locale.ROOT)
             val isR2PublicManifest = channel == "public" ||
                 filenameLower.contains("public") ||
                 (channel.isEmpty() && filenameLower.endsWith(".apk") && !filenameLower.contains("personal") && rawUrl.isBlank())

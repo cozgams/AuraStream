@@ -10,6 +10,7 @@ import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.VoiceSubtitleEngine
+import com.aurastream.app.data.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -704,7 +705,7 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 ?.takeIf { it.isNotBlank() }
             val playCacheKey = "${targetVideoId}:$targetEpNum"
             val playInfo = liveState.playInfoCache[playCacheKey]
-                ?: runCatching { api.fetchPlayInfo(targetVideoId, targetEpNum, forceRefresh = false) }.getOrNull()?.also { fetched ->
+                ?: runSuspendCatching { api.fetchPlayInfo(targetVideoId, targetEpNum, forceRefresh = false) }.getOrNull()?.also { fetched ->
                     _uiState.update { st ->
                         st.copy(playInfoCache = boundedMapPut(st.playInfoCache, playCacheKey, fetched, 48))
                     }

@@ -259,17 +259,17 @@ class AuditRegressionTests {
 
     @Test
     fun v159Audit_smoothExoPlayerBufferBudgetsAndFastStart() {
-        // Steady-state ExoPlayer buffer budgets provide smooth headroom while keeping 500ms fast start
+        // Steady-state ExoPlayer buffer budgets provide smooth headroom while keeping fast <=500ms TTFF
         val lowRam = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = true, totalRamMb = 3072L)
         assertTrue(lowRam.playerMinBufferMs >= 8_000)
-        assertTrue(lowRam.playerMaxBufferMs in 16_000..16_000)
+        assertTrue(lowRam.playerMaxBufferMs in 16_000..20_000)
         assertEquals(12 * 1024 * 1024, lowRam.playerTargetBufferBytes)
-        assertEquals(500, lowRam.playerBufferForPlaybackMs)
+        assertTrue(lowRam.playerBufferForPlaybackMs in 300..500)
 
         val standard = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
-        assertTrue(standard.playerMinBufferMs >= 12_000)
-        assertTrue(standard.playerMaxBufferMs >= 30_000)
-        assertEquals(500, standard.playerBufferForPlaybackMs)
+        assertTrue(standard.playerMinBufferMs >= 14_000)
+        assertTrue(standard.playerMaxBufferMs >= 36_000)
+        assertTrue(standard.playerBufferForPlaybackMs in 300..500)
     }
 
     @Test

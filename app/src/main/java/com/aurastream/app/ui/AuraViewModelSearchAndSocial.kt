@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.Locale
 
 internal data class ReminderMetaUpdate(
     val videoId: Int,
@@ -1332,10 +1333,10 @@ internal suspend fun AuraViewModel.resolveCommunityPostTargetImpl(post: PostItem
     }
     val cleanTitle = resolved.title.trim()
     if (cleanTitle.length >= 2) {
-        val normalizedTarget = cleanTitle.lowercase()
+        val normalizedTarget = cleanTitle.lowercase(Locale.ROOT)
         val candidates = runSuspendCatching { api.searchVideos(cleanTitle) }.getOrDefault(emptyList())
         val matched = candidates.firstOrNull { candidate ->
-            val candidateNorm = candidate.title.trim().lowercase()
+            val candidateNorm = candidate.title.trim().lowercase(Locale.ROOT)
             candidateNorm == normalizedTarget ||
                 (normalizedTarget.length >= 4 && (candidateNorm.contains(normalizedTarget) || normalizedTarget.contains(candidateNorm)))
         }

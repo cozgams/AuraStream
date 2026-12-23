@@ -22,6 +22,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 
 class StorageFullException(
     val freeBytes: Long,
@@ -375,8 +376,7 @@ class AuraRepository internal constructor(
         }.getOrDefault(WifiLinkMetrics(turboLockHeld = turboLockHeld))
     }
 
-    @Synchronized
-    fun loadVaultState(verifyOfflineFiles: Boolean = true): PersistedVaultState {
+    fun loadVaultState(verifyOfflineFiles: Boolean = true): PersistedVaultState = synchronized(vaultProcessLock) {
         val scopedRaw = prefs.getString(scopedKey, null)
         val backupRaw = prefs.getString(backupKey, null)
         val migratingLegacy = scopedRaw.isNullOrBlank() && backupRaw.isNullOrBlank() && scopedKey != "vault_json_v3"
@@ -456,23 +456,47 @@ class AuraRepository internal constructor(
         return clean
     }
 
-    fun saveVaultState(state: PersistedVaultState) {
+    fun saveVaultState(state: PersistedVaultState, commitNow: Boolean = false) {
         runCatching {
             val storageSafeState = state.copy(
                 customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl)
             )
             val encoded = json.encodeToString(storageSafeState)
-            synchronized(this) {
-                prefs.edit()
-                    .putString(scopedKey, encoded)
-                    .putString(backupKey, encoded)
-                    .apply()
+            synchronized(vaultProcessLock) {
+                if (commitNow) {
+                    val primaryOk = prefs.edit().putString(scopedKey, encoded).commit()
+                    if (primaryOk) {
+                        prefs.edit().putString(backupKey, encoded).commit()
+                    }
+                } else {
+                    prefs.edit()
+                        .putString(scopedKey, encoded)
+                        .putString(backupKey, encoded)
+                        .apply()
+                }
             }
         }
     }
 
-    @Synchronized
-    fun mergeFromAccount(sourceAccountKey: String): PersistedVaultState? {
+    /**
+     * Performs a process-atomic read-modify-write on the account vault so concurrent writers
+     * (e.g., BackgroundDownloadRunner committing an episode and OfflineMediaPipeline setting
+     * hasOfflineSubtitles) never overwrite each other's updates.
+     */
+    fun updateVaultStateAtomic(
+        verifyOfflineFiles: Boolean = false,
+        commitNow: Boolean = false,
+        transform: (PersistedVaultState) -> PersistedVaultState
+    ): PersistedVaultState = synchronized(vaultProcessLock) {
+        val current = loadVaultState(verifyOfflineFiles = verifyOfflineFiles)
+        val updated = transform(current)
+        if (updated != current) {
+            saveVaultState(updated, commitNow = commitNow)
+        }
+        updated
+    }
+
+    fun mergeFromAccount(sourceAccountKey: String): PersistedVaultState? = synchronized(vaultProcessLock) {
         if (sourceAccountKey.isBlank() || sourceAccountKey == accountKey) return null
         val sourcePrimaryKeyName = if (sourceAccountKey == "default") "vault_json_v3" else "vault_json_v3_$sourceAccountKey"
         val sourceBackupKeyName = "${sourcePrimaryKeyName}_backup"
@@ -536,7 +560,7 @@ class AuraRepository internal constructor(
             searchHist = (target.searchHist + source.searchHist)
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
-                .distinctBy { it.lowercase() }
+                .distinctBy { it.lowercase(Locale.ROOT) }
                 .take(20),
             offlineEpisodes = mergedOffline,
             pendingDownloads = mergedPendingDownloads,
@@ -573,6 +597,7 @@ class AuraRepository internal constructor(
     fun offlineDownloadsTotalBytes(): Long = measureDirectoryBytes(offlineMediaDir())
 
     companion object {
+        private val vaultProcessLock = Any()
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve
         const val DEFAULT_HEVC_EPISODE_BYTES: Long = 14L * 1024L * 1024L // ~14 MB per short drama episode (H.265)
         const val DEFAULT_STANDARD_EPISODE_BYTES: Long = 24L * 1024L * 1024L // ~24 MB per short drama episode (H.264)
@@ -596,7 +621,7 @@ class AuraRepository internal constructor(
             while (cur != null && depth < 8) {
                 if (cur is StorageFullException) return true
                 if (cur is ErrnoException && cur.errno == OsConstants.ENOSPC) return true
-                val msg = cur.message.orEmpty().lowercase()
+                val msg = cur.message.orEmpty().lowercase(Locale.ROOT)
                 if (msg.contains("enospc") ||
                     msg.contains("no space left on device") ||
                     msg.contains("low phone storage") ||
@@ -734,7 +759,7 @@ class AuraRepository internal constructor(
             }
             val raw = String(buf, 0, sampleLen, Charsets.UTF_8)
             if (raw.indexOf('\uFFFD') >= 0) return false
-            val prefix = raw.trimStart().lowercase()
+            val prefix = raw.trimStart().lowercase(Locale.ROOT)
             if (prefix.isEmpty()) return false
             if (prefix.startsWith("<!doc") ||
                 prefix.startsWith("<html") ||

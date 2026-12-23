@@ -71,10 +71,11 @@ import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 
 private fun isPlaceholderDramaTitle(title: String?): Boolean {
-    val l = title.orEmpty().trim().lowercase()
+    val l = title.orEmpty().trim().lowercase(Locale.ROOT)
     return l.isEmpty() || l == "short drama" || l == "short dramas" || l == "untitled"
 }
 
@@ -480,7 +481,7 @@ fun ProfileScreen(
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = uiState.authMode.label.uppercase(),
+                                            text = uiState.authMode.label.uppercase(Locale.ROOT),
                                             fontFamily = JetBrainsMono,
                                             fontSize = 9.sp,
                                             fontWeight = FontWeight.Bold,
@@ -1390,7 +1391,7 @@ fun ProfileScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    text = creator.name.take(2).uppercase(),
+                                                    text = creator.name.take(2).uppercase(Locale.ROOT),
                                                     fontFamily = JetBrainsMono,
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 11.5.sp,
@@ -1656,7 +1657,7 @@ fun ProfileScreen(
                                     )
                                     .clickable { selectedAvatar = preset.id }
                                     .padding(horizontal = 10.dp, vertical = 8.dp)
-                                    .testTag("avatar_style_${preset.name.lowercase()}")
+                                    .testTag("avatar_style_${preset.name.lowercase(Locale.ROOT)}")
                             ) {
                                 AuraProfileAvatar(
                                     displayName = dialogDisplayName,
@@ -1697,7 +1698,7 @@ fun ProfileScreen(
                                         contentDescription = "${preset.label} avatar ring color${if (isSelected) ", selected" else ""}"
                                     }
                                     .clickable { selectedAvatarColor = preset.hex }
-                                    .testTag("avatar_color_${preset.name.lowercase()}"),
+                                    .testTag("avatar_color_${preset.name.lowercase(Locale.ROOT)}"),
                                 contentAlignment = Alignment.Center
                             ) {
                                 val swatchBrush = remember(preset.fillColors) {

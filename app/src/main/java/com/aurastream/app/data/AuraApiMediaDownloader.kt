@@ -1,6 +1,7 @@
 package com.aurastream.app.data
 
 import android.content.Context
+import android.os.Process
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -44,6 +46,37 @@ internal fun resolveHlsRelativeUrl(baseUrl: String, ref: String): String {
     return EpisodePrebufferManager.resolveUrl(baseUrl, clean).ifBlank { clean }
 }
 
+internal fun resolveByteRangeSlicePlan(
+    httpCode: Int,
+    byteRange: Pair<Long, Long>?,
+    contentRangeHeader: String?
+): Pair<Long, Long>? {
+    if (byteRange == null) return null
+    val start = byteRange.first.coerceAtLeast(0L)
+    if (byteRange.second < start) {
+        throw java.io.IOException("Invalid byte range $start-${byteRange.second}")
+    }
+    val expectedLen = if (byteRange.second - start == Long.MAX_VALUE) {
+        Long.MAX_VALUE
+    } else {
+        byteRange.second - start + 1L
+    }
+    return when (httpCode) {
+        200 -> start to expectedLen
+        206 -> {
+            val serverStart = AuraOkHttpDataSource.parseContentRangeStartOffset(contentRangeHeader)
+            when {
+                serverStart > start -> throw java.io.IOException(
+                    "Unexpected Content-Range start $serverStart for requested byte range $start"
+                )
+                serverStart in 0L until start -> (start - serverStart) to expectedLen
+                else -> 0L to expectedLen
+            }
+        }
+        else -> null
+    }
+}
+
 internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     streamUrl: String,
     headers: Map<String, String>,
@@ -57,6 +90,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     onWaitingChanged: (String?) -> Unit = {},
     onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
 ): Pair<File, Long> = withContext(Dispatchers.IO) {
+    val prevThreadPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
+    try {
     if (!targetDir.exists()) targetDir.mkdirs()
     val storageCheckIntervalBytes = 2L * 1024L * 1024L
     fun enforceStorageGuard(additionalNeededBytes: Long = 0L) {
@@ -185,7 +221,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
             val stableQuery = uri.rawQuery
                 ?.split("&")
                 ?.filter { pair ->
-                    val key = pair.substringBefore('=').lowercase()
+                    val key = pair.substringBefore('=').lowercase(Locale.ROOT)
                     key.isNotEmpty() && !ephemeralParams.contains(key)
                 }
                 ?.sorted()
@@ -199,9 +235,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     if (isHexToken || isUnixTs) "<sig>" else seg
                 }
             buildString {
-                append(uri.scheme?.lowercase().orEmpty())
+                append(uri.scheme?.lowercase(Locale.ROOT).orEmpty())
                 append("://")
-                append(uri.host?.lowercase().orEmpty())
+                append(uri.host?.lowercase(Locale.ROOT).orEmpty())
                 if (uri.port != -1) append(":${uri.port}")
                 append(normalizedPath)
                 if (stableQuery.isNotEmpty()) append("?$stableQuery")
@@ -301,7 +337,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     }
 
     fun isRejectedTextErrorContentType(rawContentType: String?): Boolean {
-        val ct = rawContentType.orEmpty().lowercase()
+        val ct = rawContentType.orEmpty().lowercase(Locale.ROOT)
         return ct.contains("text/html") ||
             ct.contains("application/xhtml") ||
             ct.contains("application/json") ||
@@ -416,13 +452,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                             }
                             var written = 0L
                             var checkedPrefix = !checkErrorPrefix
-                            val maxRangeBytes = if (byteRange != null && resp.code == 200) {
-                                val skipCount = byteRange.first.coerceAtLeast(0L)
-                                val keepCount = (byteRange.second - skipCount + 1L).coerceAtLeast(1L)
-                                skipCount to keepCount
-                            } else {
-                                null
-                            }
+                            val maxRangeBytes = resolveByteRangeSlicePlan(
+                                httpCode = resp.code,
+                                byteRange = byteRange,
+                                contentRangeHeader = resp.header("Content-Range")
+                            )
                             var bytesSinceNetCheck = 0L
                             var bytesSinceStorageCheck = 0L
                             BufferedOutputStream(FileOutputStream(partFile), writeBufSize).use { bos ->
@@ -511,7 +545,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     } else {
                         if (resp.code == 429 || resp.code == 503) {
                             rateLimitedAttempt = true
-                            retryAfterMs = (resp.header("Retry-After")?.trim()?.toLongOrNull() ?: 0L) * 1000L
+                            retryAfterMs = (resp.header("Retry-After")?.trim()?.toLongOrNull() ?: 0L).coerceIn(0L, 60L) * 1000L
                         }
                         if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
                             includeOriginHeaders = false
@@ -624,7 +658,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         clearHlsArtifacts(targetDir)
         runCatching { mp4SigFile.writeText(currentMp4Sig) }
 
-        val streamHost = runCatching { URI(streamUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
+        val streamHost = runCatching { URI(streamUrl.trim()).host?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
         if (!tempFile.exists() && (streamHost.isEmpty() || !parallelRangeDisabledHosts.contains(streamHost))) {
             val minParallelSize = 2L * 1024L * 1024L
             val existingPartsMeta = runCatching { partsMetaFile.readText() }.getOrNull()
@@ -656,7 +690,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 retryWithoutOrigin = true
                                 return@executeCancellable
                             }
-                            val ct = resp.header("Content-Type").orEmpty().lowercase()
+                            val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
                             if (resp.code == 206 &&
                                 !ct.contains("mpegurl") &&
                                 !ct.contains("m3u8") &&
@@ -896,6 +930,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 for (part in ranges) {
                                     part.file.inputStream().use { ins ->
                                         while (true) {
+                                            currentCoroutineContext().ensureActive()
                                             val r = ins.read(mergeBuf)
                                             if (r == -1) break
                                             out.write(mergeBuf, 0, r)
@@ -988,7 +1023,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     if (!resp.isSuccessful && resp.code != 206) {
                         throw IllegalStateException("HTTP ${resp.code} while downloading stream")
                     }
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
                     val body = resp.body ?: throw IllegalStateException("Empty response body")
                     if (contentType.contains("mpegurl") || contentType.contains("m3u8")) {
                         sniffedAsHls = true
@@ -1234,8 +1269,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         val len = parts.getOrNull(0)?.toLongOrNull() ?: return null
         if (len <= 0L) return null
         val offset = parts.getOrNull(1)?.toLongOrNull() ?: lastByteRangeEndByUrl[resourceUrl] ?: 0L
+        if (offset < 0L || offset > Long.MAX_VALUE - len) return null
         val end = offset + len - 1L
-        lastByteRangeEndByUrl[resourceUrl] = end + 1L
+        if (end < Long.MAX_VALUE) {
+            lastByteRangeEndByUrl[resourceUrl] = end + 1L
+        }
         return offset to end
     }
 
@@ -1482,4 +1520,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     val finalSpeed = (newlyDownloaded.get() / elapsedSec).toLong()
     onProgress(finalBytes, finalBytes, 100, finalSpeed)
     localIndex to finalBytes
+    } finally {
+        if (prevThreadPriority != null) {
+            runCatching { Process.setThreadPriority(prevThreadPriority) }
+        }
+    }
 }

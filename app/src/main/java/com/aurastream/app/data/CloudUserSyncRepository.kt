@@ -21,10 +21,12 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -142,7 +144,7 @@ class CloudUserSyncRepository(
         val payload = runCatching {
             JSONObject().apply {
                 put("error", GeminiApiKeyPool.redactSecrets(error.message ?: error.javaClass.simpleName))
-                put("operationType", operationType.name.lowercase())
+                put("operationType", operationType.name.lowercase(Locale.ROOT))
                 put("path", path)
                 put(
                     "authInfo",
@@ -234,13 +236,24 @@ class CloudUserSyncRepository(
                 requireActiveUid(uid)
                 val sanitized = sanitizeSettings(uid, settings)
                 val docRef = db.collection(COLLECTION_USERS).document(uid)
-                val existing = docRef.get().await()
-                if (!existing.exists()) {
-                    docRef.set(toCreateSettingsMap(sanitized)).await()
-                } else {
-                    docRef.update(toUpdateSettingsMap(sanitized)).await()
-                }
-                Result.success(Unit)
+                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
+                    val existing = docRef.get().await()
+                    if (!existing.exists()) {
+                        docRef.set(toCreateSettingsMap(sanitized)).await()
+                    } else {
+                        try {
+                            docRef.update(toUpdateSettingsMap(sanitized)).await()
+                        } catch (ffe: FirebaseFirestoreException) {
+                            if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                                docRef.set(toCreateSettingsMap(sanitized)).await()
+                            } else {
+                                throw ffe
+                            }
+                        }
+                    }
+                    true
+                } ?: throw IllegalStateException("Cloud settings sync timed out")
+                if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud settings sync incomplete"))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -267,34 +280,46 @@ class CloudUserSyncRepository(
                     .collection(SUBCOLLECTION_API_KEYS)
                     .document(safeId)
 
-                val existing = docRef.get().await()
-                if (!existing.exists()) {
-                    val createMap = mapOf(
-                        "userId" to uid,
-                        "label" to label,
-                        "provider" to provider,
-                        "encryptedPayload" to encrypted,
-                        "maskedPreview" to masked,
-                        "keyFingerprint" to fp,
-                        "enabled" to key.enabled,
-                        "addedAtMs" to addedMs,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    docRef.set(createMap).await()
-                } else {
-                    val updateMap = mapOf(
-                        "label" to label,
-                        "provider" to provider,
-                        "encryptedPayload" to encrypted,
-                        "maskedPreview" to masked,
-                        "enabled" to key.enabled,
-                        "addedAtMs" to addedMs,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    docRef.update(updateMap).await()
-                }
-                Result.success(Unit)
+                val createMap = mapOf(
+                    "userId" to uid,
+                    "label" to label,
+                    "provider" to provider,
+                    "encryptedPayload" to encrypted,
+                    "maskedPreview" to masked,
+                    "keyFingerprint" to fp,
+                    "enabled" to key.enabled,
+                    "addedAtMs" to addedMs,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                val updateMap = mapOf(
+                    "label" to label,
+                    "provider" to provider,
+                    "encryptedPayload" to encrypted,
+                    "maskedPreview" to masked,
+                    "enabled" to key.enabled,
+                    "addedAtMs" to addedMs,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+
+                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
+                    val existing = docRef.get().await()
+                    if (!existing.exists()) {
+                        docRef.set(createMap).await()
+                    } else {
+                        try {
+                            docRef.update(updateMap).await()
+                        } catch (ffe: FirebaseFirestoreException) {
+                            if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                                docRef.set(createMap).await()
+                            } else {
+                                throw ffe
+                            }
+                        }
+                    }
+                    true
+                } ?: throw IllegalStateException("Cloud API key sync timed out")
+                if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud API key sync incomplete"))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -309,13 +334,16 @@ class CloudUserSyncRepository(
             val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_API_KEYS/$safeId"
             try {
                 requireActiveUid(uid)
-                db.collection(COLLECTION_USERS)
-                    .document(uid)
-                    .collection(SUBCOLLECTION_API_KEYS)
-                    .document(safeId)
-                    .delete()
-                    .await()
-                Result.success(Unit)
+                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
+                    db.collection(COLLECTION_USERS)
+                        .document(uid)
+                        .collection(SUBCOLLECTION_API_KEYS)
+                        .document(safeId)
+                        .delete()
+                        .await()
+                    true
+                } ?: throw IllegalStateException("Cloud API key delete timed out")
+                if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud API key delete incomplete"))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -328,6 +356,7 @@ class CloudUserSyncRepository(
         private const val TAG = "FirestoreError"
         private const val COLLECTION_USERS = "users"
         private const val SUBCOLLECTION_API_KEYS = "api_keys"
+        private const val CLOUD_WRITE_TIMEOUT_MS = 10_000L
         private const val PAYLOAD_PREFIX = "cv1:"
         private val DOC_ID_REGEX = Regex("[^a-zA-Z0-9_\\-]")
 

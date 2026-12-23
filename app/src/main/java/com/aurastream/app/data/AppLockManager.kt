@@ -18,6 +18,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import java.util.Locale
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -348,7 +349,7 @@ class AppLockManager internal constructor(
             digest.take(8).joinToString("") { b -> "%02x".format(java.util.Locale.US, b) }.uppercase(java.util.Locale.US)
         }.getOrElse {
             val fallback = ByteArray(8).also { SecureRandom().nextBytes(it) }
-            fallback.toHex().uppercase()
+            fallback.toHex().uppercase(Locale.ROOT)
         }
         prefs.edit { putString(KEY_PASSKEY_FINGERPRINT, generatedFp) }
         return generatedFp

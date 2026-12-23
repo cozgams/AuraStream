@@ -23,7 +23,7 @@ internal fun installPlatformAppCheckProvider(
     context: Context,
     app: FirebaseApp,
     intent: Intent?
-) {
+): Boolean {
     val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
     if (!debugToken.isNullOrEmpty()) {
         val persistenceKey = app.persistenceKey
@@ -40,8 +40,11 @@ internal fun installPlatformAppCheckProvider(
         Log.w(TAG, "No debug token found in Intent extra.")
     }
 
-    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+    val appCheck = FirebaseAppCheck.getInstance(app)
+    appCheck.installAppCheckProviderFactory(
         DebugAppCheckProviderFactory.getInstance()
     )
+    appCheck.setTokenAutoRefreshEnabled(true)
     Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+    return true
 }

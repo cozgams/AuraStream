@@ -41,6 +41,7 @@ import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import java.util.Locale
 import kotlinx.coroutines.delay
 
 /**
@@ -275,7 +276,7 @@ fun ApiKeyManagerSheet(
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
-                                    .testTag("apikey_mode_${mode.name.lowercase()}")
+                                    .testTag("apikey_mode_${mode.name.lowercase(Locale.ROOT)}")
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,

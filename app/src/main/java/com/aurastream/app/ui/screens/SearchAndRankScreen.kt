@@ -106,14 +106,23 @@ fun SearchScreen(
             .imePadding()
     ) {
         // Large editorial header ("Search")
-        Text(
-            text = "Search",
-            style = MaterialTheme.typography.headlineLarge,
-            color = auraColors.textPrimary,
+        Column(
             modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 10.dp)
-        )
+        ) {
+            Text(
+                text = "Search",
+                style = MaterialTheme.typography.headlineLarge,
+                color = auraColors.textPrimary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "Find dramas, creators, tags, and trending charts",
+                style = MaterialTheme.typography.bodyMedium,
+                color = auraColors.textSecondary
+            )
+        }
 
-        // Pill Search Bar + Circular Trophy Button
+        // Elevated Pill Search Bar + Circular Trophy Button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -122,11 +131,18 @@ fun SearchScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Surface(
-                modifier = Modifier
-                    .weight(1f)
-                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(50)),
+                modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(50),
-                color = auraColors.surface2
+                color = auraColors.surface1,
+                shadowElevation = if (auraColors.isDark) 0.dp else 3.dp,
+                border = BorderStroke(
+                    width = if (uiState.searchQuery.isNotBlank()) 1.1.dp else 0.85.dp,
+                    color = if (uiState.searchQuery.isNotBlank()) {
+                        auraColors.accent.copy(alpha = 0.45f)
+                    } else {
+                        auraColors.borderSubtle
+                    }
+                )
             ) {
                 TextField(
                     value = uiState.searchQuery,
@@ -143,8 +159,8 @@ fun SearchScreen(
                         Icon(
                             imageVector = Icons.Default.Search,
                             contentDescription = null,
-                            tint = auraColors.textMuted,
-                            modifier = Modifier.size(20.dp)
+                            tint = if (uiState.searchQuery.isNotBlank()) auraColors.accent else auraColors.textMuted,
+                            modifier = Modifier.size(21.dp)
                         )
                     },
                     trailingIcon = {
@@ -635,7 +651,7 @@ fun SearchScreen(
                                     .flatMap { it.tags }
                                     .map { it.trim() }
                                     .filter { it.isNotEmpty() }
-                                    .distinctBy { it.lowercase() }
+                                    .distinctBy { it.lowercase(Locale.ROOT) }
                                     .take(12)
                             }
                         }

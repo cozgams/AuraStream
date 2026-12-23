@@ -348,11 +348,11 @@ class AuraStreamRobolectricTest {
     fun deviceMemoryProfile_adaptsBudgetsForLowRamAndStandardPhones() {
         val lowRam2Gb = DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 2048L)
         assertTrue(lowRam2Gb.isLowRamDevice)
-        assertEquals(8 * 1024 * 1024, lowRam2Gb.coverCacheBytes)
+        assertEquals(10 * 1024 * 1024, lowRam2Gb.coverCacheBytes)
         assertEquals(480, lowRam2Gb.coverMaxDimensionPx)
         assertEquals(12 * 1024 * 1024, lowRam2Gb.playerTargetBufferBytes)
         assertEquals(1, lowRam2Gb.maxConcurrentDownloads)
-        assertTrue(lowRam2Gb.playerMaxBufferMs <= 16_000)
+        assertTrue(lowRam2Gb.playerMaxBufferMs <= 20_000)
 
         val lowRamFlagged = DeviceMemoryProfile.buildBudget(isLowRamFlag = true, totalRamMb = 4096L)
         assertTrue(lowRamFlagged.isLowRamDevice)
@@ -360,7 +360,7 @@ class AuraStreamRobolectricTest {
 
         val standard8Gb = DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
         assertFalse(standard8Gb.isLowRamDevice)
-        assertEquals(16 * 1024 * 1024, standard8Gb.coverCacheBytes)
+        assertEquals(36 * 1024 * 1024, standard8Gb.coverCacheBytes)
         assertEquals(720, standard8Gb.coverMaxDimensionPx)
         assertEquals(2, standard8Gb.maxConcurrentDownloads)
 

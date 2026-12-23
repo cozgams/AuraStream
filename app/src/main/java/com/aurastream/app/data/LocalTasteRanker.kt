@@ -1,5 +1,7 @@
 package com.aurastream.app.data
 
+import java.util.Locale
+
 /**
  * Pure on-device recommendation ranker that boosts catalog items matching the user's real
  * favorites, likes, and completed watch-history genres without any external tracking.
@@ -18,7 +20,7 @@ object LocalTasteRanker {
         val weights = mutableMapOf<String, Double>()
 
         fun addTagWeight(rawTag: String, delta: Double) {
-            val normalized = rawTag.trim().lowercase()
+            val normalized = rawTag.trim().lowercase(Locale.ROOT)
             if (normalized.isEmpty()) return
             weights[normalized] = (weights[normalized] ?: 0.0) + delta
         }
@@ -58,7 +60,7 @@ object LocalTasteRanker {
     ): Map<String, Double> {
         val weights = mutableMapOf<String, Double>()
         fun addAuthor(author: Author?, delta: Double) {
-            val norm = author?.name?.trim()?.lowercase().orEmpty()
+            val norm = author?.name?.trim()?.lowercase(Locale.ROOT).orEmpty()
             if (norm.isNotEmpty()) {
                 weights[norm] = (weights[norm] ?: 0.0) + delta
             }
@@ -102,7 +104,7 @@ object LocalTasteRanker {
 
         val scored = deduped.mapIndexed { index, card ->
             val rawTagScore = card.tags.sumOf { tag ->
-                (affinities[tag.trim().lowercase()] ?: 0.0) / maxAffinity
+                (affinities[tag.trim().lowercase(Locale.ROOT)] ?: 0.0) / maxAffinity
             }
             // Normalize by sqrt(tagCount) so tag-stuffed dramas cannot crowd out focused matches
             val tagScore = if (rawTagScore > 0.0) {
@@ -110,7 +112,7 @@ object LocalTasteRanker {
             } else {
                 0.0
             }
-            val authorKey = card.author?.name?.trim()?.lowercase().orEmpty()
+            val authorKey = card.author?.name?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val authorScore = if (authorKey.isNotEmpty()) (authorAffinities[authorKey] ?: 0.0) / maxAuthorAffinity else 0.0
             val savedUnwatchedBonus = if (card.id in watchLaterIds && card.id !in recentlyWatchedIds) 0.45 else 0.0
             val remindedOngoingBonus = if (card.id in remindedVideoIds && !card.isFinished) 0.50 else 0.0
@@ -135,14 +137,14 @@ object LocalTasteRanker {
         while (remaining.isNotEmpty()) {
             val pickIdx = if (sameTagStreak >= 2 && lastPrimaryTag.isNotEmpty()) {
                 val altIdx = remaining.indexOfFirst { (card, _) ->
-                    card.tags.firstOrNull()?.trim()?.lowercase().orEmpty() != lastPrimaryTag
+                    card.tags.firstOrNull()?.trim()?.lowercase(Locale.ROOT).orEmpty() != lastPrimaryTag
                 }
                 if (altIdx in 0..4) altIdx else 0
             } else {
                 0
             }
             val chosen = remaining.removeAt(pickIdx).first
-            val primaryTag = chosen.tags.firstOrNull()?.trim()?.lowercase().orEmpty()
+            val primaryTag = chosen.tags.firstOrNull()?.trim()?.lowercase(Locale.ROOT).orEmpty()
             if (primaryTag.isNotEmpty() && primaryTag == lastPrimaryTag) {
                 sameTagStreak++
             } else {

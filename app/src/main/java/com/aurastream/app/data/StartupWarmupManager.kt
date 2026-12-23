@@ -98,21 +98,12 @@ object StartupWarmupManager {
                     }
                     if (feed.isNotEmpty()) {
                         warmedFeed = true
-                        // Warm top 3 cover posters into disk/memory cache
-                        feed.take(3).forEach { card ->
-                            val coverUrl = card.cover.trim()
-                            if (coverUrl.isNotEmpty()) {
-                                launch {
-                                    runWarmupStep {
-                                        AesImageDecryptor.fetchAndDecodeBitmap(
-                                            url = coverUrl,
-                                            requestedMaxDimPx = 480,
-                                            refererBase = api.currentBase
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        // Warm top 6 cover posters into disk/memory cache in parallel
+                        AesImageDecryptor.prefetchCovers(
+                            urls = feed.take(6).map { it.cover },
+                            requestedMaxDimPx = 480,
+                            refererBase = api.currentBase
+                        )
                         // Warm lead episode manifest & opening video bytes into SimpleCache
                         val lead = feed.first()
                         val detail = runWarmupStep { api.fetchDetail(lead.id, forceRefresh = false) }
@@ -120,9 +111,15 @@ object StartupWarmupManager {
                         val playInfo = runWarmupStep {
                             api.fetchPlayInfo(lead.id, firstEpNum, forceRefresh = false)
                         }
-                        val candidateUrl = playInfo?.videoUrl?.takeIf { it.isNotBlank() }
-                            ?: playInfo?.videoUrlHevc?.takeIf { it.isNotBlank() }
-                            ?: playInfo?.fallbackVideoUrl.orEmpty()
+                        val candidateUrl = if (api.preferHevc) {
+                            playInfo?.videoUrlHevc?.takeIf { it.isNotBlank() }
+                                ?: playInfo?.videoUrl?.takeIf { it.isNotBlank() }
+                                ?: playInfo?.fallbackVideoUrl.orEmpty()
+                        } else {
+                            playInfo?.videoUrl?.takeIf { it.isNotBlank() }
+                                ?: playInfo?.videoUrlHevc?.takeIf { it.isNotBlank() }
+                                ?: playInfo?.fallbackVideoUrl.orEmpty()
+                        }
                         if (candidateUrl.isNotBlank()) {
                             runWarmupStep {
                                 EpisodePrebufferManager.prebufferEpisode(
@@ -134,8 +131,16 @@ object StartupWarmupManager {
                         }
                     }
                     mirrorsJob.await()
-                    shortJob.await()
-                    animeJob.await()
+                    val warmedShort = shortJob.await().orEmpty()
+                    val warmedAnime = animeJob.await().orEmpty()
+                    val shelfCovers = (warmedShort.take(3) + warmedAnime.take(3)).map { it.cover }
+                    if (shelfCovers.isNotEmpty()) {
+                        AesImageDecryptor.prefetchCovers(
+                            urls = shelfCovers,
+                            requestedMaxDimPx = 360,
+                            refererBase = api.currentBase
+                        )
+                    }
                 }
             }
         } catch (ce: CancellationException) {

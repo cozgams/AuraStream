@@ -15,10 +15,13 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -159,6 +162,13 @@ object CloudSubtitleRepository {
         return utf8Bytes in 12..MAX_VTT_BYTES
     }
 
+    fun clearRecentMisses() {
+        recentCloudMisses.clear()
+    }
+
+    internal fun isRecentMissForTest(videoId: Int, epNum: Int): Boolean =
+        isRecentMiss(subtitleDocId(videoId, epNum))
+
     private fun isRecentMiss(docId: String): Boolean {
         val recordedAt = recentCloudMisses[docId] ?: return false
         if (System.currentTimeMillis() - recordedAt <= MISS_CACHE_TTL_MS) {
@@ -206,7 +216,7 @@ object CloudSubtitleRepository {
         val payload = runCatching {
             JSONObject().apply {
                 put("error", GeminiApiKeyPool.redactSecrets(error.message ?: error.javaClass.simpleName))
-                put("operationType", operationType.name.lowercase())
+                put("operationType", operationType.name.lowercase(Locale.ROOT))
                 put("path", path)
                 put("userId", uid)
             }.toString()
@@ -230,28 +240,51 @@ object CloudSubtitleRepository {
         if (isRecentMiss(docId)) return@withContext null
 
         val appCtx = context.applicationContext
-        val existingInFlight = inFlightFetches[docId]
-        if (existingInFlight != null) {
-            return@withContext existingInFlight.await()
-        }
+        var retryAttempt = 0
+        while (retryAttempt++ < 8) {
+            val existingInFlight = inFlightFetches[docId]
+            if (existingInFlight != null && !existingInFlight.isCancelled) {
+                try {
+                    existingInFlight.start()
+                    return@withContext existingInFlight.await()
+                } catch (ce: CancellationException) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    inFlightFetches.remove(docId, existingInFlight)
+                    continue
+                }
+            } else if (existingInFlight != null) {
+                inFlightFetches.remove(docId, existingInFlight)
+            }
 
-        // Run the shared Firestore read on cloudFetchScope so cancelling a background prefetch
-        // caller cannot abort or poison a concurrent active-player caller awaiting the same episode.
-        lateinit var candidate: Deferred<EpisodeSubtitleTrack?>
-        candidate = cloudFetchScope.async(start = CoroutineStart.LAZY) {
+            // Run the shared Firestore read on cloudFetchScope so cancelling a background prefetch
+            // caller cannot abort or poison a concurrent active-player caller awaiting the same episode.
+            lateinit var candidate: Deferred<EpisodeSubtitleTrack?>
+            candidate = cloudFetchScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    executeSharedSubtitleFetch(appCtx, videoId, epNum, docId)
+                } finally {
+                    inFlightFetches.remove(docId, candidate)
+                }
+            }
+            val racedExisting = inFlightFetches.putIfAbsent(docId, candidate)
+            if (racedExisting == null) {
+                candidate.start()
+                return@withContext candidate.await()
+            }
+            candidate.cancel()
+            if (racedExisting.isCancelled) {
+                inFlightFetches.remove(docId, racedExisting)
+                continue
+            }
             try {
-                executeSharedSubtitleFetch(appCtx, videoId, epNum, docId)
-            } finally {
-                inFlightFetches.remove(docId, candidate)
+                racedExisting.start()
+                return@withContext racedExisting.await()
+            } catch (ce: CancellationException) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                inFlightFetches.remove(docId, racedExisting)
             }
         }
-        val racedExisting = inFlightFetches.putIfAbsent(docId, candidate)
-        if (racedExisting != null) {
-            candidate.cancel()
-            return@withContext racedExisting.await()
-        }
-        candidate.start()
-        return@withContext candidate.await()
+        null
     }
 
     private suspend fun executeSharedSubtitleFetch(
@@ -280,7 +313,9 @@ object CloudSubtitleRepository {
                 db.collection(COLLECTION_SHARED_SUBTITLES).document(docId).get().await()
             } ?: return null
             if (!snap.exists()) {
-                recordMiss(docId)
+                if (!snap.metadata.isFromCache) {
+                    recordMiss(docId)
+                }
                 return null
             }
 
@@ -386,8 +421,15 @@ object CloudSubtitleRepository {
 
         try {
             val result = withTimeoutOrNull(CLOUD_UPLOAD_TIMEOUT_MS) {
-                val existingSnap = runCatching { docRef.get().await() }.getOrNull()
-                if (existingSnap != null && existingSnap.exists()) {
+                val existingSnap = try {
+                    docRef.get().await()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    handleFirestoreError(e, OperationType.GET, path)
+                    return@withTimeoutOrNull CloudUploadStatus.FAILED
+                }
+                if (existingSnap.exists()) {
                     val existingData = existingSnap.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     val existingVer = (existingData?.get("engineVersion") as? Number)?.toInt() ?: 0
                     val existingCues = (existingData?.get("cueCount") as? Number)?.toInt() ?: 0

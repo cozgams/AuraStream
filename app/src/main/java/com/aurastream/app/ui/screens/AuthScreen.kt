@@ -67,6 +67,7 @@ import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 
 private enum class EmailAuthTab(val label: String) {
@@ -535,7 +536,7 @@ fun AuthScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    items(savedAccounts.distinctBy { it.email.lowercase() }, key = { it.email.lowercase() }) { acct ->
+                                    items(savedAccounts.distinctBy { it.email.lowercase(Locale.ROOT) }, key = { it.email.lowercase(Locale.ROOT) }) { acct ->
                                         val isSelectedEmail = email.trim().equals(acct.email, ignoreCase = true)
                                         Row(
                                             modifier = Modifier
@@ -568,7 +569,7 @@ fun AuthScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    text = acct.displayName.take(1).uppercase(),
+                                                    text = acct.displayName.take(1).uppercase(Locale.ROOT),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.ExtraBold,
                                                     color = Color.White

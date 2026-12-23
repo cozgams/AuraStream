@@ -2,6 +2,7 @@ package com.aurastream.app.ui
 
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.extractSeasonBaseTitle
+import java.util.Locale
 
 /**
  * Pure feed deduplication, download progress reconciliation, error formatting,
@@ -15,13 +16,13 @@ internal object AuraViewModelHelpers {
     private val SERIES_KEY_STRIP_REGEX = Regex("""[^\p{L}\p{N}]+""")
 
     fun isGenericDramaTitle(title: String?): Boolean {
-        val lower = title.orEmpty().trim().lowercase()
+        val lower = title.orEmpty().trim().lowercase(Locale.ROOT)
         return lower.isEmpty() || lower == "short drama" || lower == "short dramas"
     }
 
     fun normalizeSeriesKey(title: String): String {
         val base = extractSeasonBaseTitle(title) ?: title.trim()
-        return base.lowercase().replace(SERIES_KEY_STRIP_REGEX, "")
+        return base.lowercase(Locale.ROOT).replace(SERIES_KEY_STRIP_REGEX, "")
     }
 
     /**
@@ -75,7 +76,7 @@ internal object AuraViewModelHelpers {
     fun formatFriendlyDownloadError(raw: String?): String {
         val cleaned = raw.orEmpty().trim()
         if (cleaned.isEmpty()) return "Stream unavailable"
-        val lower = cleaned.lowercase()
+        val lower = cleaned.lowercase(Locale.ROOT)
         return when {
             lower.contains("storage full") -> cleaned.substringBefore("—").trim().take(48)
             lower.contains("low phone storage") -> cleaned.take(48)

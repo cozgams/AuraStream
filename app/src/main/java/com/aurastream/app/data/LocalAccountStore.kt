@@ -409,7 +409,7 @@ class LocalAccountStore internal constructor(
 
         private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
 
-        fun normalizeEmail(raw: String): String = raw.trim().lowercase().take(200)
+        fun normalizeEmail(raw: String): String = raw.trim().lowercase(Locale.ROOT).take(200)
 
         fun isValidEmail(raw: String): Boolean {
             val normalized = normalizeEmail(raw)

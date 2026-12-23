@@ -21,7 +21,10 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -41,15 +44,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.EmojiEvents
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.EmojiEvents
+import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -59,7 +63,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -567,7 +573,7 @@ fun AuraStreamApp(
                 (hostActivity?.isInPictureInPictureMode == true)
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    viewModel.onAppEnteringBackground()
+                    viewModel.onAppEnteringBackground(isInPipMode = pipActiveNow)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     if (hostActivity?.isInPictureInPictureMode != true && AuraAdsManager.isInPipModeFlow.value) {
@@ -695,10 +701,24 @@ fun AuraStreamApp(
                 else -> {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (lastBackPressMs > 0L && (now - lastBackPressMs) in 0L until 2000L) {
-                        AppUpdater.findActivity(context)?.finish()
+                        val act = AppUpdater.findActivity(context)
+                        val keepRunningInBg = DownloadForegroundService.hasActiveDownloads() ||
+                            viewModel.hasActiveUnpausedDownloads()
+                        if (keepRunningInBg && act != null) {
+                            viewModel.onAppEnteringBackground(isInPipMode = false)
+                            viewModel.showToast("Downloads continuing at full speed in background")
+                            act.moveTaskToBack(true)
+                        } else {
+                            act?.finish()
+                        }
                     } else {
                         lastBackPressMs = now
-                        viewModel.showToast("Press back again to exit")
+                        val msg = if (DownloadForegroundService.hasActiveDownloads() || viewModel.hasActiveUnpausedDownloads()) {
+                            "Press back again to minimize (downloads stay active)"
+                        } else {
+                            "Press back again to exit"
+                        }
+                        viewModel.showToast(msg)
                     }
                 }
             }
@@ -779,6 +799,7 @@ fun AuraStreamApp(
                         userAvatarSpec = uiState.userProfile?.avatar.orEmpty(),
                         userAvatarColorHex = uiState.userProfile?.avatarColor.orEmpty(),
                         profileBadgeColor = profileBadgeColor,
+                        activeDownloadCount = activeDownloads.size,
                         onSelectTab = { tab -> viewModel.selectTab(tab) },
                         onOpenRankings = { viewModel.pushSubScreen(SubScreen.Rankings("hot")) }
                     )
@@ -1031,6 +1052,7 @@ fun AuraStreamApp(
                             activeTab = highlightedTab,
                             isVideoOverlay = isOverVideo,
                             profileBadgeColor = profileBadgeColor,
+                            activeDownloadCount = activeDownloads.size,
                             onSelectTab = { tab -> viewModel.selectTab(tab) },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -1124,11 +1146,50 @@ private data class NavTabItem(
 )
 
 private val BOTTOM_NAV_ITEMS = listOf(
-    NavTabItem(PrimaryTab.HOME, R.string.nav_home, Icons.Filled.Home, Icons.Outlined.Home, "nav_tab_home"),
-    NavTabItem(PrimaryTab.SEARCH, R.string.nav_search, Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
-    NavTabItem(PrimaryTab.CATEGORIES, R.string.nav_categories, Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_categories"),
-    NavTabItem(PrimaryTab.PROFILE, R.string.nav_profile, Icons.Filled.Person, Icons.Outlined.Person, "nav_tab_profile")
+    NavTabItem(PrimaryTab.HOME, R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_tab_home"),
+    NavTabItem(PrimaryTab.SEARCH, R.string.nav_search, Icons.Rounded.Search, Icons.Outlined.Search, "nav_tab_search"),
+    NavTabItem(PrimaryTab.CATEGORIES, R.string.nav_categories, Icons.Rounded.Explore, Icons.Outlined.Explore, "nav_tab_categories"),
+    NavTabItem(PrimaryTab.PROFILE, R.string.nav_profile, Icons.Rounded.Person, Icons.Outlined.Person, "nav_tab_profile")
 )
+
+@Composable
+private fun NavTabBadgeOverlay(
+    badgeColor: Color,
+    downloadCount: Int,
+    borderColor: Color
+) {
+    if (downloadCount > 0) {
+        val countLabel = if (downloadCount > 9) "9+" else downloadCount.toString()
+        Box(
+            modifier = Modifier
+                .offset(x = 7.dp, y = (-4).dp)
+                .defaultMinSize(minWidth = 15.dp, minHeight = 15.dp)
+                .clip(RoundedCornerShape(50))
+                .background(badgeColor)
+                .border(1.1.dp, borderColor, RoundedCornerShape(50))
+                .padding(horizontal = 3.5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = countLabel,
+                fontSize = 8.5.sp,
+                lineHeight = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color.White,
+                maxLines = 1
+            )
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .offset(x = 3.dp, y = (-1).dp)
+                .size(7.5.dp)
+                .clip(CircleShape)
+                .background(badgeColor)
+                .border(1.dp, borderColor, CircleShape)
+        )
+    }
+}
 
 @Composable
 private fun AuraBottomNavBar(
@@ -1136,7 +1197,8 @@ private fun AuraBottomNavBar(
     isVideoOverlay: Boolean,
     onSelectTab: (PrimaryTab) -> Unit,
     modifier: Modifier = Modifier,
-    profileBadgeColor: Color? = null
+    profileBadgeColor: Color? = null,
+    activeDownloadCount: Int = 0
 ) {
     val auraColors = LocalAuraColors.current
     val haptic = LocalHapticFeedback.current
@@ -1144,8 +1206,8 @@ private fun AuraBottomNavBar(
 
     if (isVideoOverlay) {
         val useLightDock = !auraColors.isDark
-        val dockBg = if (useLightDock) Color(0xF5FFFFFF) else Color(0xEB05070B)
-        val dividerColor = if (useLightDock) auraColors.accent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.10f)
+        val dockBg = if (useLightDock) Color(0xF7FFFFFF) else Color(0xF005070B)
+        val dividerColor = if (useLightDock) auraColors.accent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.11f)
         Column(
             modifier = modifier
                 .fillMaxWidth()
@@ -1155,13 +1217,13 @@ private fun AuraBottomNavBar(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(0.8.dp)
+                    .height(0.85.dp)
                     .background(dividerColor)
             )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp)
+                    .height(58.dp)
                     .padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
@@ -1175,13 +1237,18 @@ private fun AuraBottomNavBar(
                             selected -> Color.White
                             else -> Color.White.copy(alpha = 0.56f)
                         },
-                        animationSpec = tween(160),
+                        animationSpec = tween(170),
                         label = "video_nav_tint"
                     )
                     val indicatorWidth by animateDpAsState(
-                        targetValue = if (selected) 22.dp else 0.dp,
-                        animationSpec = tween(180),
+                        targetValue = if (selected) 26.dp else 0.dp,
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
                         label = "video_nav_indicator_width"
+                    )
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (selected) 1.09f else 1f,
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                        label = "video_nav_icon_scale"
                     )
                     Column(
                         modifier = Modifier
@@ -1197,32 +1264,36 @@ private fun AuraBottomNavBar(
                     ) {
                         Box(
                             modifier = Modifier
-                                .height(2.5.dp)
+                                .height(3.dp)
                                 .width(indicatorWidth)
                                 .clip(RoundedCornerShape(50))
-                                .background(if (useLightDock) auraColors.accent else Color.White)
+                                .background(
+                                    if (useLightDock) auraColors.accent else auraColors.accent.copy(alpha = 0.92f)
+                                )
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         val itemLabel = stringResource(item.labelRes)
                         Box(contentAlignment = Alignment.TopEnd) {
                             Icon(
                                 imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
                                 contentDescription = itemLabel,
                                 tint = contentTint,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
                             )
                             if (item.tab == PrimaryTab.PROFILE && profileBadgeColor != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .offset(x = 3.dp, y = (-1).dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(profileBadgeColor)
-                                        .border(1.dp, dockBg, CircleShape)
+                                NavTabBadgeOverlay(
+                                    badgeColor = profileBadgeColor,
+                                    downloadCount = activeDownloadCount,
+                                    borderColor = dockBg
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(2.5.dp))
                         Text(
                             text = itemLabel,
                             style = MaterialTheme.typography.labelSmall,
@@ -1239,34 +1310,46 @@ private fun AuraBottomNavBar(
     }
 
     val useDarkDock = auraColors.isDark
-    val capsuleBg = if (useDarkDock) auraColors.surface1.copy(alpha = 0.96f) else Color(0xFCFFFFFF)
-    val capsuleBorder = if (useDarkDock) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.16f)
+    val capsuleBg = if (useDarkDock) auraColors.surface1.copy(alpha = 0.97f) else Color(0xFDFFFFFF)
+    val capsuleBorder = if (useDarkDock) {
+        Color.White.copy(alpha = 0.12f)
+    } else {
+        auraColors.accent.copy(alpha = 0.18f)
+    }
+    val activePillBrush = remember(auraColors.accent, useDarkDock) {
+        if (useDarkDock) {
+            Brush.verticalGradient(
+                listOf(
+                    auraColors.accent.copy(alpha = 0.30f),
+                    auraColors.accent.copy(alpha = 0.16f)
+                )
+            )
+        } else {
+            Brush.verticalGradient(
+                listOf(
+                    auraColors.accent.copy(alpha = 0.16f),
+                    auraColors.accent.copy(alpha = 0.08f)
+                )
+            )
+        }
+    }
 
     androidx.compose.material3.Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(30.dp),
         color = capsuleBg,
-        shadowElevation = if (useDarkDock) 6.dp else 10.dp
+        shadowElevation = if (useDarkDock) 8.dp else 12.dp
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .border(0.85.dp, capsuleBorder, RoundedCornerShape(28.dp))
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .border(0.9.dp, capsuleBorder, RoundedCornerShape(30.dp))
+                .padding(horizontal = 7.dp, vertical = 5.5.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             navItems.forEach { item ->
                 val selected = activeTab == item.tab
-                val pillBg by animateColorAsState(
-                    targetValue = when {
-                        !selected -> Color.Transparent
-                        useDarkDock -> auraColors.accent.copy(alpha = 0.24f)
-                        else -> auraColors.accentSoft
-                    },
-                    animationSpec = tween(180),
-                    label = "dock_pill_bg"
-                )
                 val contentTint by animateColorAsState(
                     targetValue = when {
                         selected && useDarkDock -> Color.White
@@ -1277,13 +1360,35 @@ private fun AuraBottomNavBar(
                     animationSpec = tween(180),
                     label = "dock_pill_tint"
                 )
+                val iconScale by animateFloatAsState(
+                    targetValue = if (selected) 1.09f else 1f,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                    label = "dock_pill_icon_scale"
+                )
+                val pillBorderColor by animateColorAsState(
+                    targetValue = if (selected) {
+                        auraColors.accent.copy(alpha = if (useDarkDock) 0.42f else 0.28f)
+                    } else {
+                        Color.Transparent
+                    },
+                    animationSpec = tween(180),
+                    label = "dock_pill_border"
+                )
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 50.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(pillBg)
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .then(
+                            if (selected) {
+                                Modifier
+                                    .background(activePillBrush)
+                                    .border(0.8.dp, pillBorderColor, RoundedCornerShape(24.dp))
+                            } else {
+                                Modifier
+                            }
+                        )
                         .clickable {
                             if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelectTab(item.tab)
@@ -1299,16 +1404,18 @@ private fun AuraBottomNavBar(
                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
                             contentDescription = itemLabel,
                             tint = contentTint,
-                            modifier = Modifier.size(21.dp)
+                            modifier = Modifier
+                                .size(22.dp)
+                                .graphicsLayer {
+                                    scaleX = iconScale
+                                    scaleY = iconScale
+                                }
                         )
                         if (item.tab == PrimaryTab.PROFILE && profileBadgeColor != null) {
-                            Box(
-                                modifier = Modifier
-                                    .offset(x = 3.dp, y = (-1).dp)
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(profileBadgeColor)
-                                    .border(1.dp, capsuleBg, CircleShape)
+                            NavTabBadgeOverlay(
+                                badgeColor = profileBadgeColor,
+                                downloadCount = activeDownloadCount,
+                                borderColor = capsuleBg
                             )
                         }
                     }
@@ -1335,6 +1442,7 @@ private fun AuraWideSidebar(
     userAvatarSpec: String = "",
     userAvatarColorHex: String = "",
     profileBadgeColor: Color? = null,
+    activeDownloadCount: Int = 0,
     onSelectTab: (PrimaryTab) -> Unit,
     onOpenRankings: () -> Unit
 ) {
@@ -1343,7 +1451,7 @@ private fun AuraWideSidebar(
 
     BoxWithConstraints(
         modifier = Modifier
-            .width(224.dp)
+            .width(232.dp)
             .fillMaxHeight()
             .background(auraColors.surface1)
             .border(0.6.dp, auraColors.borderSubtle)
@@ -1365,20 +1473,35 @@ private fun AuraWideSidebar(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = if (compactHeight) 2.dp else 4.dp)
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.aura_logo),
-                    contentDescription = "AuraStream",
+                Box(
                     modifier = Modifier
-                        .size(if (compactHeight) 24.dp else 28.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                )
-                Spacer(modifier = Modifier.width(9.dp))
-                Text(
-                    text = "AuraStream",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = auraColors.textPrimary
-                )
+                        .size(if (compactHeight) 28.dp else 32.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(1.dp, auraColors.accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.aura_logo),
+                        contentDescription = "AuraStream",
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "AuraStream",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = auraColors.textPrimary
+                    )
+                    if (!compactHeight) {
+                        Text(
+                            text = "Short Drama Cinema",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = auraColors.textMuted
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(sectionGap))
@@ -1395,12 +1518,12 @@ private fun AuraWideSidebar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
                         .background(if (isSearchSelected) auraColors.accentSoft else auraColors.surface2)
                         .border(
                             width = if (isSearchSelected) 0.9.dp else 0.6.dp,
                             color = if (isSearchSelected) auraColors.accent.copy(alpha = 0.45f) else auraColors.borderSubtle,
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(14.dp)
                         )
                         .clickable { onSelectTab(PrimaryTab.SEARCH) }
                         .padding(horizontal = 12.dp, vertical = if (compactHeight) 8.dp else 10.dp)
@@ -1408,10 +1531,10 @@ private fun AuraWideSidebar(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Search,
+                        imageVector = if (isSearchSelected) Icons.Rounded.Search else Icons.Outlined.Search,
                         contentDescription = "Search",
                         tint = if (isSearchSelected) auraColors.accent else auraColors.textMuted,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
@@ -1426,33 +1549,38 @@ private fun AuraWideSidebar(
 
                 Spacer(modifier = Modifier.height(sectionGap))
 
+                val homeSelected = !isRankingsActive && activeTab == PrimaryTab.HOME
+                val categoriesSelected = !isRankingsActive && activeTab == PrimaryTab.CATEGORIES
+                val profileSelected = !isRankingsActive && activeTab == PrimaryTab.PROFILE
+
                 SidebarNavRow(
-                    icon = Icons.Default.Home,
+                    icon = if (homeSelected) Icons.Rounded.Home else Icons.Outlined.Home,
                     label = "Home",
-                    selected = !isRankingsActive && activeTab == PrimaryTab.HOME,
+                    selected = homeSelected,
                     compact = compactHeight,
                     testTag = "nav_tab_home",
                     onClick = { onSelectTab(PrimaryTab.HOME) }
                 )
                 SidebarNavRow(
-                    icon = Icons.Default.GridView,
+                    icon = if (categoriesSelected) Icons.Rounded.Explore else Icons.Outlined.Explore,
                     label = "Categories",
-                    selected = !isRankingsActive && activeTab == PrimaryTab.CATEGORIES,
+                    selected = categoriesSelected,
                     compact = compactHeight,
                     testTag = "nav_tab_categories",
                     onClick = { onSelectTab(PrimaryTab.CATEGORIES) }
                 )
                 SidebarNavRow(
-                    icon = Icons.Default.Person,
+                    icon = if (profileSelected) Icons.Rounded.Person else Icons.Outlined.Person,
                     label = "Profile",
-                    selected = !isRankingsActive && activeTab == PrimaryTab.PROFILE,
+                    selected = profileSelected,
                     badgeColor = profileBadgeColor,
+                    badgeCount = activeDownloadCount,
                     compact = compactHeight,
                     testTag = "nav_tab_profile",
                     onClick = { onSelectTab(PrimaryTab.PROFILE) }
                 )
                 SidebarNavRow(
-                    icon = Icons.Default.EmojiEvents,
+                    icon = if (isRankingsActive) Icons.Rounded.EmojiEvents else Icons.Outlined.EmojiEvents,
                     label = "Rankings",
                     selected = isRankingsActive,
                     compact = compactHeight,
@@ -1468,9 +1596,9 @@ private fun AuraWideSidebar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 50.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(auraColors.surface2.copy(alpha = 0.65f))
-                    .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(auraColors.surface2.copy(alpha = 0.72f))
+                    .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
                     .clickable { onSelectTab(PrimaryTab.PROFILE) }
                     .padding(horizontal = 10.dp, vertical = if (compactHeight) 6.dp else 8.dp)
                     .testTag("sidebar_user_footer"),
@@ -1511,6 +1639,7 @@ private fun SidebarNavRow(
     label: String,
     selected: Boolean,
     badgeColor: Color? = null,
+    badgeCount: Int = 0,
     compact: Boolean = false,
     testTag: String,
     onClick: () -> Unit
@@ -1519,43 +1648,60 @@ private fun SidebarNavRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = if (compact) 1.dp else 2.dp)
+            .padding(vertical = if (compact) 1.5.dp else 2.5.dp)
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(if (selected) auraColors.accentSoft else Color.Transparent)
             .border(
-                width = if (selected) 0.7.dp else 0.dp,
-                color = if (selected) auraColors.accent.copy(alpha = 0.35f) else Color.Transparent,
-                shape = RoundedCornerShape(10.dp)
+                width = if (selected) 0.8.dp else 0.dp,
+                color = if (selected) auraColors.accent.copy(alpha = 0.36f) else Color.Transparent,
+                shape = RoundedCornerShape(12.dp)
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = if (compact) 8.dp else 10.dp)
+            .padding(horizontal = 11.dp, vertical = if (compact) 8.dp else 10.dp)
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(contentAlignment = Alignment.TopEnd) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = if (selected) auraColors.accent else auraColors.textMuted,
-                modifier = Modifier.size(19.dp)
-            )
-            if (badgeColor != null) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) auraColors.accent else auraColors.textMuted,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) auraColors.textPrimary else auraColors.textSecondary,
+            modifier = Modifier.weight(1f)
+        )
+        if (badgeColor != null) {
+            if (badgeCount > 0) {
                 Box(
                     modifier = Modifier
-                        .offset(x = 3.dp, y = (-1).dp)
-                        .size(7.dp)
+                        .defaultMinSize(minWidth = 20.dp, minHeight = 18.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(badgeColor)
+                        .padding(horizontal = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
                         .clip(CircleShape)
                         .background(badgeColor)
                 )
             }
         }
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-            color = if (selected) auraColors.textPrimary else auraColors.textSecondary
-        )
     }
 }

@@ -1,0 +1,694 @@
+package com.aurastream.app.data
+
+import android.content.Context
+import android.os.Process
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Process-scoped background download continuation engine.
+ *
+ * When MainActivity / AuraViewModel is destroyed (e.g., user closes or swipes AuraStream from
+ * Recents while offline downloads are running), AuraViewModel hands active unpaused downloads off
+ * to this singleton runner instead of killing workers or stopping DownloadForegroundService.
+ *
+ * Runs with full unthrottled parallelism (isLivePlaybackActive = false), full Storage-Full Guard,
+ * interactive Pause / Resume / Cancel notification command handling, and durable vault commits on
+ * every completed episode. When the user reopens AuraStream, AuraViewModel reclaims the queue
+ * seamlessly with zero lost progress.
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+data class ReclaimedDownloadState(
+    val activeDownloads: Map<String, ActiveDownload>,
+    val qualities: Map<String, DownloadQuality>,
+    val playInfoCache: Map<String, PlayInfo>,
+    val queuePaused: Boolean
+)
+
+object BackgroundDownloadRunner {
+
+    private const val MAX_PARALLEL_BACKGROUND_DOWNLOADS = 2
+    private const val NOTIFICATION_THROTTLE_MS = 900L
+
+    private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateLock = Any()
+    private val vaultMutex = Mutex()
+    private val runnerEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var activeAccountKey: String = "default"
+
+    @Volatile
+    private var wifiOnly: Boolean = false
+
+    @Volatile
+    private var defaultQuality: DownloadQuality = DownloadQuality.HEVC
+
+    @Volatile
+    private var queuePaused: Boolean = false
+
+    @Volatile
+    private var commandCollectorJob: Job? = null
+
+    @Volatile
+    private var lastNotificationSyncMs: Long = 0L
+
+    private val activeItems = ConcurrentHashMap<String, ActiveDownload>()
+    private val qualityByKey = ConcurrentHashMap<String, DownloadQuality>()
+    private val cachedPlayInfoByKey = ConcurrentHashMap<String, PlayInfo>()
+    private val workerJobs = ConcurrentHashMap<String, Job>()
+    private val isTakingOver = AtomicBoolean(false)
+
+    fun hasActiveTasks(): Boolean {
+        synchronized(stateLock) {
+            return activeItems.values.any { !it.paused && it.failedReason == null } && !queuePaused
+        }
+    }
+
+    fun isRunningForAccount(accountKey: String): Boolean {
+        synchronized(stateLock) {
+            return activeAccountKey == accountKey && activeItems.isNotEmpty()
+        }
+    }
+
+    internal fun activeSnapshotForTesting(): Map<String, ActiveDownload> = HashMap(activeItems)
+
+    /**
+     * Takes over active unpaused downloads when AuraViewModel is cleared so exiting or swiping
+     * the app away from Recents never stops or throttles active offline downloads.
+     */
+    fun takeOver(
+        context: Context,
+        accountKey: String,
+        downloads: Map<String, ActiveDownload>,
+        qualities: Map<String, DownloadQuality>,
+        playInfoCache: Map<String, PlayInfo>,
+        wifiOnlyDownload: Boolean,
+        fallbackQuality: DownloadQuality
+    ): Boolean {
+        val runnable = downloads.filterValues { !it.paused && it.failedReason == null }
+        if (runnable.isEmpty()) return false
+
+        val ctx = context.applicationContext
+        val previousJobs: List<Job>
+        synchronized(stateLock) {
+            runnerEpoch.incrementAndGet()
+            previousJobs = workerJobs.values.toList()
+            workerJobs.clear()
+            activeItems.clear()
+            qualityByKey.clear()
+            cachedPlayInfoByKey.clear()
+
+            appContext = ctx
+            activeAccountKey = accountKey
+            wifiOnly = wifiOnlyDownload
+            defaultQuality = fallbackQuality
+            queuePaused = false
+            lastNotificationSyncMs = 0L
+
+            downloads.forEach { (k, v) ->
+                activeItems[k] = v.copy(isActivelyDownloading = false, speedBytesPerSec = 0L)
+            }
+            qualities.forEach { (k, q) -> qualityByKey[k] = q }
+            playInfoCache.forEach { (k, info) ->
+                if (downloads.containsKey(k)) {
+                    cachedPlayInfoByKey[k] = info
+                }
+            }
+        }
+        previousJobs.forEach { it.cancel() }
+
+        // Background downloads are no longer competing with foreground video playback:
+        // unlock full HLS worker permits (8) and parallel MP4 range parts (6).
+        AuraApiClient.isLivePlaybackActive = false
+        isTakingOver.set(true)
+        DownloadForegroundService.clearForegroundStartCooldown()
+        ensureCommandCollector()
+        syncNotification(force = true)
+        scheduleNextWorkers()
+        return true
+    }
+
+    /**
+     * Called by AuraViewModel during initialization when the user reopens the app.
+     * Atomically captures live background progress/qualities/PlayInfo and invalidates the
+     * background runner epoch so no delayed async persist can overwrite newer ViewModel state.
+     */
+    fun reclaimForViewModel(accountKey: String): ReclaimedDownloadState? {
+        val jobsToCancel: List<Job>
+        val collectorToCancel: Job?
+        val reclaimed: ReclaimedDownloadState?
+        synchronized(stateLock) {
+            if (activeAccountKey != accountKey && activeItems.isEmpty() && workerJobs.isEmpty()) {
+                return null
+            }
+            runnerEpoch.incrementAndGet()
+            reclaimed = if (activeAccountKey == accountKey && activeItems.isNotEmpty()) {
+                ReclaimedDownloadState(
+                    activeDownloads = activeItems.mapValues { (_, v) ->
+                        v.copy(isActivelyDownloading = false, speedBytesPerSec = 0L)
+                    },
+                    qualities = HashMap(qualityByKey),
+                    playInfoCache = HashMap(cachedPlayInfoByKey),
+                    queuePaused = queuePaused
+                )
+            } else {
+                null
+            }
+            jobsToCancel = workerJobs.values.toList()
+            workerJobs.clear()
+            activeItems.clear()
+            qualityByKey.clear()
+            cachedPlayInfoByKey.clear()
+            queuePaused = false
+            collectorToCancel = commandCollectorJob
+            commandCollectorJob = null
+        }
+        isTakingOver.set(false)
+        collectorToCancel?.cancel()
+        jobsToCancel.forEach { it.cancel() }
+        return reclaimed
+    }
+
+    /**
+     * Stops all background continuation downloads (e.g., on explicit sign-out or notification Cancel).
+     */
+    fun stopAll(context: Context? = null) {
+        val ctx = context?.applicationContext ?: appContext
+        val jobsToCancel: List<Job>
+        val collectorToCancel: Job?
+        synchronized(stateLock) {
+            runnerEpoch.incrementAndGet()
+            jobsToCancel = workerJobs.values.toList()
+            workerJobs.clear()
+            activeItems.clear()
+            qualityByKey.clear()
+            cachedPlayInfoByKey.clear()
+            queuePaused = false
+            collectorToCancel = commandCollectorJob
+            commandCollectorJob = null
+        }
+        isTakingOver.set(false)
+        collectorToCancel?.cancel()
+        jobsToCancel.forEach { it.cancel() }
+        if (ctx != null) {
+            DownloadForegroundService.sync(ctx, emptyMap())
+        }
+    }
+
+    private fun ensureCommandCollector() {
+        synchronized(stateLock) {
+            if (commandCollectorJob?.isActive == true) return
+            commandCollectorJob = runnerScope.launch {
+                DownloadForegroundService.commands.collect { command ->
+                    if (!isTakingOver.get()) return@collect
+                    when (command) {
+                        DownloadNotificationCommand.PAUSE_ALL -> pauseAllFromNotification()
+                        DownloadNotificationCommand.RESUME_ALL -> resumeAllFromNotification()
+                        DownloadNotificationCommand.CANCEL_ALL -> cancelAllFromNotification()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pauseAllFromNotification() {
+        val jobsToCancel: List<Job>
+        synchronized(stateLock) {
+            queuePaused = true
+            jobsToCancel = workerJobs.values.toList()
+            workerJobs.clear()
+            activeItems.keys.toList().forEach { k ->
+                activeItems[k]?.let { cur ->
+                    activeItems[k] = cur.copy(
+                        paused = true,
+                        isActivelyDownloading = false,
+                        speedBytesPerSec = 0L,
+                        waitingReason = null
+                    )
+                }
+            }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        persistQueueStateAsync(completedEpisode = null)
+        syncNotification(force = true)
+    }
+
+    private fun resumeAllFromNotification() {
+        val ctx = appContext ?: return
+        val repo = AuraRepository(ctx, accountKey = activeAccountKey)
+        if (!repo.hasEnoughStorageForDownload()) {
+            syncNotification(force = true)
+            return
+        }
+        synchronized(stateLock) {
+            queuePaused = false
+            activeItems.keys.toList().forEach { k ->
+                activeItems[k]?.let { cur ->
+                    activeItems[k] = cur.copy(
+                        paused = false,
+                        failedReason = null,
+                        waitingReason = null
+                    )
+                }
+            }
+        }
+        persistQueueStateAsync(completedEpisode = null)
+        syncNotification(force = true)
+        scheduleNextWorkers()
+    }
+
+    private fun cancelAllFromNotification() {
+        val ctx = appContext
+        val account = activeAccountKey
+        val itemsToDelete = synchronized(stateLock) { activeItems.values.toList() }
+        stopAll(ctx)
+        if (ctx != null) {
+            runnerScope.launch {
+                vaultMutex.withLock {
+                    runCatching {
+                        val repo = AuraRepository(ctx, accountKey = account)
+                        val baseDir = repo.offlineMediaDir()
+                        itemsToDelete.forEach { item ->
+                            runCatching { File(baseDir, "${item.videoId}_ep${item.epNum}").deleteRecursively() }
+                        }
+                        repo.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { vault ->
+                            vault.copy(pendingDownloads = emptyList())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleNextWorkers() {
+        val ctx = appContext ?: return
+        val repo = AuraRepository(ctx, accountKey = activeAccountKey)
+        val toStart = mutableListOf<Pair<ActiveDownload, Job>>()
+        synchronized(stateLock) {
+            if (queuePaused) return
+            workerJobs.entries.removeAll { it.value.isCompleted || it.value.isCancelled }
+            val slots = (MAX_PARALLEL_BACKGROUND_DOWNLOADS - workerJobs.size).coerceAtLeast(0)
+            if (slots <= 0) return
+
+            val candidates = activeItems.values
+                .filter { !it.paused && it.failedReason == null && !workerJobs.containsKey(it.key) }
+                .sortedWith(compareBy<ActiveDownload> { it.videoId }.thenBy { it.epNum })
+                .take(slots)
+
+            if (candidates.isEmpty()) {
+                if (workerJobs.isEmpty() && activeItems.values.none { !it.paused && it.failedReason == null }) {
+                    // All runnable tasks finished; release runner cleanly if queue is empty
+                    if (activeItems.isEmpty()) {
+                        isTakingOver.set(false)
+                        commandCollectorJob?.cancel()
+                        commandCollectorJob = null
+                    }
+                }
+                return
+            }
+
+            if (!repo.hasEnoughStorageForDownload()) {
+                queuePaused = true
+                val freeText = AuraApiClient.formatBytes(repo.availableStorageBytes())
+                val firstKey = candidates.first().key
+                activeItems.keys.toList().forEach { k ->
+                    activeItems[k]?.let { cur ->
+                        activeItems[k] = cur.copy(
+                            paused = true,
+                            isActivelyDownloading = false,
+                            speedBytesPerSec = 0L,
+                            failedReason = if (k == firstKey) "Storage full ($freeText free)" else cur.failedReason,
+                            waitingReason = null
+                        )
+                    }
+                }
+                persistQueueStateAsync(completedEpisode = null)
+                syncNotification(force = true)
+                return
+            }
+
+            for (item in candidates) {
+                val job = launchWorkerLocked(ctx, repo, item)
+                workerJobs[item.key] = job
+                toStart.add(item to job)
+            }
+        }
+
+        if (toStart.isNotEmpty()) {
+            toStart.forEach { (item, _) ->
+                activeItems[item.key]?.let { cur ->
+                    activeItems[item.key] = cur.copy(
+                        isActivelyDownloading = true,
+                        paused = false,
+                        failedReason = null,
+                        waitingReason = null
+                    )
+                }
+            }
+            syncNotification(force = true)
+            toStart.forEach { (_, job) -> job.start() }
+        }
+    }
+
+    private fun launchWorkerLocked(
+        ctx: Context,
+        repo: AuraRepository,
+        item: ActiveDownload
+    ): Job = runnerScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+        val selfJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+        val workerEpoch = runnerEpoch.get()
+        val key = item.key
+        val chosenQuality = qualityByKey[key] ?: defaultQuality
+        val qualityLabel = when (chosenQuality) {
+            DownloadQuality.HEVC -> "HEVC HD"
+            DownloadQuality.STANDARD -> "Standard HD"
+            DownloadQuality.AUTO -> if (AuraApiClient.preferHevc) "Auto (HEVC)" else "Auto HD"
+        }
+        val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
+        try {
+            if (!repo.hasEnoughStorageForDownload()) {
+                throw StorageFullException(
+                    freeBytes = repo.availableStorageBytes(),
+                    requiredBytes = AuraRepository.MIN_FREE_STORAGE_RESERVE_BYTES,
+                    message = "Storage full (${AuraApiClient.formatBytes(repo.availableStorageBytes())} free)"
+                )
+            }
+            val cached = cachedPlayInfoByKey[key]
+            val playInfo = cached ?: AuraApiClient.fetchPlayInfo(item.videoId, item.epNum, forceRefresh = false)
+                ?: throw IllegalStateException("Episode stream unavailable")
+            val primaryUrl = resolveStreamUrl(playInfo, chosenQuality)
+            if (primaryUrl.isBlank()) throw IllegalStateException("Episode stream URL missing")
+
+            val targetDir = File(repo.offlineMediaDir(), "${item.videoId}_ep${item.epNum}")
+            val canUseNet: () -> Boolean = {
+                repo.refreshNetworkStatusNow()
+                repo.isNetworkAvailable() && (!wifiOnly || repo.isOnWifi())
+            }
+            val netWaitReason: () -> String? = {
+                repo.refreshNetworkStatusNow()
+                when {
+                    !repo.isNetworkAvailable() -> "Waiting for internet"
+                    wifiOnly && !repo.isOnWifi() -> "Waiting for Wi-Fi"
+                    else -> null
+                }
+            }
+
+            val (savedFile, totalBytes) = AuraApiClient.downloadEpisodeMedia(
+                streamUrl = primaryUrl,
+                headers = playInfo.headers,
+                targetDir = targetDir,
+                appContext = ctx,
+                isPaused = { queuePaused || activeItems[key]?.paused == true },
+                shouldYieldSlot = { !isTakingOver.get() },
+                canUseNetwork = canUseNet,
+                networkWaitReason = netWaitReason,
+                waitSignal = networkWakeFlow,
+                onWaitingChanged = { reason ->
+                    activeItems[key]?.let { cur ->
+                        activeItems[key] = cur.copy(
+                            waitingReason = reason,
+                            speedBytesPerSec = if (reason != null) 0L else cur.speedBytesPerSec
+                        )
+                    }
+                    syncNotification(force = true)
+                },
+                onProgress = { downloaded, total, percent, speed ->
+                    activeItems[key]?.let { cur ->
+                        activeItems[key] = cur.copy(
+                            downloadedBytes = downloaded,
+                            totalBytes = total.coerceAtLeast(downloaded),
+                            progressPercent = percent.coerceIn(0, 99),
+                            speedBytesPerSec = speed.coerceAtLeast(0L),
+                            isActivelyDownloading = true,
+                            waitingReason = null
+                        )
+                    }
+                    syncNotification(force = false)
+                }
+            )
+
+            val finalUri = "file://${savedFile.absolutePath}"
+            if (!AuraRepository.isOfflineMediaPlayable(finalUri)) {
+                throw IllegalStateException("Downloaded episode file failed verification")
+            }
+
+            val hasInstantCachedCc = runCatching {
+                VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                    context = ctx,
+                    videoId = item.videoId,
+                    epNum = item.epNum,
+                    offlineEpisodeDir = targetDir
+                ) || VoiceSubtitleEngine.offlineSubtitleFile(targetDir).let { it.isFile && it.length() > 12L }
+            }.getOrDefault(false)
+
+            val cleanTitle = item.title.substringBefore(" - EP").ifBlank { item.title }
+            val completed = OfflineEpisode(
+                videoId = item.videoId,
+                epNum = item.epNum,
+                title = cleanTitle,
+                epTitle = "Episode ${item.epNum}",
+                cover = item.cover,
+                videoUrl = finalUri,
+                sizeBytes = totalBytes.coerceAtLeast(savedFile.length()),
+                quality = qualityLabel,
+                downloadedAt = System.currentTimeMillis(),
+                hasOfflineSubtitles = hasInstantCachedCc
+            )
+            synchronized(stateLock) {
+                activeItems.remove(key)
+                qualityByKey.remove(key)
+                cachedPlayInfoByKey.remove(key)
+                if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+            }
+            persistQueueStateBlocking(completedEpisode = completed)
+            // Run permanent local thumbnail extraction AND parallel offline English CC generation
+            // completely off the download worker slot so the next queued episode starts immediately.
+            OfflineMediaPipeline.enqueuePostDownload(
+                context = ctx,
+                accountKey = activeAccountKey,
+                offlineMediaRoot = repo.offlineMediaDir(),
+                episode = completed,
+                offlineEpisodeDir = targetDir,
+                allowAiGeneration = true
+            )
+            syncNotification(force = true)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: AuraApiClient.DownloadSlotYieldedException) {
+            synchronized(stateLock) {
+                if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+                activeItems[key]?.let { cur ->
+                    activeItems[key] = cur.copy(isActivelyDownloading = false, speedBytesPerSec = 0L)
+                }
+            }
+            syncNotification(force = true)
+        } catch (e: Throwable) {
+            if (AuraRepository.isStorageFullException(e)) {
+                val free = (e as? StorageFullException)?.freeBytes ?: repo.availableStorageBytes()
+                val freeText = AuraApiClient.formatBytes(free)
+                val otherJobs: List<Job>
+                synchronized(stateLock) {
+                    queuePaused = true
+                    otherJobs = workerJobs.filterKeys { it != key }.values.toList()
+                    workerJobs.clear()
+                    activeItems.keys.toList().forEach { k ->
+                        activeItems[k]?.let { cur ->
+                            activeItems[k] = cur.copy(
+                                paused = true,
+                                isActivelyDownloading = false,
+                                speedBytesPerSec = 0L,
+                                waitingReason = null,
+                                failedReason = if (k == key) "Storage full ($freeText free)" else cur.failedReason
+                            )
+                        }
+                    }
+                }
+                otherJobs.forEach { it.cancel() }
+                persistQueueStateBlocking(completedEpisode = null)
+                syncNotification(force = true)
+            } else {
+                val nextRetry = (activeItems[key]?.retryCount ?: 0) + 1
+                val maxRetries = (activeItems[key]?.maxRetries ?: 5).coerceAtLeast(1)
+                if (nextRetry <= maxRetries && isTakingOver.get() && !queuePaused) {
+                    synchronized(stateLock) {
+                        activeItems[key]?.let { cur ->
+                            activeItems[key] = cur.copy(
+                                isActivelyDownloading = false,
+                                speedBytesPerSec = 0L,
+                                retryCount = nextRetry,
+                                waitingReason = "Retry $nextRetry/$maxRetries"
+                            )
+                        }
+                    }
+                    syncNotification(force = true)
+                    delay(2_000L * nextRetry)
+                } else {
+                    synchronized(stateLock) {
+                        if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+                        activeItems[key]?.let { cur ->
+                            activeItems[key] = cur.copy(
+                                isActivelyDownloading = false,
+                                speedBytesPerSec = 0L,
+                                waitingReason = null,
+                                failedReason = e.message?.take(80).orEmpty().ifBlank { "Download failed" }
+                            )
+                        }
+                    }
+                    persistQueueStateBlocking(completedEpisode = null)
+                    syncNotification(force = true)
+                }
+            }
+        } finally {
+            if (prevPriority != null) {
+                runCatching { Process.setThreadPriority(prevPriority) }
+            }
+            val stillOwnerEpoch = synchronized(stateLock) {
+                if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+                runnerEpoch.get() == workerEpoch
+            }
+            if (stillOwnerEpoch && isTakingOver.get() && !queuePaused) {
+                scheduleNextWorkers()
+            }
+            val finalizeTuple = synchronized(stateLock) {
+                if (runnerEpoch.get() == workerEpoch &&
+                    activeItems.isEmpty() &&
+                    workerJobs.isEmpty() &&
+                    isTakingOver.compareAndSet(true, false)
+                ) {
+                    val collector = commandCollectorJob
+                    commandCollectorJob = null
+                    Triple(appContext, activeAccountKey, wifiOnly to collector)
+                } else {
+                    null
+                }
+            }
+            if (finalizeTuple != null) {
+                val (finishedCtx, finishedAccount, wifiAndCollector) = finalizeTuple
+                val (finishedWifiOnly, collectorToCancel) = wifiAndCollector
+                collectorToCancel?.cancel()
+                if (finishedCtx != null) {
+                    runCatching {
+                        val repo = AuraRepository(finishedCtx, accountKey = finishedAccount)
+                        val persisted = repo.loadVaultState(verifyOfflineFiles = false)
+                        val missingCc = persisted.offlineEpisodes.filter { !it.hasOfflineSubtitles }
+                        if (missingCc.isNotEmpty()) {
+                            repo.refreshNetworkStatusNow()
+                            val isOnline = repo.isNetworkAvailable()
+                            val allowAi = isOnline && (!finishedWifiOnly || repo.isOnWifi())
+                            OfflineMediaPipeline.backfillOfflineEpisodes(
+                                context = finishedCtx,
+                                accountKey = finishedAccount,
+                                offlineMediaRoot = repo.offlineMediaDir(),
+                                episodes = missingCc,
+                                allowNetworkForCovers = isOnline,
+                                allowParallelCc = true,
+                                allowAiGeneration = allowAi
+                            )
+                        }
+                    }
+                    DownloadForegroundService.sync(finishedCtx, emptyMap())
+                }
+            }
+        }
+    }
+
+    private fun resolveStreamUrl(playInfo: PlayInfo, quality: DownloadQuality): String {
+        val hevc = playInfo.videoUrlHevc.trim()
+        val std = playInfo.videoUrl.trim()
+        val fallback = playInfo.fallbackVideoUrl.trim()
+        return when (quality) {
+            DownloadQuality.HEVC -> hevc.ifBlank { std }.ifBlank { fallback }
+            DownloadQuality.STANDARD -> std.ifBlank { hevc }.ifBlank { fallback }
+            DownloadQuality.AUTO -> if (AuraApiClient.preferHevc) {
+                hevc.ifBlank { std }.ifBlank { fallback }
+            } else {
+                std.ifBlank { hevc }.ifBlank { fallback }
+            }
+        }
+    }
+
+    private fun syncNotification(force: Boolean) {
+        val ctx = appContext ?: return
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastNotificationSyncMs) in 0L until NOTIFICATION_THROTTLE_MS) {
+            return
+        }
+        lastNotificationSyncMs = now
+        val snapshot = HashMap(activeItems)
+        DownloadForegroundService.sync(ctx, snapshot)
+    }
+
+    private fun persistQueueStateAsync(completedEpisode: OfflineEpisode?) {
+        runnerScope.launch {
+            persistQueueStateBlocking(completedEpisode)
+        }
+    }
+
+    private suspend fun persistQueueStateBlocking(completedEpisode: OfflineEpisode?) {
+        val epochAtCapture = runnerEpoch.get()
+        val ctx = appContext ?: return
+        val account = activeAccountKey
+        val pendingSnapshot = activeItems.values.map { dl ->
+            val isPaused = dl.paused || queuePaused
+            PendingDownloadTask(
+                videoId = dl.videoId,
+                epNum = dl.epNum,
+                title = dl.title.substringBefore(" - EP").ifBlank { dl.title },
+                cover = dl.cover,
+                qualityName = (qualityByKey[dl.key] ?: defaultQuality).name,
+                paused = isPaused,
+                userPaused = isPaused,
+                failedReason = dl.failedReason,
+                downloadedBytes = dl.downloadedBytes,
+                totalBytes = dl.totalBytes
+            )
+        }
+        vaultMutex.withLock {
+            // Skip stale background writes if ViewModel already reclaimed or stopped this runner epoch
+            // unless we are committing an already-completed offline episode on disk.
+            val epochChanged = runnerEpoch.get() != epochAtCapture
+            if (epochChanged && completedEpisode == null) return@withLock
+            runCatching {
+                val repo = AuraRepository(ctx, accountKey = account)
+                repo.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { current ->
+                    val updatedOffline = if (completedEpisode != null) {
+                        (current.offlineEpisodes.filterNot {
+                            it.videoId == completedEpisode.videoId && it.epNum == completedEpisode.epNum
+                        } + completedEpisode)
+                    } else {
+                        current.offlineEpisodes
+                    }
+                    val nextPending = if (epochChanged) {
+                        current.pendingDownloads.filterNot {
+                            completedEpisode != null && it.videoId == completedEpisode.videoId && it.epNum == completedEpisode.epNum
+                        }
+                    } else {
+                        pendingSnapshot
+                    }
+                    current.copy(
+                        offlineEpisodes = updatedOffline,
+                        pendingDownloads = nextPending
+                    )
+                }
+            }
+        }
+    }
+}

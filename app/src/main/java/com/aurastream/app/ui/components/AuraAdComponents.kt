@@ -118,6 +118,7 @@ import com.aurastream.app.data.ForcedAdBreakState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import kotlinx.coroutines.delay
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 private data class StartupGuidanceTip(
@@ -654,13 +655,13 @@ private fun AdsterraWebBannerCard(
     val baseUrl = remember { com.aurastream.app.data.AppUpdater.OFFICIAL_APP_STORE_URL }
 
     LaunchedEffect(placementKey, provider) {
-        val fp = android.os.Build.FINGERPRINT.lowercase()
-        val hw = android.os.Build.HARDWARE.lowercase()
-        val prod = android.os.Build.PRODUCT.lowercase()
-        val model = android.os.Build.MODEL.lowercase()
-        val board = android.os.Build.BOARD.lowercase()
-        val device = android.os.Build.DEVICE.lowercase()
-        val abis = android.os.Build.SUPPORTED_ABIS.map { it.lowercase() }
+        val fp = android.os.Build.FINGERPRINT.lowercase(Locale.ROOT)
+        val hw = android.os.Build.HARDWARE.lowercase(Locale.ROOT)
+        val prod = android.os.Build.PRODUCT.lowercase(Locale.ROOT)
+        val model = android.os.Build.MODEL.lowercase(Locale.ROOT)
+        val board = android.os.Build.BOARD.lowercase(Locale.ROOT)
+        val device = android.os.Build.DEVICE.lowercase(Locale.ROOT)
+        val abis = android.os.Build.SUPPORTED_ABIS.map { it.lowercase(Locale.ROOT) }
         val emuSignals = listOf(
             "generic", "emulator", "ranchu", "goldfish", "sdk_gphone",
             "cutf", "cuttlefish", "vsoc", "vbox", "andy", "aosp_cf"
@@ -824,7 +825,7 @@ private fun AdsterraWebBannerCard(
                         if (targetUrl.isBlank() || targetUrl.startsWith("about:", ignoreCase = true)) {
                             return false
                         }
-                        val lowerUrl = targetUrl.lowercase()
+                        val lowerUrl = targetUrl.lowercase(Locale.ROOT)
                         if (lowerUrl.startsWith("javascript:") ||
                             lowerUrl.startsWith("file:") ||
                             lowerUrl.startsWith("data:") ||

@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -231,7 +232,7 @@ fun SettingsScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .heightIn(min = 48.dp)
-                                            .testTag("theme_pref_${pref.name.lowercase()}")
+                                            .testTag("theme_pref_${pref.name.lowercase(Locale.ROOT)}")
                                     ) {
                                         Box(
                                             contentAlignment = Alignment.Center,
@@ -426,7 +427,7 @@ fun SettingsScreen(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .heightIn(min = 48.dp)
-                                                    .testTag("settings_cc_style_${styleOption.name.lowercase()}")
+                                                    .testTag("settings_cc_style_${styleOption.name.lowercase(Locale.ROOT)}")
                                             ) {
                                                 Box(contentAlignment = Alignment.Center) {
                                                     Text(
@@ -991,7 +992,7 @@ fun SettingsScreen(
                             icon = Icons.Default.Lock,
                             title = "App Lock",
                             subtitle = if (lockConfig.isEnabled) {
-                                "On · Locks ${lockConfig.lockTimeout.label.lowercase()}"
+                                "On · Locks ${lockConfig.lockTimeout.label.lowercase(Locale.ROOT)}"
                             } else {
                                 "Unlock AuraStream with phone lock or PIN"
                             },
@@ -1099,7 +1100,7 @@ fun SettingsScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .heightIn(min = 48.dp)
-                                                .testTag("lock_timeout_${timeoutOpt.name.lowercase()}")
+                                                .testTag("lock_timeout_${timeoutOpt.name.lowercase(Locale.ROOT)}")
                                         ) {
                                             Box(
                                                 contentAlignment = Alignment.Center,

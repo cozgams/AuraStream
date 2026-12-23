@@ -53,35 +53,49 @@ object DeviceMemoryProfile {
 
     fun buildBudget(isLowRamFlag: Boolean, totalRamMb: Long): MemoryBudget {
         val lowRam = isLowRamFlag || totalRamMb <= 3584L
-        return if (lowRam) {
-            MemoryBudget(
+        val highRam = !lowRam && totalRamMb >= 6144L
+        return when {
+            lowRam -> MemoryBudget(
                 isLowRamDevice = true,
                 totalRamMb = totalRamMb,
-                coverCacheBytes = 8 * 1024 * 1024,
+                coverCacheBytes = 10 * 1024 * 1024,
                 coverMaxDimensionPx = 480,
                 playerMinBufferMs = 8_000,
-                playerMaxBufferMs = 16_000,
-                playerBufferForPlaybackMs = 500,
-                playerBufferForRebufferMs = 1_800,
+                playerMaxBufferMs = 18_000,
+                playerBufferForPlaybackMs = 450,
+                playerBufferForRebufferMs = 1_600,
                 playerBackBufferMs = 2_500,
                 playerTargetBufferBytes = 12 * 1024 * 1024,
                 maxConcurrentDownloads = 1,
-                maxVideoCacheEntries = 20
+                maxVideoCacheEntries = 24
             )
-        } else {
-            MemoryBudget(
+            highRam -> MemoryBudget(
                 isLowRamDevice = false,
                 totalRamMb = totalRamMb,
-                coverCacheBytes = 16 * 1024 * 1024,
+                coverCacheBytes = 36 * 1024 * 1024,
                 coverMaxDimensionPx = 720,
-                playerMinBufferMs = 12_000,
-                playerMaxBufferMs = 32_000,
-                playerBufferForPlaybackMs = 500,
-                playerBufferForRebufferMs = 2_200,
+                playerMinBufferMs = 15_000,
+                playerMaxBufferMs = 40_000,
+                playerBufferForPlaybackMs = 350,
+                playerBufferForRebufferMs = 1_500,
+                playerBackBufferMs = 6_000,
+                playerTargetBufferBytes = 32 * 1024 * 1024,
+                maxConcurrentDownloads = 2,
+                maxVideoCacheEntries = 64
+            )
+            else -> MemoryBudget(
+                isLowRamDevice = false,
+                totalRamMb = totalRamMb,
+                coverCacheBytes = 24 * 1024 * 1024,
+                coverMaxDimensionPx = 720,
+                playerMinBufferMs = 14_000,
+                playerMaxBufferMs = 36_000,
+                playerBufferForPlaybackMs = 350,
+                playerBufferForRebufferMs = 1_500,
                 playerBackBufferMs = 5_000,
                 playerTargetBufferBytes = 28 * 1024 * 1024,
                 maxConcurrentDownloads = 2,
-                maxVideoCacheEntries = 40
+                maxVideoCacheEntries = 52
             )
         }
     }

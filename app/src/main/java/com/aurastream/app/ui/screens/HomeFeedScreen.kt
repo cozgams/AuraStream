@@ -93,6 +93,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import java.util.Locale
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -1244,7 +1245,7 @@ fun HomeFeedScreen(
                                                 }
                                             }
                                             .padding(horizontal = 4.dp)
-                                            .testTag("home_filter_${filterOption.name.lowercase()}"),
+                                            .testTag("home_filter_${filterOption.name.lowercase(Locale.ROOT)}"),
                                         verticalArrangement = Arrangement.Center
                                     ) {
                                         Text(

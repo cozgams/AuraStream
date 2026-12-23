@@ -9,6 +9,7 @@ import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DownloadQuality
 import com.aurastream.app.data.OfflineEpisode
+import com.aurastream.app.data.OfflineMediaPipeline
 import com.aurastream.app.data.PlayInfo
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.StorageFullException
@@ -75,6 +76,7 @@ internal fun AuraViewModel.deleteOfflineEpisodesImpl(keys: Set<Pair<Int, Int>>) 
     removedStrKeys.forEach { k ->
         autoQueuedNextKeys.remove(k)
     }
+    OfflineMediaPipeline.cancelForKeys(removedStrKeys)
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(removedStrKeys)
     keys.forEach { (vId, ep) -> VoiceSubtitleEngine.evictFromMemory(vId, ep) }
     _uiState.update { state ->
@@ -941,80 +943,13 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
             var hasBundledOfflineCc = false
             val appCtxForCc = repository.appContext
             if (appCtxForCc != null) {
+                // Instant (<5ms) offline copy if subtitles are already cached locally; never stall the download slot!
                 hasBundledOfflineCc = VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
                     context = appCtxForCc,
                     videoId = video.id,
                     epNum = epNum,
                     offlineEpisodeDir = targetDir
-                )
-                if (!hasBundledOfflineCc && canUseDownloadNetwork()) {
-                    // Tier 2 fast path: check shared Firebase cloud subtitles before starting AI extraction.
-                    val cloudTrack = try {
-                        VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                            context = appCtxForCc,
-                            videoId = video.id,
-                            epNum = epNum,
-                            offlineEpisodeDir = targetDir
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
-                        _uiState.update { st ->
-                            st.copy(
-                                subtitleTracks = boundedMapPut(
-                                    st.subtitleTracks,
-                                    key,
-                                    cloudTrack,
-                                    24
-                                )
-                            )
-                        }
-                        hasBundledOfflineCc = VoiceSubtitleEngine.offlineSubtitleFile(targetDir).exists()
-                    }
-                }
-                if (!hasBundledOfflineCc && canUseDownloadNetwork()) {
-                    updateActiveDownloadItem(key) { cur ->
-                        cur.copy(
-                            progressPercent = 99,
-                            waitingReason = "Generating English CC...",
-                            speedBytesPerSec = 0L,
-                            isActivelyDownloading = true
-                        )
-                    }
-                    syncBackgroundServiceNotification(_uiState.value)
-                    try {
-                        val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
-                            context = appCtxForCc,
-                            videoId = video.id,
-                            epNum = epNum,
-                            mediaUrl = localUrl,
-                            offlineEpisodeDir = targetDir,
-                            forceRegenerate = false
-                        ) { progressTrack ->
-                            if (progressTrack.cues.isNotEmpty()) {
-                                _uiState.update { st ->
-                                    st.copy(
-                                        subtitleTracks = boundedMapPut(
-                                            st.subtitleTracks,
-                                            key,
-                                            progressTrack,
-                                            24
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                        hasBundledOfflineCc = generatedTrack.cues.isNotEmpty() &&
-                            VoiceSubtitleEngine.offlineSubtitleFile(targetDir).exists()
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        hasBundledOfflineCc = VoiceSubtitleEngine.offlineSubtitleFile(targetDir).exists()
-                    }
-                }
+                ) || VoiceSubtitleEngine.offlineSubtitleFile(targetDir).let { it.isFile && it.length() > 12L }
             }
 
             val snapAfter = _uiState.value
@@ -1062,10 +997,17 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
             lastWorkerProgressMs.remove(key)
             syncBackgroundServiceNotification(_uiState.value)
             saveLocalOnly()
-            if (finalCover.isNotBlank() && repository.isNetworkAvailable() && AesImageDecryptor.getCachedBitmap(finalCover) == null) {
-                viewModelScope.launch(Dispatchers.IO) {
-                    AesImageDecryptor.loadBitmap(finalCover, requestedMaxDimPx = 480)
-                }
+            // Launch permanent offline thumbnail capture/frame extraction AND parallel English CC generation
+            // decoupled from the download worker slot so the next queued episode downloads at full speed simultaneously.
+            if (appCtxForCc != null) {
+                OfflineMediaPipeline.enqueuePostDownload(
+                    context = appCtxForCc,
+                    accountKey = repository.activeAccountKey,
+                    offlineMediaRoot = repository.offlineMediaDir(),
+                    episode = completed,
+                    offlineEpisodeDir = targetDir,
+                    allowAiGeneration = true
+                )
             }
             showToast("Downloaded $finalTitle EP $epNum (${api.formatBytes(totalBytes)})")
         } catch (_: AuraApiClient.DownloadSlotYieldedException) {
@@ -1743,6 +1685,7 @@ internal fun AuraViewModel.cancelOfflineSubtitleJobsImpl(keys: Set<String>): Lis
 internal fun AuraViewModel.deleteOfflineEpisodeImpl(videoId: Int, epNum: Int, silent: Boolean = false) {
     val strKey = "$videoId:$epNum"
     autoQueuedNextKeys.remove(strKey)
+    OfflineMediaPipeline.cancelForKeys(setOf(strKey))
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(setOf(strKey))
     VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
     _uiState.update { state ->
@@ -1796,6 +1739,7 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
     toDeleteKeys.forEach { key ->
         autoQueuedNextKeys.remove(key)
     }
+    OfflineMediaPipeline.cancelForKeys(toDeleteKeys)
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(toDeleteKeys)
     toDeleteEps.forEach { epNum -> VoiceSubtitleEngine.evictFromMemory(videoId, epNum) }
     _uiState.update { state ->
@@ -1820,6 +1764,7 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
                 runCatching { File(baseDir, "${videoId}_ep$epNum").deleteRecursively() }
             }
         }
+        OfflineMediaPipeline.deleteSeriesCover(baseDir, videoId)
         if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
     }
     syncBackgroundServiceNotification(_uiState.value)
@@ -1843,6 +1788,7 @@ internal fun AuraViewModel.clearAllOfflineDownloadsImpl() {
         offlineSnapshot.map { "${it.videoId}:${it.epNum}" } +
             offlineBundleTracks.map { "${it.videoId}:${it.epNum}" }
         ).toSet()
+    OfflineMediaPipeline.cancelAll()
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(offlineKeys)
     offlineSnapshot.forEach { ep -> VoiceSubtitleEngine.evictFromMemory(ep.videoId, ep.epNum) }
     offlineBundleTracks.forEach { track -> VoiceSubtitleEngine.evictFromMemory(track.videoId, track.epNum) }
@@ -1883,6 +1829,7 @@ internal fun AuraViewModel.clearAllOfflineDownloadsImpl() {
                 }
             }
         }
+        OfflineMediaPipeline.clearAllCovers(baseDir)
         if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
     }
     syncBackgroundServiceNotification(_uiState.value)

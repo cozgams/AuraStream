@@ -18,11 +18,15 @@ import com.aurastream.app.ui.screens.CcLayoutDraft
 import com.aurastream.app.ui.screens.CcOrientationProfile
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
+import com.aurastream.app.data.parsePostItemJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -321,11 +325,18 @@ class CcAccuracyAndSyncTest {
     fun shortHlsEpisodeUnder155SecondsExtractsInSingleFullPass() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val workDir = File(context.cacheDir, "single_pass_hls_${System.nanoTime()}").apply { mkdirs() }
-        val adts = ByteArray(2048) { 0x55 }
-        adts[0] = 0xFF.toByte()
-        adts[1] = 0xF1.toByte()
-        adts[2] = 0x50
-        adts[3] = 0x80.toByte()
+        val adts = ByteArray(32 * 64) { 0x33 }.apply {
+            for (frameIdx in 0 until 32) {
+                val o = frameIdx * 64
+                this[o] = 0xFF.toByte()
+                this[o + 1] = 0xF1.toByte()
+                this[o + 2] = 0x50
+                this[o + 3] = 0x80.toByte()
+                this[o + 4] = (64 ushr 3).toByte()
+                this[o + 5] = (((64 and 0x07) shl 5) or 0x1F).toByte()
+                this[o + 6] = 0xFC.toByte()
+            }
+        }
         val playlistText = buildString {
             appendLine("#EXTM3U")
             appendLine("#EXT-X-VERSION:3")
@@ -1721,7 +1732,1052 @@ class CcAccuracyAndSyncTest {
             guardMsg.contains("storage", ignoreCase = true)
         )
     }
+
+    @Test
+    fun backgroundDownloadSpeedUnlocksFullParallelismDedicatedPoolAndDualWifiLock() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val repo = com.aurastream.app.data.AuraRepository(context, accountKey = "bg_speed_test_acct")
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+        val prevLive = com.aurastream.app.data.AuraApiClient.isLivePlaybackActive
+        try {
+            // While watching video in foreground, live playback throttles download workers to protect playback
+            com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = true
+            assertEquals(
+                2,
+                com.aurastream.app.data.AuraApiClient.resolveHlsWorkerPermits(isLowRam = false, turbo = true)
+            )
+            assertEquals(
+                2,
+                com.aurastream.app.data.AuraApiClient.resolveMp4ParallelParts(
+                    totalBytes = 20L * 1024L * 1024L,
+                    isLowRam = false,
+                    turbo = true
+                )
+            )
+
+            // Entering PiP keeps playback active; leaving to background without PiP unlocks full speed
+            vm.onAppEnteringBackground(isInPipMode = true)
+            assertTrue(
+                "PiP mode must keep isLivePlaybackActive true",
+                com.aurastream.app.data.AuraApiClient.isLivePlaybackActive
+            )
+
+            vm.onAppEnteringBackground(isInPipMode = false)
+            assertFalse(
+                "Backgrounding without PiP must clear isLivePlaybackActive to restore full download speed",
+                com.aurastream.app.data.AuraApiClient.isLivePlaybackActive
+            )
+            assertEquals(
+                8,
+                com.aurastream.app.data.AuraApiClient.resolveHlsWorkerPermits(isLowRam = false, turbo = true)
+            )
+            assertEquals(
+                6,
+                com.aurastream.app.data.AuraApiClient.resolveMp4ParallelParts(
+                    totalBytes = 20L * 1024L * 1024L,
+                    isLowRam = false,
+                    turbo = true
+                )
+            )
+
+            // Dedicated download ConnectionPool must NOT be shared with streaming/base client
+            val downloadPool = com.aurastream.app.data.AuraApiClient.downloadHttpClient().connectionPool
+            val streamingPool = com.aurastream.app.data.AuraApiClient.mediaStreamingHttpClient().connectionPool
+            assertTrue(
+                "Download OkHttpClient must use an isolated ConnectionPool so background sockets stay warm",
+                downloadPool !== streamingPool
+            )
+
+            // Dual low-latency Wi-Fi lock must activate on API 29+ (Android 10-16) and stay off on API 28
+            assertTrue(
+                com.aurastream.app.data.DownloadForegroundService.usesDualLowLatencyWifiLock(android.os.Build.VERSION_CODES.Q)
+            )
+            assertFalse(
+                com.aurastream.app.data.DownloadForegroundService.usesDualLowLatencyWifiLock(android.os.Build.VERSION_CODES.P)
+            )
+        } finally {
+            com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = prevLive
+            com.aurastream.app.data.BackgroundDownloadRunner.stopAll(context)
+        }
+    }
+
+    @Test
+    fun backgroundDownloadRunnerTakesOverCompletesOfflineEpisodeAndReclaimsCleanly() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val accountKey = "bg_runner_complete_test_${System.nanoTime()}"
+        val repo = com.aurastream.app.data.AuraRepository(context, accountKey = accountKey)
+        val prevStrict = com.aurastream.app.data.AuraApiClient.strictSecurity
+        val prevLive = com.aurastream.app.data.AuraApiClient.isLivePlaybackActive
+        val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val mp4Payload = ByteArray(128 * 1024) { idx -> (idx % 251).toByte() }.apply {
+            this[0] = 0x00; this[1] = 0x00; this[2] = 0x00; this[3] = 0x18
+            this[4] = 'f'.code.toByte(); this[5] = 't'.code.toByte(); this[6] = 'y'.code.toByte(); this[7] = 'p'.code.toByte()
+            this[8] = 'i'.code.toByte(); this[9] = 's'.code.toByte(); this[10] = 'o'.code.toByte(); this[11] = 'm'.code.toByte()
+        }
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = try { server.accept() } catch (_: Exception) { break }
+                    Thread {
+                        try {
+                            val reader = java.io.BufferedReader(java.io.InputStreamReader(socket.getInputStream()))
+                            val reqLine = reader.readLine() ?: ""
+                            var rangeHeader: String? = null
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Range:", ignoreCase = true)) {
+                                    rangeHeader = line.substringAfter(":").trim()
+                                }
+                            }
+                            val out = socket.getOutputStream()
+                            val isHead = reqLine.startsWith("HEAD ")
+                            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                                val parts = rangeHeader.removePrefix("bytes=").split("-")
+                                val start = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                                val end = (parts.getOrNull(1)?.toIntOrNull() ?: (mp4Payload.size - 1))
+                                    .coerceAtMost(mp4Payload.size - 1)
+                                val len = (end - start + 1).coerceAtLeast(0)
+                                val headers = "HTTP/1.1 206 Partial Content\r\n" +
+                                    "Content-Type: video/mp4\r\n" +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    "Content-Range: bytes $start-$end/${mp4Payload.size}\r\n" +
+                                    "Content-Length: $len\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(headers.toByteArray())
+                                if (!isHead && len > 0) out.write(mp4Payload, start, len)
+                            } else {
+                                val headers = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: video/mp4\r\n" +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    "Content-Length: ${mp4Payload.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(headers.toByteArray())
+                                if (!isHead) out.write(mp4Payload)
+                            }
+                            out.flush()
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching { socket.close() }
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            com.aurastream.app.data.AuraApiClient.strictSecurity = false
+            com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = true
+            com.aurastream.app.data.AuraRepository.testAllocatableFreeBytesOverride = 2L * 1024L * 1024L * 1024L
+
+            val url = "http://127.0.0.1:${server.localPort}/ep1.mp4"
+            val item = com.aurastream.app.data.ActiveDownload(
+                key = "7701_1",
+                videoId = 7701,
+                epNum = 1,
+                title = "Background Speed Test - EP 1",
+                cover = "",
+                progressPercent = 0,
+                speedBytesPerSec = 0L,
+                totalBytes = 0L,
+                downloadedBytes = 0L,
+                paused = false
+            )
+            val playInfo = com.aurastream.app.data.PlayInfo(
+                id = 7701,
+                epNum = 1,
+                duration = 90,
+                title = "Episode 1",
+                videoUrl = url,
+                videoUrlHevc = url,
+                fallbackVideoUrl = url
+            )
+
+            val tookOver = com.aurastream.app.data.BackgroundDownloadRunner.takeOver(
+                context = context,
+                accountKey = accountKey,
+                downloads = mapOf(item.key to item),
+                qualities = mapOf(item.key to com.aurastream.app.data.DownloadQuality.STANDARD),
+                playInfoCache = mapOf(item.key to playInfo),
+                wifiOnlyDownload = false,
+                fallbackQuality = com.aurastream.app.data.DownloadQuality.STANDARD
+            )
+            assertTrue("BackgroundDownloadRunner must accept runnable download", tookOver)
+            assertFalse(
+                "BackgroundDownloadRunner must clear isLivePlaybackActive for full-speed downloads",
+                com.aurastream.app.data.AuraApiClient.isLivePlaybackActive
+            )
+
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline) {
+                val vault = repo.loadVaultState(verifyOfflineFiles = true)
+                if (vault.offlineEpisodes.any { it.videoId == 7701 && it.epNum == 1 }) break
+                Thread.sleep(50L)
+            }
+
+            val savedVault = repo.loadVaultState(verifyOfflineFiles = true)
+            val savedEp = savedVault.offlineEpisodes.firstOrNull { it.videoId == 7701 && it.epNum == 1 }
+            assertNotNull("BackgroundDownloadRunner must save completed OfflineEpisode to vault", savedEp)
+            assertTrue("Saved file must exist on disk", savedEp!!.sizeBytes >= mp4Payload.size.toLong())
+
+            com.aurastream.app.data.BackgroundDownloadRunner.reclaimForViewModel(accountKey)
+            assertFalse(com.aurastream.app.data.BackgroundDownloadRunner.hasActiveTasks())
+        } finally {
+            com.aurastream.app.data.BackgroundDownloadRunner.stopAll(context)
+            com.aurastream.app.data.AuraRepository.testAllocatableFreeBytesOverride = null
+            com.aurastream.app.data.AuraApiClient.strictSecurity = prevStrict
+            com.aurastream.app.data.AuraApiClient.isLivePlaybackActive = prevLive
+            runCatching { server.close() }
+            runCatching { serverThread.interrupt() }
+            runCatching { repo.offlineMediaDir().deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun backgroundDownloadRunnerRespectsStorageFullGuardAndPausesQueue() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val accountKey = "bg_runner_storage_full_${System.nanoTime()}"
+        try {
+            com.aurastream.app.data.AuraRepository.testAllocatableFreeBytesOverride = 0L
+            val item = com.aurastream.app.data.ActiveDownload(
+                key = "7702_1",
+                videoId = 7702,
+                epNum = 1,
+                title = "Storage Full Runner Test - EP 1",
+                cover = "",
+                progressPercent = 25,
+                speedBytesPerSec = 0L,
+                totalBytes = 0L,
+                downloadedBytes = 0L,
+                paused = false
+            )
+            com.aurastream.app.data.BackgroundDownloadRunner.takeOver(
+                context = context,
+                accountKey = accountKey,
+                downloads = mapOf(item.key to item),
+                qualities = mapOf(item.key to com.aurastream.app.data.DownloadQuality.HEVC),
+                playInfoCache = emptyMap(),
+                wifiOnlyDownload = false,
+                fallbackQuality = com.aurastream.app.data.DownloadQuality.HEVC
+            )
+            assertFalse(
+                "Queue must pause immediately when phone storage is full",
+                com.aurastream.app.data.BackgroundDownloadRunner.hasActiveTasks()
+            )
+            val snapshot = com.aurastream.app.data.BackgroundDownloadRunner.activeSnapshotForTesting()[item.key]
+            assertNotNull("Paused download item should remain visible in snapshot", snapshot)
+            assertTrue("Item must be marked paused on Storage Full", snapshot!!.paused)
+            assertTrue(
+                "Item failedReason should mention Storage full: ${snapshot.failedReason}",
+                snapshot.failedReason?.contains("Storage full", ignoreCase = true) == true
+            )
+        } finally {
+            com.aurastream.app.data.BackgroundDownloadRunner.stopAll(context)
+            com.aurastream.app.data.AuraRepository.testAllocatableFreeBytesOverride = null
+        }
+    }
+
+    @Test
+    fun vaultStateCommitNowPersistsPendingDownloadsImmediately() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val accountKey = "sync_commit_test_${System.nanoTime()}"
+        val repo = com.aurastream.app.data.AuraRepository(context, accountKey = accountKey)
+        val pending = com.aurastream.app.data.PendingDownloadTask(
+            videoId = 7703,
+            epNum = 3,
+            title = "Sync Commit Drama",
+            cover = "",
+            qualityName = com.aurastream.app.data.DownloadQuality.HEVC.name,
+            paused = false,
+            downloadedBytes = 620_000L,
+            totalBytes = 1_000_000L
+        )
+        val initial = repo.loadVaultState(verifyOfflineFiles = false)
+        repo.saveVaultState(
+            initial.copy(pendingDownloads = listOf(pending)),
+            commitNow = true
+        )
+        val reloaded = com.aurastream.app.data.AuraRepository(context, accountKey = accountKey)
+            .loadVaultState(verifyOfflineFiles = false)
+        assertEquals(1, reloaded.pendingDownloads.size)
+        assertEquals(7703, reloaded.pendingDownloads.first().videoId)
+        assertEquals(3, reloaded.pendingDownloads.first().epNum)
+        assertEquals(620_000L, reloaded.pendingDownloads.first().downloadedBytes)
+    }
+
+    @Test
+    fun communityThreadHtmlSanitizationAndEmbeddedMediaExtraction() {
+        val rawHtml = "<p>First paragraph with &quot;quotes&quot; &amp; spaces&nbsp;here.</p>" +
+            "<p>Second paragraph<br/>Line two.</p>" +
+            "<video src=\"https://cdn.example.com/clip/index.m3u8\"></video>" +
+            "<img src=\"https://cdn.example.com/img/cover.jpg\" />"
+        val cleaned = com.aurastream.app.data.DramaTranslator.formatDramaDesc(rawHtml)
+        assertFalse("Must never leak <p> tags into UI: $cleaned", cleaned.contains("<p", ignoreCase = true))
+        assertFalse("Must never leak <video> tags into UI: $cleaned", cleaned.contains("<video", ignoreCase = true))
+        assertFalse("Must decode HTML entities: $cleaned", cleaned.contains("&quot;") || cleaned.contains("&nbsp;"))
+        assertTrue("Must preserve clean paragraph separation: $cleaned", cleaned.contains("\n\n"))
+
+        val postJson = org.json.JSONObject().apply {
+            put("id", 9001)
+            put("title", "<p>Thread Title</p>")
+            put("content", rawHtml)
+        }
+        val parsed = com.aurastream.app.data.AuraApiClient.parsePostItemJson(postJson)
+        assertNotNull(parsed)
+        assertEquals("Thread Title", parsed!!.title)
+        assertEquals("https://cdn.example.com/clip/index.m3u8", parsed.videoUrl)
+        assertEquals("https://cdn.example.com/img/cover.jpg", parsed.cover)
+        assertFalse("Parsed PostItem.content must never contain HTML tags", parsed.content.contains("<p"))
+    }
+
+    @Test
+    fun systemHealthCheckerReportsFailWhenPhoneStorageIsFull() = kotlinx.coroutines.runBlocking {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val prevBase = com.aurastream.app.data.AuraApiClient.baseLineUrl
+        try {
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = "http://127.0.0.1:1"
+            com.aurastream.app.data.AuraRepository.testAllocatableFreeBytesOverride = 0L
+            val report = com.aurastream.app.data.SystemHealthChecker.runDiagnostics(context)
+            val storageItem = report.items.firstOrNull { it.title == "Offline Media Vault" }
+            assertNotNull("Report must include Offline Media Vault check", storageItem)
+            assertEquals(
+                "0 bytes free must report FAIL, not PASS",
+                com.aurastream.app.data.HealthCheckStatus.FAIL,
+                storageItem!!.status
+            )
+            assertTrue(
+                "Detail should indicate storage full: ${storageItem.detail}",
+                storageItem.detail.contains("storage full", ignoreCase = true)
+            )
+        } finally {
+            com.aurastream.app.data.AuraRepository.testAllocatableFreeBytesOverride = null
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = prevBase
+        }
+    }
+
+    @Test
+    fun deviceMemoryProfileAndIsolatedPoolsOptimizeVideoAndCoverPerformance() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val low = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = true, totalRamMb = 2048L)
+        val mid = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 4096L)
+        val high = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
+        assertTrue("Low-RAM fast TTFF should be <= 500ms", low.playerBufferForPlaybackMs <= 500)
+        assertTrue("Standard/High-RAM fast TTFF should be <= 400ms", mid.playerBufferForPlaybackMs <= 400 && high.playerBufferForPlaybackMs <= 400)
+        assertTrue("High-RAM cover cache should exceed mid-RAM", high.coverCacheBytes > mid.coverCacheBytes)
+        assertTrue("Mid-RAM cover cache should exceed low-RAM", mid.coverCacheBytes > low.coverCacheBytes)
+        val prevOverride = com.aurastream.app.data.DeviceMemoryProfile.testBudgetOverride
+        try {
+            com.aurastream.app.data.DeviceMemoryProfile.testBudgetOverride = high
+            assertTrue(
+                "Standard video cache should be >= 512 MB",
+                com.aurastream.app.data.EpisodePrebufferManager.maxCacheBytes(context) >= 512L * 1024L * 1024L
+            )
+        } finally {
+            com.aurastream.app.data.DeviceMemoryProfile.testBudgetOverride = prevOverride
+        }
+
+        val streamClient = com.aurastream.app.data.AuraApiClient.mediaStreamingHttpClient()
+        val coverClient = com.aurastream.app.data.AuraApiClient.createCoverHttpClient()
+        val downloadClient = com.aurastream.app.data.AuraApiClient.downloadHttpClient()
+        assertNotSame("Streaming and Download HTTP clients must have isolated ConnectionPools", downloadClient.connectionPool, streamClient.connectionPool)
+        assertNotSame("Cover and Download HTTP clients must have isolated ConnectionPools", downloadClient.connectionPool, coverClient.connectionPool)
+        assertNotSame("Streaming and Cover HTTP clients must have separate pools", streamClient.connectionPool, coverClient.connectionPool)
+    }
+
+    @Test
+    fun offlineMediaPipelineResolvesLocalThumbnailsAndRunsParallelCc() = kotlinx.coroutines.runBlocking {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val rootDir = java.io.File(context.cacheDir, "test_offline_pipeline_${System.nanoTime()}").apply { mkdirs() }
+        val epDir = java.io.File(rootDir, "8801_ep1").apply { mkdirs() }
+        val fakeMp4 = java.io.File(epDir, "video.mp4").apply { writeBytes(ByteArray(8192) { 1 }) }
+        val ep = com.aurastream.app.data.OfflineEpisode(
+            videoId = 8801,
+            epNum = 1,
+            title = "Parallel Drama",
+            epTitle = "Episode 1",
+            cover = "https://cdn.example.com/poster.jpg",
+            videoUrl = "file://${fakeMp4.absolutePath}",
+            sizeBytes = fakeMp4.length(),
+            hasOfflineSubtitles = false
+        )
+        try {
+            // 1. Before any local thumbs exist, fallback to remote cover
+            assertEquals(
+                "https://cdn.example.com/poster.jpg",
+                com.aurastream.app.data.OfflineMediaPipeline.resolveBestOfflineFolderCover(rootDir, 8801, listOf(ep), ep.cover)
+            )
+            // 2. Once episode thumb.jpg exists, both episode card and folder resolve to local file:// URI
+            val epThumb = com.aurastream.app.data.OfflineMediaPipeline.episodeThumbFile(epDir)
+            epThumb.writeBytes(ByteArray(512) { 0x42 })
+            assertEquals(
+                "file://${epThumb.absolutePath}",
+                com.aurastream.app.data.OfflineMediaPipeline.resolveBestOfflineEpisodeThumb(rootDir, ep, ep.cover)
+            )
+            assertEquals(
+                "file://${epThumb.absolutePath}",
+                com.aurastream.app.data.OfflineMediaPipeline.resolveBestOfflineFolderCover(rootDir, 8801, listOf(ep), ep.cover)
+            )
+            // 3. Once permanent series cover exists, folder prefers series poster while episode keeps frame thumb
+            val seriesCover = com.aurastream.app.data.OfflineMediaPipeline.seriesCoverFile(rootDir, 8801)
+            seriesCover.parentFile?.mkdirs()
+            seriesCover.writeBytes(ByteArray(512) { 0x55 })
+            assertEquals(
+                "file://${seriesCover.absolutePath}",
+                com.aurastream.app.data.OfflineMediaPipeline.resolveBestOfflineFolderCover(rootDir, 8801, listOf(ep), ep.cover)
+            )
+            assertEquals(
+                "file://${epThumb.absolutePath}",
+                com.aurastream.app.data.OfflineMediaPipeline.resolveBestOfflineEpisodeThumb(rootDir, ep, ep.cover)
+            )
+        } finally {
+            com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun firebaseAiRetriesAutomaticallyAfterAppCheckTokenRefreshOn403() = kotlinx.coroutines.runBlocking {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val videoId = 88991
+        val epNum = 1
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val refreshes = java.util.concurrent.atomic.AtomicInteger(0)
+        val prevIsPublic = com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(
+                    com.aurastream.app.data.ExtractedAudioChunk(
+                        index = 0,
+                        totalChunks = 1,
+                        offsetMs = 0L,
+                        durationMs = 4_000L,
+                        bytes = ByteArray(1024) { 3 },
+                        mimeType = "audio/mp4"
+                    )
+                )
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testAppCheckRefreshOverride = {
+                refreshes.incrementAndGet()
+                true
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                if (attempts.incrementAndGet() == 1) {
+                    throw RuntimeException("HTTP 403 App Check token rejected")
+                }
+                """{"detectedLanguage":"Mandarin","cues":[{"startMs":200,"endMs":2400,"text":"Hold on, I am coming."}]}"""
+            }
+            val track = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "file:///fake.mp4",
+                offlineEpisodeDir = null,
+                forceRegenerate = true
+            )
+            assertEquals("App Check token refresh must have fired once", 1, refreshes.get())
+            assertEquals("Firebase AI must have retried after token refresh", 2, attempts.get())
+            assertEquals(1, track.cues.size)
+            assertEquals("Hold on, I am coming.", track.cues.first().text)
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.testAppCheckRefreshOverride = null
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = prevIsPublic
+            com.aurastream.app.data.VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+        }
+    }
+
+    @Test
+    fun voiceSubtitleErrorFormatterSeparatesAppCheckFromGeneric403() {
+        val prevIsPublic = com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            val appCheckMsg = com.aurastream.app.data.VoiceSubtitleEngine.formatUserFacingError(
+                RuntimeException("Firebase App Check attestation failed")
+            )
+            val generic403Msg = com.aurastream.app.data.VoiceSubtitleEngine.formatUserFacingError(
+                RuntimeException("HTTP 403 PERMISSION_DENIED on model")
+            )
+            assertTrue("Explicit App Check failure should mention App Check: $appCheckMsg", appCheckMsg.contains("App Check"))
+            assertTrue("Generic 403 should mention permission denied (403): $generic403Msg", generic403Msg.contains("403"))
+            assertTrue("isAppCheckOrAuthFailure must detect recaptcha errors", com.aurastream.app.data.VoiceSubtitleEngine.isAppCheckOrAuthFailure(RuntimeException("reCAPTCHA init failed")))
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = prevIsPublic
+        }
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun okHttpDataSourceThrowsEofExceptionOnPrematureTruncatedStreamToPreventCachePoisoning() {
+        val truncatedBody = ByteArray(100) { 0x42 }
+        val mockFactory = okhttp3.Call.Factory { req ->
+            object : okhttp3.Call {
+                @Volatile private var executed = false
+                @Volatile private var canceled = false
+                override fun request(): okhttp3.Request = req
+                override fun execute(): okhttp3.Response {
+                    executed = true
+                    val source = okio.Buffer().apply { write(truncatedBody) }
+                    val body = okhttp3.ResponseBody.Companion.run { source.asResponseBody(null, 500L) }
+                    return okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body)
+                        .build()
+                }
+                override fun enqueue(responseCallback: okhttp3.Callback) = throw UnsupportedOperationException()
+                override fun cancel() { canceled = true }
+                override fun isExecuted(): Boolean = executed
+                override fun isCanceled(): Boolean = canceled
+                override fun timeout(): okio.Timeout = okio.Timeout.NONE
+                override fun clone(): okhttp3.Call = this
+            }
+        }
+        val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(mockFactory).createDataSource()
+        val spec = androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://cdn.example.com/ep1.mp4"))
+        val len = ds.open(spec)
+        assertEquals(500L, len)
+        val buf = ByteArray(128)
+        val firstRead = ds.read(buf, 0, buf.size)
+        assertEquals(100, firstRead)
+        var caught: Throwable? = null
+        try {
+            ds.read(buf, 0, buf.size)
+        } catch (e: androidx.media3.datasource.HttpDataSource.HttpDataSourceException) {
+            caught = e
+        } finally {
+            ds.close()
+        }
+        assertNotNull("Truncated mid-stream EOF must throw HttpDataSourceException instead of returning END_OF_INPUT", caught)
+        assertTrue("Underlying cause must be EOFException", caught?.cause is java.io.EOFException)
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun okHttpDataSourceParses206ContentRangeSpanAndHandlesExact416Eof() {
+        val networkCalls = AtomicInteger(0)
+        val mockFactory = okhttp3.Call.Factory { req ->
+            val callIndex = networkCalls.incrementAndGet()
+            object : okhttp3.Call {
+                @Volatile private var executed = false
+                @Volatile private var canceled = false
+                override fun request(): okhttp3.Request = req
+                override fun execute(): okhttp3.Response {
+                    executed = true
+                    return if (callIndex == 1) {
+                        val payload = ByteArray(64) { 0x11 }
+                        val source = okio.Buffer().apply { write(payload) }
+                        // Simulate chunked HTTP 206 where Content-Length is -1L but Content-Range carries exact span
+                        val body = okhttp3.ResponseBody.Companion.run { source.asResponseBody(null, -1L) }
+                        okhttp3.Response.Builder()
+                            .request(req)
+                            .protocol(okhttp3.Protocol.HTTP_1_1)
+                            .code(206)
+                            .message("Partial Content")
+                            .header("Content-Range", "bytes 100-163/1000")
+                            .body(body)
+                            .build()
+                    } else {
+                        val body = okhttp3.ResponseBody.Companion.run { okio.Buffer().asResponseBody(null, 0L) }
+                        okhttp3.Response.Builder()
+                            .request(req)
+                            .protocol(okhttp3.Protocol.HTTP_1_1)
+                            .code(416)
+                            .message("Range Not Satisfiable")
+                            .header("Content-Range", "bytes */1000")
+                            .body(body)
+                            .build()
+                    }
+                }
+                override fun enqueue(responseCallback: okhttp3.Callback) = throw UnsupportedOperationException()
+                override fun cancel() { canceled = true }
+                override fun isExecuted(): Boolean = executed
+                override fun isCanceled(): Boolean = canceled
+                override fun timeout(): okio.Timeout = okio.Timeout.NONE
+                override fun clone(): okhttp3.Call = this
+            }
+        }
+        val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(mockFactory).createDataSource()
+        val rangeSpec = androidx.media3.datasource.DataSpec.Builder()
+            .setUri("https://cdn.example.com/ep1.mp4")
+            .setPosition(100L)
+            .build()
+        val openedLen = ds.open(rangeSpec)
+        assertEquals("HTTP 206 with unset Content-Length must parse Content-Range span (64 bytes)", 64L, openedLen)
+        ds.close()
+
+        val eofSpec = androidx.media3.datasource.DataSpec.Builder()
+            .setUri("https://cdn.example.com/ep1.mp4")
+            .setPosition(1000L)
+            .build()
+        assertEquals("HTTP 416 at exact document size must resolve cleanly to 0 bytes", 0L, ds.open(eofSpec))
+        assertEquals(2, networkCalls.get())
+        ds.close()
+    }
+
+    @Test
+    fun cloudSubtitleClearRecentMissesAllowsImmediateRetryAfterReconnect() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99441
+        val epNum = 3
+        val fetchCount = AtomicInteger(0)
+        try {
+            CloudSubtitleRepository.resetForTesting(context)
+            CloudSubtitleRepository.testFetchOverride = { _, _ ->
+                if (fetchCount.incrementAndGet() == 1) {
+                    null
+                } else {
+                    EpisodeSubtitleTrack(
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = "Mandarin",
+                        cues = listOf(SubtitleCue(0L, 2_000L, "Back online.")),
+                        isGenerating = false,
+                        isPartial = false,
+                        completedChunks = 1,
+                        totalChunks = 1,
+                        sourceLabel = "Cloud CC"
+                    )
+                }
+            }
+            val first = CloudSubtitleRepository.fetchSharedSubtitle(context, videoId, epNum)
+            assertEquals(null, first)
+            assertTrue("Miss should be recorded initially", CloudSubtitleRepository.isRecentMissForTest(videoId, epNum))
+
+            // Simulate network reconnect clearing stale misses
+            CloudSubtitleRepository.clearRecentMisses()
+            assertFalse("clearRecentMisses must purge negative cache", CloudSubtitleRepository.isRecentMissForTest(videoId, epNum))
+
+            val second = CloudSubtitleRepository.fetchSharedSubtitle(context, videoId, epNum)
+            assertNotNull("After clearRecentMisses, cloud fetch must immediately retry and succeed", second)
+            assertEquals("Back online.", second?.cues?.firstOrNull()?.text)
+            assertEquals(2, fetchCount.get())
+        } finally {
+            CloudSubtitleRepository.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun audioChunkValidatorRejectsMoovlessAndCorruptPayloadsAndAcceptsValidContainers() {
+        fun makeBox(type: String, payloadSize: Int): ByteArray {
+            val total = 8 + payloadSize
+            val box = ByteArray(total)
+            box[0] = ((total ushr 24) and 0xFF).toByte()
+            box[1] = ((total ushr 16) and 0xFF).toByte()
+            box[2] = ((total ushr 8) and 0xFF).toByte()
+            box[3] = (total and 0xFF).toByte()
+            type.toByteArray(Charsets.US_ASCII).copyInto(box, 4)
+            return box
+        }
+
+        val ftyp = makeBox("ftyp", 20)
+        val moov = makeBox("moov", 128)
+        val mdat = makeBox("mdat", 512)
+        val validMp4 = ftyp + moov + mdat
+        val moovlessMp4 = ftyp + mdat
+        val garbage = ByteArray(1024) { 0x55 }
+
+        assertTrue("Valid ftyp+moov+mdat MP4 must pass", EpisodeAudioExtractor.isValidAudioChunkPayload(validMp4, "audio/mp4"))
+        assertFalse("Moov-less MP4 (unfinalized MediaMuxer) must be rejected", EpisodeAudioExtractor.isValidAudioChunkPayload(moovlessMp4, "audio/mp4"))
+        assertFalse("Garbage bytes labeled audio/mp4 must be rejected", EpisodeAudioExtractor.isValidAudioChunkPayload(garbage, "audio/mp4"))
+        assertFalse("Garbage/LATM bytes labeled audio/aac must be rejected", EpisodeAudioExtractor.isValidAudioChunkPayload(garbage, "audio/aac"))
+        assertFalse("Empty bytes must be rejected", EpisodeAudioExtractor.isValidAudioChunkPayload(ByteArray(0), "audio/wav"))
+
+        val validWav = EpisodeAudioExtractor.encodePcm16MonoToWav(ByteArray(1600) { 0x01 }, 16_000)
+        assertTrue("Valid RIFF/WAVE PCM16 mono must pass", EpisodeAudioExtractor.isValidAudioChunkPayload(validWav, "audio/wav"))
+
+        val id3Mp3 = ByteArray(512).also {
+            it[0] = 'I'.code.toByte(); it[1] = 'D'.code.toByte(); it[2] = '3'.code.toByte()
+        }
+        assertTrue("Valid ID3 MP3 must pass", EpisodeAudioExtractor.isValidAudioChunkPayload(id3Mp3, "audio/mpeg"))
+    }
+
+    @Test
+    fun encodePcm16MonoToWavAndResampleProduceValid16kMonoWav() {
+        // 48kHz stereo input (480 frames = 10ms) -> 16kHz mono output (160 frames = 320 bytes PCM)
+        val stereo48k = ByteArray(480 * 4)
+        for (i in 0 until 480) {
+            val sample = 1000
+            val o = i * 4
+            stereo48k[o] = (sample and 0xFF).toByte()
+            stereo48k[o + 1] = ((sample ushr 8) and 0xFF).toByte()
+            stereo48k[o + 2] = (sample and 0xFF).toByte()
+            stereo48k[o + 3] = ((sample ushr 8) and 0xFF).toByte()
+        }
+        val mono16k = EpisodeAudioExtractor.resamplePcm16ToMono(
+            srcPcm = stereo48k,
+            channels = 2,
+            srcSampleRateHz = 48_000,
+            targetSampleRateHz = 16_000
+        )
+        assertEquals(320, mono16k.size)
+        val wav = EpisodeAudioExtractor.encodePcm16MonoToWav(mono16k, 16_000)
+        assertEquals(44 + 320, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+        assertTrue(EpisodeAudioExtractor.isValidAudioChunkPayload(wav, "audio/wav"))
+    }
+
+    @Test
+    fun voiceSubtitleEngineRecoversFromMalformedMediaInputViaWavTranscodeRetry() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99442
+        val epNum = 1
+        val seenMimes = mutableListOf<String>()
+        val wavPayload = EpisodeAudioExtractor.encodePcm16MonoToWav(ByteArray(3200) { 0x02 }, 16_000)
+        val prevIsPublic = GeminiApiKeyPool.testEditionOverride
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+            VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(
+                    ExtractedAudioChunk(
+                        index = 0,
+                        totalChunks = 1,
+                        offsetMs = 0L,
+                        durationMs = 4_000L,
+                        mimeType = "audio/mp4",
+                        bytes = ByteArray(1024) { 3 }
+                    )
+                )
+            }
+            VoiceSubtitleEngine.testWavTranscodeOverride = { wavPayload }
+            VoiceSubtitleEngine.testFirebaseStreamOverride = { chunk ->
+                seenMimes.add(chunk.mimeType)
+                if (seenMimes.size == 1) {
+                    throw IllegalArgumentException(
+                        "Unable to process input: the file or media data is empty, corrupted, or malformed."
+                    )
+                }
+                """{"detectedLanguage":"Mandarin Chinese","cues":[{"startMs":100,"endMs":2200,"text":"Stay right there."}]}"""
+            }
+            val track = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "file:///fake.mp4",
+                offlineEpisodeDir = null,
+                forceRegenerate = true
+            )
+            assertEquals(listOf("audio/mp4", "audio/wav"), seenMimes)
+            assertEquals(1, track.cues.size)
+            assertEquals("Stay right there.", track.cues.first().text)
+        } finally {
+            VoiceSubtitleEngine.testAudioChunksOverride = null
+            VoiceSubtitleEngine.testFirebaseStreamOverride = null
+            VoiceSubtitleEngine.testWavTranscodeOverride = null
+            GeminiApiKeyPool.testEditionOverride = prevIsPublic
+            VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+        }
+    }
+
+    @Test
+    fun voiceSubtitleErrorFormatterMapsMalformedInputToCleanUserMessage() {
+        val msg = VoiceSubtitleEngine.formatUserFacingError(
+            IllegalArgumentException("Unable to process input: the file or media data is empty, corrupted, or malformed.")
+        )
+        assertFalse("Raw server malformed string should not be leaked: $msg", msg.contains("Unable to process input"))
+        assertTrue("Clean user message should explain audio decoding cleanly: $msg", msg.contains("decode this episode's audio"))
+    }
+
+    @Test
+    fun updateVaultStateAtomicPreservesConcurrentOfflineMutations() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(context, accountKey = "atomic_test_${System.nanoTime()}")
+        repo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                offlineEpisodes = listOf(
+                    com.aurastream.app.data.OfflineEpisode(
+                        videoId = 1001,
+                        epNum = 1,
+                        title = "Ep One",
+                        epTitle = "Episode 1",
+                        cover = "",
+                        videoUrl = "file:///tmp/ep1.mp4",
+                        sizeBytes = 1024L,
+                        quality = "HD",
+                        downloadedAt = 1L,
+                        hasOfflineSubtitles = false
+                    )
+                )
+            ),
+            commitNow = true
+        )
+        kotlinx.coroutines.coroutineScope {
+            val jobs = (2..15).map { ep ->
+                launch(kotlinx.coroutines.Dispatchers.IO) {
+                    repo.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { state ->
+                        state.copy(
+                            offlineEpisodes = state.offlineEpisodes + com.aurastream.app.data.OfflineEpisode(
+                                videoId = 1001,
+                                epNum = ep,
+                                title = "Ep $ep",
+                                epTitle = "Episode $ep",
+                                cover = "",
+                                videoUrl = "file:///tmp/ep$ep.mp4",
+                                sizeBytes = 1024L,
+                                quality = "HD",
+                                downloadedAt = ep.toLong(),
+                                hasOfflineSubtitles = false
+                            )
+                        )
+                    }
+                }
+            }
+            val ccJob = launch(kotlinx.coroutines.Dispatchers.IO) {
+                repo.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { state ->
+                    state.copy(
+                        offlineEpisodes = state.offlineEpisodes.map { ep ->
+                            if (ep.videoId == 1001 && ep.epNum == 1) ep.copy(hasOfflineSubtitles = true) else ep
+                        }
+                    )
+                }
+            }
+            jobs.forEach { it.join() }
+            ccJob.join()
+        }
+        val finalState = repo.loadVaultState(verifyOfflineFiles = false)
+        assertEquals(15, finalState.offlineEpisodes.size)
+        assertTrue(
+            "Episode 1 hasOfflineSubtitles flag must not be lost under concurrent vault writes",
+            finalState.offlineEpisodes.first { it.epNum == 1 }.hasOfflineSubtitles
+        )
+    }
+
+    @Test
+    fun cloudSubtitleRepositoryCoalescesConcurrentFetchesSafely() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        CloudSubtitleRepository.resetForTesting(context)
+        val fetchCount = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            CloudSubtitleRepository.testFetchOverride = { vId, ep ->
+                fetchCount.incrementAndGet()
+                kotlinx.coroutines.delay(80L)
+                EpisodeSubtitleTrack(
+                    videoId = vId,
+                    epNum = ep,
+                    detectedLanguage = "Mandarin",
+                    cues = listOf(SubtitleCue(100L, 1_500L, "Coalesced cue.")),
+                    sourceLabel = "Cloud CC"
+                )
+            }
+            val results = kotlinx.coroutines.coroutineScope {
+                (1..6).map {
+                    async(kotlinx.coroutines.Dispatchers.IO) {
+                        CloudSubtitleRepository.fetchSharedSubtitle(context, videoId = 555_123, epNum = 2)
+                    }
+                }.map { it.await() }
+            }
+            assertEquals("Concurrent callers must share a single cloud fetch", 1, fetchCount.get())
+            assertTrue(results.all { it?.cues?.firstOrNull()?.text == "Coalesced cue." })
+        } finally {
+            CloudSubtitleRepository.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun auraOkHttpDataSource_formatRangeHeaderPreventsLongOverflow() {
+        assertEquals("bytes=100-149", com.aurastream.app.data.AuraOkHttpDataSource.formatRangeHeader(100L, 50L))
+        assertEquals("bytes=0-9", com.aurastream.app.data.AuraOkHttpDataSource.formatRangeHeader(0L, 10L))
+        assertEquals(
+            "bytes=${Long.MAX_VALUE - 5L}-",
+            com.aurastream.app.data.AuraOkHttpDataSource.formatRangeHeader(Long.MAX_VALUE - 5L, 100L)
+        )
+        assertEquals(
+            "bytes=1-",
+            com.aurastream.app.data.AuraOkHttpDataSource.formatRangeHeader(1L, Long.MAX_VALUE)
+        )
+    }
+
+    @Test
+    fun auraOkHttpDataSource_parseContentRangeStartOffsetHandlesEdgeCases() {
+        assertEquals(512L, com.aurastream.app.data.AuraOkHttpDataSource.parseContentRangeStartOffset("bytes 512-1023/5000"))
+        assertEquals(0L, com.aurastream.app.data.AuraOkHttpDataSource.parseContentRangeStartOffset("bytes 0-63/*"))
+        assertEquals(-1L, com.aurastream.app.data.AuraOkHttpDataSource.parseContentRangeStartOffset("bytes */5000"))
+        assertEquals(-1L, com.aurastream.app.data.AuraOkHttpDataSource.parseContentRangeStartOffset("items 10-20/50"))
+        assertEquals(-1L, com.aurastream.app.data.AuraOkHttpDataSource.parseContentRangeStartOffset("bytes 100-50/500"))
+        assertEquals(-1L, com.aurastream.app.data.AuraOkHttpDataSource.parseContentRangeStartOffset(null))
+    }
+
+    @Test
+    fun auraOkHttpDataSource_skipsPrefixOnEarlier206AndRejectsLater206() {
+        val callIndex = java.util.concurrent.atomic.AtomicInteger(0)
+        val mockFactory = okhttp3.Call.Factory { request ->
+            object : okhttp3.Call {
+                @Volatile private var executed = false
+                @Volatile private var canceled = false
+                override fun request(): okhttp3.Request = request
+                override fun execute(): okhttp3.Response {
+                    executed = true
+                    val idx = callIndex.incrementAndGet()
+                    val (contentRange, payload) = if (idx == 1) {
+                        "bytes 6-15/100" to "0123456789"
+                    } else {
+                        "bytes 20-25/100" to "abcdef"
+                    }
+                    val bytes = payload.toByteArray(Charsets.US_ASCII)
+                    val body = okhttp3.ResponseBody.create(null, bytes)
+                    return okhttp3.Response.Builder()
+                        .request(request)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Range", contentRange)
+                        .header("Content-Length", bytes.size.toString())
+                        .body(body)
+                        .build()
+                }
+                override fun enqueue(responseCallback: okhttp3.Callback) = throw UnsupportedOperationException()
+                override fun cancel() { canceled = true }
+                override fun isExecuted(): Boolean = executed
+                override fun isCanceled(): Boolean = canceled
+                override fun timeout(): okio.Timeout = okio.Timeout.NONE
+                override fun clone(): okhttp3.Call = this
+            }
+        }
+        val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(mockFactory).createDataSource()
+        val spec = androidx.media3.datasource.DataSpec.Builder()
+            .setUri("https://cdn.example.com/range.mp4")
+            .setPosition(10L)
+            .setLength(6L)
+            .build()
+        val opened = ds.open(spec)
+        assertEquals(6L, opened)
+        val buf = ByteArray(6)
+        val read = ds.read(buf, 0, 6)
+        assertEquals(6, read)
+        assertEquals("456789", String(buf, Charsets.US_ASCII))
+        ds.close()
+
+        var thrownReason = -1
+        try {
+            ds.open(spec)
+        } catch (e: androidx.media3.datasource.HttpDataSource.HttpDataSourceException) {
+            thrownReason = e.reason
+        } finally {
+            ds.close()
+        }
+        assertEquals(
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+            thrownReason
+        )
+    }
+
+    @Test
+    fun mediaDownloader_resolveByteRangeSlicePlanValidates200And206() {
+        assertEquals(
+            512L to 512L,
+            com.aurastream.app.data.resolveByteRangeSlicePlan(200, 512L to 1023L, null)
+        )
+        assertEquals(
+            0L to 512L,
+            com.aurastream.app.data.resolveByteRangeSlicePlan(206, 512L to 1023L, "bytes 512-1023/5000")
+        )
+        assertEquals(
+            112L to 512L,
+            com.aurastream.app.data.resolveByteRangeSlicePlan(206, 512L to 1023L, "bytes 400-1023/5000")
+        )
+        assertEquals(
+            0L to 512L,
+            com.aurastream.app.data.resolveByteRangeSlicePlan(206, 512L to 1023L, null)
+        )
+        var threw = false
+        try {
+            com.aurastream.app.data.resolveByteRangeSlicePlan(206, 512L to 1023L, "bytes 600-1023/5000")
+        } catch (e: java.io.IOException) {
+            threw = e.message.orEmpty().startsWith("Unexpected Content-Range start")
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun localAccountStore_normalizeEmailUsesRootLocale() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+            assertEquals(
+                "info@example.com",
+                com.aurastream.app.data.LocalAccountStore.normalizeEmail("  INFO@EXAMPLE.COM ")
+            )
+            assertTrue(com.aurastream.app.data.LocalAccountStore.isValidEmail("INFO@EXAMPLE.COM"))
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun auraApiClient_isSignedUrlLikelyExpiredUsesRootLocale() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+            val expiredUrl = "https://cdn.example.com/v.m3u8?EXPIRES=1700000000&sig=abc"
+            assertTrue(
+                com.aurastream.app.data.AuraApiClient.isSignedUrlLikelyExpired(
+                    expiredUrl,
+                    nowEpochSec = 1700000100L
+                )
+            )
+            val wsExpiredUrl = "https://cdn.example.com/v.mp4?WSTIME=1700000000"
+            assertTrue(
+                com.aurastream.app.data.AuraApiClient.isSignedUrlLikelyExpired(
+                    wsExpiredUrl,
+                    nowEpochSec = 1700000100L
+                )
+            )
+            val freshUrl = "https://cdn.example.com/v.mp4?EXPIRES=1900000000"
+            assertFalse(
+                com.aurastream.app.data.AuraApiClient.isSignedUrlLikelyExpired(
+                    freshUrl,
+                    nowEpochSec = 1700000100L
+                )
+            )
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun appUpdater_normalizeSha256AndSelectionUseRootLocale() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+            val sampleSha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
+            assertEquals(
+                sampleSha,
+                com.aurastream.app.data.AppUpdater.normalizeSha256("SHA256:${sampleSha.uppercase(java.util.Locale.ROOT)}")
+            )
+            val json = """
+                {
+                  "version": "9.9.9",
+                  "channel": "PUBLIC",
+                  "asset_name": "AuraStream_v9.9.9_PUBLIC_release.apk",
+                  "download_url": "https://cdn.example.com/app.apk",
+                  "sha256": "${sampleSha.uppercase(java.util.Locale.ROOT)}"
+                }
+            """.trimIndent()
+            val personalResult = com.aurastream.app.data.AppUpdater.parseLatestReleaseJson(
+                jsonText = json,
+                currentVersion = "0.1.0",
+                isPublicEdition = false
+            )
+            org.junit.Assert.assertNull(personalResult)
+            val publicResult = com.aurastream.app.data.AppUpdater.parseLatestReleaseJson(
+                jsonText = json,
+                currentVersion = "0.1.0",
+                isPublicEdition = true
+            )
+            assertEquals(sampleSha, publicResult?.sha256)
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
 }
-
-
-

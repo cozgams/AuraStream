@@ -45,8 +45,9 @@ build/
 app/build/
 *.apk
 *.apk.idsig
-!AAA/*.zip
+AAA/*.zip
 
-# AI Studio chat screenshot attachments (keep private, never push to public GitHub)
+# AI Studio internal artifacts and chat screenshot attachments
+.aistudio/
 public/assets/aistudio/
 

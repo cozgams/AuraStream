@@ -6,4 +6,9 @@
 *.ico binary
 *.icns binary
 *.woff2 binary
+*.ttf binary
+*.jar binary
+*.zip binary
+*.apk binary
+*.srs binary
 pnpm-lock.yaml -text

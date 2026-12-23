@@ -30,6 +30,7 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -284,7 +285,13 @@ object AuraApiClient {
                 maxRequests = maxReqs
                 maxRequestsPerHost = maxPerHost
             })
-            .connectionPool(sharedBaseClient.connectionPool)
+            .connectionPool(
+                ConnectionPool(
+                    if (isLowRam) 16 else 32,
+                    120L,
+                    TimeUnit.SECONDS
+                )
+            )
             .connectTimeout(12L, TimeUnit.SECONDS)
             .readTimeout(30L, TimeUnit.SECONDS)
             .writeTimeout(20L, TimeUnit.SECONDS)
@@ -306,15 +313,65 @@ object AuraApiClient {
         }
     }
 
+    private fun createStreamingHttpClient(): OkHttpClient {
+        val turbo = wifiTurboMode
+        val isLowRam = DeviceMemoryProfile.current().isLowRamDevice
+        val builder = OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = if (turbo) 64 else if (isLowRam) 24 else 40
+                maxRequestsPerHost = if (turbo) 24 else if (isLowRam) 10 else 16
+            })
+            .connectionPool(
+                ConnectionPool(
+                    if (turbo) 24 else if (isLowRam) 10 else 16,
+                    90L,
+                    TimeUnit.SECONDS
+                )
+            )
+            .connectTimeout(6L, TimeUnit.SECONDS)
+            .readTimeout(15L, TimeUnit.SECONDS)
+            .writeTimeout(12L, TimeUnit.SECONDS)
+            .pingInterval(15L, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+
+        return applyProxyConfig(builder).build()
+    }
+
+    /**
+     * Dedicated HTTP client for thumbnail/poster fetching so cover bursts keep warm CDN sockets
+     * without evicting API JSON or video streaming connections.
+     */
+    fun createCoverHttpClient(): OkHttpClient {
+        val turbo = wifiTurboMode
+        val isLowRam = DeviceMemoryProfile.current().isLowRamDevice
+        val builder = OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = if (turbo) 64 else if (isLowRam) 24 else 48
+                maxRequestsPerHost = if (turbo) 20 else if (isLowRam) 10 else 16
+            })
+            .connectionPool(
+                ConnectionPool(
+                    if (turbo) 20 else if (isLowRam) 10 else 16,
+                    90L,
+                    TimeUnit.SECONDS
+                )
+            )
+            .connectTimeout(6L, TimeUnit.SECONDS)
+            .readTimeout(8L, TimeUnit.SECONDS)
+            .writeTimeout(8L, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+
+        return applyProxyConfig(builder).build()
+    }
+
     fun mediaStreamingHttpClient(): OkHttpClient {
         sharedStreamingClient?.let { return it }
         return synchronized(this) {
-            sharedStreamingClient ?: sharedBaseClient.newBuilder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .writeTimeout(12, TimeUnit.SECONDS)
-                .build()
-                .also { sharedStreamingClient = it }
+            sharedStreamingClient ?: createStreamingHttpClient().also { sharedStreamingClient = it }
         }
     }
 
@@ -443,8 +500,9 @@ object AuraApiClient {
         runCatching { oldStreaming?.connectionPool?.evictAll() }
         runCatching { oldDownload?.connectionPool?.evictAll() }
         runCatching { oldBase?.connectionPool?.evictAll() }
-        // Shut down dedicated Dispatchers owned by oldBase and oldDownload so their
+        // Shut down dedicated Dispatchers owned by oldBase, oldStreaming, and oldDownload so their
         // idle worker thread pools exit cleanly once active calls drain (prevents thread leaks).
+        runCatching { oldStreaming?.dispatcher?.executorService?.shutdown() }
         runCatching { oldDownload?.dispatcher?.executorService?.shutdown() }
         runCatching { oldBase?.dispatcher?.executorService?.shutdown() }
     }
@@ -638,7 +696,7 @@ object AuraApiClient {
                                 val body = out.toString(Charsets.UTF_8.name())
                                 urlRegex.findAll(body).forEach { match ->
                                     val candidate = match.value.trimEnd('/')
-                                    val host = runCatching { URI(candidate).host?.lowercase() }.getOrNull()
+                                    val host = runCatching { URI(candidate).host?.lowercase(java.util.Locale.ROOT) }.getOrNull()
                                     if (host != null &&
                                         ignoredHosts.none { host == it || host.endsWith(".$it") } &&
                                         !host.startsWith("pic.") &&
@@ -974,11 +1032,11 @@ object AuraApiClient {
             val baseTitle = extractSeasonBaseTitle(seriesTitle)
             val seasonMatches = if (!baseTitle.isNullOrBlank() && baseTitle.length >= 2) {
                 val searched = runSuspendCatching { searchVideos(baseTitle) }.getOrDefault(emptyList())
-                val normalizedBase = baseTitle.lowercase()
+                val normalizedBase = baseTitle.lowercase(Locale.ROOT)
                 searched.filter { candidate ->
                     candidate.id != videoId &&
-                        (candidate.title.lowercase().contains(normalizedBase) ||
-                            extractSeasonBaseTitle(candidate.title)?.lowercase() == normalizedBase)
+                        (candidate.title.lowercase(Locale.ROOT).contains(normalizedBase) ||
+                            extractSeasonBaseTitle(candidate.title)?.lowercase(Locale.ROOT) == normalizedBase)
                 }
             } else {
                 emptyList()
@@ -1207,7 +1265,7 @@ object AuraApiClient {
                             )
                         )
                     }
-                    val uniqueTags = list.distinctBy { it.slug.lowercase() }
+                    val uniqueTags = list.distinctBy { it.slug.lowercase(Locale.ROOT) }
                     if (uniqueTags.isNotEmpty()) {
                         val rawGroupName = item.cleanStr("name", "title")
                         groups.add(
@@ -1235,7 +1293,7 @@ object AuraApiClient {
                 }
             }
             if (groups.isEmpty() && flatTags.isNotEmpty()) {
-                groups.add(TagGroup(id = 1, name = "All Genres", tags = flatTags.distinctBy { it.slug.lowercase() }))
+                groups.add(TagGroup(id = 1, name = "All Genres", tags = flatTags.distinctBy { it.slug.lowercase(Locale.ROOT) }))
             }
             val uniqueGroups = groups.distinctBy { it.id }
             if (uniqueGroups.isNotEmpty()) {
@@ -1345,7 +1403,7 @@ object AuraApiClient {
                 )
             }
         }
-        out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase()}" }
+        out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase(Locale.ROOT)}" }
     }
 
     suspend fun searchVideos(query: String, page: Int = 1): List<VideoCard> = withContext(Dispatchers.IO) {
@@ -1436,7 +1494,7 @@ object AuraApiClient {
             for (pair in queryPairs) {
                 val eq = pair.indexOf('=')
                 if (eq <= 0) continue
-                val key = pair.substring(0, eq).trim().lowercase()
+                val key = pair.substring(0, eq).trim().lowercase(java.util.Locale.ROOT)
                 if (key !in expiryKeys) continue
                 val rawVal = pair.substring(eq + 1).trim()
                 val parsedSec = when {

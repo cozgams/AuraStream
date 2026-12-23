@@ -31,6 +31,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -122,7 +123,11 @@ class AuraViewModel(
     internal val onboardingSeenKey: String
         get() = "onboarding_seen_${repository.activeAccountKey.ifBlank { "default" }}"
 
+    @Volatile
+    private var isSigningOutForClear: Boolean = false
+
     init {
+        val reclaimedBg = BackgroundDownloadRunner.reclaimForViewModel(repository.activeAccountKey)
         val vault = runCatching { repository.loadVaultState(verifyOfflineFiles = false) }
             .getOrElse { com.aurastream.app.data.PersistedVaultState() }
         val defaultLabel = when (authMode) {
@@ -154,13 +159,13 @@ class AuraViewModel(
             }
         val initialProfile = UserProfile(
             id = ((accountEmail ?: authMode.name).hashCode() and 0x7FFFFFFF),
-            username = accountEmail?.substringBefore("@") ?: vault.userProfile?.username ?: authMode.name.lowercase(),
+            username = accountEmail?.substringBefore("@") ?: vault.userProfile?.username ?: authMode.name.lowercase(Locale.ROOT),
             nickname = resolvedName,
             avatar = savedAvatar,
             avatarColor = savedAvatarColor,
             sign = resolvedSign,
             desc = initialBio,
-            userType = authMode.name.lowercase()
+            userType = authMode.name.lowercase(Locale.ROOT)
         )
         api.autoLineFailover = vault.autoLine
         if (api.wifiTurboMode != vault.wifiTurboMode) {
@@ -184,7 +189,7 @@ class AuraViewModel(
                 }
                 if (isPublicNow && poolSnapNow.enabledCount > 0 && repository.isNetworkAvailable()) {
                     viewModelScope.launch(Dispatchers.IO) {
-                        runCatching { GeminiApiKeyPool.testAllKeys() }
+                        com.aurastream.app.data.runSuspendCatching { GeminiApiKeyPool.testAllKeys() }
                         enforcePublicMandatoryApiKeyGateIfNeeded(
                             "Your saved API key is dead or revoked. Add a live Gemini or Groq key to continue."
                         )
@@ -250,6 +255,21 @@ class AuraViewModel(
                 restoredActive[taskKey] = restoredItem
             }
         }
+        if (reclaimedBg != null) {
+            reclaimedBg.qualities.forEach { (k, q) -> pendingQualityByKey[k] = q }
+            reclaimedBg.activeDownloads.forEach { (k, liveDl) ->
+                if (!completedKeys.contains(k)) {
+                    val isFailed = !liveDl.failedReason.isNullOrBlank()
+                    val isPaused = !isFailed && (liveDl.paused || reclaimedBg.queuePaused)
+                    if (isPaused) pausedDownloadKeys.add(k) else pausedDownloadKeys.remove(k)
+                    restoredActive[k] = liveDl.copy(
+                        paused = isPaused,
+                        isActivelyDownloading = false,
+                        speedBytesPerSec = 0L
+                    )
+                }
+            }
+        }
 
         _uiState.update {
             it.copy(
@@ -258,10 +278,15 @@ class AuraViewModel(
                 watchLater = vault.watchLater,
                 follows = vault.follows,
                 history = normalizedHistory,
-                searchHist = vault.searchHist.distinctBy { q -> q.lowercase() },
+                searchHist = vault.searchHist.distinctBy { q -> q.lowercase(Locale.ROOT) },
                 offlineEpisodes = validOffline,
                 verifiedOfflineKeys = validOffline.map { ep -> ep.videoId to ep.epNum }.toSet(),
                 activeDownloads = restoredActive,
+                playInfoCache = if (reclaimedBg != null && reclaimedBg.playInfoCache.isNotEmpty()) {
+                    it.playInfoCache + reclaimedBg.playInfoCache
+                } else {
+                    it.playInfoCache
+                },
                 isDownloadQueuePaused = restoredActive.isNotEmpty() && restoredActive.values.all { d -> d.paused },
                 themePreference = runCatching { ThemePreference.valueOf(vault.themePreference) }.getOrDefault(ThemePreference.LIGHT),
                 accentColor = runCatching { AccentColor.valueOf(vault.accentColor) }.getOrDefault(AccentColor.BLUE),
@@ -428,10 +453,64 @@ class AuraViewModel(
                 if (prunedAny || ccFlagUpdated) {
                     saveLocalOnly()
                 }
+                backfillOfflineMediaIfNeeded()
             }
         }
 
+        observeParallelOfflineCcCompletions()
         bootstrapUpstreamData()
+    }
+
+    private fun observeParallelOfflineCcCompletions() {
+        viewModelScope.launch {
+            com.aurastream.app.data.OfflineMediaPipeline.ccCompletedEvents.collect { event ->
+                val key = VoiceSubtitleEngine.cacheKey(event.videoId, event.epNum)
+                var updatedOfflineFlag = false
+                _uiState.update { st ->
+                    val nextOffline = st.offlineEpisodes.map { ep ->
+                        if (ep.videoId == event.videoId && ep.epNum == event.epNum && !ep.hasOfflineSubtitles) {
+                            updatedOfflineFlag = true
+                            ep.copy(hasOfflineSubtitles = true)
+                        } else {
+                            ep
+                        }
+                    }
+                    val nextTracks = if (event.track != null && event.track.cues.isNotEmpty()) {
+                        boundedMapPut(st.subtitleTracks, key, event.track, 24)
+                    } else {
+                        st.subtitleTracks
+                    }
+                    if (updatedOfflineFlag || nextTracks !== st.subtitleTracks) {
+                        st.copy(offlineEpisodes = nextOffline, subtitleTracks = nextTracks)
+                    } else {
+                        st
+                    }
+                }
+                if (updatedOfflineFlag) {
+                    saveLocalOnly()
+                }
+            }
+        }
+    }
+
+    fun offlineMediaRootDir(): File = repository.offlineMediaDir()
+
+    fun backfillOfflineMediaIfNeeded() {
+        val appCtx = repository.appContext ?: return
+        val episodes = _uiState.value.offlineEpisodes
+        if (episodes.isEmpty()) return
+        val isOnline = repository.isNetworkAvailable()
+        val wifiOnly = _uiState.value.wifiOnlyDownload
+        val canUseNetForCc = isOnline && (!wifiOnly || repository.isOnWifi())
+        com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
+            context = appCtx,
+            accountKey = repository.activeAccountKey,
+            offlineMediaRoot = repository.offlineMediaDir(),
+            episodes = episodes,
+            allowNetworkForCovers = isOnline,
+            allowParallelCc = true,
+            allowAiGeneration = canUseNetForCc
+        )
     }
 
     private fun observeNetworkChanges() {
@@ -452,6 +531,7 @@ class AuraViewModel(
                     }
                     if (internetReturned) {
                         AesImageDecryptor.clearFailedUrls()
+                        com.aurastream.app.data.CloudSubtitleRepository.clearRecentMisses()
                         val snap = _uiState.value
                         if (snap.playErrorByKey.isNotEmpty()) {
                             _uiState.update { it.copy(playErrorByKey = emptyMap()) }
@@ -461,6 +541,9 @@ class AuraViewModel(
                         }
                         if (snap.episodeReminders.isNotEmpty()) {
                             checkEpisodeReminders(manual = false)
+                        }
+                        if (snap.offlineEpisodes.isNotEmpty()) {
+                            backfillOfflineMediaIfNeeded()
                         }
                     }
                 }
@@ -622,11 +705,21 @@ class AuraViewModel(
         watchdogJob.start()
     }
 
-    fun onAppEnteringBackground() {
+    fun hasActiveUnpausedDownloads(): Boolean {
         val snap = _uiState.value
-        val hasRunnable = !snap.isDownloadQueuePaused && snap.activeDownloads.values.any {
+        return !snap.isDownloadQueuePaused && snap.activeDownloads.values.any {
             !it.paused && !pausedDownloadKeys.contains(it.key) && it.failedReason == null
         }
+    }
+
+    fun onAppEnteringBackground(isInPipMode: Boolean = false) {
+        if (!isInPipMode) {
+            // Leaving foreground video playback: unlock full parallel download workers (8 HLS / 6 MP4)
+            // instead of staying throttled to 2 background workers.
+            AuraApiClient.isLivePlaybackActive = false
+        }
+        val snap = _uiState.value
+        val hasRunnable = hasActiveUnpausedDownloads()
         hasActiveOrQueuedDownloads.set(hasRunnable)
         if (hasRunnable || snap.activeDownloads.isNotEmpty()) {
             saveLocalOnly()
@@ -647,6 +740,15 @@ class AuraViewModel(
             _uiState.update { it.copy(wifiMetrics = metrics) }
             networkWakeFlow.tryEmit(Unit)
             val snap = _uiState.value
+            if (repository.isNetworkAvailable()) {
+                AesImageDecryptor.clearFailedUrls()
+                if (snap.playErrorByKey.isNotEmpty()) {
+                    _uiState.update { it.copy(playErrorByKey = emptyMap()) }
+                }
+                if ((snap.homeCatalog.isEmpty() || snap.feedError != null) && !snap.isLoadingFeed) {
+                    refreshHomeFeed()
+                }
+            }
             if (snap.activeDownloads.isNotEmpty()) {
                 val nowMs = monotonicClockMs()
                 retryCooldownUntilMs.entries.removeIf { (_, untilMs) -> untilMs <= nowMs }
@@ -692,6 +794,8 @@ class AuraViewModel(
     }
 
     fun prepareForSignOut() {
+        isSigningOutForClear = true
+        BackgroundDownloadRunner.stopAll(repository.appContext)
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
@@ -704,12 +808,18 @@ class AuraViewModel(
         activeFirebaseUid = null
         cloudSyncRepo = null
         _uiState.update { it.copy(isCloudSyncActive = false) }
-        runCatching { repository.saveVaultState(buildPersistedState()) }
+        runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
     }
 
     override fun onCleared() {
         super.onCleared()
-        hasActiveOrQueuedDownloads.set(false)
+        val snap = _uiState.value
+        val appCtx = repository.appContext
+        val hasRunnableDownloads = !isSigningOutForClear &&
+            !snap.isDownloadQueuePaused &&
+            snap.activeDownloads.values.any {
+                !it.paused && !pausedDownloadKeys.contains(it.key) && it.failedReason == null
+            }
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
@@ -727,8 +837,7 @@ class AuraViewModel(
         lastWorkerProgressMs.clear()
         localSaveJob?.cancel()
         localSaveJob = null
-        runCatching { repository.saveVaultState(buildPersistedState()) }
-        runCatching { repository.syncDownloadNotification(emptyMap()) }
+        runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
         AuraApiClient.isLivePlaybackActive = false
         runCatching { WifiTurboController.release() }
         val jobsToCancel = synchronized(downloadSchedulerLock) {
@@ -737,6 +846,43 @@ class AuraViewModel(
         jobsToCancel.forEach { it.cancel() }
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()
+        val handedOff = if (hasRunnableDownloads && appCtx != null) {
+            BackgroundDownloadRunner.takeOver(
+                context = appCtx,
+                accountKey = repository.activeAccountKey,
+                downloads = snap.activeDownloads,
+                qualities = HashMap(pendingQualityByKey),
+                playInfoCache = snap.playInfoCache,
+                wifiOnlyDownload = snap.wifiOnlyDownload,
+                fallbackQuality = snap.downloadQuality
+            )
+        } else {
+            false
+        }
+        val missingCcEpisodes = if (!isSigningOutForClear && appCtx != null) {
+            snap.offlineEpisodes.filter { !it.hasOfflineSubtitles }
+        } else {
+            emptyList()
+        }
+        if (missingCcEpisodes.isNotEmpty() && appCtx != null) {
+            val isOnline = repository.isNetworkAvailable()
+            val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
+            com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
+                context = appCtx,
+                accountKey = repository.activeAccountKey,
+                offlineMediaRoot = repository.offlineMediaDir(),
+                episodes = missingCcEpisodes,
+                allowNetworkForCovers = isOnline,
+                allowParallelCc = true,
+                allowAiGeneration = canUseNetForCc
+            )
+        }
+        if (handedOff) {
+            hasActiveOrQueuedDownloads.set(true)
+        } else {
+            hasActiveOrQueuedDownloads.set(false)
+            runCatching { repository.syncDownloadNotification(emptyMap()) }
+        }
         sleepTimerJob?.cancel()
         toastJob?.cancel()
         searchJob?.cancel()
@@ -1255,14 +1401,15 @@ class AuraViewModel(
                 val candidatePool = ArrayList<VideoCard>(maxOf(rawItems.size * 2, 16))
                 candidatePool.addAll(rawItems)
 
-                // Opportunistically blend a varied discovery page on boot/pull-to-refresh without stalling startup preloader
-                if (randomized && rawItems.isNotEmpty() && repository.isNetworkAvailable()) {
+                // On cold start, render Page 1 immediately without waiting 3s for extra blend pages;
+                // only blend synchronously on explicit pull-to-refresh.
+                val shouldBlendInBackground = isColdStart && !isPullRefresh && randomized && rawItems.isNotEmpty() && repository.isNetworkAvailable()
+                if (randomized && !shouldBlendInBackground && rawItems.isNotEmpty() && repository.isNetworkAvailable()) {
                     val previousError = api.lastNetworkError
                     val pageChoices = (2..6).filter { it != lastRandomDiscoveryPage }
                     val randomPage = pageChoices.randomOrNull(sessionRng) ?: 2
                     lastRandomDiscoveryPage = randomPage
-                    val blendTimeoutMs = if (isColdStart) 3_000L else 4_500L
-                    withTimeoutOrNull(blendTimeoutMs) {
+                    withTimeoutOrNull(3_500L) {
                         coroutineScope {
                             val extraDeferred = async {
                                 runSuspendCatching {
@@ -1355,9 +1502,30 @@ class AuraViewModel(
                 items.firstOrNull()?.let { first ->
                     ensureVideoDetailLoaded(first.id, getActiveEpisode(first.id))
                 }
-                items.take(3).forEach { card ->
-                    if (card.cover.isNotBlank()) {
-                        viewModelScope.launch { AesImageDecryptor.loadBitmap(card.cover) }
+                AesImageDecryptor.prefetchCovers(
+                    urls = items.take(8).map { it.cover },
+                    requestedMaxDimPx = 480,
+                    refererBase = api.currentBase
+                )
+                if (shouldBlendInBackground) {
+                    viewModelScope.launch {
+                        val pageChoices = (2..6).filter { it != lastRandomDiscoveryPage }
+                        val randomPage = pageChoices.randomOrNull(sessionRng) ?: 2
+                        lastRandomDiscoveryPage = randomPage
+                        val extraItems = runSuspendCatching {
+                            withTimeoutOrNull(4_000L) {
+                                fetchHomePageItems(filter, page = randomPage, forceRefresh = false)
+                            }.orEmpty()
+                        }.getOrDefault(emptyList())
+                        if (extraItems.isNotEmpty() && _uiState.value.homeFilter == filter) {
+                            indexVideos(extraItems)
+                            _uiState.update { cur ->
+                                if (cur.homeFilter != filter) return@update cur
+                                val additions = dedupeHomeFeedSeries(extraItems, existing = cur.homeCatalog)
+                                if (additions.isEmpty()) cur
+                                else cur.copy(homeCatalog = (cur.homeCatalog + additions).distinctBy { it.id })
+                            }
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1518,10 +1686,15 @@ class AuraViewModel(
                 val keywords = tagGroups.flatMap { it.tags }
                     .map { it.name.trim() }
                     .filter { it.isNotEmpty() }
-                    .distinctBy { it.lowercase() }
+                    .distinctBy { it.lowercase(Locale.ROOT) }
                     .take(12)
                 indexVideos(shortList)
                 indexVideos(animeList)
+                AesImageDecryptor.prefetchCovers(
+                    urls = (shortList.take(4) + animeList.take(4)).map { it.cover },
+                    requestedMaxDimPx = 360,
+                    refererBase = api.currentBase
+                )
                 _uiState.update { state ->
                     val seedShort = shortList.isNotEmpty() && state.channelVideos["ai-duanju"].isNullOrEmpty()
                     val seedAnime = animeList.isNotEmpty() && state.channelVideos["ai-manju"].isNullOrEmpty()
@@ -1576,7 +1749,7 @@ class AuraViewModel(
                 val keywords = tagGroups.flatMap { it.tags }
                     .map { it.name.trim() }
                     .filter { it.isNotEmpty() }
-                    .distinctBy { it.lowercase() }
+                    .distinctBy { it.lowercase(Locale.ROOT) }
                     .take(12)
                 _uiState.update { state ->
                     state.copy(
@@ -1711,7 +1884,7 @@ class AuraViewModel(
                 val keywords = tagGroups.flatMap { it.tags }
                     .map { it.name.trim() }
                     .filter { it.isNotEmpty() }
-                    .distinctBy { it.lowercase() }
+                    .distinctBy { it.lowercase(Locale.ROOT) }
                     .take(12)
 
                 _uiState.update { state ->
@@ -1823,6 +1996,11 @@ class AuraViewModel(
                 val rawItems = api.fetchCategory(apiCate, apiSort, page = 1, forceRefresh = forceRefresh)
                 val orderedItems = orderChannelPageChunk(rawItems.distinctBy { it.id }, sort)
                 indexVideos(orderedItems)
+                AesImageDecryptor.prefetchCovers(
+                    urls = orderedItems.take(8).map { it.cover },
+                    requestedMaxDimPx = 360,
+                    refererBase = api.currentBase
+                )
                 _uiState.update { cur ->
                     if (cur.channelSortByCate[cate] != sort) {
                         return@update cur.copy(isLoadingChannel = false, isRefreshingSubScreen = false)
@@ -2246,7 +2424,7 @@ class AuraViewModel(
                     val detailCover = detail.cover.trim()
                     val detailTitle = detail.title.trim()
                     fun isGenericTitle(t: String): Boolean {
-                        val lower = t.trim().lowercase()
+                        val lower = t.trim().lowercase(Locale.ROOT)
                         return lower.isEmpty() || lower == "short drama" || lower == "short dramas"
                     }
                     val updatedOffline = if (state.offlineEpisodes.any { it.videoId == videoId && (it.cover.isBlank() || isGenericTitle(it.title)) }) {
@@ -2442,12 +2620,12 @@ class AuraViewModel(
                 if (remoteRelated.isNotEmpty()) {
                     indexVideos(remoteRelated)
                 }
-                val baseTitle = extractSeasonBaseTitle(video.title)?.lowercase()
+                val baseTitle = extractSeasonBaseTitle(video.title)?.lowercase(Locale.ROOT)
                 val localSiblingSeasons = if (!baseTitle.isNullOrBlank()) {
                     _uiState.value.knownVideos.values.filter { candidate ->
                         candidate.id != video.id &&
-                            (candidate.title.lowercase().contains(baseTitle) ||
-                                extractSeasonBaseTitle(candidate.title)?.lowercase() == baseTitle)
+                            (candidate.title.lowercase(Locale.ROOT).contains(baseTitle) ||
+                                extractSeasonBaseTitle(candidate.title)?.lowercase(Locale.ROOT) == baseTitle)
                     }
                 } else {
                     emptyList()
@@ -2816,12 +2994,12 @@ class AuraViewModel(
 
     fun resolveAuthorId(author: Author): Int {
         if (author.id > 0) return author.id
-        val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }.lowercase()
+        val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }.lowercase(Locale.ROOT)
         return (cleanName.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
     }
 
     fun creatorKey(author: Author): String {
-        val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }.lowercase()
+        val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }.lowercase(Locale.ROOT)
         return "${resolveAuthorId(author)}:$cleanName"
     }
 

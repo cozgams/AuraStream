@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import com.aurastream.app.R
 import com.aurastream.app.data.runSuspendCatching
 import com.aurastream.app.ui.components.InteractiveSubtitleOverlay
+import java.util.Locale
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
@@ -221,7 +222,7 @@ internal fun EpisodesBottomSheet(
             }
     }
     val baseSeriesTitle = remember(video.title) {
-        extractSeasonBaseTitle(video.title)?.lowercase()
+        extractSeasonBaseTitle(video.title)?.lowercase(Locale.ROOT)
     }
     val siblingSeasons = remember(relatedVideos, baseSeriesTitle, video.id) {
         if (baseSeriesTitle.isNullOrBlank()) {
@@ -229,8 +230,8 @@ internal fun EpisodesBottomSheet(
         } else {
             relatedVideos.filter { candidate ->
                 candidate.id != video.id &&
-                    (candidate.title.lowercase().contains(baseSeriesTitle) ||
-                        extractSeasonBaseTitle(candidate.title)?.lowercase() == baseSeriesTitle)
+                    (candidate.title.lowercase(Locale.ROOT).contains(baseSeriesTitle) ||
+                        extractSeasonBaseTitle(candidate.title)?.lowercase(Locale.ROOT) == baseSeriesTitle)
             }
         }
     }
@@ -958,7 +959,7 @@ internal fun CommentsBottomSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = displayNickname.take(2).uppercase(),
+                                text = displayNickname.take(2).uppercase(Locale.ROOT),
                                 fontFamily = JetBrainsMono,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
@@ -1554,7 +1555,7 @@ internal fun MoreControlsSheet(
                                 onClick = { viewModel.setStreamQualityMode(mode) },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .testTag("quality_${mode.name.lowercase()}")
+                                    .testTag("quality_${mode.name.lowercase(Locale.ROOT)}")
                             )
                         }
                     }
@@ -1723,7 +1724,7 @@ internal fun MoreControlsSheet(
                                     onClick = { viewModel.setCcStyle(styleOption) },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .testTag("more_cc_style_${styleOption.name.lowercase()}")
+                                        .testTag("more_cc_style_${styleOption.name.lowercase(Locale.ROOT)}")
                                 )
                             }
                         }

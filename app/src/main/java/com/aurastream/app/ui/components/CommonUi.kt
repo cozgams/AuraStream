@@ -26,10 +26,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -104,7 +105,9 @@ fun DecryptingCoverImage(
         AuraApiClient.resolveMediaUrl(coverUrl)
     }
     val retryEpoch by AesImageDecryptor.retrySignal.collectAsStateWithLifecycle()
-    val isLoadableUrl = resolvedUrl.startsWith("http") || resolvedUrl.startsWith("data:image/", ignoreCase = true)
+    val isLoadableUrl = resolvedUrl.startsWith("http") ||
+        resolvedUrl.startsWith("file://", ignoreCase = true) ||
+        resolvedUrl.startsWith("data:image/", ignoreCase = true)
     val cachedInitial = remember(resolvedUrl) {
         AesImageDecryptor.getCachedBitmap(resolvedUrl)?.takeUnless { it.isRecycled }
     }
@@ -115,25 +118,35 @@ fun DecryptingCoverImage(
 
     LaunchedEffect(resolvedUrl, maxDecodeDimensionPx, retryEpoch, allowNetwork) {
         val currentBmp = bitmap
-        if ((currentBmp == null || currentBmp.isRecycled) && isLoadableUrl) {
+        val needsUpgrade = currentBmp != null &&
+            !currentBmp.isRecycled &&
+            maxDecodeDimensionPx > 240 &&
+            maxOf(currentBmp.width, currentBmp.height) * 2 < maxDecodeDimensionPx
+        if ((currentBmp == null || currentBmp.isRecycled || needsUpgrade) && isLoadableUrl) {
             if (currentBmp?.isRecycled == true) {
                 bitmap = null
             }
-            isLoading = true
+            if (!needsUpgrade) {
+                isLoading = true
+            }
             var loaded = if (allowNetwork) {
                 AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
             } else {
                 AesImageDecryptor.loadBitmapFromCacheOnly(resolvedUrl, maxDecodeDimensionPx)
             }
-            if (loaded == null && allowNetwork && resolvedUrl.startsWith("http")) {
-                delay(2_200L)
+            if (loaded == null && !needsUpgrade && allowNetwork && resolvedUrl.startsWith("http")) {
+                delay(1_800L)
                 loaded = AesImageDecryptor.loadBitmap(
                     url = resolvedUrl,
                     requestedMaxDimPx = maxDecodeDimensionPx,
                     bypassCooldown = true
                 )
             }
-            bitmap = loaded?.takeUnless { it.isRecycled }
+            if (loaded != null && !loaded.isRecycled) {
+                bitmap = loaded
+            } else if (!needsUpgrade) {
+                bitmap = null
+            }
             isLoading = false
         } else {
             isLoading = false
@@ -143,7 +156,7 @@ fun DecryptingCoverImage(
     val imageBitmap = remember(bitmap) { bitmap?.takeUnless { it.isRecycled }?.asImageBitmap() }
     val imageAlpha by animateFloatAsState(
         targetValue = if (imageBitmap != null) 1f else 0f,
-        animationSpec = tween(durationMillis = if (cachedInitial != null) 0 else 180),
+        animationSpec = tween(durationMillis = if (cachedInitial != null) 0 else 140),
         label = "cover_fade_in"
     )
     val auraColors = LocalAuraColors.current
@@ -159,6 +172,7 @@ fun DecryptingCoverImage(
                 bitmap = imageBitmap,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.Medium,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = imageAlpha }
@@ -185,7 +199,7 @@ fun DecryptingCoverImage(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlayArrow,
+                        imageVector = Icons.Rounded.PlayArrow,
                         contentDescription = null,
                         tint = if (auraColors.isDark) Color.White.copy(alpha = 0.85f) else auraColors.accent,
                         modifier = Modifier.size(18.dp)
@@ -477,10 +491,10 @@ fun PaginatedListFooter(
                         color = auraColors.textMuted
                     )
                     Icon(
-                        imageVector = Icons.Default.KeyboardArrowUp,
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
                         contentDescription = "Back to top",
                         tint = auraColors.accent,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                     Text(
                         text = "Top",
@@ -599,10 +613,10 @@ fun DramaPosterCard(
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Icon(
-                        imageVector = if (isSaved) Icons.Default.Star else Icons.Outlined.StarBorder,
+                        imageVector = if (isSaved) Icons.Rounded.Star else Icons.Outlined.StarBorder,
                         contentDescription = if (isSaved) "Saved" else "Save",
                         tint = if (isSaved) Color(0xFFFFE57F) else Color(0xFFD97706),
-                        modifier = Modifier.size(12.dp)
+                        modifier = Modifier.size(13.dp)
                     )
                     if (video.score > 0.0) {
                         Text(
@@ -616,26 +630,26 @@ fun DramaPosterCard(
                 }
             }
 
-            // Subtle bottom-right play badge
+            // Crisp bottom-right circular play accent badge
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(8.dp)
-                    .size(26.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
-                    .background(if (auraColors.isDark) Color(0x9E090C12) else Color(0xF2FFFFFF))
+                    .background(if (auraColors.isDark) Color(0xB8090C12) else Color(0xF5FFFFFF))
                     .border(
-                        0.7.dp,
-                        if (auraColors.isDark) Color.White.copy(alpha = 0.28f) else auraColors.borderSubtle,
+                        0.85.dp,
+                        if (auraColors.isDark) Color.White.copy(alpha = 0.28f) else auraColors.accent.copy(alpha = 0.24f),
                         CircleShape
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.PlayArrow,
+                    imageVector = Icons.Rounded.PlayArrow,
                     contentDescription = null,
                     tint = if (auraColors.isDark) Color.White else auraColors.accent,
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(17.dp)
                 )
             }
             }
@@ -656,7 +670,7 @@ fun DramaPosterCard(
             video.tags
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
-                .distinctBy { it.lowercase() }
+                .distinctBy { it.lowercase(Locale.ROOT) }
                 .take(2)
         }
         Text(
@@ -882,7 +896,7 @@ fun ContinueWatchingBar(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.PlayArrow,
+                imageVector = Icons.Rounded.PlayArrow,
                 contentDescription = "Resume",
                 tint = Color.White,
                 modifier = Modifier.size(20.dp)

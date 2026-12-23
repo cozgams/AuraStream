@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.*
 import kotlinx.coroutines.delay
+import java.util.Locale
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
@@ -926,7 +927,7 @@ fun CcLayoutEditorScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .heightIn(min = 48.dp)
-                                                .testTag("cc_editor_style_${option.name.lowercase()}")
+                                                .testTag("cc_editor_style_${option.name.lowercase(Locale.ROOT)}")
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
                                                 Text(
@@ -981,7 +982,7 @@ fun CcLayoutEditorScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .heightIn(min = 48.dp)
-                                                .testTag("cc_editor_sample_${sampleOption.name.lowercase()}")
+                                                .testTag("cc_editor_sample_${sampleOption.name.lowercase(Locale.ROOT)}")
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
                                                 Text(
@@ -1181,7 +1182,7 @@ fun CcLayoutEditorScreen(
                                                 color = if (selected) auraColors.accent else Color.White.copy(alpha = 0.08f),
                                                 modifier = Modifier
                                                     .heightIn(min = 48.dp)
-                                                    .testTag("cc_editor_orientation_${profile.name.lowercase()}")
+                                                    .testTag("cc_editor_orientation_${profile.name.lowercase(Locale.ROOT)}")
                                             ) {
                                                 Box(
                                                     modifier = Modifier.padding(horizontal = 12.dp),
@@ -1218,7 +1219,7 @@ fun CcLayoutEditorScreen(
                                                 ),
                                                 modifier = Modifier
                                                     .heightIn(min = 48.dp)
-                                                    .testTag("cc_editor_preset_${preset.name.lowercase()}")
+                                                    .testTag("cc_editor_preset_${preset.name.lowercase(Locale.ROOT)}")
                                             ) {
                                                 Box(
                                                     modifier = Modifier.padding(horizontal = 12.dp),
@@ -1317,7 +1318,7 @@ fun CcLayoutEditorScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
-                                .testTag("cc_editor_tab_${tab.name.lowercase()}")
+                                .testTag("cc_editor_tab_${tab.name.lowercase(Locale.ROOT)}")
                         ) {
                             Column(
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
