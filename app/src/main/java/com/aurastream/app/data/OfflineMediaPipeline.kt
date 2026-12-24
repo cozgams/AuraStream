@@ -497,7 +497,7 @@ object OfflineMediaPipeline {
                 localVideoUrl = localVideoUrl,
                 offlineEpisodeDir = offlineEpisodeDir,
                 episodeLabel = episodeLabel,
-                allowAiGeneration = allowAiGeneration || (existingPending?.allowAiGeneration == true && allowAiGeneration),
+                allowAiGeneration = allowAiGeneration,
                 downloadedAt = maxOf(downloadedAt, existingPending?.downloadedAt ?: 0L),
                 enqueuedSeq = seq
             )
@@ -635,6 +635,7 @@ object OfflineMediaPipeline {
                 // Full parallel generation directly from the local downloaded video file with
                 // bounded retry for transient network / reCAPTCHA / server hiccups.
                 var lastErr: String? = null
+                var retryPartialOnly = false
                 for (attempt in 1..MAX_PARALLEL_CC_ATTEMPTS) {
                     val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
                         context = appCtx,
@@ -643,15 +644,26 @@ object OfflineMediaPipeline {
                         mediaUrl = task.localVideoUrl,
                         offlineEpisodeDir = task.offlineEpisodeDir,
                         forceRegenerate = false,
+                        retryMissingOnly = retryPartialOnly,
                         isForegroundPriority = false
                     )
-                    if (generatedTrack.cues.isNotEmpty() && offlineFile.isFile && offlineFile.length() > 12L) {
+                    if (generatedTrack.cues.isNotEmpty() &&
+                        !generatedTrack.isPartial &&
+                        offlineFile.isFile &&
+                        offlineFile.length() > 12L
+                    ) {
                         persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
                         _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, generatedTrack))
                         lastErr = null
                         break
                     }
-                    lastErr = generatedTrack.errorMessage
+                    retryPartialOnly = generatedTrack.isPartial && generatedTrack.missingChunkIndices.isNotEmpty()
+                    lastErr = generatedTrack.errorMessage?.takeIf { it.isNotBlank() }
+                        ?: if (generatedTrack.isPartial) {
+                            "Partial CC generated (${generatedTrack.missingChunkIndices.size} part(s) missing)."
+                        } else {
+                            null
+                        }
                     if (!lastErr.isNullOrBlank() &&
                         (lastErr.contains("429") ||
                             lastErr.contains("quota", ignoreCase = true) ||

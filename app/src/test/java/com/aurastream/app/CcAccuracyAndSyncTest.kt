@@ -15,6 +15,7 @@ import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.Mp4ExtractionResult
 import com.aurastream.app.data.SubtitleCue
 import com.aurastream.app.data.VoiceSubtitleEngine
+import com.aurastream.app.ui.components.ExternalKeySetupTracker
 import com.aurastream.app.ui.screens.CcLayoutDraft
 import com.aurastream.app.ui.screens.CcOrientationProfile
 import kotlinx.coroutines.async
@@ -3773,8 +3774,11 @@ class CcAccuracyAndSyncTest {
         try {
             GeminiApiKeyPool.testEditionOverride = false
 
-            // 1. Single-pass short-drama threshold raised to 210s (3m 30s)
-            assertEquals(210_000L, EpisodeAudioExtractor.SINGLE_PASS_MAX_DURATION_MS)
+            // 1. Single-pass short-drama ceiling restored to 75s; longer episodes use tight 12s + 20s parallel chunks
+            assertEquals(75_000L, EpisodeAudioExtractor.SINGLE_PASS_MAX_DURATION_MS)
+            assertEquals(12_000L, EpisodeAudioExtractor.FIRST_CHUNK_DURATION_MS)
+            assertEquals(20_000L, EpisodeAudioExtractor.TARGET_CHUNK_DURATION_MS)
+            assertEquals(20_000L, EpisodeAudioExtractor.LONG_EPISODE_CHUNK_DURATION_MS)
 
             // 2. Smart clipboard key extraction across raw text, cURL, and JSON with deduplication
             val existingGemini = "AIzaSyExistingKey1234567890ABCDEFGHIJKLMN"
@@ -3958,4 +3962,401 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.OfflineMediaPipeline.resetForTesting()
         }
     }
+
+    @Test
+    fun v01287_parseStructuredChunkJsonDetailedAndLongSinglePassSecondScaleDetection() {
+        val truncatedJson = """
+            {"detectedLanguage":"Mandarin","cues":[
+              {"startMs":1200,"endMs":3100,"text":"Who signed this transfer?"},
+              {"startMs":3400,"endMs":5000,"text":"It was
+        """.trimIndent()
+        val parsedTruncated = VoiceSubtitleEngine.parseStructuredChunkJsonDetailed(
+            rawJson = truncatedJson,
+            chunkOffsetMs = 0L,
+            chunkDurationMs = 90_000L
+        )
+        assertTrue("Unclosed JSON must report wasTruncated = true", parsedTruncated.wasTruncated)
+        assertEquals("Mandarin", parsedTruncated.detectedLanguage)
+        assertEquals(1, parsedTruncated.cues.size)
+        assertEquals("Who signed this transfer?", parsedTruncated.cues.first().text)
+
+        // Complete 180s single-pass JSON returning timestamps in seconds (e.g. 152.4..156.8)
+        val longSinglePassSecondsJson = """
+            {"detectedLanguage":"Korean","cues":[
+              {"startMs":1.2,"endMs":4.0,"text":"Opening line."},
+              {"startMs":152.4,"endMs":156.8,"text":"Late reveal line."}
+            ]}
+        """.trimIndent()
+        val parsedLong = VoiceSubtitleEngine.parseStructuredChunkJsonDetailed(
+            rawJson = longSinglePassSecondsJson,
+            chunkOffsetMs = 0L,
+            chunkDurationMs = 180_000L
+        )
+        assertFalse("Valid closed JSON must report wasTruncated = false", parsedLong.wasTruncated)
+        assertEquals(2, parsedLong.cues.size)
+        assertEquals(1_200L, parsedLong.cues[0].startMs)
+        assertEquals(152_400L, parsedLong.cues[1].startMs)
+        assertEquals(156_800L, parsedLong.cues[1].endMs)
+    }
+
+    @Test
+    fun v01287_truncatedSinglePassContinuationRecoveryAndIncompleteVttSafety() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevEdition = GeminiApiKeyPool.testEditionOverride
+        val tempOfflineDir = kotlin.io.path.createTempDirectory("aurastream_v01287_partial").toFile()
+        try {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.resetForTesting(ctx)
+            GeminiApiKeyPool.testEditionOverride = false
+
+            val longChunk = ExtractedAudioChunk(
+                index = 0,
+                totalChunks = 1,
+                offsetMs = 0L,
+                durationMs = 60_000L,
+                mimeType = "audio/mp4",
+                bytes = ByteArray(1024) { 0x11 }
+            )
+            VoiceSubtitleEngine.testAudioChunksOverride = { listOf(longChunk) }
+
+            // Part A: Truncated primary stream succeeds via targeted continuation -> complete track & saved .vtt
+            val continuationRequests = AtomicInteger(0)
+            VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                """
+                {"detectedLanguage":"Mandarin","cues":[
+                  {"startMs":1000,"endMs":4000,"text":"Part one opening."},
+                  {"startMs":18000,"endMs":22000,"text":"Part one before cutoff."},
+                  {"startMs":23000,"endMs":25000,"text":"Truncated
+                """.trimIndent()
+            }
+            VoiceSubtitleEngine.testPromptedWindowOverride = { _, _, _, isContinuation ->
+                assertTrue("Expected continuation flag for truncated stream", isContinuation)
+                continuationRequests.incrementAndGet()
+                """
+                {"detectedLanguage":"Mandarin","cues":[
+                  {"startMs":20500,"endMs":22000,"text":"Part one before cutoff."},
+                  {"startMs":42000,"endMs":47000,"text":"Recovered middle climax."},
+                  {"startMs":54000,"endMs":58500,"text":"Final twist line."}
+                ]}
+                """.trimIndent()
+            }
+            val recoveredTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = 912871,
+                epNum = 1,
+                mediaUrl = "file:///fake_v01287_part_a.mp4",
+                offlineEpisodeDir = tempOfflineDir,
+                forceRegenerate = true
+            )
+            assertFalse("Continuation-recovered track must not be partial", recoveredTrack.isPartial)
+            assertTrue("Complete track with offline dir must mark offline bundle", recoveredTrack.isFromOfflineBundle)
+            assertTrue(recoveredTrack.missingChunkIndices.isEmpty())
+            assertTrue(continuationRequests.get() >= 1)
+            assertTrue(recoveredTrack.cues.any { it.text == "Final twist line." })
+            assertTrue(
+                "Complete track must persist offline .vtt file",
+                File(tempOfflineDir, "subtitles_en.vtt").exists()
+            )
+
+            // Part B: Exhausted truncated stream with >6s uncovered must preserve salvaged cues but stay partial and NOT write .vtt
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            File(tempOfflineDir, "subtitles_en.vtt").delete()
+            VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                """
+                {"detectedLanguage":"Mandarin","cues":[
+                  {"startMs":1000,"endMs":5000,"text":"Salvaged start line."},
+                  {"startMs":12000,"endMs":16000,"text":"Cut off at 16s
+                """.trimIndent()
+            }
+            VoiceSubtitleEngine.testPromptedWindowOverride = { _, _, _, _ ->
+                // Return non-advancing truncated JSON so continuation halts and throws TruncatedSubtitleChunkException
+                """
+                {"detectedLanguage":"Mandarin","cues":[
+                  {"startMs":12000,"endMs":15000,"text":"Stalled line
+                """.trimIndent()
+            }
+            val partialTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = 912872,
+                epNum = 2,
+                mediaUrl = "file:///fake_v01287_part_b.mp4",
+                offlineEpisodeDir = tempOfflineDir,
+                forceRegenerate = true
+            )
+            assertTrue("Unfinished truncated episode must be marked partial", partialTrack.isPartial)
+            assertFalse("Partial track must not mark offline bundle", partialTrack.isFromOfflineBundle)
+            assertTrue(partialTrack.missingChunkIndices.contains(0))
+            assertFalse(partialTrack.errorMessage.isNullOrBlank())
+            assertTrue(partialTrack.cues.any { it.text == "Salvaged start line." })
+            assertFalse(
+                "Incomplete partial track must NOT write offline .vtt to disk",
+                File(tempOfflineDir, "subtitles_en.vtt").exists()
+            )
+        } finally {
+            tempOfflineDir.deleteRecursively()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.testEditionOverride = prevEdition
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01288_tightChunkingSliceWavContinuationSecondScaleGuardAndSchemaV3Migration() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevEdition = GeminiApiKeyPool.testEditionOverride
+        val workDir = File(ctx.cacheDir, "v01288_hls_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.resetForTesting(ctx)
+            GeminiApiKeyPool.testEditionOverride = false
+
+            // 1. sliceWavPcmWindow extracts exact PCM bytes for [20s..40s] from a 40s 16kHz mono WAV
+            val sampleRate = 16_000
+            val pcmTotal = ByteArray(40 * sampleRate * 2) { idx ->
+                if (idx < 20 * sampleRate * 2) 0x1A else 0x5E
+            }
+            val fullWav = EpisodeAudioExtractor.encodePcm16MonoToWav(pcmTotal, sampleRate)
+            val tailWav = EpisodeAudioExtractor.sliceWavPcmWindow(fullWav, 20_000L, 40_000L)
+            assertNotNull("sliceWavPcmWindow must produce a valid WAV slice", tailWav)
+            assertEquals(44 + 20 * sampleRate * 2, tailWav!!.size)
+            assertTrue(EpisodeAudioExtractor.isValidAudioChunkPayload(tailWav, "audio/wav"))
+            assertEquals(0x5E.toByte(), tailWav[44])
+            assertEquals(0x5E.toByte(), tailWav.last())
+
+            // 2. Physical WAV continuation anchors tail cues relative to (offsetMs + resumeStartMs)
+            val wavChunk = ExtractedAudioChunk(
+                index = 0,
+                totalChunks = 1,
+                offsetMs = 0L,
+                durationMs = 40_000L,
+                mimeType = "audio/wav",
+                bytes = fullWav
+            )
+            VoiceSubtitleEngine.testAudioChunksOverride = { listOf(wavChunk) }
+            val seenChunkSizes = mutableListOf<Pair<Long, Int>>()
+            VoiceSubtitleEngine.testFirebaseStreamOverride = { chunkSeen ->
+                seenChunkSizes.add(chunkSeen.durationMs to chunkSeen.bytes.size)
+                if (seenChunkSizes.size == 1) {
+                    """
+                    {"detectedLanguage":"Mandarin","cues":[
+                      {"startMs":1000,"endMs":5000,"text":"First dialogue line."},
+                      {"startMs":17000,"endMs":22000,"text":"Before cutoff line."},
+                      {"startMs":23000,"endMs":24500,"text":"Truncated
+                    """.trimIndent()
+                } else {
+                    // Continuation hears sliced tail [20500ms..40000ms] starting at 0ms
+                    assertTrue("Continuation must receive sliced smaller WAV payload", chunkSeen.bytes.size < fullWav.size)
+                    assertEquals(20_500L, chunkSeen.offsetMs)
+                    """
+                    {"detectedLanguage":"Mandarin","cues":[
+                      {"startMs":0,"endMs":1500,"text":"Before cutoff line."},
+                      {"startMs":12000,"endMs":16500,"text":"Exact synchronized ending line."}
+                    ]}
+                    """.trimIndent()
+                }
+            }
+            val contTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = 912881,
+                epNum = 1,
+                mediaUrl = "file:///fake_v01288_wav_cont.mp4",
+                forceRegenerate = true
+            )
+            assertFalse("Recovered tail must mark track complete", contTrack.isPartial)
+            assertEquals(2, seenChunkSizes.size)
+            val tailCue = contTrack.cues.firstOrNull { it.text == "Exact synchronized ending line." }
+            assertNotNull("Expected tail cue recovered via sliced WAV continuation", tailCue)
+            assertEquals(32_500L, tailCue!!.startMs)
+            assertEquals(37_000L, tailCue.endMs)
+
+            // 3. Sub-second millisecond cue [50..250] must NOT trigger x1000 seconds heuristic
+            val msOnlyJson = """{"detectedLanguage":"English","cues":[{"startMs":50,"endMs":250,"text":"Hey!"}]}"""
+            val parsedMs = VoiceSubtitleEngine.parseStructuredChunkJsonDetailed(
+                rawJson = msOnlyJson,
+                chunkOffsetMs = 0L,
+                chunkDurationMs = 20_000L
+            )
+            assertEquals(50L, parsedMs.cues.first().startMs)
+            assertTrue("Sub-second ms cue must not jump to 50s", parsedMs.cues.first().startMs < 1_000L)
+
+            // 4. Multi-chunk 108s HLS playlist must chunk tightly (12s opening + 20s chunks) instead of 1 giant pass
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            val adts = ByteArray(32 * 64) { 0x33 }.apply {
+                for (frameIdx in 0 until 32) {
+                    val o = frameIdx * 64
+                    this[o] = 0xFF.toByte()
+                    this[o + 1] = 0xF1.toByte()
+                    this[o + 2] = 0x50
+                    this[o + 3] = 0x80.toByte()
+                    this[o + 4] = (64 ushr 3).toByte()
+                    this[o + 5] = (((64 and 0x07) shl 5) or 0x1F).toByte()
+                    this[o + 6] = 0xFC.toByte()
+                }
+            }
+            val playlistText = buildString {
+                appendLine("#EXTM3U")
+                appendLine("#EXT-X-VERSION:3")
+                appendLine("#EXT-X-TARGETDURATION:6")
+                for (i in 0 until 18) {
+                    File(workDir, "seg_$i.aac").writeBytes(adts)
+                    appendLine("#EXTINF:6.0,")
+                    appendLine("seg_$i.aac")
+                }
+                appendLine("#EXT-X-ENDLIST")
+            }
+            val playlistFile = File(workDir, "index.m3u8").apply { writeText(playlistText) }
+            val hlsChunkCount = AtomicInteger(0)
+            VoiceSubtitleEngine.testChunkTranscriberOverride = { c ->
+                hlsChunkCount.incrementAndGet()
+                "Mandarin" to listOf(SubtitleCue(c.offsetMs + 400L, c.offsetMs + 1_800L, "Seg ${c.index}"))
+            }
+            val hlsTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = 912882,
+                epNum = 1,
+                mediaUrl = "file://${playlistFile.absolutePath}",
+                forceRegenerate = true
+            )
+            assertFalse(hlsTrack.isPartial)
+            assertTrue("108s HLS episode must split into >= 5 tight chunks (got ${hlsChunkCount.get()})", hlsChunkCount.get() >= 5)
+
+            // 5. Cache schema v3 clears old v2 online VTTs
+            assertEquals(3, VoiceSubtitleEngine.CURRENT_CC_CACHE_SCHEMA_VERSION)
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            ctx.getSharedPreferences("aura_cc_cache_meta", Context.MODE_PRIVATE).edit().clear().commit()
+            val oldV2File = VoiceSubtitleEngine.onlineSubtitleFile(ctx, 912883, 1)
+            oldV2File.writeText("WEBVTT\nNOTE EngineVersion: 2\n\n1\n00:00:01.000 --> 00:00:02.000\nOld v2 line\n", Charsets.UTF_8)
+            val cleared = VoiceSubtitleEngine.migrateLegacyOnlineCacheIfNeeded(ctx)
+            assertEquals(1, cleared)
+            assertFalse("Stale v2 cache file must be cleared upon upgrade to schema v3", oldV2File.exists())
+        } finally {
+            workDir.deleteRecursively()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.testEditionOverride = prevEdition
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01287_groqVerboseNormalizationTimeoutScalingAndExternalKeySetupTracker() {
+        assertEquals(36_000L, GeminiApiKeyPool.resolveChunkCallTimeoutMs(30_000L))
+        assertEquals(65_000L, GeminiApiKeyPool.resolveChunkCallTimeoutMs(120_000L))
+
+        val groqSegmentsBody = """
+            {
+              "language": "chinese",
+              "segments": [
+                {"start": 1.0, "end": 4.2, "text": "Soft spoken line", "no_speech_prob": 0.85, "avg_logprob": -1.2, "compression_ratio": 1.4},
+                {"start": 5.0, "end": 7.0, "text": "Thanks for watching", "no_speech_prob": 0.95, "avg_logprob": -0.5, "compression_ratio": 1.2},
+                {"start": 8.0, "end": 10.0, "text": "Repeated noise noise", "no_speech_prob": 0.1, "avg_logprob": -0.4, "compression_ratio": 4.0}
+              ]
+            }
+        """.trimIndent()
+        val normalizedSegmentsJson = JSONObject(
+            GeminiApiKeyPool.normalizeGroqVerboseResponseToCueJson(groqSegmentsBody, 95_000L)
+        )
+        assertEquals("Chinese", normalizedSegmentsJson.getString("detectedLanguage"))
+        val segCues = normalizedSegmentsJson.getJSONArray("cues")
+        assertEquals(1, segCues.length())
+        assertEquals("Soft spoken line", segCues.getJSONObject(0).getString("text"))
+
+        val singleTextBody = """{"language":"english","text":"Continuous narration"}"""
+        val normalizedSingleJson = JSONObject(
+            GeminiApiKeyPool.normalizeGroqVerboseResponseToCueJson(singleTextBody, 95_000L)
+        )
+        assertEquals(
+            95_000L,
+            normalizedSingleJson.getJSONArray("cues").getJSONObject(0).getLong("endMs")
+        )
+
+        // ExternalKeySetupTracker lifecycle checks
+        ExternalKeySetupTracker.resetForTesting()
+        assertFalse(ExternalKeySetupTracker.isFlowActive(1_000L))
+        ExternalKeySetupTracker.markExternalFlowStarted(1_000L)
+        assertTrue(ExternalKeySetupTracker.isFlowActive(60_000L))
+        assertTrue(ExternalKeySetupTracker.consumeIfActive(120_000L))
+        assertFalse(ExternalKeySetupTracker.isFlowActive(120_001L))
+        assertFalse(ExternalKeySetupTracker.consumeIfActive(120_001L))
+
+        ExternalKeySetupTracker.markExternalFlowStarted(1_000L)
+        assertFalse("Flow older than 10 minutes must expire", ExternalKeySetupTracker.isFlowActive(1_000L + 11L * 60_000L))
+        ExternalKeySetupTracker.resetForTesting()
+    }
+
+    @Test
+    fun v01289_groqOnlyPoolContinuationOnSlicedWavTail() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevEdition = GeminiApiKeyPool.testEditionOverride
+        try {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.resetForTesting(ctx)
+            GeminiApiKeyPool.testEditionOverride = true
+
+            val sampleRate = 16_000
+            val fullWav = EpisodeAudioExtractor.encodePcm16MonoToWav(ByteArray(36 * sampleRate * 2) { 0x42 }, sampleRate)
+            VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(ExtractedAudioChunk(0, 1, 0L, 36_000L, "audio/wav", fullWav))
+            }
+
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                if (model == GeminiApiKeyPool.GROQ_WHISPER_MODEL) {
+                    GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = """{"language":"english","segments":[{"start":0.5,"end":3.0,"text":"Live probe ok"}]}""",
+                        errorBody = "",
+                        latencyMs = 20L
+                    )
+                } else {
+                    GeminiApiKeyPool.RestCallResult(404, "", "not found", 10L)
+                }
+            }
+            val addRes = GeminiApiKeyPool.addAndVerifyKeys(ctx, "gsk_GroqOnlyPublicContinuationTest00001")
+            assertEquals(1, addRes.addedLiveCount)
+
+            val calls = AtomicInteger(0)
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                assertEquals(GeminiApiKeyPool.GROQ_WHISPER_MODEL, model)
+                if (calls.incrementAndGet() == 1) {
+                    GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = """{"language":"chinese","segments":[{"start":1.0,"end":16.0,"text":"Opening half line"}],"max_tokens":true}""",
+                        errorBody = "",
+                        latencyMs = 25L,
+                        finishReason = "MAX_TOKENS"
+                    )
+                } else {
+                    GeminiApiKeyPool.RestCallResult(
+                        httpCode = 200,
+                        responseText = """{"language":"chinese","segments":[{"start":1.0,"end":4.0,"text":"Opening half line"},{"start":10.0,"end":16.0,"text":"Groq sliced tail recovery."}]}""",
+                        errorBody = "",
+                        latencyMs = 22L,
+                        finishReason = "STOP"
+                    )
+                }
+            }
+            val track = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = 912891,
+                epNum = 1,
+                mediaUrl = "file:///fake_v01289_groq_cont.mp4",
+                forceRegenerate = true
+            )
+            assertFalse("Groq-only continuation on sliced tail WAV must complete cleanly", track.isPartial)
+            assertEquals(2, calls.get())
+            assertTrue(track.cues.any { it.text == "Groq sliced tail recovery." })
+        } finally {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.testEditionOverride = prevEdition
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
 }
+

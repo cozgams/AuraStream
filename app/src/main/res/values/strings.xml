@@ -58,7 +58,7 @@
     <string name="cc_editor_tab_position">Move</string>
     <string name="cc_editor_cover_hardsubs">Cover Hardsubs</string>
     <string name="cc_editor_cover_hardsubs_active">Solid Mask On</string>
-    <string name="cc_editor_cover_hardsubs_hint">100% solid matte box with extra padding to hide burned-in subtitles</string>
+    <string name="cc_editor_cover_hardsubs_hint" formatted="false">100% solid matte box with extra padding to hide burned-in subtitles</string>
     <string name="cc_editor_resize_handle">Drag corner to resize CC</string>
     <string name="cc_editor_sample_live">Live</string>
     <string name="cc_editor_seek_preview">Scrub preview video</string>
@@ -146,6 +146,6 @@
     <string name="apikey_action_verify_unlock">Verify Live &amp; Unlock</string>
     <string name="apikey_action_paste">Paste</string>
     <string name="apikey_help_title">How to get a free live key (60s)</string>
-    <string name="apikey_help_steps">1. Tap Get Key below on Google AI Studio or Groq Console.\n2. Sign in and tap Create API Key (100% free tier).\n3. Copy the key, tap Paste below, then tap Verify Live &amp; Unlock.</string>
+    <string name="apikey_help_steps" formatted="false">1. Tap Get Key below on Google AI Studio or Groq Console.\n2. Sign in and tap Create API Key (100% free tier).\n3. Copy the key, tap Paste below, then tap Verify Live &amp; Unlock.</string>
     <string name="hashtag_label">#%1$s</string>
 </resources>

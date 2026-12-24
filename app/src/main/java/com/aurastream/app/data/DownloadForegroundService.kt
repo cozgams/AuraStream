@@ -476,6 +476,7 @@ class DownloadForegroundService : Service() {
                     // modern Wi-Fi HALs; also hold WIFI_MODE_FULL_LOW_LATENCY alongside HIGH_PERF so
                     // background FGS downloads sustain full foreground throughput without DTIM sleep.
                     if (usesDualLowLatencyWifiLock()) {
+                        @android.annotation.SuppressLint("InlinedApi")
                         val llLock = lowLatencyWifiLock ?: wm.createWifiLock(
                             WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
                             "AuraStream:OfflineDownloadLowLatencyWifiLock"

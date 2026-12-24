@@ -1,4 +1,4 @@
-# AuraStream — v0.1.286
+# AuraStream — v0.1.289
 
 This App Created by AAA. All rights reserved.
 
@@ -7,7 +7,7 @@ AuraStream is a native Android vertical short-drama, AI anime reel, and original
 ## Highlights
 
 - **Minimalist Vertical Cinema Player & Media3 ExoPlayer Engine**: Smooth vertical paging (`For You`, `Originals`, `Trending`), single-tap play/pause, double-tap +/-10s seek, hold for `2.0x` speed boost, edge brightness/volume drag gestures, pinch-to-zoom screen fit, hairline timeline scrubber, Smart Picture-in-Picture (PiP), and Clean View mode with full player gestures preserved.
-- **Adaptive Parallel AI CC Engine & Pure Local Subtitle Storage**: Short episodes (`<= 210s`) generate in a single streaming pass with software-first serialized audio decoding and safe `MediaMuxer` lifecycle handling, scaling background offline CC dynamically (`1x..4x` concurrent workers) across verified Gemini and Groq keys while prioritizing recent series and Resume EP, yielding automatically to active foreground player CC, pausing cleanly on user toggle or 429 rate-limit backoff, and persisting exclusively in local storage (`filesDir/aura_subtitles` plus per-episode offline download bundles).
+- **Adaptive Parallel AI CC Engine & Pure Local Subtitle Storage**: Short clips (`<= 75s`) run in a single streaming pass while standard episodes extract into tight `12s + 20s` chunks with software-first serialized audio decoding, safe `MediaMuxer` lifecycle handling, physical WAV tail continuation slicing, parallel multi-worker transcription across verified Gemini and Groq keys prioritizing recent series and Resume EP, and purely local persistence (`filesDir/aura_subtitles` plus offline episode bundles).
 - **One-Tap Multi-Key Onboarding & Auto-Detect**: In-app Chrome Custom Tabs provider console helper (`AI Studio` / `Groq Console`) paired with automatic clipboard API key detection (`ON_RESUME` / `ON_START`), encrypted vault storage, and live round-robin cooldown rotation.
 - **Full Firebase Account & Cloud Library Sync**: Google Sign-In via Jetpack Credential Manager syncs app settings, CC Layout Studio preferences, encrypted API keys, and your complete drama library (Favorites, Likes, Watch Later, Followed Creators, Watch History & resume timestamps, Episode Reminders, and Custom Drama Collections) across devices via Firestore (`/users/{uid}`, `/users/{uid}/api_keys`, `/users/{uid}/library/main`), protected by Firebase App Check and automated permanent release signing verification.
 - **Custom Drama Collections**: Organize saved dramas into custom named lists (create, rename, delete, add/remove) from the player's `More` bottom sheet and the Profile Library Hub, synced locally and to your signed-in cloud account.

@@ -547,6 +547,10 @@ class AuraViewModel(
                     val wifiReturnedForWifiOnly = !prev.isWifi && current.isWifi && _uiState.value.wifiOnlyDownload
                     if (internetReturned || wifiReturnedForWifiOnly) {
                         autoRetryFailedDownloadsOnNetworkRestore()
+                        val snapNow = _uiState.value
+                        if (snapNow.offlineEpisodes.isNotEmpty()) {
+                            backfillOfflineMediaIfNeeded()
+                        }
                     }
                     if (internetReturned) {
                         AesImageDecryptor.clearFailedUrls()
@@ -576,9 +580,6 @@ class AuraViewModel(
                         }
                         if (snap.episodeReminders.isNotEmpty()) {
                             checkEpisodeReminders(manual = false)
-                        }
-                        if (snap.offlineEpisodes.isNotEmpty()) {
-                            backfillOfflineMediaIfNeeded()
                         }
                     }
                 }

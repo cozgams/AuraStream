@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -63,6 +64,7 @@ import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.ui.theme.GoogleBrandColors
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.delay
 
 /**
  * First-time opening onboarding guide for adding free Gemini (`AIza...` / `AQ....`) or Groq Whisper (`gsk_...`)
@@ -85,6 +87,7 @@ fun ApiKeyOnboardingDialog(
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val windowInfo = LocalWindowInfo.current
     var rawKeyInput by remember { mutableStateOf("") }
     var labelInput by remember { mutableStateOf("") }
     var showRawInput by remember { mutableStateOf(false) }
@@ -95,8 +98,8 @@ fun ApiKeyOnboardingDialog(
     val latestSnapshotKeys by rememberUpdatedState(snapshot.keys)
     val latestRawKeyInput by rememberUpdatedState(rawKeyInput)
 
-    DisposableEffect(lifecycleOwner, snapshot.keys) {
-        val scanClipboard = {
+    val scanClipboardNow = remember(context) {
+        {
             val found = readClipboardCandidateKeys(context, latestSnapshotKeys)
             val sig = found.joinToString("\n")
             clipboardDetectedKeys = if (found.isNotEmpty() && sig != dismissedClipSignature && latestRawKeyInput.isBlank()) {
@@ -107,14 +110,24 @@ fun ApiKeyOnboardingDialog(
                 clipboardDetectedKeys
             }
         }
-        scanClipboard()
+    }
+
+    DisposableEffect(lifecycleOwner, snapshot.keys) {
+        scanClipboardNow()
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME || event == Lifecycle.Event.ON_START) {
-                scanClipboard()
+                scanClipboardNow()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(windowInfo.isWindowFocused, snapshot.keys) {
+        if (windowInfo.isWindowFocused) {
+            delay(140L)
+            scanClipboardNow()
+        }
     }
 
     val verifiedCount = snapshot.verifiedLiveCount
@@ -764,7 +777,37 @@ private fun ProviderGuideCard(
     }
 }
 
+internal object ExternalKeySetupTracker {
+    private const val FLOW_TTL_MS = 10L * 60L * 1000L
+    private val startedAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun markExternalFlowStarted(nowMs: Long = System.currentTimeMillis()) {
+        startedAtMs.set(nowMs.coerceAtLeast(1L))
+    }
+
+    fun isFlowActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val started = startedAtMs.get()
+        if (started <= 0L) return false
+        val age = nowMs - started
+        if (age in 0L..FLOW_TTL_MS) return true
+        startedAtMs.compareAndSet(started, 0L)
+        return false
+    }
+
+    fun consumeIfActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val started = startedAtMs.getAndSet(0L)
+        if (started <= 0L) return false
+        val age = nowMs - started
+        return age in 0L..FLOW_TTL_MS
+    }
+
+    fun resetForTesting() {
+        startedAtMs.set(0L)
+    }
+}
+
 internal fun launchProviderConsoleCustomTab(context: Context, url: String) {
+    ExternalKeySetupTracker.markExternalFlowStarted()
     val uri = Uri.parse(url)
     val launchedCustomTab = runCatching {
         val customTabsIntent = CustomTabsIntent.Builder()

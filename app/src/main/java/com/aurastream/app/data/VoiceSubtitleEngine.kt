@@ -58,6 +58,18 @@ private data class PartialSubtitleCheckpoint(
     val totalChunks: Int
 )
 
+internal data class ParsedChunkResult(
+    val detectedLanguage: String,
+    val cues: List<SubtitleCue>,
+    val wasTruncated: Boolean
+)
+
+internal class TruncatedSubtitleChunkException(
+    val detectedLanguage: String,
+    val salvagedCues: List<SubtitleCue>,
+    message: String
+) : Exception(message)
+
 /**
  * Real voice-to-English Closed Caption (CC) generator powered by Firebase AI Logic (Gemini).
  * Automatically detects the spoken language in each episode's audio track (Mandarin, Cantonese,
@@ -73,7 +85,7 @@ object VoiceSubtitleEngine {
     internal const val OFFLINE_SUBTITLE_FILENAME = "subtitles_en.vtt"
     private const val CC_CACHE_MIGRATION_PREFS = "aura_cc_cache_meta"
     private const val KEY_CC_CACHE_SCHEMA_VERSION = "cc_cache_schema_version"
-    internal const val CURRENT_CC_CACHE_SCHEMA_VERSION = 2
+    internal const val CURRENT_CC_CACHE_SCHEMA_VERSION = 3
     private const val MAX_ONLINE_CACHE_FILES = 2_500
     private const val MAX_ONLINE_CACHE_BYTES = 24L * 1024L * 1024L
     private const val DISK_LRU_TOUCH_INTERVAL_MS = 60L * 60_000L
@@ -394,6 +406,7 @@ object VoiceSubtitleEngine {
     internal var testChunkTranscriberOverride: (suspend (ExtractedAudioChunk) -> Pair<String, List<SubtitleCue>>)? = null
     internal var testLiveChunkTranscriberOverride: (suspend (ExtractedAudioChunk, ((String, List<SubtitleCue>) -> Unit)?) -> Pair<String, List<SubtitleCue>>)? = null
     internal var testFirebaseStreamOverride: (suspend (ExtractedAudioChunk) -> String)? = null
+    internal var testPromptedWindowOverride: (suspend (ExtractedAudioChunk, Long, Long, Boolean) -> String)? = null
     internal var testAudioChunksOverride: (suspend () -> List<ExtractedAudioChunk>)? = null
     internal var testAppCheckRefreshOverride: (suspend () -> Boolean)? = null
     internal var testWavTranscodeOverride: ((ExtractedAudioChunk) -> ByteArray?)? = null
@@ -516,8 +529,8 @@ object VoiceSubtitleEngine {
     }
 
     /**
-     * One-time upgrade migration that clears stale pre-v2 online subtitle cache files and
-     * migrates valid v2+ files from temporary cacheDir into durable filesDir storage so
+     * One-time upgrade migration that clears stale pre-v3 online subtitle cache files and
+     * migrates valid current files from temporary cacheDir into durable filesDir storage so
      * Android's cache cleaner never wipes generated subtitles.
      * Leaves offline downloaded episode bundles untouched.
      */
@@ -867,6 +880,8 @@ object VoiceSubtitleEngine {
         val languageCounts = LinkedHashMap<String, Int>()
         val failedChunkIndices = linkedSetOf<Int>()
         val pendingSeededMissing = linkedSetOf<Int>()
+        val dispatchedChunkIndices = linkedSetOf<Int>()
+        val extractorDroppedChunkIndices = linkedSetOf<Int>()
         val seededChunkIndices = if (checkpointToReuse != null) {
             checkpointToReuse.cuesByChunk.keys.toSet()
         } else {
@@ -938,6 +953,7 @@ object VoiceSubtitleEngine {
                 completedChunkIndices.add(chunk.index)
                 failedChunkIndices.remove(chunk.index)
                 pendingSeededMissing.remove(chunk.index)
+                extractorDroppedChunkIndices.remove(chunk.index)
                 if (chunkCues.isNotEmpty()) {
                     latestContextSnippet = chunkCues
                         .takeLast(2)
@@ -951,8 +967,8 @@ object VoiceSubtitleEngine {
 
         GeminiApiKeyPool.initialize(context)
         var extractionIncomplete = false
-            try {
-                coroutineScope {
+        try {
+            coroutineScope {
                     val chunkChannel = Channel<ExtractedAudioChunk>(capacity = 2)
                     var extractionError: Throwable? = null
 
@@ -974,7 +990,18 @@ object VoiceSubtitleEngine {
                                 EpisodeAudioExtractor.extractChunks(
                                     context = context,
                                     mediaUrl = mediaUrl,
-                                    headers = headers
+                                    headers = headers,
+                                    onExtractionIncomplete = { reason, droppedChunkIdx ->
+                                        synchronized(stateLock) {
+                                            extractionIncomplete = true
+                                            if (droppedChunkIdx != null && droppedChunkIdx >= 0) {
+                                                extractorDroppedChunkIndices.add(droppedChunkIdx)
+                                            }
+                                            if (lastChunkError.isNullOrBlank()) {
+                                                lastChunkError = reason
+                                            }
+                                        }
+                                    }
                                 ) { chunk ->
                                     currentCoroutineContext().ensureActive()
                                     synchronized(stateLock) {
@@ -1005,6 +1032,9 @@ object VoiceSubtitleEngine {
                     }
                     val firstChunk = chunkChannel.receiveCatching().getOrNull()
                     if (firstChunk != null && firstChunk.index !in seededChunkIndices) {
+                        synchronized(stateLock) {
+                            dispatchedChunkIndices.add(firstChunk.index)
+                        }
                         currentCoroutineContext().ensureActive()
                         var firstAttempt = 0
                         while (firstAttempt < MAX_CHUNK_TRANSIENT_ATTEMPTS) {
@@ -1052,6 +1082,20 @@ object VoiceSubtitleEngine {
                             } catch (ce: CancellationException) {
                                 producerJob.cancel(ce)
                                 throw ce
+                            } catch (truncErr: TruncatedSubtitleChunkException) {
+                                Log.w(TAG, "Chunk ${firstChunk.index} truncated after continuation: ${truncErr.message}")
+                                synchronized(stateLock) {
+                                    failedChunkIndices.add(firstChunk.index)
+                                    completedChunkIndices.remove(firstChunk.index)
+                                    lastChunkError = truncErr.message ?: "Subtitle stream stopped early. Tap Retry Missing."
+                                    if (truncErr.salvagedCues.isNotEmpty()) {
+                                        cuesByChunk[firstChunk.index] = truncErr.salvagedCues
+                                    } else {
+                                        cuesByChunk.remove(firstChunk.index)
+                                    }
+                                }
+                                publishProgressSnapshot(isGeneratingNow = true)
+                                break
                             } catch (t: Throwable) {
                                 val isTransient = t is TimeoutCancellationException || (t is Exception && isTransientAiFailure(t))
                                 if (isTransient && firstAttempt + 1 < MAX_CHUNK_TRANSIENT_ATTEMPTS) {
@@ -1086,6 +1130,9 @@ object VoiceSubtitleEngine {
                     for (chunk in chunkChannel) {
                         currentCoroutineContext().ensureActive()
                         if (chunk.index in seededChunkIndices) continue
+                        synchronized(stateLock) {
+                            dispatchedChunkIndices.add(chunk.index)
+                        }
                         val job = launch {
                             workerSemaphore.withPermit {
                                 currentCoroutineContext().ensureActive()
@@ -1127,6 +1174,20 @@ object VoiceSubtitleEngine {
                                         break
                                     } catch (ce: CancellationException) {
                                         throw ce
+                                    } catch (truncErr: TruncatedSubtitleChunkException) {
+                                        Log.w(TAG, "Chunk ${chunk.index} truncated after continuation: ${truncErr.message}")
+                                        synchronized(stateLock) {
+                                            failedChunkIndices.add(chunk.index)
+                                            completedChunkIndices.remove(chunk.index)
+                                            lastChunkError = truncErr.message ?: "Subtitle stream stopped early. Tap Retry Missing."
+                                            if (truncErr.salvagedCues.isNotEmpty()) {
+                                                cuesByChunk[chunk.index] = truncErr.salvagedCues
+                                            } else {
+                                                cuesByChunk.remove(chunk.index)
+                                            }
+                                        }
+                                        publishProgressSnapshot(isGeneratingNow = true)
+                                        break
                                     } catch (t: Throwable) {
                                         val canRetry = attempt + 1 < MAX_CHUNK_TRANSIENT_ATTEMPTS &&
                                             (t is TimeoutCancellationException || (t is Exception && isTransientAiFailure(t)))
@@ -1157,7 +1218,9 @@ object VoiceSubtitleEngine {
 
                     val prodErr = extractionError
                     if (prodErr != null) {
-                        extractionIncomplete = true
+                        synchronized(stateLock) {
+                            extractionIncomplete = true
+                        }
                     }
                     synchronized(stateLock) {
                         if (pendingSeededMissing.isNotEmpty()) {
@@ -1181,7 +1244,8 @@ object VoiceSubtitleEngine {
                 val errTrack = synchronized(stateLock) {
                     val cuesNow = snapshotMergedCuesLocked()
                     val langNow = selectDominantLanguage(languageCounts)
-                    val remainingMissing = (failedChunkIndices + pendingSeededMissing).toSet()
+                    val undispatchedOrIncomplete = dispatchedChunkIndices.filterTo(linkedSetOf()) { it !in completedChunkIndices }
+                    val remainingMissing = (failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete).toSet()
                     val completedNow = completedChunkIndices.size
                     val totalNow = maxOf(maxKnownTotalChunks, completedNow + remainingMissing.size)
                     val hasPartialCues = cuesNow.isNotEmpty()
@@ -1222,10 +1286,11 @@ object VoiceSubtitleEngine {
                     lastChunkError
                 )
             }
-            val missingIndicesSnapshot = synchronized(stateLock) {
-                (failedChunkIndices + pendingSeededMissing).toSet()
+            val (missingIndicesSnapshot, finalCompletedCount, extractionIncompleteNow) = synchronized(stateLock) {
+                val undispatchedOrIncomplete = dispatchedChunkIndices.filterTo(linkedSetOf()) { it !in completedChunkIndices }
+                val missingAll = (failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete).toSet()
+                Triple(missingAll, completedChunkIndices.size, extractionIncomplete)
             }
-            val finalCompletedCount = synchronized(stateLock) { completedChunkIndices.size }
             val finalFailedCount = missingIndicesSnapshot.size
             if (finalCues.isEmpty()) {
                 val errMsg = when {
@@ -1250,7 +1315,7 @@ object VoiceSubtitleEngine {
             // Avoid poisoning the persistent VTT cache if any audio chunk failed permanently
             // or if audio extraction aborted mid-episode; still deliver partial cues to the viewer
             // and checkpoint them so Retry Missing only re-transcribes the missing chunks.
-            val isCompleteTrack = finalFailedCount == 0 && !extractionIncomplete
+            val isCompleteTrack = finalFailedCount == 0 && !extractionIncompleteNow
             val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount)
             if (isCompleteTrack) {
                 partialCheckpoints.remove(key)
@@ -1282,7 +1347,7 @@ object VoiceSubtitleEngine {
                 isPartial = !isCompleteTrack,
                 completedChunks = finalCompletedCount,
                 totalChunks = resolvedTotalChunks,
-                errorMessage = if (!isCompleteTrack) finalError else null,
+                errorMessage = if (!isCompleteTrack) (finalError ?: "Some parts of voice CC were missing. Tap Retry CC.") else null,
                 sourceLabel = backendTag.ifBlank {
                     if (detectedLang.isNotBlank()) "Auto ($detectedLang)" else "Auto English CC"
                 }.let { base -> if (isCompleteTrack) base else "$base (Partial)" },
@@ -1332,35 +1397,40 @@ object VoiceSubtitleEngine {
             return override(chunk)
         }
 
-        val promptText = buildString {
+        fun buildPromptForChunk(
+            targetChunk: ExtractedAudioChunk,
+            langHint: String = knownLanguageHint,
+            contextHint: String = openingContext
+        ): String = buildString {
             append("Listen to this entire ")
-            append(chunk.durationMs)
+            append(targetChunk.durationMs)
             append(" ms drama audio clip (segment ")
-            append(chunk.index + 1)
-            if (chunk.totalChunks > 0) {
+            append(targetChunk.index + 1)
+            if (targetChunk.totalChunks > 0) {
                 append(" of ")
-                append(chunk.totalChunks)
+                append(targetChunk.totalChunks)
             }
             append(") from 0 ms to ")
-            append(chunk.durationMs)
+            append(targetChunk.durationMs)
             append(" ms and transcribe + translate EVERY spoken line into frame-accurate English closed captions. ")
             append("Do NOT skip short exclamations, quick replies, whispered speech, or dialogue over music. ")
             append("Return exact startMs and endMs relative to the start of THIS clip (0 to ")
-            append(chunk.durationMs)
+            append(targetChunk.durationMs)
             append(" ms), anchored strictly to when each voice begins and ends. ")
-            if (knownLanguageHint.isNotBlank()) {
+            if (langHint.isNotBlank()) {
                 append("Earlier dialogue in this episode was in ")
-                append(knownLanguageHint)
+                append(langHint)
                 append(" (verify from audio if speakers switch languages). ")
             }
-            if (openingContext.isNotBlank()) {
+            if (contextHint.isNotBlank()) {
                 append("Keep names and tone consistent with earlier context: \"")
-                append(openingContext)
+                append(contextHint)
                 append("\". ")
             }
             append("Break long speeches at natural pauses into short sequential cues (3 to 9 words, under 54 characters each). ")
             append("Return 100% natural English Latin-alphabet dialogue only—no Chinese, Japanese, or Korean characters, no music, silence, or non-speech tags.")
         }
+        val promptText = buildPromptForChunk(chunk)
 
         var activeChunk = chunk
         val hasMockTransport = testFirebaseStreamOverride != null || testChunkTranscriberOverride != null
@@ -1395,9 +1465,9 @@ object VoiceSubtitleEngine {
             }
         }
 
-        fun buildInputContentFor(target: ExtractedAudioChunk) = content {
+        fun buildInputContentFor(target: ExtractedAudioChunk, promptOverride: String? = null) = content {
             inlineData(target.bytes, target.mimeType)
-            text(promptText)
+            text(promptOverride ?: promptText)
         }
 
         var lastEmitAtMs = 0L
@@ -1428,10 +1498,19 @@ object VoiceSubtitleEngine {
             }
         }
 
-        suspend fun streamFromFirebaseModel(model: GenerativeModel): String {
+        suspend fun streamFromFirebaseModel(
+            model: GenerativeModel,
+            targetChunk: ExtractedAudioChunk = activeChunk,
+            promptOverride: String? = null
+        ): String {
             resetLiveEmitCounters()
             val buffer = StringBuilder(2048)
-            model.generateContentStream(buildInputContentFor(activeChunk)).collect { part ->
+            val resolvedPrompt = promptOverride ?: if (targetChunk === activeChunk) {
+                promptText
+            } else {
+                buildPromptForChunk(targetChunk)
+            }
+            model.generateContentStream(buildInputContentFor(targetChunk, resolvedPrompt)).collect { part ->
                 val delta = part.text
                 if (!delta.isNullOrEmpty()) {
                     buffer.append(delta)
@@ -1443,19 +1522,22 @@ object VoiceSubtitleEngine {
             return buffer.toString()
         }
 
-        suspend fun runFirebaseEngine(): String {
+        suspend fun runFirebaseEngine(
+            targetChunk: ExtractedAudioChunk = activeChunk,
+            promptOverride: String? = null
+        ): EngineCallResponse {
             ensureAppCheckConfigured(context)
             val fbOverride = testFirebaseStreamOverride
             if (fbOverride != null) {
                 val out = try {
-                    fbOverride(activeChunk)
+                    fbOverride(targetChunk)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
                     if (isAppCheckOrAuthFailure(e)) {
                         val refreshed = testAppCheckRefreshOverride?.invoke() ?: forceRefreshAppCheckToken(context)
                         if (refreshed) {
-                            fbOverride(activeChunk)
+                            fbOverride(targetChunk)
                         } else {
                             throw e
                         }
@@ -1465,17 +1547,17 @@ object VoiceSubtitleEngine {
                 }
                 clearAppCheckInitError()
                 GeminiApiKeyPool.recordFirebaseBackendUsed()
-                return out
+                return EngineCallResponse(rawJson = out, backend = SubtitleEngineBackend.FIREBASE)
             }
             var usedFallback = false
-            val isLongSinglePass = chunk.durationMs > 45_000L
+            val isLongSinglePass = targetChunk.durationMs > 45_000L
             val primaryTimeout = if (isLongSinglePass) PRIMARY_FULL_EPISODE_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
             val fallbackTimeout = if (isLongSinglePass) FALLBACK_FULL_EPISODE_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
 
             var appCheckRefreshedAndFailed = false
             suspend fun tryModelWithAppCheckRecovery(model: GenerativeModel, timeoutMs: Long): String {
                 return try {
-                    withTimeout(timeoutMs) { streamFromFirebaseModel(model) }
+                    withTimeout(timeoutMs) { streamFromFirebaseModel(model, targetChunk, promptOverride) }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
@@ -1490,7 +1572,7 @@ object VoiceSubtitleEngine {
                         delay(600L)
                     }
                     try {
-                        withTimeout(timeoutMs) { streamFromFirebaseModel(model) }
+                        withTimeout(timeoutMs) { streamFromFirebaseModel(model, targetChunk, promptOverride) }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (retryErr: Exception) {
@@ -1546,31 +1628,30 @@ object VoiceSubtitleEngine {
                 )
                 runFallbackModels()
             }
-            // If primary returned 0 cues or truncated/unparseable JSON on a >=10s clip, verify
-            // with fallback and tertiary models so transient hiccups never leave empty CC tracks.
-            val finalRaw = if (!usedFallback && chunk.durationMs >= 10_000L) {
+            // Only fail over when primary returned 0 cues or unparseable JSON; NEVER discard
+            // non-empty primary (gemini-4-hydrogen) cues in favor of weaker lite fallback models.
+            val finalRaw = if (!usedFallback && promptOverride == null && targetChunk.durationMs >= 10_000L) {
                 val parsedPrimary = runCatching {
-                    parseStructuredChunkJson(raw, chunk.offsetMs, chunk.durationMs)
+                    parseStructuredChunkJsonDetailed(raw, targetChunk.offsetMs, targetChunk.durationMs)
                 }.getOrNull()
-                if (parsedPrimary == null || parsedPrimary.second.isEmpty()) {
+                if (parsedPrimary == null || parsedPrimary.cues.isEmpty()) {
                     val verifyRaw = runSuspendCatching {
-                        withTimeoutOrNull(fallbackTimeout) { streamFromFirebaseModel(fallbackModel) }
+                        withTimeoutOrNull(fallbackTimeout) { streamFromFirebaseModel(fallbackModel, targetChunk) }
                     }.getOrNull()
                     val parsedVerify = verifyRaw?.let {
-                        runCatching { parseStructuredChunkJson(it, chunk.offsetMs, chunk.durationMs) }.getOrNull()
+                        runCatching { parseStructuredChunkJsonDetailed(it, targetChunk.offsetMs, targetChunk.durationMs) }.getOrNull()
                     }
-                    if (parsedVerify != null && parsedVerify.second.isNotEmpty()) {
-                        verifyRaw
-                    } else if (parsedPrimary == null || parsedVerify == null) {
-                        val tertiaryRaw = runSuspendCatching {
-                            withTimeoutOrNull(fallbackTimeout) { streamFromFirebaseModel(tertiaryModel) }
-                        }.getOrNull()
-                        val parsedTertiary = tertiaryRaw?.let {
-                            runCatching { parseStructuredChunkJson(it, chunk.offsetMs, chunk.durationMs) }.getOrNull()
+                    when {
+                        parsedVerify != null && parsedVerify.cues.isNotEmpty() -> verifyRaw
+                        else -> {
+                            val tertiaryRaw = runSuspendCatching {
+                                withTimeoutOrNull(fallbackTimeout) { streamFromFirebaseModel(tertiaryModel, targetChunk) }
+                            }.getOrNull()
+                            val parsedTertiary = tertiaryRaw?.let {
+                                runCatching { parseStructuredChunkJsonDetailed(it, targetChunk.offsetMs, targetChunk.durationMs) }.getOrNull()
+                            }
+                            if (parsedTertiary != null && parsedTertiary.cues.isNotEmpty()) tertiaryRaw else raw
                         }
-                        if (parsedTertiary != null && parsedTertiary.second.isNotEmpty()) tertiaryRaw else raw
-                    } else {
-                        raw
                     }
                 } else {
                     raw
@@ -1580,27 +1661,45 @@ object VoiceSubtitleEngine {
             }
             clearAppCheckInitError()
             GeminiApiKeyPool.recordFirebaseBackendUsed()
-            return finalRaw
+            return EngineCallResponse(rawJson = finalRaw, backend = SubtitleEngineBackend.FIREBASE)
         }
 
-        suspend fun runApiKeyPoolEngine(): String {
+        suspend fun runApiKeyPoolEngine(
+            targetChunk: ExtractedAudioChunk = activeChunk,
+            promptOverride: String? = null,
+            geminiOnly: Boolean = false
+        ): EngineCallResponse {
             resetLiveEmitCounters()
-            val (raw, _) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
-                audioBytes = activeChunk.bytes,
-                mimeType = activeChunk.mimeType,
+            val resolvedPrompt = promptOverride ?: if (targetChunk === activeChunk) {
+                promptText
+            } else {
+                buildPromptForChunk(targetChunk)
+            }
+            val detailed = GeminiApiKeyPool.transcribeAudioChunkDetailedViaKeyPool(
+                audioBytes = targetChunk.bytes,
+                mimeType = targetChunk.mimeType,
                 systemInstruction = SUBTITLE_SYSTEM_INSTRUCTION_TEXT,
-                promptText = promptText,
-                chunkDurationMs = activeChunk.durationMs,
+                promptText = resolvedPrompt,
+                chunkDurationMs = targetChunk.durationMs,
                 contextHint = openingContext,
-                onStreamText = if (onLivePartial != null) { prefix -> emitLiveIfAdvanced(prefix) } else null
+                geminiOnly = geminiOnly,
+                onStreamText = if (promptOverride == null && targetChunk === activeChunk && onLivePartial != null) {
+                    { prefix -> emitLiveIfAdvanced(prefix) }
+                } else {
+                    null
+                }
             )
-            return raw
+            return EngineCallResponse(
+                rawJson = detailed.responseText,
+                finishReason = detailed.finishReason,
+                backend = SubtitleEngineBackend.API_KEY_POOL
+            )
         }
 
         val isPublicEdition = GeminiApiKeyPool.currentIsPublicEdition()
         val preferApiKeysFirst = GeminiApiKeyPool.shouldUseApiKeysFirst(isPublicEdition)
 
-        suspend fun runSelectedEngines(): String {
+        suspend fun runSelectedEngines(): EngineCallResponse {
             return if (isPublicEdition) {
                 // Public Edition runs strictly on the user's own live Gemini or Groq API keys (zero Firebase AI resource use).
                 if (!GeminiApiKeyPool.hasUsableKeys()) {
@@ -1650,7 +1749,7 @@ object VoiceSubtitleEngine {
             }
         }
 
-        val rawJson = try {
+        val initialResponse = try {
             runSelectedEngines()
         } catch (ce: CancellationException) {
             throw ce
@@ -1700,15 +1799,162 @@ object VoiceSubtitleEngine {
             }
         }
 
-        if (rawJson.isBlank()) {
+        if (initialResponse.rawJson.isBlank()) {
             throw IllegalStateException("AI returned an empty subtitle response.")
         }
-        return parseStructuredChunkJson(
-            rawJson = rawJson,
+        val parsedInitial = parseStructuredChunkJsonDetailed(
+            rawJson = initialResponse.rawJson,
             chunkOffsetMs = activeChunk.offsetMs,
             chunkDurationMs = activeChunk.durationMs
         )
+        var mergedLang = parsedInitial.detectedLanguage
+        var mergedCues = parsedInitial.cues
+        var isStillTruncated = parsedInitial.wasTruncated ||
+            initialResponse.finishReason.equals("MAX_TOKENS", ignoreCase = true)
+
+        suspend fun runContinuationSliceCall(
+            subChunk: ExtractedAudioChunk,
+            winStartMs: Long,
+            winEndMs: Long,
+            snippet: String
+        ): Pair<EngineCallResponse, ExtractedAudioChunk>? {
+            val windowOverride = testPromptedWindowOverride
+            if (windowOverride != null) {
+                val mockJson = windowOverride(activeChunk, winStartMs, winEndMs, true)
+                return EngineCallResponse(rawJson = mockJson, backend = initialResponse.backend) to activeChunk
+            }
+            val contPrompt = buildPromptForChunk(
+                targetChunk = subChunk,
+                langHint = mergedLang.ifBlank { knownLanguageHint },
+                contextHint = snippet.ifBlank { openingContext }
+            )
+            val resp = runSuspendCatching {
+                when (initialResponse.backend) {
+                    SubtitleEngineBackend.FIREBASE -> runFirebaseEngine(targetChunk = subChunk, promptOverride = contPrompt)
+                    SubtitleEngineBackend.API_KEY_POOL -> {
+                        val hasGeminiKey = GeminiApiKeyPool.hasUsableKeys() &&
+                            GeminiApiKeyPool.stateFlow.value.keys.any {
+                                it.enabled && it.provider == AiKeyProvider.GEMINI
+                            }
+                        val hasAnyPoolKey = GeminiApiKeyPool.hasUsableKeys()
+                        when {
+                            testPromptedWindowOverride != null && hasGeminiKey ->
+                                runApiKeyPoolEngine(targetChunk = subChunk, promptOverride = contPrompt, geminiOnly = true)
+                            testPromptedWindowOverride == null && hasAnyPoolKey ->
+                                runApiKeyPoolEngine(targetChunk = subChunk, promptOverride = contPrompt, geminiOnly = false)
+                            !isPublicEdition ->
+                                runFirebaseEngine(targetChunk = subChunk, promptOverride = contPrompt)
+                            else -> null
+                        }
+                    }
+                }
+            }.getOrNull() ?: return null
+            return resp to subChunk
+        }
+
+        if (isStillTruncated) {
+            if (mergedCues.isNotEmpty() && onLivePartial != null) {
+                onLivePartial(mergedLang, mergedCues)
+            }
+            var sliceableWavChunk: ExtractedAudioChunk? = if (activeChunk.mimeType.equals("audio/wav", ignoreCase = true)) {
+                activeChunk
+            } else {
+                null
+            }
+            var contAttempt = 0
+            while (isStillTruncated && contAttempt < 2) {
+                currentCoroutineContext().ensureActive()
+                val lastLocalEndMs = mergedCues.maxOfOrNull { (it.endMs - activeChunk.offsetMs).coerceAtLeast(0L) } ?: 0L
+                val remainingMs = activeChunk.durationMs - lastLocalEndMs
+                if (lastLocalEndMs <= 0L || remainingMs <= 4_000L) {
+                    isStillTruncated = false
+                    break
+                }
+                contAttempt++
+                val resumeStartMs = (lastLocalEndMs - 1_500L).coerceAtLeast(0L)
+                val subDurationMs = (activeChunk.durationMs - resumeStartMs).coerceAtLeast(1_000L)
+                val subChunk = if (testPromptedWindowOverride != null) {
+                    activeChunk
+                } else {
+                    if (sliceableWavChunk == null) {
+                        val converted = testWavTranscodeOverride?.invoke(activeChunk)
+                            ?: EpisodeAudioExtractor.transcodeAudioChunkToWav16kMono(context, activeChunk.bytes, activeChunk.mimeType)
+                        if (converted != null && EpisodeAudioExtractor.isValidAudioChunkPayload(converted, "audio/wav")) {
+                            sliceableWavChunk = activeChunk.copy(bytes = converted, mimeType = "audio/wav")
+                        }
+                    }
+                    val wavSource = sliceableWavChunk?.bytes ?: break
+                    val slicedBytes = EpisodeAudioExtractor.sliceWavPcmWindow(wavSource, resumeStartMs, activeChunk.durationMs)
+                        ?: break
+                    activeChunk.copy(
+                        offsetMs = activeChunk.offsetMs + resumeStartMs,
+                        durationMs = subDurationMs,
+                        mimeType = "audio/wav",
+                        bytes = slicedBytes
+                    )
+                }
+                val snippet = mergedCues.takeLast(2).joinToString(" | ") { it.text.replace('\n', ' ') }.take(160)
+                val (contResp, parsedBasis) = runContinuationSliceCall(
+                    subChunk = subChunk,
+                    winStartMs = resumeStartMs,
+                    winEndMs = activeChunk.durationMs,
+                    snippet = snippet
+                ) ?: break
+                val parsedCont = runCatching {
+                    parseStructuredChunkJsonDetailed(
+                        rawJson = contResp.rawJson,
+                        chunkOffsetMs = parsedBasis.offsetMs,
+                        chunkDurationMs = parsedBasis.durationMs
+                    )
+                }.getOrNull() ?: break
+                if (mergedLang.isBlank() && parsedCont.detectedLanguage.isNotBlank()) {
+                    mergedLang = parsedCont.detectedLanguage
+                }
+                val minKeepAbsMs = activeChunk.offsetMs + (resumeStartMs - 1_500L).coerceAtLeast(0L)
+                val tailCues = parsedCont.cues.filter { it.endMs >= minKeepAbsMs }
+                val prevLastAbsEndMs = mergedCues.maxOfOrNull { it.endMs } ?: 0L
+                mergedCues = sanitizeAndSortCues(mergedCues + tailCues)
+                val newLastAbsEndMs = mergedCues.maxOfOrNull { it.endMs } ?: 0L
+                if (mergedCues.isNotEmpty() && onLivePartial != null) {
+                    onLivePartial(mergedLang, mergedCues)
+                }
+                val contTruncated = parsedCont.wasTruncated ||
+                    contResp.finishReason.equals("MAX_TOKENS", ignoreCase = true)
+                val newLocalEndMs = (newLastAbsEndMs - activeChunk.offsetMs).coerceAtLeast(0L)
+                if (!contTruncated || (activeChunk.durationMs - newLocalEndMs) <= 4_000L) {
+                    isStillTruncated = false
+                    break
+                }
+                if (newLastAbsEndMs <= prevLastAbsEndMs + 1_000L) {
+                    break
+                }
+            }
+            if (isStillTruncated) {
+                val lastLocalEndMs = mergedCues.maxOfOrNull { (it.endMs - activeChunk.offsetMs).coerceAtLeast(0L) } ?: 0L
+                if ((activeChunk.durationMs - lastLocalEndMs) > 6_000L) {
+                    val stopTime = formatVttTimestamp(activeChunk.offsetMs + lastLocalEndMs)
+                    throw TruncatedSubtitleChunkException(
+                        detectedLanguage = mergedLang,
+                        salvagedCues = mergedCues,
+                        message = "Subtitle stream stopped early near $stopTime. Tap Retry Missing."
+                    )
+                }
+            }
+        }
+
+        return mergedLang to mergedCues
     }
+
+    private enum class SubtitleEngineBackend {
+        FIREBASE,
+        API_KEY_POOL
+    }
+
+    private data class EngineCallResponse(
+        val rawJson: String,
+        val finishReason: String = "",
+        val backend: SubtitleEngineBackend = SubtitleEngineBackend.FIREBASE
+    )
 
     internal fun isMalformedMediaInputError(e: Throwable): Boolean {
         val message = e.message.orEmpty().lowercase(Locale.US)
@@ -1826,19 +2072,38 @@ object VoiceSubtitleEngine {
         chunkOffsetMs: Long,
         chunkDurationMs: Long
     ): Pair<String, List<SubtitleCue>> {
+        val detailed = parseStructuredChunkJsonDetailed(rawJson, chunkOffsetMs, chunkDurationMs)
+        return detailed.detectedLanguage to detailed.cues
+    }
+
+    internal fun parseStructuredChunkJsonDetailed(
+        rawJson: String,
+        chunkOffsetMs: Long,
+        chunkDurationMs: Long
+    ): ParsedChunkResult {
         val cleanedJson = extractJsonObjectText(rawJson)
         val parsedObj = runCatching { JSONObject(cleanedJson) }.getOrNull()
         if (parsedObj == null) {
-            return salvageTruncatedChunkJson(cleanedJson, chunkOffsetMs, chunkDurationMs)
+            val (lang, salvaged) = salvageTruncatedChunkJson(cleanedJson, chunkOffsetMs, chunkDurationMs)
+            return ParsedChunkResult(
+                detectedLanguage = lang,
+                cues = salvaged,
+                wasTruncated = true
+            )
         }
         val detectedLang = parsedObj.optString("detectedLanguage", "").trim()
-        val arr = parsedObj.optJSONArray("cues") ?: return detectedLang to emptyList()
+        val arr = parsedObj.optJSONArray("cues")
+            ?: return ParsedChunkResult(detectedLanguage = detectedLang, cues = emptyList(), wasTruncated = false)
         val drafts = ArrayList<RawCueDraft>(arr.length())
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             readRawCueDraft(item)?.let { drafts.add(it) }
         }
-        return detectedLang to normalizeDraftCuesForChunk(drafts, chunkOffsetMs, chunkDurationMs)
+        return ParsedChunkResult(
+            detectedLanguage = detectedLang,
+            cues = normalizeDraftCuesForChunk(drafts, chunkOffsetMs, chunkDurationMs),
+            wasTruncated = false
+        )
     }
 
     private fun readRawCueDraft(item: JSONObject): RawCueDraft? {
@@ -1860,7 +2125,7 @@ object VoiceSubtitleEngine {
 
     /**
      * Auto-corrects the two most common LLM subtitle timestamp bugs before anchoring cues to [chunkOffsetMs]:
-     * 1) Seconds returned instead of milliseconds (e.g., 1.5..4.2 for a 15s-30s clip) -> scales x1000.
+     * 1) Seconds returned instead of milliseconds (e.g., 1.5..4.2 for a 15s-30s clip or 155.2 for a 180s clip) -> scales x1000.
      * 2) Episode-absolute ms returned instead of chunk-relative ms -> subtracts chunkOffsetMs.
      */
     private fun normalizeDraftCuesForChunk(
@@ -1884,8 +2149,9 @@ object VoiceSubtitleEngine {
         }
         val looksLikeChunkSeconds = chunkDurationMs >= 3_000L &&
             maxEndVal > 0.0 &&
-            maxEndVal <= minOf(chunkSecCeil, 120.0) &&
-            (hasSecondScaleCueSpan || drafts.any { it.startVal in 0.1..chunkSecCeil })
+            maxEndVal <= minOf(chunkSecCeil, 260.0) &&
+            hasSecondScaleCueSpan &&
+            allSpansLookSeconds
         val looksLikeEpisodeAbsSeconds = chunkOffsetMs >= 5_000L &&
             maxEndVal > chunkSecCeil &&
             maxEndVal <= minOf(episodeAbsSecCeil, 1_500.0) &&
@@ -2991,6 +3257,7 @@ object VoiceSubtitleEngine {
         testChunkTranscriberOverride = null
         testLiveChunkTranscriberOverride = null
         testFirebaseStreamOverride = null
+        testPromptedWindowOverride = null
         testAudioChunksOverride = null
         testAppCheckRefreshOverride = null
         testWavTranscodeOverride = null

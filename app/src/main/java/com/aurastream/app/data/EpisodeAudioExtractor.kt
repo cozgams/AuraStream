@@ -14,6 +14,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -103,6 +104,7 @@ object EpisodeAudioExtractor {
      * Masks raw extractor flags so MediaMuxer only ever receives valid sample flags
      * (never BUFFER_FLAG_CODEC_CONFIG or BUFFER_FLAG_END_OF_STREAM).
      */
+    @android.annotation.SuppressLint("InlinedApi")
     internal fun sanitizeMuxerSampleFlags(rawFlags: Int): Int {
         return rawFlags and (MediaCodec.BUFFER_FLAG_KEY_FRAME or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)
     }
@@ -247,8 +249,8 @@ object EpisodeAudioExtractor {
     }
     internal const val FIRST_CHUNK_DURATION_MS = 12_000L
     internal const val TARGET_CHUNK_DURATION_MS = 20_000L
-    internal const val SINGLE_PASS_MAX_DURATION_MS = 210_000L // Full episode in 1 pass for short dramas (<= 3m30s)
-    internal const val LONG_EPISODE_CHUNK_DURATION_MS = 85_000L // Large seamless chunks for rare long episodes
+    internal const val SINGLE_PASS_MAX_DURATION_MS = 75_000L // Single pass for <=75s clips; longer clips use 12s+20s parallel chunks for lip-sync accuracy
+    internal const val LONG_EPISODE_CHUNK_DURATION_MS = TARGET_CHUNK_DURATION_MS
     internal const val CHUNK_OVERLAP_MS = 1_500L
     private const val MAX_CHUNK_BYTES = 12 * 1024 * 1024 // Well below Gemini 20 MB inline limit
     private const val MAX_EPISODE_DURATION_MS = 20L * 60L * 1000L // Safety ceiling (20 min)
@@ -327,6 +329,7 @@ object EpisodeAudioExtractor {
         context: Context,
         mediaUrl: String,
         headers: Map<String, String> = emptyMap(),
+        onExtractionIncomplete: ((reason: String, droppedChunkIndex: Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         val cleanUrl = mediaUrl.trim()
@@ -336,16 +339,16 @@ object EpisodeAudioExtractor {
             val localFile = File(cleanUrl.removePrefix("file://"))
             if (!localFile.exists() || !localFile.isFile) return@withContext 0
             return@withContext if (localFile.name.endsWith(".m3u8", ignoreCase = true)) {
-                extractFromLocalHls(context, localFile, onChunkReady)
+                extractFromLocalHls(context, localFile, onExtractionIncomplete, onChunkReady)
             } else {
-                extractFromLocalMp4File(context, localFile, onChunkReady)
+                extractFromLocalMp4File(context, localFile, onExtractionIncomplete, onChunkReady)
             }
         }
 
         if (EpisodePrebufferManager.isHlsUrl(cleanUrl)) {
-            extractFromOnlineHls(context, cleanUrl, headers, onChunkReady)
+            extractFromOnlineHls(context, cleanUrl, headers, onExtractionIncomplete, onChunkReady)
         } else {
-            extractFromOnlineMp4(context, cleanUrl, headers, onChunkReady)
+            extractFromOnlineMp4(context, cleanUrl, headers, onExtractionIncomplete, onChunkReady)
         }
     }
 
@@ -353,6 +356,7 @@ object EpisodeAudioExtractor {
         context: Context,
         streamUrl: String,
         headers: Map<String, String>,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
         // Fast path 1: if the episode is not already fully cached in SimpleCache, stream audio
@@ -360,7 +364,13 @@ object EpisodeAudioExtractor {
         // a 30-160 MB full MP4 download to finish.
         var alreadyEmittedFromStream = 0
         if (!EpisodePrebufferManager.isEpisodeFullyCached(context, streamUrl)) {
-            val streamResult = extractFromRemoteMp4Stream(context, streamUrl, headers, onChunkReady)
+            val streamResult = extractFromRemoteMp4Stream(
+                context = context,
+                streamUrl = streamUrl,
+                headers = headers,
+                onExtractionIncomplete = onExtractionIncomplete,
+                onChunkReady = onChunkReady
+            )
             if (streamResult.isComplete()) {
                 return streamResult.emittedCount
             }
@@ -387,15 +397,29 @@ object EpisodeAudioExtractor {
                 destFile = tempVideo
             )
             if (!copied || !tempVideo.exists() || tempVideo.length() < 4096L) {
+                if (alreadyEmittedFromStream > 0) {
+                    onExtractionIncomplete?.invoke(
+                        "Online MP4 stream interrupted after $alreadyEmittedFromStream chunk(s)",
+                        alreadyEmittedFromStream
+                    )
+                }
                 return alreadyEmittedFromStream
             }
             val localResult = extractFromLocalMp4FileDetailed(
                 context = context,
                 mp4File = tempVideo,
                 skipBeforeChunkIndex = alreadyEmittedFromStream,
+                onExtractionIncomplete = onExtractionIncomplete,
                 onChunkReady = onChunkReady
             )
-            return alreadyEmittedFromStream + localResult.emittedCount
+            val totalEmitted = alreadyEmittedFromStream + localResult.emittedCount
+            if (totalEmitted > 0 && !localResult.isComplete()) {
+                onExtractionIncomplete?.invoke(
+                    "MP4 audio extraction ended early (${localResult.lastSampleTimeMs}ms / ${localResult.expectedDurationMs}ms)",
+                    totalEmitted
+                )
+            }
+            return totalEmitted
         } finally {
             runCatching { tempVideo.delete() }
         }
@@ -477,6 +501,7 @@ object EpisodeAudioExtractor {
         context: Context,
         streamUrl: String,
         headers: Map<String, String>,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Mp4ExtractionResult = withContext(Dispatchers.IO) {
         // MediaExtractor.setDataSource is a blocking JNI call that coroutine timeouts cannot interrupt.
@@ -505,6 +530,7 @@ object EpisodeAudioExtractor {
                 context = context,
                 extractor = extractor,
                 skipBeforeChunkIndex = 0,
+                onExtractionIncomplete = onExtractionIncomplete,
                 onChunkReady = onChunkReady
             )
         } catch (ce: CancellationException) {
@@ -525,18 +551,30 @@ object EpisodeAudioExtractor {
     internal suspend fun extractFromLocalMp4File(
         context: Context,
         mp4File: File,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
-    ): Int = extractFromLocalMp4FileDetailed(
-        context = context,
-        mp4File = mp4File,
-        skipBeforeChunkIndex = 0,
-        onChunkReady = onChunkReady
-    ).emittedCount
+    ): Int {
+        val result = extractFromLocalMp4FileDetailed(
+            context = context,
+            mp4File = mp4File,
+            skipBeforeChunkIndex = 0,
+            onExtractionIncomplete = onExtractionIncomplete,
+            onChunkReady = onChunkReady
+        )
+        if (result.emittedCount > 0 && !result.isComplete()) {
+            onExtractionIncomplete?.invoke(
+                "Local MP4 audio extraction stopped early (${result.lastSampleTimeMs}ms / ${result.expectedDurationMs}ms)",
+                result.emittedCount
+            )
+        }
+        return result.emittedCount
+    }
 
     private suspend fun extractFromLocalMp4FileDetailed(
         context: Context,
         mp4File: File,
         skipBeforeChunkIndex: Int,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Mp4ExtractionResult = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
@@ -546,6 +584,7 @@ object EpisodeAudioExtractor {
                 context = context,
                 extractor = extractor,
                 skipBeforeChunkIndex = skipBeforeChunkIndex,
+                onExtractionIncomplete = onExtractionIncomplete,
                 onChunkReady = onChunkReady
             )
         } catch (ce: CancellationException) {
@@ -568,6 +607,7 @@ object EpisodeAudioExtractor {
         context: Context,
         extractor: MediaExtractor,
         skipBeforeChunkIndex: Int = 0,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Mp4ExtractionResult {
         val tempDir = File(context.applicationContext.cacheDir, AUDIO_TMP_DIR_NAME).apply { mkdirs() }
@@ -615,8 +655,8 @@ object EpisodeAudioExtractor {
             expectedDurationMs = totalDurationMs
             val singlePassLimitMs = testMaxSinglePassDurationMsOverride ?: SINGLE_PASS_MAX_DURATION_MS
             val useSinglePass = totalDurationMs in 1L..singlePassLimitMs
-            val longChunkMs = if (testMaxSinglePassDurationMsOverride != null) TARGET_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
-            val firstLongChunkMs = if (testMaxSinglePassDurationMsOverride != null) FIRST_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
+            val longChunkMs = TARGET_CHUNK_DURATION_MS
+            val firstLongChunkMs = FIRST_CHUNK_DURATION_MS
             val estimatedChunks = when {
                 totalDurationMs <= 0L -> 1
                 useSinglePass -> 1
@@ -725,11 +765,24 @@ object EpisodeAudioExtractor {
                                 emitted++
                             } else {
                                 Log.w(TAG, "Dropped malformed or oversized audio chunk $finishedIdx (${activeFile.length()} bytes)")
+                                onExtractionIncomplete?.invoke(
+                                    "Dropped malformed or oversized audio chunk $finishedIdx",
+                                    finishedIdx
+                                )
                             }
+                        } else if (shouldEmit && chunkSamples > 0) {
+                            Log.w(TAG, "Dropped empty or unfinalized MP4 audio chunk $finishedIdx (${activeFile.length()} bytes)")
+                            onExtractionIncomplete?.invoke(
+                                "Dropped empty or unfinalized audio chunk $finishedIdx",
+                                finishedIdx
+                            )
                         }
                     } finally {
                         runCatching { activeFile.delete() }
                     }
+                } else if (shouldEmit && chunkSamples > 1) {
+                    Log.w(TAG, "Dropped missing MP4 audio chunk $finishedIdx")
+                    onExtractionIncomplete?.invoke("Dropped missing audio chunk $finishedIdx", finishedIdx)
                 }
                 if (chunkSamples > 0 || !shouldEmit) {
                     chunkIdx++
@@ -840,6 +893,7 @@ object EpisodeAudioExtractor {
                                     firstLongChunkMs = firstLongChunkMs,
                                     longChunkMs = longChunkMs,
                                     estimatedChunks = estimatedChunks,
+                                    onExtractionIncomplete = onExtractionIncomplete,
                                     onChunkReady = onChunkReady
                                 )
                                 emitted += directEmitted.emittedCount
@@ -909,6 +963,7 @@ object EpisodeAudioExtractor {
     private suspend fun extractFromLocalHls(
         context: Context,
         playlistFile: File,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
         val parentDir = playlistFile.parentFile ?: return 0
@@ -922,6 +977,7 @@ object EpisodeAudioExtractor {
                 val f = resolveSafeLocalHlsFile(parentDir, ref)
                 if (f != null) runCatching { f.readBytes() }.getOrNull() else null
             },
+            onExtractionIncomplete = onExtractionIncomplete,
             onChunkReady = onChunkReady
         )
     }
@@ -930,6 +986,7 @@ object EpisodeAudioExtractor {
         context: Context,
         playlistUrl: String,
         headers: Map<String, String>,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
         // Always inspect the master/entry playlist first (already cached in SimpleCache) so
@@ -1002,6 +1059,7 @@ object EpisodeAudioExtractor {
                     headers = headers
                 )
             },
+            onExtractionIncomplete = onExtractionIncomplete,
             onChunkReady = onChunkReady
         )
     }
@@ -1010,6 +1068,7 @@ object EpisodeAudioExtractor {
         context: Context,
         segments: List<HlsMediaSegment>,
         readAsset: suspend (String) -> ByteArray?,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
         val singlePassLimitMs = testMaxSinglePassDurationMsOverride ?: SINGLE_PASS_MAX_DURATION_MS
@@ -1017,8 +1076,8 @@ object EpisodeAudioExtractor {
         val windows = if (totalPlaylistMs in 1L..singlePassLimitMs) {
             listOf(segments)
         } else {
-            val targetWinMs = if (testMaxSinglePassDurationMsOverride != null) TARGET_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
-            val firstWinMs = if (testMaxSinglePassDurationMsOverride != null) FIRST_CHUNK_DURATION_MS else LONG_EPISODE_CHUNK_DURATION_MS
+            val targetWinMs = TARGET_CHUNK_DURATION_MS
+            val firstWinMs = FIRST_CHUNK_DURATION_MS
             groupSegmentsIntoWindows(
                 segments = segments,
                 targetWindowMs = targetWinMs,
@@ -1037,33 +1096,43 @@ object EpisodeAudioExtractor {
         var tsPtsOriginMs = -1L
         var tsTimelineAnchorMs = 0L
 
+        suspend fun readAssetWithRetry(uri: String, maxAttempts: Int = 3): ByteArray? {
+            for (attempt in 1..maxAttempts) {
+                if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
+                val bytes = readAsset(uri)
+                if (bytes != null && bytes.isNotEmpty()) return bytes
+                if (attempt < maxAttempts) {
+                    delay(if (attempt == 1) 250L else 650L)
+                }
+            }
+            return null
+        }
+
         for ((windowIdx, window) in windows.withIndex()) {
             if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
-            // Fetch unique AES keys for this window once before parallel segment downloads
+            // Fetch unique AES keys for this window with bounded retry before parallel segment downloads
             for (seg in window) {
                 val kUri = seg.keyUri
                 if (!kUri.isNullOrBlank() && !keyCache.containsKey(kUri)) {
-                    readAsset(kUri)?.let { keyCache[kUri] = it }
+                    val keyBytes = readAssetWithRetry(kUri)
+                    if (keyBytes != null) {
+                        keyCache[kUri] = keyBytes
+                    } else {
+                        Log.w(TAG, "HLS AES key download failed in window $windowIdx")
+                        onExtractionIncomplete?.invoke("HLS AES key fetch failed in window $windowIdx", windowIdx)
+                    }
                 }
             }
             // Fetch all segments in this window concurrently (up to 5 in parallel) while preserving exact order
             val fetchedSegments: List<Pair<HlsMediaSegment, ByteArray?>> = if (window.size <= 1) {
-                window.map { seg -> seg to (readAsset(seg.uri) ?: readAsset(seg.uri)) }
+                window.map { seg -> seg to readAssetWithRetry(seg.uri) }
             } else {
                 val gate = Semaphore(permits = 5)
                 coroutineScope {
                     window.map { seg ->
                         async(Dispatchers.IO) {
                             gate.withPermit {
-                                if (!currentCoroutineContext().isActive) {
-                                    throw CancellationException("HLS audio extraction cancelled")
-                                }
-                                val bytes = readAsset(seg.uri) ?: if (currentCoroutineContext().isActive) {
-                                    readAsset(seg.uri)
-                                } else {
-                                    null
-                                }
-                                seg to bytes
+                                seg to readAssetWithRetry(seg.uri)
                             }
                         }
                     }.awaitAll()
@@ -1157,6 +1226,7 @@ object EpisodeAudioExtractor {
                 includedDurationMs = 0L
                 if (finalPair == null) {
                     Log.w(TAG, "Skipped invalid HLS audio chunk (mime=$detectedAudioMime, raw=${rawChunkBytes.size} bytes)")
+                    onExtractionIncomplete?.invoke("Skipped invalid HLS audio chunk in window $windowIdx", windowIdx)
                     return
                 }
                 val emittedIdx = if (subChunkCounter == 0) windowIdx else (windows.size + emitted)
@@ -1200,8 +1270,14 @@ object EpisodeAudioExtractor {
                     tempMp4.outputStream().buffered(64 * 1024).use { fos ->
                         if (!batchInitUri.isNullOrBlank()) {
                             val initBytes = initMapCache[batchInitUri]
-                                ?: (readAsset(batchInitUri) ?: ByteArray(0)).also { initMapCache[batchInitUri] = it }
-                            if (initBytes.isNotEmpty()) fos.write(initBytes)
+                                ?: (readAssetWithRetry(batchInitUri) ?: ByteArray(0)).also {
+                                    if (it.isNotEmpty()) initMapCache[batchInitUri] = it
+                                }
+                            if (initBytes.isNotEmpty()) {
+                                fos.write(initBytes)
+                            } else {
+                                onExtractionIncomplete?.invoke("HLS fMP4 init segment fetch failed in window $windowIdx", windowIdx)
+                            }
                         }
                         for (rawSeg in batchCopy) {
                             fos.write(rawSeg)
@@ -1256,7 +1332,10 @@ object EpisodeAudioExtractor {
                             emitted++
                         } else {
                             Log.w(TAG, "Dropped undecodable fMP4 HLS chunk $windowIdx (${tempMp4.length()} bytes)")
+                            onExtractionIncomplete?.invoke("Dropped undecodable fMP4 HLS chunk $windowIdx", windowIdx)
                         }
+                    } else {
+                        onExtractionIncomplete?.invoke("Dropped empty fMP4 HLS chunk $windowIdx", windowIdx)
                     }
                 } finally {
                     runCatching { tempMp4.delete() }
@@ -1279,6 +1358,7 @@ object EpisodeAudioExtractor {
                     // Missing mid-window segment: flush contiguous audio gathered so far before the gap
                     // so subsequent segments start a fresh chunk anchored at their exact seg.startMs
                     // instead of concatenating across the gap and shifting all later captions early.
+                    onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} download failed", windowIdx)
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {
                         flushContiguousAacRun()
                     } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
@@ -1294,6 +1374,7 @@ object EpisodeAudioExtractor {
                     sequenceNumber = seg.sequenceNumber
                 )
                 if (decrypted == null) {
+                    onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} decryption failed", windowIdx)
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {
                         flushContiguousAacRun()
                     } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
@@ -1364,8 +1445,11 @@ object EpisodeAudioExtractor {
                             includedDurationMs += seg.durationMs
                             aacOut.write(alignedAudio)
                         }
-                    } else if (isLatmStream && aacOut.size() == 0) {
-                        // LATM AAC cannot be sent raw as audio/aac — remux via fMP4/MediaExtractor fallback
+                    } else if (isLatmStream) {
+                        // LATM AAC cannot be sent raw as audio/aac — flush any prior AAC run then remux via fMP4
+                        if (aacOut.size() > 0) {
+                            flushContiguousAacRun()
+                        }
                         fmp4FallbackNeeded = true
                         fmp4InitMapUri = seg.initMapUri
                         fmp4FirstStartMs = seg.startMs
@@ -1387,8 +1471,11 @@ object EpisodeAudioExtractor {
                         includedDurationMs += seg.durationMs
                         aacOut.write(cleanBytes)
                     }
-                } else if (aacOut.size() == 0) {
-                    // Non-TS / non-ADTS stream (fMP4 HLS): collect raw segments for MP4 audio remux
+                } else {
+                    // Non-TS / non-ADTS stream (fMP4 HLS): flush any prior AAC run then collect raw segments
+                    if (aacOut.size() > 0) {
+                        flushContiguousAacRun()
+                    }
                     fmp4FallbackNeeded = true
                     fmp4InitMapUri = seg.initMapUri
                     fmp4FirstStartMs = seg.startMs
@@ -1929,6 +2016,95 @@ object EpisodeAudioExtractor {
         return wav
     }
 
+    /**
+     * Extracts [startMs..endMs] from an uncompressed RIFF/WAVE PCM byte array into a standalone
+     * WAV clip starting at 0ms so continuation retries hear ONLY the remaining tail audio.
+     */
+    internal fun sliceWavPcmWindow(
+        wavBytes: ByteArray,
+        startMs: Long,
+        endMs: Long
+    ): ByteArray? {
+        if (wavBytes.size < 44 || endMs <= startMs) return null
+        if (wavBytes[0] != 'R'.code.toByte() || wavBytes[1] != 'I'.code.toByte() ||
+            wavBytes[2] != 'F'.code.toByte() || wavBytes[3] != 'F'.code.toByte() ||
+            wavBytes[8] != 'W'.code.toByte() || wavBytes[9] != 'A'.code.toByte() ||
+            wavBytes[10] != 'V'.code.toByte() || wavBytes[11] != 'E'.code.toByte()
+        ) {
+            return null
+        }
+
+        fun readShortLe(pos: Int): Int =
+            (wavBytes[pos].toInt() and 0xFF) or ((wavBytes[pos + 1].toInt() and 0xFF) shl 8)
+
+        fun readIntLe(pos: Int): Int =
+            (wavBytes[pos].toInt() and 0xFF) or
+                ((wavBytes[pos + 1].toInt() and 0xFF) shl 8) or
+                ((wavBytes[pos + 2].toInt() and 0xFF) shl 16) or
+                ((wavBytes[pos + 3].toInt() and 0xFF) shl 24)
+
+        var audioFormat = 0
+        var channels = 0
+        var sampleRateHz = 0
+        var blockAlign = 0
+        var bitsPerSample = 0
+        var dataOffset = -1
+        var dataSize = 0
+        var offset = 12
+        while (offset + 8 <= wavBytes.size) {
+            val chunkId = String(wavBytes, offset, 4, Charsets.US_ASCII)
+            val rawChunkSize = readIntLe(offset + 4).toLong() and 0xFFFFFFFFL
+            val chunkDataStart = offset + 8
+            val available = (wavBytes.size - chunkDataStart).toLong().coerceAtLeast(0L)
+            val safeSize = rawChunkSize.coerceAtMost(available).toInt()
+            if (chunkId == "fmt " && safeSize >= 16) {
+                audioFormat = readShortLe(chunkDataStart)
+                channels = readShortLe(chunkDataStart + 2)
+                sampleRateHz = readIntLe(chunkDataStart + 4)
+                blockAlign = readShortLe(chunkDataStart + 12)
+                bitsPerSample = readShortLe(chunkDataStart + 14)
+            } else if (chunkId == "data" && safeSize > 0) {
+                dataOffset = chunkDataStart
+                dataSize = safeSize
+                break
+            }
+            val paddedAdvance = rawChunkSize + (rawChunkSize and 1L)
+            if (paddedAdvance <= 0L || chunkDataStart + paddedAdvance > wavBytes.size.toLong()) break
+            offset = (chunkDataStart + paddedAdvance).toInt()
+        }
+        if (audioFormat != 1 || channels <= 0 || sampleRateHz <= 0 || blockAlign <= 0 || bitsPerSample <= 0 || dataOffset < 0 || dataSize <= 0) {
+            return null
+        }
+
+        val byteRate = sampleRateHz.toLong() * blockAlign.toLong()
+        val rawStartByte = ((startMs.coerceAtLeast(0L) * byteRate) / 1000L)
+        val rawEndByte = ((endMs.coerceAtLeast(0L) * byteRate) / 1000L)
+        val alignedStart = ((rawStartByte / blockAlign) * blockAlign).toInt().coerceIn(0, dataSize)
+        val alignedEnd = (((rawEndByte + blockAlign - 1) / blockAlign) * blockAlign).toInt().coerceIn(alignedStart, dataSize)
+        val sliceLen = alignedEnd - alignedStart
+        if (sliceLen <= blockAlign) return null
+
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        writeIntLe(header, 4, sliceLen + 36)
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        writeIntLe(header, 16, 16)
+        writeShortLe(header, 20, 1)
+        writeShortLe(header, 22, channels)
+        writeIntLe(header, 24, sampleRateHz)
+        writeIntLe(header, 28, byteRate.toInt())
+        writeShortLe(header, 32, blockAlign)
+        writeShortLe(header, 34, bitsPerSample)
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        writeIntLe(header, 40, sliceLen)
+
+        val out = ByteArray(44 + sliceLen)
+        System.arraycopy(header, 0, out, 0, 44)
+        System.arraycopy(wavBytes, dataOffset + alignedStart, out, 44, sliceLen)
+        return out
+    }
+
     private fun writeIntLe(buf: ByteArray, offset: Int, value: Int) {
         buf[offset] = (value and 0xFF).toByte()
         buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
@@ -2405,6 +2581,7 @@ object EpisodeAudioExtractor {
         firstLongChunkMs: Long,
         longChunkMs: Long,
         estimatedChunks: Int,
+        onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Mp4ExtractionResult = directCodecMutex.withLock {
         val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withLock Mp4ExtractionResult(0, false, 0L, 0L)
@@ -2474,6 +2651,11 @@ object EpisodeAudioExtractor {
                             )
                         )
                         emitted++
+                    } else if (endUs > chunkLogicalStartUs) {
+                        onExtractionIncomplete?.invoke(
+                            "Dropped empty direct-decoded PCM audio chunk $finishedIdx",
+                            finishedIdx
+                        )
                     }
                 }
                 downsampler = StreamingPcmMonoDownsampler(targetSampleRateHz = 16_000)

@@ -427,11 +427,11 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     isGenerating = false,
                     errorMessage = "Connect to internet to generate English CC for this episode."
                 )
-                    _uiState.update { st ->
-                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
-                    }
-                    return@launch
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
                 }
+                return@launch
+            }
             if (GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
                 if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
                     val hasUntested = GeminiApiKeyPool.stateFlow.value.keys.any {
@@ -472,7 +472,6 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             var finalTrack = resultTrack
             if (!effectiveRetryMissingOnly &&
                 finalTrack.isPartial &&
-                finalTrack.missingChunkIndices.isNotEmpty() &&
                 repository.isNetworkAvailable() &&
                 !_uiState.value.offlineOnlyMode &&
                 autoRecoveredPartialSubtitleKeys.add(key)
@@ -485,7 +484,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     headers = headers,
                     offlineEpisodeDir = offlineDir,
                     forceRegenerate = false,
-                    retryMissingOnly = true,
+                    retryMissingOnly = finalTrack.missingChunkIndices.isNotEmpty(),
                     isForegroundPriority = true
                 ) { progressTrack ->
                     _uiState.update { st ->
@@ -533,7 +532,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                             subtitleTracks = boundedMapPut(
                                 st.subtitleTracks,
                                 key,
-                                cur.copy(isGenerating = false, isPartial = true),
+                                cur.copy(isGenerating = false, isPartial = cur.cues.isNotEmpty()),
                                 24
                             )
                         )

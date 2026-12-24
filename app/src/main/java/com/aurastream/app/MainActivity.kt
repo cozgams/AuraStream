@@ -105,6 +105,7 @@ import com.aurastream.app.ui.components.ApiKeyOnboardingDialog
 import com.aurastream.app.ui.components.AppLockOverlay
 import com.aurastream.app.ui.components.AuraForcedAdBreakOverlay
 import com.aurastream.app.ui.components.AuraScrollStateStore
+import com.aurastream.app.ui.components.ExternalKeySetupTracker
 import com.aurastream.app.ui.components.LocalAuraScrollStates
 import com.aurastream.app.data.AccentColor
 import com.aurastream.app.ui.*
@@ -581,16 +582,18 @@ fun AuraStreamApp(
                         AuraAdsManager.setPipModeState(false)
                     }
                     // ON_STOP only fires once the activity is completely off-screen (including after dismissing PiP).
-                    // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab or auth sheet.
-                    if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
+                    // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab, auth sheet, or Custom Tab key setup.
+                    if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !ExternalKeySetupTracker.isFlowActive()) {
                         appLockManager.onAppBackgrounded()
                         AuraAdsManager.onAppBackgrounded()
                     }
                 }
                 Lifecycle.Event.ON_START -> {
                     viewModel.onAppReturnedToForeground()
+                    val returnedFromExternalKeySetup = ExternalKeySetupTracker.consumeIfActive()
                     val lockedNow = if (!latestIsExternalAuthActive &&
                         !AuraAdsManager.isExternalAdLaunchActive &&
+                        !returnedFromExternalKeySetup &&
                         appLockManager.shouldLockOnForegroundResume(isInPip = pipActiveNow)
                     ) {
                         isAppLocked = true
@@ -599,7 +602,7 @@ fun AuraStreamApp(
                     } else {
                         latestIsAppLocked
                     }
-                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipActiveNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive) {
+                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipActiveNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !returnedFromExternalKeySetup) {
                         AuraAdsManager.onAppForegroundResume(
                             activity = hostActivity,
                             isAppLocked = false

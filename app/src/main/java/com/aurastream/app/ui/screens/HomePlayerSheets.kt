@@ -1831,8 +1831,8 @@ internal fun MoreControlsSheet(
                             else -> "Ready for auto voice translation"
                         }
                         val isCcError = subtitleTrack?.isGenerating != true && (
-                            (!subtitleTrack?.errorMessage.isNullOrBlank() && subtitleTrack?.cues?.isEmpty() != false) ||
-                                (subtitleTrack?.isPartial == true && subtitleTrack.missingChunkIndices.isNotEmpty())
+                            subtitleTrack?.isPartial == true ||
+                                (!subtitleTrack?.errorMessage.isNullOrBlank() && subtitleTrack?.cues?.isEmpty() != false)
                             )
                         Text(
                             text = ccStatusText,
@@ -2006,7 +2006,8 @@ internal fun MoreControlsSheet(
                                     isBusy -> "Syncing..."
                                     subtitleTrack?.isPartial == true &&
                                         subtitleTrack.missingChunkIndices.isNotEmpty() -> "Retry Missing"
-                                    !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
+                                    subtitleTrack?.isPartial == true ||
+                                        !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
                                     else -> "Regenerate"
                                 },
                                 fontSize = 12.sp,

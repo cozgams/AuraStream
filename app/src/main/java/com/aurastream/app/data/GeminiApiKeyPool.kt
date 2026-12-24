@@ -240,8 +240,18 @@ object GeminiApiKeyPool {
     private const val GROQ_TRANSLATIONS_URL = "https://api.groq.com/openai/v1/audio/translations"
     const val GROQ_WHISPER_MODEL = "whisper-large-v3"
     private const val LIVE_TEST_TIMEOUT_MS = 22_000L
-    private const val CHUNK_CALL_TIMEOUT_MS = 34_000L
+    internal const val CHUNK_CALL_TIMEOUT_MS = 36_000L
+    internal const val LONG_CHUNK_CALL_TIMEOUT_MS = 65_000L
     private const val STREAM_EMIT_INTERVAL_MS = 120L
+
+    internal fun resolveChunkCallTimeoutMs(chunkDurationMs: Long): Long =
+        if (chunkDurationMs > 45_000L) LONG_CHUNK_CALL_TIMEOUT_MS else CHUNK_CALL_TIMEOUT_MS
+
+    internal data class KeyPoolTranscriptionResult(
+        val responseText: String,
+        val keyLabel: String,
+        val finishReason: String = ""
+    )
 
     internal data class ModelSpec(
         val modelName: String,
@@ -269,7 +279,8 @@ object GeminiApiKeyPool {
         val errorBody: String = "",
         val latencyMs: Long = 0L,
         val transportException: Throwable? = null,
-        val retryAfterMs: Long? = null
+        val retryAfterMs: Long? = null,
+        val finishReason: String = ""
     )
 
     private data class RuntimeKeyHealth(
@@ -307,8 +318,8 @@ object GeminiApiKeyPool {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -1285,11 +1296,13 @@ object GeminiApiKeyPool {
         mimeType: String,
         systemInstruction: String,
         promptText: String,
+        chunkDurationMs: Long = 20_000L,
         onStreamText: ((String) -> Unit)?
     ): RestCallResult {
         val startMs = System.currentTimeMillis()
+        val callTimeoutMs = resolveChunkCallTimeoutMs(chunkDurationMs)
         return try {
-            withTimeout(CHUNK_CALL_TIMEOUT_MS) {
+            withTimeout(callTimeoutMs) {
                 val override = testHttpExecutorOverride
                 if (override != null) {
                     override(plainKey, spec.modelName, false)
@@ -1335,8 +1348,9 @@ object GeminiApiKeyPool {
         chunkDurationMs: Long
     ): RestCallResult {
         val startMs = System.currentTimeMillis()
+        val callTimeoutMs = resolveChunkCallTimeoutMs(chunkDurationMs)
         return try {
-            withTimeout(CHUNK_CALL_TIMEOUT_MS) {
+            withTimeout(callTimeoutMs) {
                 val override = testHttpExecutorOverride
                 val rawResult = if (override != null) {
                     override(plainKey, GROQ_WHISPER_MODEL, false)
@@ -1414,7 +1428,7 @@ object GeminiApiKeyPool {
                 if (compressionRatio.isFinite() && compressionRatio > 3.2) continue
                 if (noSpeechProb.isFinite()) {
                     if (noSpeechProb >= 0.94) continue
-                    if (noSpeechProb >= 0.82 && avgLogProb.isFinite() && avgLogProb < -1.15) continue
+                    if (noSpeechProb >= 0.90 && avgLogProb.isFinite() && avgLogProb < -1.35) continue
                     val lowerSeg = segText.lowercase(Locale.US)
                     if (noSpeechProb >= 0.68 && GROQ_HALLUCINATION_PHRASES.any { it in lowerSeg }) continue
                 }
@@ -1435,7 +1449,7 @@ object GeminiApiKeyPool {
             val fullTextRaw = obj.optString("text", "").trim()
             val fullText = VoiceSubtitleEngine.stripOrDropForeignScript(fullTextRaw)
             if (fullText.isNotEmpty()) {
-                val resolvedFallbackEnd = fallbackDurationMs.coerceIn(1_500L, 25_000L)
+                val resolvedFallbackEnd = fallbackDurationMs.coerceAtLeast(1_500L)
                 cuesArr.put(
                     JSONObject().apply {
                         put("startMs", 0L)
@@ -1464,13 +1478,43 @@ object GeminiApiKeyPool {
         chunkDurationMs: Long = 20_000L,
         contextHint: String = "",
         onStreamText: ((String) -> Unit)? = null
-    ): Pair<String, String> = withContext(Dispatchers.IO) {
+    ): Pair<String, String> {
+        val detailed = transcribeAudioChunkDetailedViaKeyPool(
+            audioBytes = audioBytes,
+            mimeType = mimeType,
+            systemInstruction = systemInstruction,
+            promptText = promptText,
+            chunkDurationMs = chunkDurationMs,
+            contextHint = contextHint,
+            onStreamText = onStreamText
+        )
+        return detailed.responseText to detailed.keyLabel
+    }
+
+    internal suspend fun transcribeAudioChunkDetailedViaKeyPool(
+        audioBytes: ByteArray,
+        mimeType: String,
+        systemInstruction: String,
+        promptText: String,
+        chunkDurationMs: Long = 20_000L,
+        contextHint: String = "",
+        geminiOnly: Boolean = false,
+        onStreamText: ((String) -> Unit)? = null
+    ): KeyPoolTranscriptionResult = withContext(Dispatchers.IO) {
         if (audioBytes.isEmpty()) {
             throw IllegalArgumentException("Audio clip is empty.")
         }
-        val candidates = buildCandidateOrder(System.currentTimeMillis())
+        val allCandidates = buildCandidateOrder(System.currentTimeMillis())
+        val candidates = if (geminiOnly) {
+            allCandidates.filter { it.resolvedProvider() == AiKeyProvider.GEMINI }
+        } else {
+            allCandidates
+        }
         if (candidates.isEmpty()) {
-            throw ApiKeyPoolExhaustedException("No active Gemini or Groq API keys available in pool.")
+            throw ApiKeyPoolExhaustedException(
+                if (geminiOnly) "No active Gemini API keys available for targeted window verification."
+                else "No active Gemini or Groq API keys available in pool."
+            )
         }
 
         var audioBase64Cache: String? = null
@@ -1517,7 +1561,11 @@ object GeminiApiKeyPool {
                             successCount = it.successCount + 1
                         )
                     }
-                    return@withContext res.responseText to record.label
+                    return@withContext KeyPoolTranscriptionResult(
+                        responseText = res.responseText,
+                        keyLabel = record.label,
+                        finishReason = res.finishReason
+                    )
                 }
 
                 val (status, friendlyErr) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
@@ -1550,6 +1598,7 @@ object GeminiApiKeyPool {
                     mimeType = mimeType,
                     systemInstruction = systemInstruction,
                     promptText = promptText,
+                    chunkDurationMs = chunkDurationMs,
                     onStreamText = onStreamText
                 )
 
@@ -1566,7 +1615,11 @@ object GeminiApiKeyPool {
                             successCount = it.successCount + 1
                         )
                     }
-                    return@withContext result.responseText to record.label
+                    return@withContext KeyPoolTranscriptionResult(
+                        responseText = result.responseText,
+                        keyLabel = record.label,
+                        finishReason = result.finishReason
+                    )
                 }
 
                 if (isModelNotFound(result.httpCode, result.errorBody)) {
@@ -1628,6 +1681,7 @@ object GeminiApiKeyPool {
                     mimeType = mimeType,
                     systemInstruction = systemInstruction,
                     promptText = promptText,
+                    chunkDurationMs = chunkDurationMs,
                     onStreamText = onStreamText
                 )
                 if (result.httpCode in 200..299 && result.responseText.isNotBlank()) {
@@ -1643,7 +1697,11 @@ object GeminiApiKeyPool {
                             successCount = it.successCount + 1
                         )
                     }
-                    return@withContext result.responseText to record.label
+                    return@withContext KeyPoolTranscriptionResult(
+                        responseText = result.responseText,
+                        keyLabel = record.label,
+                        finishReason = result.finishReason
+                    )
                 }
                 if (isModelNotFound(result.httpCode, result.errorBody)) {
                     continue
@@ -2184,6 +2242,7 @@ object GeminiApiKeyPool {
                 }
                 val body = resp.body ?: return RestCallResult(resp.code, "", "Empty response stream")
                 val accumulated = StringBuilder(2048)
+                var lastFinishReason = ""
                 var lastEmitAt = 0L
                 BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
                     var line: String?
@@ -2193,6 +2252,10 @@ object GeminiApiKeyPool {
                         if (!trimmed.startsWith("data:")) continue
                         val jsonPart = trimmed.removePrefix("data:").trim()
                         if (jsonPart.isEmpty() || jsonPart == "[DONE]") continue
+                        val candidateFinish = extractFinishReasonFromCandidateJson(jsonPart)
+                        if (candidateFinish.isNotEmpty()) {
+                            lastFinishReason = candidateFinish
+                        }
                         val delta = extractTextFromCandidateJson(jsonPart)
                         if (delta.isNotEmpty()) {
                             accumulated.append(delta)
@@ -2209,12 +2272,21 @@ object GeminiApiKeyPool {
                 return RestCallResult(
                     httpCode = resp.code,
                     responseText = accumulated.toString(),
-                    latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
+                    finishReason = lastFinishReason
                 )
             }
         } finally {
             cancelHandle?.dispose()
         }
+    }
+
+    private fun extractFinishReasonFromCandidateJson(rawJson: String): String {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ""
+        val candidates = obj.optJSONArray("candidates") ?: return ""
+        if (candidates.length() == 0) return ""
+        val reason = candidates.optJSONObject(0)?.optString("finishReason", "").orEmpty().trim()
+        return if (reason.equals("null", ignoreCase = true)) "" else reason
     }
 
     private fun extractTextFromCandidateJson(rawJson: String): String {
