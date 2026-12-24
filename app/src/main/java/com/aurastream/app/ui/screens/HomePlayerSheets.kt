@@ -494,7 +494,8 @@ internal fun EpisodesBottomSheet(
                                             selected = selected,
                                             borderColor = auraColors.borderSubtle,
                                             selectedBorderColor = auraColors.accent
-                                        )
+                                        ),
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     )
                                 }
                             }
@@ -1827,7 +1828,8 @@ internal fun MoreControlsSheet(
                         onClick = onRetrySubtitles,
                         enabled = !isBusy,
                         shape = RoundedCornerShape(12.dp),
-                        color = auraColors.surface1,
+                        color = auraColors.surface2,
+                        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
@@ -2036,7 +2038,10 @@ internal fun MoreControlsSheet(
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m").forEach { (mins, label) ->
-                                val selected = (mins == 0 && uiState.sleepTimerRemainingSec == 0) || (mins > 0 && activeSleepMin == mins)
+                                val selected = com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(
+                                    optionMinutes = mins,
+                                    remainingSec = uiState.sleepTimerRemainingSec
+                                )
                                 MoreSegmentedOption(
                                     label = label,
                                     selected = selected,

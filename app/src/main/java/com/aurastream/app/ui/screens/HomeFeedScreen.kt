@@ -643,42 +643,80 @@ fun HomeFeedScreen(
     val isPausedByForcedAd by com.aurastream.app.data.AuraAdsManager.isPlaybackPausedByAdFlow.collectAsStateWithLifecycle()
     val isPlaybackBlocked = isAppLocked || isPausedByForcedAd
     val latestIsAppLocked by rememberUpdatedState(isPlaybackBlocked)
+    val latestCurrentPlayKey by rememberUpdatedState(currentPlayKey)
     var isLifecycleActive by remember { mutableStateOf(true) }
+    var stoppedForCodecHygiene by remember { mutableStateOf(false) }
+    var resumePosAfterStopMs by remember { mutableLongStateOf(0L) }
+    var resumeKeyAfterStop by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(currentPlayKey) {
+        resumePosAfterStopMs = 0L
+        resumeKeyAfterStop = null
+    }
     val isHostForeground = isLifecycleActive || (isInPipMode && !isPlaybackBlocked)
     val latestIsHostForeground by rememberUpdatedState(isHostForeground)
-    LaunchedEffect(isPlaybackBlocked, sharedExoPlayer) {
-        if (isPlaybackBlocked) {
-            runCatching {
-                if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
+
+    fun suspendPlayerCodecsForBackground(releaseCodecs: Boolean) {
+        runCatching {
+            val player = sharedExoPlayer
+            if (player != null) {
+                if (latestActiveBridge.isPlayingState.value) {
                     wasPlayingBeforeBackground = true
                 }
-                sharedExoPlayer?.pause()
-                AuraApiClient.isLivePlaybackActive = false
-                WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
+                if (releaseCodecs && player.mediaItemCount > 0 && player.playbackState != Player.STATE_IDLE) {
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    resumePosAfterStopMs = pos
+                    resumeKeyAfterStop = latestCurrentPlayKey
+                    player.pause()
+                    player.stop()
+                    stoppedForCodecHygiene = true
+                } else {
+                    player.pause()
+                }
             }
-        } else if (wasPlayingBeforeBackground && latestIsHostForeground) {
-            wasPlayingBeforeBackground = false
-            runCatching {
-                if (latestActiveBridge.isPlayingState.value &&
-                    sharedExoPlayer != null &&
-                    sharedExoPlayer.playbackState != Player.STATE_IDLE
-                ) {
-                    sharedExoPlayer.play()
+            AuraApiClient.isLivePlaybackActive = false
+            WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
+        }
+    }
+
+    fun resumePlayerCodecsIfNeeded() {
+        runCatching {
+            val player = sharedExoPlayer ?: return
+            val needsPrepare = stoppedForCodecHygiene || player.playbackState == Player.STATE_IDLE
+            if (needsPrepare && player.mediaItemCount > 0) {
+                stoppedForCodecHygiene = false
+                val targetPos = resolveScopedResumePositionMs(
+                    savedKey = resumeKeyAfterStop,
+                    currentKey = latestCurrentPlayKey,
+                    savedPosMs = resumePosAfterStopMs
+                )
+                resumePosAfterStopMs = 0L
+                resumeKeyAfterStop = null
+                if (targetPos > 0L) {
+                    player.seekTo(targetPos)
+                }
+                player.prepare()
+            } else {
+                stoppedForCodecHygiene = false
+            }
+            if (wasPlayingBeforeBackground && !latestIsAppLocked) {
+                wasPlayingBeforeBackground = false
+                if (latestActiveBridge.isPlayingState.value && player.mediaItemCount > 0) {
+                    player.play()
                 }
             }
         }
     }
+
+    LaunchedEffect(isPlaybackBlocked, sharedExoPlayer) {
+        if (isPlaybackBlocked) {
+            suspendPlayerCodecsForBackground(releaseCodecs = true)
+        } else if (latestIsHostForeground) {
+            resumePlayerCodecsIfNeeded()
+        }
+    }
     LaunchedEffect(isInPipMode, sharedExoPlayer, isPlaybackBlocked) {
-        if (isInPipMode && wasPlayingBeforeBackground && !isPlaybackBlocked) {
-            wasPlayingBeforeBackground = false
-            runCatching {
-                if (latestActiveBridge.isPlayingState.value &&
-                    sharedExoPlayer != null &&
-                    sharedExoPlayer.playbackState != Player.STATE_IDLE
-                ) {
-                    sharedExoPlayer.play()
-                }
-            }
+        if (isInPipMode && !isPlaybackBlocked) {
+            resumePlayerCodecsIfNeeded()
         }
     }
     DisposableEffect(lifecycleOwner, sharedExoPlayer, playerBundle, hostMainActivity) {
@@ -689,39 +727,21 @@ fun HomeFeedScreen(
                         com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.value
                     if (!inPipNow || latestIsAppLocked) {
                         isLifecycleActive = false
-                        runCatching {
-                            if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
-                                wasPlayingBeforeBackground = true
-                            }
-                            sharedExoPlayer?.pause()
-                            AuraApiClient.isLivePlaybackActive = false
-                            WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
-                        }
+                        suspendPlayerCodecsForBackground(releaseCodecs = false)
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    val inPipNow = hostMainActivity?.isInPictureInPictureMode == true ||
+                        com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.value
                     isLifecycleActive = false
-                    runCatching {
-                        if (sharedExoPlayer?.playWhenReady == true && latestActiveBridge.isPlayingState.value) {
-                            wasPlayingBeforeBackground = true
-                        }
-                        sharedExoPlayer?.pause()
-                        AuraApiClient.isLivePlaybackActive = false
-                        WifiTurboController.setPlaybackTurboActive(context.applicationContext, false)
-                    }
+                    // Release hardware MediaCodec decoders cleanly when backgrounded outside PiP
+                    // so Android's MediaResourceManager never forcibly reclaims idle codecs.
+                    suspendPlayerCodecsForBackground(releaseCodecs = !inPipNow || latestIsAppLocked)
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isLifecycleActive = true
-                    runCatching {
-                        if (wasPlayingBeforeBackground && !latestIsAppLocked) {
-                            wasPlayingBeforeBackground = false
-                            if (latestActiveBridge.isPlayingState.value &&
-                                sharedExoPlayer != null &&
-                                sharedExoPlayer.playbackState != Player.STATE_IDLE
-                            ) {
-                                sharedExoPlayer.play()
-                            }
-                        }
+                    if (!latestIsAppLocked) {
+                        resumePlayerCodecsIfNeeded()
                     }
                 }
                 else -> Unit

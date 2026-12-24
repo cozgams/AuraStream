@@ -18,6 +18,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -77,7 +78,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
@@ -860,10 +860,12 @@ internal fun ActivePlayerOverlayLayer(
                         ),
                         maxLines = if (descExpanded) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = videoDescription.isNotBlank()) {
-                            bridge.userInteractionTickState.intValue++
-                            descExpanded = !descExpanded
-                        }
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(enabled = videoDescription.isNotBlank()) {
+                                bridge.userInteractionTickState.intValue++
+                                descExpanded = !descExpanded
+                            }
                     )
 
                     if (videoDescription.isNotBlank() && descExpanded) {
@@ -878,10 +880,12 @@ internal fun ActivePlayerOverlayLayer(
                             ),
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable {
-                                bridge.userInteractionTickState.intValue++
-                                descExpanded = false
-                            }
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    bridge.userInteractionTickState.intValue++
+                                    descExpanded = false
+                                }
                         )
                     }
 

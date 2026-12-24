@@ -258,7 +258,8 @@ private fun buildAuraMediaItem(streamUrl: String): MediaItem {
 @AndroidOptIn(UnstableApi::class)
 internal fun buildLowRamExoPlayer(
     context: android.content.Context,
-    sharedHeaders: AtomicReference<Map<String, String>>
+    sharedHeaders: AtomicReference<Map<String, String>>,
+    handleAudioFocus: Boolean = true
 ): AuraPlayerBundle? {
     return runCatching {
         val budget = DeviceMemoryProfile.detect(context)
@@ -348,8 +349,8 @@ internal fun buildLowRamExoPlayer(
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(defaultFactory)
             .setUseLazyPreparation(false)
-            .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true)
+            .setAudioAttributes(audioAttributes, handleAudioFocus)
+            .setHandleAudioBecomingNoisy(handleAudioFocus)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
             .apply {
@@ -381,5 +382,92 @@ internal fun normalizeSystemBrightness(rawBrightness: Int): Float {
     }
     return (rawBrightness.toFloat() / maxScale).coerceIn(0.05f, 1.0f)
 }
+
+internal fun collectThrowableMessageChain(error: Throwable?): String {
+    if (error == null) return ""
+    val sb = StringBuilder(160)
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 6) {
+        if (sb.isNotEmpty()) sb.append(" | ")
+        sb.append(cur::class.java.simpleName)
+        val msg = cur.message
+        if (!msg.isNullOrBlank()) {
+            sb.append(": ").append(msg)
+        }
+        cur = cur.cause
+        depth++
+    }
+    return sb.toString()
+}
+
+/**
+ * Returns true when an ExoPlayer PlaybackException was caused by Android's MediaResourceManager
+ * reclaiming an idle/background MediaCodec or a transient codec initialization/decoding error
+ * that should be recovered in-place without invalidating offline files or exhausting streams.
+ */
+internal fun isRecoverableMediaCodecError(errorCode: Int, messageChain: String): Boolean {
+    if (errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED ||
+        errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+        errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+        errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED
+    ) {
+        return true
+    }
+    val lower = messageChain.lowercase(java.util.Locale.ROOT)
+    return lower.contains("released by resource manager") ||
+        lower.contains("resource_reclaimed") ||
+        lower.contains("dead_object") ||
+        lower.contains("mediacodecrenderer") ||
+        lower.contains("decoderinit") ||
+        lower.contains("codec exception") ||
+        lower.contains("mediacodec")
+}
+
+/**
+ * Gates active player timeline polling so backgrounded/locked sessions or stopped (STATE_IDLE)
+ * players never burn CPU wakeups or overwrite saved timeline positions with 0.
+ */
+internal fun shouldPollPlayerTimeline(
+    isActivePage: Boolean,
+    isHostForeground: Boolean,
+    isAppLocked: Boolean,
+    playbackState: Int
+): Boolean = isActivePage && isHostForeground && !isAppLocked && playbackState != Player.STATE_IDLE
+
+/**
+ * Resolves a saved background-stop resume timestamp only when it belongs to the exact currently
+ * active episode key, preventing cross-episode seek leaks after switching episodes.
+ */
+internal fun resolveScopedResumePositionMs(
+    savedKey: String?,
+    currentKey: String,
+    savedPosMs: Long
+): Long = if (!savedKey.isNullOrEmpty() && savedKey == currentKey && savedPosMs > 0L) savedPosMs else 0L
+
+/**
+ * Returns true only when the player host is active, settled, foreground (or in active PiP),
+ * and has a non-blank non-exhausted stream URL, preventing background codec allocations when
+ * async stream URLs arrive after ON_STOP.
+ */
+internal fun shouldPreparePlayerStream(
+    isActivePage: Boolean,
+    isPagerSettled: Boolean,
+    isHostForeground: Boolean,
+    streamExhausted: Boolean,
+    activeStreamUrl: String?
+): Boolean = isActivePage && isPagerSettled && isHostForeground && !streamExhausted && !activeStreamUrl.isNullOrBlank()
+
+/**
+ * Returns true only when playback is intentionally active, foreground (or active PiP), and unlocked.
+ */
+internal fun shouldPlayPlayerNow(
+    isPlaying: Boolean,
+    isHostForeground: Boolean,
+    isAppLocked: Boolean
+): Boolean = isPlaying && isHostForeground && !isAppLocked
+
+
+
 
 

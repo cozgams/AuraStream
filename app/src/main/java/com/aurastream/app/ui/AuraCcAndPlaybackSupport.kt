@@ -170,4 +170,16 @@ internal object AuraCcAndPlaybackSupport {
             ccTextSize = CcTextSize.MEDIUM
         ) to true
     }
+
+    fun isSleepTimerOptionSelected(optionMinutes: Int, remainingSec: Int): Boolean {
+        if (remainingSec <= 0) return optionMinutes == 0
+        val remainingMin = (remainingSec + 59) / 60
+        return when (optionMinutes) {
+            0 -> false
+            15 -> remainingMin in 1..15
+            30 -> remainingMin in 16..30
+            60 -> remainingMin > 30
+            else -> remainingMin == optionMinutes
+        }
+    }
 }

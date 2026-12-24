@@ -42,7 +42,13 @@ object BackgroundDownloadRunner {
     private const val MAX_PARALLEL_BACKGROUND_DOWNLOADS = 2
     private const val NOTIFICATION_THROTTLE_MS = 900L
 
-    private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val runnerScope = CoroutineScope(
+        SupervisorJob() +
+            Dispatchers.IO +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                android.util.Log.w("BackgroundDownloadRunner", "Background download worker failed: ${t.message}")
+            }
+    )
     private val stateLock = Any()
     private val vaultMutex = Mutex()
     private val runnerEpoch = java.util.concurrent.atomic.AtomicLong(0L)
@@ -422,24 +428,28 @@ object BackgroundDownloadRunner {
                 networkWaitReason = netWaitReason,
                 waitSignal = networkWakeFlow,
                 onWaitingChanged = { reason ->
-                    activeItems[key]?.let { cur ->
-                        activeItems[key] = cur.copy(
-                            waitingReason = reason,
-                            speedBytesPerSec = if (reason != null) 0L else cur.speedBytesPerSec
-                        )
+                    synchronized(stateLock) {
+                        activeItems[key]?.let { cur ->
+                            activeItems[key] = cur.copy(
+                                waitingReason = reason,
+                                speedBytesPerSec = if (reason != null) 0L else cur.speedBytesPerSec
+                            )
+                        }
                     }
                     syncNotification(force = true)
                 },
                 onProgress = { downloaded, total, percent, speed ->
-                    activeItems[key]?.let { cur ->
-                        activeItems[key] = cur.copy(
-                            downloadedBytes = downloaded,
-                            totalBytes = total.coerceAtLeast(downloaded),
-                            progressPercent = percent.coerceIn(0, 99),
-                            speedBytesPerSec = speed.coerceAtLeast(0L),
-                            isActivelyDownloading = true,
-                            waitingReason = null
-                        )
+                    synchronized(stateLock) {
+                        activeItems[key]?.let { cur ->
+                            activeItems[key] = cur.copy(
+                                downloadedBytes = downloaded,
+                                totalBytes = total.coerceAtLeast(downloaded),
+                                progressPercent = percent.coerceIn(0, 99),
+                                speedBytesPerSec = speed.coerceAtLeast(0L),
+                                isActivelyDownloading = true,
+                                waitingReason = null
+                            )
+                        }
                     }
                     syncNotification(force = false)
                 }
@@ -626,13 +636,15 @@ object BackgroundDownloadRunner {
     }
 
     private fun syncNotification(force: Boolean) {
-        val ctx = appContext ?: return
-        val now = System.currentTimeMillis()
-        if (!force && (now - lastNotificationSyncMs) in 0L until NOTIFICATION_THROTTLE_MS) {
-            return
+        val (ctx, snapshot) = synchronized(stateLock) {
+            val activeCtx = appContext ?: return
+            val now = System.currentTimeMillis()
+            if (!force && (now - lastNotificationSyncMs) in 0L until NOTIFICATION_THROTTLE_MS) {
+                return
+            }
+            lastNotificationSyncMs = now
+            activeCtx to HashMap(activeItems)
         }
-        lastNotificationSyncMs = now
-        val snapshot = HashMap(activeItems)
         DownloadForegroundService.sync(ctx, snapshot)
     }
 
@@ -643,23 +655,31 @@ object BackgroundDownloadRunner {
     }
 
     private suspend fun persistQueueStateBlocking(completedEpisode: OfflineEpisode?) {
-        val epochAtCapture = runnerEpoch.get()
-        val ctx = appContext ?: return
-        val account = activeAccountKey
-        val pendingSnapshot = activeItems.values.map { dl ->
-            val isPaused = dl.paused || queuePaused
-            PendingDownloadTask(
-                videoId = dl.videoId,
-                epNum = dl.epNum,
-                title = dl.title.substringBefore(" - EP").ifBlank { dl.title },
-                cover = dl.cover,
-                qualityName = (qualityByKey[dl.key] ?: defaultQuality).name,
-                paused = isPaused,
-                userPaused = isPaused,
-                failedReason = dl.failedReason,
-                downloadedBytes = dl.downloadedBytes,
-                totalBytes = dl.totalBytes
-            )
+        val epochAtCapture: Long
+        val ctx: Context
+        val account: String
+        val pendingSnapshot: List<PendingDownloadTask>
+        synchronized(stateLock) {
+            val activeCtx = appContext ?: return
+            val pausedAll = queuePaused
+            epochAtCapture = runnerEpoch.get()
+            ctx = activeCtx
+            account = activeAccountKey
+            pendingSnapshot = activeItems.values.map { dl ->
+                val isPaused = dl.paused || pausedAll
+                PendingDownloadTask(
+                    videoId = dl.videoId,
+                    epNum = dl.epNum,
+                    title = dl.title.substringBefore(" - EP").ifBlank { dl.title },
+                    cover = dl.cover,
+                    qualityName = (qualityByKey[dl.key] ?: defaultQuality).name,
+                    paused = isPaused,
+                    userPaused = isPaused,
+                    failedReason = dl.failedReason,
+                    downloadedBytes = dl.downloadedBytes,
+                    totalBytes = dl.totalBytes
+                )
+            }
         }
         vaultMutex.withLock {
             // Skip stale background writes if ViewModel already reclaimed or stopped this runner epoch

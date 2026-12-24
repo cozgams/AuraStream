@@ -23,7 +23,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object StartupWarmupManager {
     private val startedOnce = AtomicBoolean(false)
-    private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val warmupScope = CoroutineScope(
+        SupervisorJob() +
+            Dispatchers.IO +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                android.util.Log.w("StartupWarmupManager", "Startup warmup failed: ${t.message}")
+            }
+    )
 
     private fun isNetworkConnected(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true

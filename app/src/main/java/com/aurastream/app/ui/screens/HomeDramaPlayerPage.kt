@@ -190,6 +190,8 @@ internal fun DramaPlayerPage(
     var autoRefreshedToken by remember(video.id, epNum) { mutableStateOf(false) }
     var autoPlayerRetryCount by remember(video.id, epNum) { mutableIntStateOf(0) }
     var pendingAutoPlayerRetry by remember(video.id, epNum) { mutableStateOf(false) }
+    var codecRecoveryCount by remember(video.id, epNum) { mutableIntStateOf(0) }
+    var pendingCodecRecovery by remember(video.id, epNum) { mutableStateOf(false) }
     val offlineEpisodeMissing = isOfflineOnlyFeed && verifiedOfflineUrl.isNullOrBlank()
     val safeFallbackIndex = fallbackIndex.coerceIn(0, (candidateStreams.size - 1).coerceAtLeast(0))
     val activeStreamUrl = candidateStreams.getOrNull(safeFallbackIndex)
@@ -224,12 +226,41 @@ internal fun DramaPlayerPage(
         }
     }
 
+    LaunchedEffect(pendingCodecRecovery, video.id, epNum, playerBundle, isActivePage, pageState.isHostForeground) {
+        if (pendingCodecRecovery && pageState.isHostForeground) {
+            delay(350L)
+            pendingCodecRecovery = false
+            val activePlayer = if (isActivePage) playerBundle?.player else null
+            if (activePlayer != null) {
+                val resumeMs = timelineState.positionMs.coerceAtLeast(0L)
+                val recoveredInPlace = runCatching {
+                    activePlayer.stop()
+                    if (activePlayer.mediaItemCount > 0) {
+                        if (resumeMs > 0L) activePlayer.seekTo(resumeMs)
+                        activePlayer.prepare()
+                        activePlayer.playWhenReady = shouldPlayPlayerNow(isPlaying, pageState.isHostForeground, pageState.isAppLocked)
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+                if (!recoveredInPlace) {
+                    lastPreparedUrl = null
+                }
+            } else {
+                lastPreparedUrl = null
+            }
+        }
+    }
+
     LaunchedEffect(playInfo?.videoUrl, playInfo?.videoUrlHevc, playError, candidateStreams.size) {
         if (streamExhausted && playError == null && candidateStreams.isNotEmpty() && !isPlayingOfflineFile) {
             streamExhausted = false
             autoRefreshedToken = false
             autoPlayerRetryCount = 0
             pendingAutoPlayerRetry = false
+            codecRecoveryCount = 0
+            pendingCodecRecovery = false
             lastPreparedUrl = null
             fallbackIndex = 0
             isBuffering = true
@@ -455,11 +486,24 @@ internal fun DramaPlayerPage(
                     if (!isPreparedForActiveStream()) return
                     firstFrameRendered = true
                     isBuffering = false
+                    codecRecoveryCount = 0
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
                     if (!isPreparedForActiveStream()) return
                     isBuffering = false
+                    val isCodecReclaim = isRecoverableMediaCodecError(
+                        errorCode = error.errorCode,
+                        messageChain = collectThrowableMessageChain(error)
+                    )
+                    if (isCodecReclaim && codecRecoveryCount < 2) {
+                        // Recover MediaCodec resource-manager evictions in-place without
+                        // invalidating verified offline files or exhausting active streams.
+                        codecRecoveryCount++
+                        isBuffering = true
+                        pendingCodecRecovery = true
+                        return
+                    }
                     val streams = latestCandidateStreams
                     val currentFallback = fallbackIndex.coerceIn(0, (streams.size - 1).coerceAtLeast(0))
                     val nextIndex = currentFallback + 1
@@ -591,6 +635,7 @@ internal fun DramaPlayerPage(
         activeStreamUrl,
         isActivePage,
         isPagerSettled,
+        pageState.isHostForeground,
         streamExhausted,
         playerBundle,
         epNum
@@ -614,7 +659,10 @@ internal fun DramaPlayerPage(
                 }
             }
         }
-        if (exoPlayer != null && activeBundle != null && isActivePage && isPagerSettled && !streamExhausted && !activeStreamUrl.isNullOrBlank()) {
+        if (exoPlayer != null && activeBundle != null &&
+            shouldPreparePlayerStream(isActivePage, isPagerSettled, pageState.isHostForeground, streamExhausted, activeStreamUrl)
+        ) {
+            val streamUrlNow = activeStreamUrl.orEmpty()
             val nextHeaders = LinkedHashMap<String, String>(8).apply {
                 put("Referer", "${AuraApiClient.currentBase}/")
                 put("Origin", AuraApiClient.currentBase)
@@ -628,8 +676,8 @@ internal fun DramaPlayerPage(
             }.getOrNull()
             val effectiveSpeedNow = (if (isHolding2x) 2.0f else pageState.playbackSpeed).coerceIn(0.25f, 4.0f)
 
-            val shouldPlayNow = isPlaying && !pageState.isAppLocked
-            val videoAlreadyPrepared = lastPreparedUrl == activeStreamUrl &&
+            val shouldPlayNow = shouldPlayPlayerNow(isPlaying, pageState.isHostForeground, pageState.isAppLocked)
+            val videoAlreadyPrepared = lastPreparedUrl == streamUrlNow &&
                 loadedUri == expectedMediaUri &&
                 runCatching { exoPlayer.playbackState != Player.STATE_IDLE }.getOrDefault(false)
             val resolvedStartPosMs = if (videoAlreadyPrepared) {
@@ -661,14 +709,14 @@ internal fun DramaPlayerPage(
             }
 
             // Skip debounce for instant local offline playback; brief debounce for network flings
-            val isLocalFile = activeStreamUrl.startsWith("file://")
+            val isLocalFile = streamUrlNow.startsWith("file://")
             if (!isLocalFile) {
                 delay(45)
             }
 
             isBuffering = !isLocalFile
             firstFrameRendered = false
-            lastPreparedUrl = activeStreamUrl
+            lastPreparedUrl = streamUrlNow
             runCatching {
                 val initialSeekSec = (resolvedStartPosMs / 1000L).toInt()
                 if (initialSeekSec > 0) {
@@ -678,7 +726,7 @@ internal fun DramaPlayerPage(
                 }
                 val startPosMs = resolvedStartPosMs
                 val mediaSource = buildAuraMediaSource(
-                    streamUrl = activeStreamUrl,
+                    streamUrl = streamUrlNow,
                     bundle = activeBundle
                 )
                 exoPlayer.setWakeMode(if (isLocalFile) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NETWORK)
@@ -833,12 +881,12 @@ internal fun DramaPlayerPage(
         }
     }
 
-    LaunchedEffect(isPlaying, pageState.isAppLocked, isActivePage, exoPlayer, activeStreamUrl) {
+    LaunchedEffect(isPlaying, pageState.isHostForeground, pageState.isAppLocked, isActivePage, exoPlayer, activeStreamUrl) {
         if (exoPlayer != null && isActivePage) {
             runCatching {
                 val loadedUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
                 val expectedUri = resolveExpectedMediaUri(activeStreamUrl)
-                if (!isPlaying || pageState.isAppLocked) {
+                if (!shouldPlayPlayerNow(isPlaying, pageState.isHostForeground, pageState.isAppLocked)) {
                     exoPlayer.playWhenReady = false
                 } else if (!expectedUri.isNullOrBlank() && loadedUri == expectedUri) {
                     exoPlayer.playWhenReady = true
@@ -904,9 +952,9 @@ internal fun DramaPlayerPage(
     )
 
     // Isolated timeline polling writing ONLY to PlaybackTimelineState (zero DramaPlayerPage recomposition)
-    LaunchedEffect(isActivePage, video.id, epNum, exoPlayer, bridge) {
+    LaunchedEffect(isActivePage, pageState.isHostForeground, pageState.isAppLocked, video.id, epNum, exoPlayer, bridge) {
         var lastPersistedSec = -1
-        while (isActivePage && exoPlayer != null) {
+        while (isActivePage && pageState.isHostForeground && !pageState.isAppLocked && exoPlayer != null) {
             val pollDelayMs = when {
                 !isPlaying && latestHighFreqCcSync -> 220L
                 !isPlaying -> 700L
@@ -914,6 +962,10 @@ internal fun DramaPlayerPage(
                 else -> 500L
             }
             delay(pollDelayMs)
+            val playbackState = runCatching { exoPlayer.playbackState }.getOrDefault(Player.STATE_IDLE)
+            if (!shouldPollPlayerTimeline(isActivePage, pageState.isHostForeground, pageState.isAppLocked, playbackState)) {
+                continue
+            }
             val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
             val currentLoadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -981,8 +1033,8 @@ internal fun DramaPlayerPage(
     }
 
     // Buffering stall watchdog: automatically advance candidate stream or refresh play token if stalled > 11s
-    LaunchedEffect(isBuffering, isPlaying, pageState.isAppLocked, isActivePage, isPagerSettled, activeStreamUrl, streamExhausted, isPlayingOfflineFile) {
-        if (exoPlayer != null && isActivePage && isPagerSettled && isPlaying && !pageState.isAppLocked && isBuffering && !streamExhausted && !isPlayingOfflineFile && !activeStreamUrl.isNullOrBlank()) {
+    LaunchedEffect(isBuffering, isPlaying, pageState.isHostForeground, pageState.isAppLocked, isActivePage, isPagerSettled, activeStreamUrl, streamExhausted, isPlayingOfflineFile) {
+        if (exoPlayer != null && isActivePage && pageState.isHostForeground && isPagerSettled && isPlaying && !pageState.isAppLocked && isBuffering && !streamExhausted && !isPlayingOfflineFile && !activeStreamUrl.isNullOrBlank()) {
             val startPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
             delay(11_000L)
             val currentPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
@@ -1102,6 +1154,10 @@ internal fun DramaPlayerPage(
         seekAccumulatorSec = 0
         if (latestStreamExhausted) {
             streamExhausted = false
+            autoPlayerRetryCount = 0
+            pendingAutoPlayerRetry = false
+            codecRecoveryCount = 0
+            pendingCodecRecovery = false
             lastPreparedUrl = null
             fallbackIndex = 0
             isPlaying = true
@@ -1150,6 +1206,8 @@ internal fun DramaPlayerPage(
                 autoRefreshedToken = false
                 autoPlayerRetryCount = 0
                 pendingAutoPlayerRetry = false
+                codecRecoveryCount = 0
+                pendingCodecRecovery = false
                 lastPreparedUrl = null
                 fallbackIndex = 0
                 isBuffering = true
@@ -1161,6 +1219,8 @@ internal fun DramaPlayerPage(
                 autoRefreshedToken = false
                 autoPlayerRetryCount = 0
                 pendingAutoPlayerRetry = false
+                codecRecoveryCount = 0
+                pendingCodecRecovery = false
                 lastPreparedUrl = null
                 fallbackIndex = 0
                 isBuffering = true
@@ -1456,7 +1516,7 @@ internal fun DramaPlayerPage(
                         scaleMode = videoScaleMode,
                         bakedLetterboxZoom = bakedLetterboxZoom
                     )
-                    val shouldKeepScreenOn = isActivePage && isPlaying && !pageState.isAppLocked
+                    val shouldKeepScreenOn = isActivePage && shouldPlayPlayerNow(isPlaying, pageState.isHostForeground, pageState.isAppLocked)
                     if (container.keepScreenOn != shouldKeepScreenOn) {
                         container.keepScreenOn = shouldKeepScreenOn
                     }

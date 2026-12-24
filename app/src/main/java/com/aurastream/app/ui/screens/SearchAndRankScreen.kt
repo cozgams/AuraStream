@@ -454,7 +454,9 @@ fun SearchScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     TextButton(
                                         onClick = { viewModel.refreshTrendingSearches() },
-                                        modifier = Modifier.testTag("retry_trending_button")
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("retry_trending_button")
                                     ) {
                                         Text(
                                             text = "Retry",
@@ -1178,7 +1180,9 @@ fun RankingsScreen(
                         borderColor = auraColors.borderSubtle,
                         selectedBorderColor = auraColors.accent
                     ),
-                    modifier = Modifier.testTag("rank_tab_$key")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("rank_tab_$key")
                 )
             }
         }

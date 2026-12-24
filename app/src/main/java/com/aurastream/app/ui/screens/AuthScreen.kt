@@ -540,6 +540,7 @@ fun AuthScreen(
                                         val isSelectedEmail = email.trim().equals(acct.email, ignoreCase = true)
                                         Row(
                                             modifier = Modifier
+                                                .heightIn(min = 48.dp)
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(
                                                     if (isSelectedEmail) auraColors.accentSoft else fieldUnfocusedBg

@@ -1,31 +1,31 @@
-# AuraStream v0.1.274 GitHub Push & Antigravity Handoff Checklist
+# AuraStream v0.1.278 GitHub Push & Antigravity Handoff Checklist
 
 This App Created by AAA. All rights reserved.
 
-## 1. Current Verified Build Status (v0.1.274 / versionCode 374)
+## 1. Current Verified Build Status (v0.1.278 / versionCode 378)
 
-- `app/build.gradle.kts`: `versionCode = 374`, `versionName = "0.1.274"`
-- `README.md`: `# AuraStream — v0.1.274`
-- `docs/store-site/version.json`: updated to `v0.1.274`
-- `docs/release-notes/v0.1.274.md`: added
-- Unit & Compose UI tests: `379/379` passed (0 failures, 0 errors, 0 skipped) on both Personal and Public editions
+- `app/build.gradle.kts`: `versionCode = 378`, `versionName = "0.1.278"`
+- `README.md`: `# AuraStream — v0.1.278`
+- `docs/store-site/version.json`: updated to `v0.1.278`
+- `docs/release-notes/v0.1.278.md`: added
+- Unit & Compose UI tests: `384/384` passed (0 failures, 0 errors, 0 skipped) on both Personal and Public editions
 - `AAA/` release artifacts verified on disk:
-  - `AuraStream_v0.1.274_personal_release.apk` (`com.aurastream.app`, Ad-Free) — 9,696,252 bytes
-  - `AuraStream_v0.1.274_public_ads_release.apk` (`com.aurastream.publicapp`, Ads Enabled) — 9,696,300 bytes
-  - `AuraStream_v0.1.274_release.zip` — bundled and verified with `unzip -t`
+  - `AuraStream_v0.1.278_personal_release.apk` (`com.aurastream.app`, Ad-Free) — 9,704,420 bytes
+  - `AuraStream_v0.1.278_public_ads_release.apk` (`com.aurastream.publicapp`, Ads Enabled) — 9,704,356 bytes
+  - `AuraStream_v0.1.278_release.zip` — bundled and verified with `unzip -t`
   - `SHA256SUMS.txt` and `README.txt`
 - APK verification passed on both editions:
   - APK Signature Scheme v2: `true`
   - Signing cert SHA-256: `8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1`
   - `DebugAppCheckProvider` DEX hits: `0`
 
-## 2. Key Improvements Shipped in v0.1.274
+## 2. Key Improvements Shipped in v0.1.278
 
-- Fixed `"Could not decode this episode's audio for Voice CC"` across MP4, HLS TS/AAC, and fMP4 streams by emitting Gemini-supported `audio/wav` (16kHz/8kHz mono PCM) first with sanitized `audio/aac` fallback instead of unsupported `audio/mp4`.
-- Rebuilt `EpisodeAudioExtractor` MediaCodec WAV decoding to normalize `ENCODING_PCM_FLOAT`, `ENCODING_PCM_8BIT`, 24-bit, and 32-bit PCM outputs with streaming incremental resampling, sanitized `MediaFormat` + `MediaCodecList` multi-decoder fallbacks, direct raw ADTS feeding, and direct MediaCodec extraction when `MediaMuxer` rejects non-AAC tracks.
-- Hardened `VoiceSubtitleEngine` with proactive `audio/mp4` -> `audio/wav` conversion on live calls, HTTP `500`/`502` and socket/connection timeout failover, App Check recovery on secondary and tertiary Gemini models, and backup API Key Pool rescue when WAV repair is unavailable.
-- Replaced the misleading yellow `"Sign in for AI Keys & Guide"` banner in the CC sheet for Personal Edition Guest users with neutral `"Backup AI API Keys & Guide"` (`Optional`), and made Retry CC clear stale errors immediately on tap.
-- Added regression unit tests covering Float32/8-bit/24-bit PCM normalization, streaming WAV downsampling, HTTP `500`/`502` failover, and backup key rescue.
+- Added pure helper guards `shouldPreparePlayerStream` and `shouldPlayPlayerNow` in `HomePlayerMedia.kt` and gated `HomeDramaPlayerPage` stream preparation, `playWhenReady` sync, `pendingCodecRecovery`, and `shouldKeepScreenOn` on `pageState.isHostForeground` so late async stream URLs never allocate hardware codecs or start audio while backgrounded.
+- Gated `CcLayoutEditorScreen` preview stream preparation and `playWhenReady` sync on `isEditorForeground`.
+- Fixed `HomeFeedScreen.suspendPlayerCodecsForBackground` to check `latestActiveBridge.isPlayingState.value` without requiring `player.playWhenReady`, closing a same-frame race where forced-ad or App Lock pauses could drop `wasPlayingBeforeBackground` before PiP/background resume.
+- Updated `.github/workflows/release.yml` to extract and pass `-PaurastreamReleaseCertSha256` across all signing modes (including default keystore fallback) and enforce `apksigner verify` (Scheme v2) plus zero `DebugAppCheckProvider` DEX hits on both release APKs.
+- Removed the last unused `LocalConfiguration` import (`HomePlayerOverlayLayer.kt`), aligned `README.md` strictly with shipped features, and added regression unit test `v01278_backgroundStreamPrepareAndPlayGuards` (`384/384` tests passing on both editions).
 
 ## 3. Exact 9 Active GitHub Repository Secrets
 
@@ -38,13 +38,7 @@ Verify under GitHub -> Settings -> Secrets and variables -> Actions (see `docs/g
 
 Do NOT add deprecated secrets (`GOOGLE_SERVICES_JSON_BASE64`, `ANDROID_KEY_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`).
 
-## 4. On-Device & Post-GitHub-Push Checklist
+## 4. Note on GitHub `AAA/` Folder vs GitHub Releases
 
-1. Confirm both GitHub Actions workflows pass green: `Android CI` and `Build and Release Android APK`.
-2. In `Prepare Firebase google-services.json`, confirm `Verified SHA-1 match` and `HTTP 200` live key checks for both `com.aurastream.app` and `com.aurastream.publicapp`.
-3. Verify release page (`https://github.com/cozgams/AuraStream/releases/tag/v0.1.274`) attaches strictly 3 files: the 2 APKs and `SHA256SUMS.txt`.
-4. Verify Cloudflare R2 mirrors (`release.json` and `aurastream.apk`) serve `0.1.274`.
-5. Smoke-test on your phone:
-   - Open an episode with English CC (`Voice Auto`) on both Personal Edition (built-in Firebase AI Logic) and Public Edition (live Gemini/Groq API key).
-   - Tap `More` -> `Retry CC` if needed and confirm immediate `"Analyzing voice..."` progress without `"Sign in for AI Keys & Guide"` warnings.
-   - Always bump `versionCode` and `versionName` in `app/build.gradle.kts` before pushing any `v*` tag.
+- `.gitignore` excludes `*.apk` and `AAA/*.zip` (and AI Studio Explorer / GitHub Sync blocks binary `.apk`/`.zip` uploads), so syncing source code updates `AAA/README.txt`, `AAA/SHA256SUMS.txt`, and `AAA/GITHUB_PUSH_CHECKLIST.md` while leaving legacy tracked zips untouched.
+- Pushing code changes to `main` automatically runs `.github/workflows/release.yml`, which builds, signs, and publishes both `v0.1.278` APKs + `SHA256SUMS.txt` to GitHub Releases (`https://github.com/cozgams/AuraStream/releases/tag/v0.1.278`) and uploads the Public APK + `release.json` to Cloudflare R2.

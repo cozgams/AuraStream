@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -167,66 +169,86 @@ class CloudUserSyncRepository(
         return uid
     }
 
-    fun observeUserSettings(uid: String): Flow<Result<CloudUserSettings?>> {
+    fun observeUserSettings(uid: String): Flow<Result<CloudUserSettings?>> = flow {
         val path = "$COLLECTION_USERS/$uid"
-        return db.collection(COLLECTION_USERS)
-            .document(uid)
-            .snapshots(MetadataChanges.EXCLUDE)
-            .map { snapshot ->
-                if (!snapshot.exists()) {
-                    Result.success(null)
-                } else {
-                    val data = snapshot.toObject(
-                        CloudUserSettings::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                    Result.success(data)
+        val verifiedUid = try {
+            if (uid.isBlank()) throw IllegalArgumentException("User ID is required for cloud sync.")
+            requireActiveUid(uid)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            emit(Result.failure(e))
+            return@flow
+        }
+        emitAll(
+            db.collection(COLLECTION_USERS)
+                .document(verifiedUid)
+                .snapshots(MetadataChanges.EXCLUDE)
+                .map { snapshot ->
+                    if (!snapshot.exists()) {
+                        Result.success(null)
+                    } else {
+                        val data = snapshot.toObject(
+                            CloudUserSettings::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                        Result.success(data)
+                    }
                 }
-            }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                val firestoreErr = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                handleFirestoreError(firestoreErr ?: error, OperationType.GET, path)
-                emit(Result.failure(firestoreErr ?: error))
-            }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    val firestoreErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    handleFirestoreError(firestoreErr ?: error, OperationType.GET, path)
+                    emit(Result.failure(firestoreErr ?: error))
+                }
+        )
     }
 
-    fun observeSyncedApiKeys(uid: String): Flow<Result<List<RestoredCloudApiKey>>> {
+    fun observeSyncedApiKeys(uid: String): Flow<Result<List<RestoredCloudApiKey>>> = flow {
         val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_API_KEYS"
-        return db.collection(COLLECTION_USERS)
-            .document(uid)
-            .collection(SUBCOLLECTION_API_KEYS)
-            .snapshots(MetadataChanges.EXCLUDE)
-            .map { querySnap ->
-                val restored = querySnap.documents.mapNotNull { doc ->
-                    val record = doc.toObject(
-                        CloudApiKeyRecord::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ) ?: return@mapNotNull null
-                    val decrypted = decryptCloudKey(uid, record.encryptedPayload) ?: return@mapNotNull null
-                    RestoredCloudApiKey(
-                        id = doc.id,
-                        label = record.label,
-                        providerName = record.provider,
-                        plainKey = decrypted,
-                        maskedPreview = record.maskedPreview,
-                        keyFingerprint = record.keyFingerprint,
-                        enabled = record.enabled,
-                        addedAtMs = record.addedAtMs
-                    )
+        val verifiedUid = try {
+            if (uid.isBlank()) throw IllegalArgumentException("User ID is required for cloud sync.")
+            requireActiveUid(uid)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            emit(Result.failure(e))
+            return@flow
+        }
+        emitAll(
+            db.collection(COLLECTION_USERS)
+                .document(verifiedUid)
+                .collection(SUBCOLLECTION_API_KEYS)
+                .snapshots(MetadataChanges.EXCLUDE)
+                .map { querySnap ->
+                    val restored = querySnap.documents.mapNotNull { doc ->
+                        val record = doc.toObject(
+                            CloudApiKeyRecord::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        ) ?: return@mapNotNull null
+                        val decrypted = decryptCloudKey(verifiedUid, record.encryptedPayload) ?: return@mapNotNull null
+                        RestoredCloudApiKey(
+                            id = doc.id,
+                            label = record.label,
+                            providerName = record.provider,
+                            plainKey = decrypted,
+                            maskedPreview = record.maskedPreview,
+                            keyFingerprint = record.keyFingerprint,
+                            enabled = record.enabled,
+                            addedAtMs = record.addedAtMs
+                        )
+                    }
+                    Result.success(restored)
                 }
-                Result.success(restored)
-            }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                val firestoreErr = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                handleFirestoreError(firestoreErr ?: error, OperationType.LIST, path)
-                emit(Result.failure(firestoreErr ?: error))
-            }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    val firestoreErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    handleFirestoreError(firestoreErr ?: error, OperationType.LIST, path)
+                    emit(Result.failure(firestoreErr ?: error))
+                }
+        )
     }
 
     suspend fun saveUserSettings(uid: String, settings: CloudUserSettings): Result<Unit> =

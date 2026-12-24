@@ -3065,4 +3065,290 @@ class CcAccuracyAndSyncTest {
             GeminiApiKeyPool.resetForTesting(context)
         }
     }
+
+    @Test
+    fun v01275_adtsFromAudioSpecificConfigAndFrameWrappingProduceValidAudioAac() {
+        // 1. Parse AAC-LC (AOT=2), 48kHz (srIdx=3), stereo (ch=2): (2<<11)|(3<<7)|(2<<3) = 0x1190
+        val ascLc48kStereo = byteArrayOf(0x11, 0x90.toByte())
+        val parsedLc = EpisodeAudioExtractor.parseAudioSpecificConfig(ascLc48kStereo)
+        assertEquals(Triple(2, 48_000, 2), parsedLc)
+
+        // 2. Parse HE-AAC SBR (AOT=5), 24kHz (srIdx=6), mono (ch=1): (5<<11)|(6<<7)|(1<<3) = 0x2B08 -> core AOT=2
+        val ascHe24kMono = byteArrayOf(0x2B, 0x08)
+        val parsedHe = EpisodeAudioExtractor.parseAudioSpecificConfig(ascHe24kMono)
+        assertEquals(Triple(2, 24_000, 1), parsedHe)
+
+        // 3. Wrap raw AAC payloads into a valid ADTS audio/aac chunk accepted by Gemini inlineData
+        val rawFrames = List(6) { idx -> ByteArray(64) { (0x20 + idx + it).toByte() } }
+        val adtsBytes = EpisodeAudioExtractor.wrapRawAacFramesToAdts(
+            rawFrames = rawFrames,
+            audioObjectType = 2,
+            sampleRateHz = 48_000,
+            channelCount = 2
+        )
+        assertNotNull("Wrapped ADTS stream must be non-null", adtsBytes)
+        assertTrue("Wrapped ADTS stream must validate as audio/aac", EpisodeAudioExtractor.isValidAudioChunkPayload(adtsBytes!!, "audio/aac"))
+        val sanitized = EpisodeAudioExtractor.sanitizeAdtsFrames(adtsBytes)
+        assertEquals(6, sanitized.frameCount)
+        assertEquals(48_000, sanitized.sampleRateHz)
+        assertEquals(2, sanitized.channelCount)
+
+        // 4. Already-ADTS frames pass through verbatim without double headers
+        val singleHeader = EpisodeAudioExtractor.buildAdtsHeader(64, 2, 48_000, 2)!!
+        val preFramed = singleHeader + ByteArray(64) { 0x33 }
+        val mixedWrapped = EpisodeAudioExtractor.wrapRawAacFramesToAdts(
+            rawFrames = listOf(preFramed, ByteArray(64) { 0x44 }, ByteArray(64) { 0x55 }, ByteArray(64) { 0x66 }),
+            audioObjectType = 2,
+            sampleRateHz = 48_000,
+            channelCount = 2
+        )
+        assertNotNull(mixedWrapped)
+        assertEquals(4, EpisodeAudioExtractor.sanitizeAdtsFrames(mixedWrapped!!).frameCount)
+    }
+
+    @Test
+    fun v01275_appCheckErrorClearsOnFirebaseAiSuccessAndSleepTimerBracketHighlights() = runBlocking {
+        // 1. Sleep timer preset highlights stay active while counting down inside each bracket
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(0, 0))
+        assertFalse(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(15, 0))
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(15, 899))
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(15, 60))
+        assertFalse(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(30, 899))
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(30, 1799))
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(30, 901))
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(60, 3599))
+        assertTrue(com.aurastream.app.ui.AuraCcAndPlaybackSupport.isSleepTimerOptionSelected(60, 1801))
+
+        // 2. Successful Firebase AI transcription clears stale cold-start App Check init errors
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99475
+        val epNum = 1
+        VoiceSubtitleEngine.resetForTesting()
+        val prevEdition = GeminiApiKeyPool.testEditionOverride
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.recordAppCheckInitError("Cold-start reCAPTCHA transient error")
+            assertNotNull(com.aurastream.app.data.lastAppCheckInitError())
+            VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            VoiceSubtitleEngine.testAudioChunksOverride = {
+                listOf(
+                    ExtractedAudioChunk(
+                        index = 0,
+                        totalChunks = 1,
+                        offsetMs = 0L,
+                        durationMs = 3_000L,
+                        mimeType = "audio/wav",
+                        bytes = EpisodeAudioExtractor.encodePcm16MonoToWav(ByteArray(3200), 16_000)
+                    )
+                )
+            }
+            VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                """{"detectedLanguage":"Mandarin","cues":[{"startMs":100,"endMs":1500,"text":"App Check recovered."}]}"""
+            }
+            val track = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "file:///nonexistent_appcheck_clear.mp4",
+                offlineEpisodeDir = null,
+                forceRegenerate = true
+            )
+            assertEquals(1, track.cues.size)
+            org.junit.Assert.assertNull(
+                "Stale App Check init error must clear after successful Firebase AI call",
+                com.aurastream.app.data.lastAppCheckInitError()
+            )
+        } finally {
+            com.aurastream.app.data.clearAppCheckInitError()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(context)
+            GeminiApiKeyPool.testEditionOverride = prevEdition
+        }
+    }
+
+    @Test
+    fun v01276_mediaMuxerSafetyAndMediaCodecResourceReclaimRecoveryGuards() {
+        // 1. MediaMuxer sample flag sanitization strips CODEC_CONFIG and END_OF_STREAM
+        val dirtyFlags = android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME or
+            android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG or
+            android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM
+        val sanitized = EpisodeAudioExtractor.sanitizeMuxerSampleFlags(dirtyFlags)
+        assertEquals(android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME, sanitized)
+        assertFalse(
+            "Empty samples must never trigger MediaMuxer start/write",
+            EpisodeAudioExtractor.shouldWriteMuxerSample(0, android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME)
+        )
+        assertFalse(
+            "Codec-config packets must be skipped before MediaMuxer start/write",
+            EpisodeAudioExtractor.shouldWriteMuxerSample(128, android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+        )
+        assertTrue(
+            "Normal non-empty audio sample must be accepted",
+            EpisodeAudioExtractor.shouldWriteMuxerSample(512, android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME)
+        )
+
+        // 2. Background audio decoding prefers deterministic software decoders FIRST to avoid
+        // hardware MediaCodec contention with ExoPlayer
+        val ordered = EpisodeAudioExtractor.orderAudioDecoderCandidates(
+            listOf("c2.qti.aac.decoder", "OMX.google.aac.decoder", "c2.android.aac.decoder", "c2.android.aac.decoder")
+        )
+        assertEquals(
+            listOf("c2.android.aac.decoder", "OMX.google.aac.decoder", "c2.qti.aac.decoder", null),
+            ordered
+        )
+
+        // 3. ExoPlayer MediaCodec resource-manager eviction errors are detected for in-place recovery
+        assertTrue(
+            com.aurastream.app.ui.screens.isRecoverableMediaCodecError(
+                androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+                ""
+            )
+        )
+        assertTrue(
+            com.aurastream.app.ui.screens.isRecoverableMediaCodecError(
+                androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
+                "MediaCodecVideoRenderer error"
+            )
+        )
+        assertTrue(
+            com.aurastream.app.ui.screens.isRecoverableMediaCodecError(
+                androidx.media3.common.PlaybackException.ERROR_CODE_UNSPECIFIED,
+                "IllegalStateException: Released by resource manager"
+            )
+        )
+        assertFalse(
+            com.aurastream.app.ui.screens.isRecoverableMediaCodecError(
+                androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                "UnknownHostException: Unable to resolve host"
+            )
+        )
+    }
+
+    @Test
+    fun v01277_backgroundTimelinePollingAndScopedResumeGuards() {
+        // 1. Timeline polling only runs when page is active, host is foreground, app is unlocked, and player is non-IDLE
+        assertTrue(
+            com.aurastream.app.ui.screens.shouldPollPlayerTimeline(
+                isActivePage = true,
+                isHostForeground = true,
+                isAppLocked = false,
+                playbackState = androidx.media3.common.Player.STATE_READY
+            )
+        )
+        assertFalse(
+            "Backgrounded host must pause timeline polling to save CPU/battery",
+            com.aurastream.app.ui.screens.shouldPollPlayerTimeline(
+                isActivePage = true,
+                isHostForeground = false,
+                isAppLocked = false,
+                playbackState = androidx.media3.common.Player.STATE_READY
+            )
+        )
+        assertFalse(
+            "Locked/forced-ad state must pause timeline polling",
+            com.aurastream.app.ui.screens.shouldPollPlayerTimeline(
+                isActivePage = true,
+                isHostForeground = true,
+                isAppLocked = true,
+                playbackState = androidx.media3.common.Player.STATE_READY
+            )
+        )
+        assertFalse(
+            "Stopped (STATE_IDLE) player must never clobber saved timeline position with 0",
+            com.aurastream.app.ui.screens.shouldPollPlayerTimeline(
+                isActivePage = true,
+                isHostForeground = true,
+                isAppLocked = false,
+                playbackState = androidx.media3.common.Player.STATE_IDLE
+            )
+        )
+
+        // 2. Saved stop-resume position only applies to the exact same drama:episode key
+        assertEquals(
+            45_000L,
+            com.aurastream.app.ui.screens.resolveScopedResumePositionMs(
+                savedKey = "1001:1",
+                currentKey = "1001:1",
+                savedPosMs = 45_000L
+            )
+        )
+        assertEquals(
+            "Switching episodes must NEVER leak Episode 1's saved timestamp onto Episode 2",
+            0L,
+            com.aurastream.app.ui.screens.resolveScopedResumePositionMs(
+                savedKey = "1001:1",
+                currentKey = "1001:2",
+                savedPosMs = 45_000L
+            )
+        )
+        assertEquals(
+            0L,
+            com.aurastream.app.ui.screens.resolveScopedResumePositionMs(
+                savedKey = null,
+                currentKey = "1001:1",
+                savedPosMs = 45_000L
+            )
+        )
+    }
+
+    @Test
+    fun v01278_backgroundStreamPrepareAndPlayGuards() {
+        // 1. Stream preparation MUST NOT run when host is backgrounded (prevents pocket audio & codec leaks)
+        assertTrue(
+            com.aurastream.app.ui.screens.shouldPreparePlayerStream(
+                isActivePage = true,
+                isPagerSettled = true,
+                isHostForeground = true,
+                streamExhausted = false,
+                activeStreamUrl = "https://cdn.example.com/ep1.m3u8"
+            )
+        )
+        assertFalse(
+            "Backgrounded host must never prepare ExoPlayer when an async stream URL resolves",
+            com.aurastream.app.ui.screens.shouldPreparePlayerStream(
+                isActivePage = true,
+                isPagerSettled = true,
+                isHostForeground = false,
+                streamExhausted = false,
+                activeStreamUrl = "https://cdn.example.com/ep1.m3u8"
+            )
+        )
+        assertFalse(
+            com.aurastream.app.ui.screens.shouldPreparePlayerStream(
+                isActivePage = true,
+                isPagerSettled = true,
+                isHostForeground = true,
+                streamExhausted = true,
+                activeStreamUrl = "https://cdn.example.com/ep1.m3u8"
+            )
+        )
+
+        // 2. playWhenReady & keepScreenOn require active playing, foreground/PiP host, and unlocked state
+        assertTrue(
+            com.aurastream.app.ui.screens.shouldPlayPlayerNow(
+                isPlaying = true,
+                isHostForeground = true,
+                isAppLocked = false
+            )
+        )
+        assertFalse(
+            "Backgrounded host must never set playWhenReady = true",
+            com.aurastream.app.ui.screens.shouldPlayPlayerNow(
+                isPlaying = true,
+                isHostForeground = false,
+                isAppLocked = false
+            )
+        )
+        assertFalse(
+            "Locked or forced-ad state must never set playWhenReady = true",
+            com.aurastream.app.ui.screens.shouldPlayPlayerNow(
+                isPlaying = true,
+                isHostForeground = true,
+                isAppLocked = true
+            )
+        )
+    }
 }
+
+
+

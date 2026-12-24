@@ -116,6 +116,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
         if (cloud.onboardingCompleted) {
             markOnboardingSeenLocally(appCtx)
         }
+        var syncedPreferHevc: Boolean? = null
         _uiState.update { st ->
             val resolvedSpeed = if (cloud.playbackSpeed.isFinite()) {
                 cloud.playbackSpeed.toFloat().coerceIn(0.5f, 3.0f)
@@ -141,7 +142,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
                 StreamQualityMode.DATA_SAVER -> false
                 StreamQualityMode.AUTO -> st.preferHevc
             }
-            api.preferHevc = preferHevcNow
+            syncedPreferHevc = preferHevcNow
             val cloudScale = cloud.ccTextScale?.takeIf { it.isFinite() }?.let {
                 VoiceSubtitleEngine.clampCcTextScale(it.toFloat())
             }
@@ -190,6 +191,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
                 }
             )
         }
+        syncedPreferHevc?.let { api.preferHevc = it }
         saveLocalOnly()
     } finally {
         suppressCloudUpload = false
@@ -290,6 +292,14 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                         localExport.filterNot { it.keyFingerprint in cloudFingerprints }.forEach { localKey ->
                             repo.upsertSyncedApiKey(uid, localKey)
                         }
+                    }
+                }.onFailure { err ->
+                    val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
+                    if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                        code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ||
+                        err is SecurityException
+                    ) {
+                        _uiState.update { it.copy(isCloudSyncActive = false) }
                     }
                 }
             }

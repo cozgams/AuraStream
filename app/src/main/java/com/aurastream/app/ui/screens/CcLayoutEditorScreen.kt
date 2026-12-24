@@ -255,7 +255,7 @@ fun CcLayoutEditorScreen(
     val sharedHeaders = remember { AtomicReference<Map<String, String>>(emptyMap()) }
     val playerBundle = remember(context) {
         if (resolvedStreamUrl != null || previewVideoId != null) {
-            buildLowRamExoPlayer(context.applicationContext, sharedHeaders)
+            buildLowRamExoPlayer(context.applicationContext, sharedHeaders, handleAudioFocus = false)
         } else {
             null
         }
@@ -266,6 +266,7 @@ fun CcLayoutEditorScreen(
     var firstFrameReady by remember { mutableStateOf(false) }
     var hasVideoError by remember { mutableStateOf(false) }
     var preparedUrl by remember { mutableStateOf<String?>(null) }
+    var previewCodecRecoveryCount by remember { mutableIntStateOf(0) }
 
     DisposableEffect(exoPlayer) {
         if (exoPlayer == null) return@DisposableEffect onDispose {}
@@ -273,9 +274,26 @@ fun CcLayoutEditorScreen(
             override fun onRenderedFirstFrame() {
                 firstFrameReady = true
                 hasVideoError = false
+                previewCodecRecoveryCount = 0
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (isRecoverableMediaCodecError(error.errorCode, collectThrowableMessageChain(error)) &&
+                    previewCodecRecoveryCount < 2
+                ) {
+                    previewCodecRecoveryCount++
+                    runCatching {
+                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        exoPlayer.stop()
+                        if (pos > 0L) exoPlayer.seekTo(pos)
+                        exoPlayer.prepare()
+                        exoPlayer.playWhenReady = latestIsVideoPlaying
+                    }.onFailure {
+                        hasVideoError = true
+                        firstFrameReady = false
+                    }
+                    return
+                }
                 hasVideoError = true
                 firstFrameReady = false
             }
@@ -284,12 +302,17 @@ fun CcLayoutEditorScreen(
         onDispose {
             runCatching {
                 exoPlayer.removeListener(listener)
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
                 exoPlayer.release()
             }
         }
     }
 
-    LaunchedEffect(exoPlayer, resolvedStreamUrl, resolvedHeaders) {
+    var isEditorForeground by remember { mutableStateOf(true) }
+
+    LaunchedEffect(exoPlayer, resolvedStreamUrl, resolvedHeaders, isEditorForeground) {
+        if (!isEditorForeground) return@LaunchedEffect
         val player = exoPlayer ?: return@LaunchedEffect
         val bundle = playerBundle ?: return@LaunchedEffect
         val url = resolvedStreamUrl ?: return@LaunchedEffect
@@ -305,36 +328,65 @@ fun CcLayoutEditorScreen(
             player.playbackParameters = PlaybackParameters(1.0f)
             player.setMediaSource(mediaSource, 0L)
             player.prepare()
-            player.playWhenReady = latestIsVideoPlaying
+            player.playWhenReady = latestIsVideoPlaying && isEditorForeground
         }.onFailure {
             hasVideoError = true
         }
     }
 
-    LaunchedEffect(exoPlayer, isVideoPlaying) {
+    LaunchedEffect(exoPlayer, isVideoPlaying, isEditorForeground) {
         exoPlayer?.let { p ->
-            runCatching { p.playWhenReady = isVideoPlaying }
+            runCatching { p.playWhenReady = isVideoPlaying && isEditorForeground }
         }
     }
 
-    LaunchedEffect(exoPlayer, firstFrameReady, isScrubbingVideo) {
+    LaunchedEffect(exoPlayer, firstFrameReady, isScrubbingVideo, isEditorForeground) {
         val player = exoPlayer ?: return@LaunchedEffect
-        while (true) {
+        if (!isEditorForeground) return@LaunchedEffect
+        while (isEditorForeground) {
             if (!isScrubbingVideo) {
-                val pos = runCatching { player.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
-                val dur = runCatching { player.duration }.getOrDefault(0L).let { if (it > 0L) it else 0L }
-                videoPositionMs = pos
-                if (dur > 0L) videoDurationMs = dur
+                val state = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
+                if (state != Player.STATE_IDLE) {
+                    val pos = runCatching { player.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+                    val dur = runCatching { player.duration }.getOrDefault(0L).let { if (it > 0L) it else 0L }
+                    videoPositionMs = pos
+                    if (dur > 0L) videoDurationMs = dur
+                }
             }
             delay(200L)
         }
     }
 
     DisposableEffect(lifecycleOwner, exoPlayer) {
+        var resumePosMs = 0L
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> runCatching { exoPlayer?.pause() }
-                Lifecycle.Event.ON_RESUME -> if (latestIsVideoPlaying) runCatching { exoPlayer?.play() }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isEditorForeground = false
+                    runCatching { exoPlayer?.pause() }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isEditorForeground = false
+                    runCatching {
+                        val p = exoPlayer ?: return@runCatching
+                        if (p.mediaItemCount > 0 && p.playbackState != Player.STATE_IDLE) {
+                            resumePosMs = p.currentPosition.coerceAtLeast(0L)
+                            p.pause()
+                            p.stop()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    isEditorForeground = true
+                    runCatching {
+                        val p = exoPlayer ?: return@runCatching
+                        if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {
+                            if (resumePosMs > 0L) p.seekTo(resumePosMs)
+                            p.prepare()
+                        }
+                        if (latestIsVideoPlaying && p.mediaItemCount > 0) p.play()
+                    }
+                }
                 else -> Unit
             }
         }

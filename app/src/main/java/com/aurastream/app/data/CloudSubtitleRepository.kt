@@ -63,7 +63,13 @@ object CloudSubtitleRepository {
     private val persistedIndexLock = Any()
     @Volatile
     private var persistedIndexLoaded = false
-    private val cloudFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cloudFetchScope = CoroutineScope(
+        SupervisorJob() +
+            Dispatchers.IO +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                Log.w(TAG, "Background cloud subtitle fetch failed: ${t.message}")
+            }
+    )
     private val inFlightFetches = ConcurrentHashMap<String, Deferred<EpisodeSubtitleTrack?>>()
 
     // Test hooks for deterministic JVM verification without hitting live Firebase endpoints.

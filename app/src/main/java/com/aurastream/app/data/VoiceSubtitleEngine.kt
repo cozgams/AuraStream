@@ -87,7 +87,11 @@ object VoiceSubtitleEngine {
     private const val MAX_CHUNK_TRANSIENT_ATTEMPTS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
     private val cloudUploadScope = kotlinx.coroutines.CoroutineScope(
-        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+        kotlinx.coroutines.SupervisorJob() +
+            Dispatchers.IO +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                Log.w(TAG, "Background cloud subtitle upload failed: ${t.message}")
+            }
     )
     internal const val MAX_LINE_CHARS = 34
     internal const val MAX_CUE_CHARS = 54
@@ -1369,10 +1373,20 @@ object VoiceSubtitleEngine {
             if (repairedWav != null && EpisodeAudioExtractor.isValidAudioChunkPayload(repairedWav, "audio/wav")) {
                 Log.w(TAG, "Normalized ${activeChunk.mimeType} chunk ${activeChunk.index} -> audio/wav (${repairedWav.size} bytes)")
                 activeChunk = activeChunk.copy(bytes = repairedWav, mimeType = "audio/wav")
-            } else if (!isPayloadValidForDeclaredMime) {
-                throw IllegalArgumentException(
-                    "Unable to process input: the file or media data is empty, corrupted, or malformed."
-                )
+            } else {
+                val repairedAdts = if (isMp4ContainerMime) {
+                    EpisodeAudioExtractor.transcodeMp4ChunkToAdtsAac(context, activeChunk.bytes)
+                } else {
+                    null
+                }
+                if (repairedAdts != null && EpisodeAudioExtractor.isValidAudioChunkPayload(repairedAdts, "audio/aac")) {
+                    Log.w(TAG, "Normalized ${activeChunk.mimeType} chunk ${activeChunk.index} -> audio/aac (${repairedAdts.size} bytes)")
+                    activeChunk = activeChunk.copy(bytes = repairedAdts, mimeType = "audio/aac")
+                } else if (!isPayloadValidForDeclaredMime) {
+                    throw IllegalArgumentException(
+                        "Unable to process input: the file or media data is empty, corrupted, or malformed."
+                    )
+                }
             }
         }
 
@@ -1444,6 +1458,7 @@ object VoiceSubtitleEngine {
                         throw e
                     }
                 }
+                clearAppCheckInitError()
                 GeminiApiKeyPool.recordFirebaseBackendUsed()
                 return out
             }
@@ -1556,6 +1571,7 @@ object VoiceSubtitleEngine {
             } else {
                 raw
             }
+            clearAppCheckInitError()
             GeminiApiKeyPool.recordFirebaseBackendUsed()
             return finalRaw
         }
@@ -1637,9 +1653,33 @@ object VoiceSubtitleEngine {
             }
             val repairedWav = testWavTranscodeOverride?.invoke(activeChunk)
                 ?: EpisodeAudioExtractor.transcodeAudioChunkToWav16kMono(context, activeChunk.bytes, activeChunk.mimeType)
-            if (repairedWav == null || !EpisodeAudioExtractor.isValidAudioChunkPayload(repairedWav, "audio/wav")) {
+            val repairedAdts = if (repairedWav == null &&
+                (activeChunk.mimeType.equals("audio/mp4", ignoreCase = true) ||
+                    activeChunk.mimeType.equals("audio/m4a", ignoreCase = true))
+            ) {
+                EpisodeAudioExtractor.transcodeMp4ChunkToAdtsAac(context, activeChunk.bytes)
+            } else {
+                null
+            }
+            if (repairedWav != null && EpisodeAudioExtractor.isValidAudioChunkPayload(repairedWav, "audio/wav")) {
+                Log.w(
+                    TAG,
+                    "Server rejected ${activeChunk.mimeType} chunk ${activeChunk.index}; retrying as clean audio/wav (${repairedWav.size} bytes)"
+                )
+                activeChunk = activeChunk.copy(bytes = repairedWav, mimeType = "audio/wav")
+                resetLiveEmitCounters()
+                runSelectedEngines()
+            } else if (repairedAdts != null && EpisodeAudioExtractor.isValidAudioChunkPayload(repairedAdts, "audio/aac")) {
+                Log.w(
+                    TAG,
+                    "Server rejected ${activeChunk.mimeType} chunk ${activeChunk.index}; retrying as clean audio/aac (${repairedAdts.size} bytes)"
+                )
+                activeChunk = activeChunk.copy(bytes = repairedAdts, mimeType = "audio/aac")
+                resetLiveEmitCounters()
+                runSelectedEngines()
+            } else {
                 if (!isPublicEdition && !preferApiKeysFirst && GeminiApiKeyPool.hasUsableKeys()) {
-                    Log.w(TAG, "Local WAV repair unavailable for ${activeChunk.mimeType}; falling back to backup API Key Pool")
+                    Log.w(TAG, "Local WAV/ADTS repair unavailable for ${activeChunk.mimeType}; falling back to backup API Key Pool")
                     try {
                         runApiKeyPoolEngine()
                     } catch (ce: CancellationException) {
@@ -1650,14 +1690,6 @@ object VoiceSubtitleEngine {
                 } else {
                     throw mediaErr
                 }
-            } else {
-                Log.w(
-                    TAG,
-                    "Server rejected ${activeChunk.mimeType} chunk ${activeChunk.index}; retrying as clean audio/wav (${repairedWav.size} bytes)"
-                )
-                activeChunk = activeChunk.copy(bytes = repairedWav, mimeType = "audio/wav")
-                resetLiveEmitCounters()
-                runSelectedEngines()
             }
         }
 
