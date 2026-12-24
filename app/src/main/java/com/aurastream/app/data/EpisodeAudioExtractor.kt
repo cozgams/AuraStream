@@ -247,7 +247,7 @@ object EpisodeAudioExtractor {
     }
     internal const val FIRST_CHUNK_DURATION_MS = 12_000L
     internal const val TARGET_CHUNK_DURATION_MS = 20_000L
-    internal const val SINGLE_PASS_MAX_DURATION_MS = 155_000L // Full episode in 1 pass for short dramas (<= 2m35s)
+    internal const val SINGLE_PASS_MAX_DURATION_MS = 210_000L // Full episode in 1 pass for short dramas (<= 3m30s)
     internal const val LONG_EPISODE_CHUNK_DURATION_MS = 85_000L // Large seamless chunks for rare long episodes
     internal const val CHUNK_OVERLAP_MS = 1_500L
     private const val MAX_CHUNK_BYTES = 12 * 1024 * 1024 // Well below Gemini 20 MB inline limit

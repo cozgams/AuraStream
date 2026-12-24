@@ -95,6 +95,15 @@ fun CommunityPostsScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
+    val translationVersion by HybridDramaTranslator.translationVersion.collectAsStateWithLifecycle()
+    val communityIdsKey = remember(uiState.communityPosts) {
+        uiState.communityPosts.joinToString(",") { it.id.toString() }
+    }
+    LaunchedEffect(communityIdsKey) {
+        if (uiState.communityPosts.isNotEmpty()) {
+            viewModel.ensureCommunityPostsTranslated(uiState.communityPosts)
+        }
+    }
     val listState = rememberPreservedLazyListState("sub:community")
     InfiniteScrollTrigger(
         listState = listState,
@@ -209,11 +218,11 @@ fun CommunityPostsScreen(
                                     )
                                 }
                             }
-                            val cardTitle = remember(post.id, post.title) {
+                            val cardTitle = remember(post.id, post.title, post.rawTitle, translationVersion) {
                                 formatCommunityCardTitle(post)
                             }
-                            val cardDesc = remember(post.desc) {
-                                formatCommunityCardDesc(post.desc)
+                            val cardDesc = remember(post.id, post.desc, post.rawDesc, translationVersion) {
+                                formatCommunityCardDesc(post.desc, post.rawDesc)
                             }
                             val galleryCount = post.galleryImages.size
                             if (post.cover.isNotBlank()) {
@@ -1043,6 +1052,18 @@ fun PostDetailScreen(
 }
 
 internal fun formatCommunityCardTitle(post: PostItem): String {
+    val rawKey = post.rawTitle.trim()
+    if (rawKey.isNotEmpty()) {
+        val cached = HybridDramaTranslator.getCached(TranslationFieldKind.TITLE, rawKey)
+            ?.let { com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(it) }
+            ?.takeIf {
+                it.isNotBlank() &&
+                    !com.aurastream.app.data.DramaTranslator.containsCjk(it) &&
+                    !com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(it) &&
+                    !it.startsWith("Chinese Article #", ignoreCase = true)
+            }
+        if (!cached.isNullOrBlank()) return cached
+    }
     val clean = com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(post.title)
         .ifBlank { post.title }
     return if (com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(clean)) {
@@ -1052,7 +1073,18 @@ internal fun formatCommunityCardTitle(post: PostItem): String {
     }
 }
 
-internal fun formatCommunityCardDesc(desc: String): String {
+internal fun formatCommunityCardDesc(desc: String, rawDesc: String = ""): String {
+    val rawKey = rawDesc.trim()
+    if (rawKey.isNotEmpty()) {
+        val cached = HybridDramaTranslator.getCached(TranslationFieldKind.DESC, rawKey)
+            ?.let { com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(it) }
+            ?.takeIf {
+                it.isNotBlank() &&
+                    !com.aurastream.app.data.DramaTranslator.containsCjk(it) &&
+                    !com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(it)
+            }
+        if (!cached.isNullOrBlank()) return cached
+    }
     val clean = com.aurastream.app.data.DramaTranslator.stripHtmlToCleanText(desc)
     return if (com.aurastream.app.data.DramaTranslator.looksLikeUntranslatedPinyinWall(clean)) {
         com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE

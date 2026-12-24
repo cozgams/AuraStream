@@ -1404,7 +1404,7 @@ fun ProfileScreen(
                                             color = googleBtnText
                                         )
                                         Text(
-                                            text = "Sync API keys & watchlist",
+                                            text = "Sync API keys, library & watch progress",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = auraColors.textSecondary,
                                             maxLines = 1,
@@ -1589,6 +1589,135 @@ fun ProfileScreen(
                                     modifier = Modifier.testTag("profile_watch_later_row")
                                 )
                             }
+                        }
+
+                        // Custom Collections Card
+                        var showNewCollectionDialog by remember { mutableStateOf(false) }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = auraColors.surface1,
+                            shadowElevation = if (auraColors.isDark) 0.dp else 1.dp,
+                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("profile_custom_collections_card")
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(auraColors.accentSoft),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.CollectionsBookmark,
+                                                contentDescription = "Collections",
+                                                tint = auraColors.accent,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Column {
+                                            Text(
+                                                text = "Collections",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.textPrimary
+                                            )
+                                            Text(
+                                                text = if (uiState.customCollections.isNotEmpty()) {
+                                                    "${uiState.customCollections.size} custom ${if (uiState.customCollections.size == 1) "list" else "lists"}"
+                                                } else {
+                                                    "Group dramas into custom lists"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = auraColors.textSecondary
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { showNewCollectionDialog = true },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("profile_new_collection_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = null,
+                                            tint = auraColors.accent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "New",
+                                            color = auraColors.accent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+
+                                if (uiState.customCollections.isNotEmpty()) {
+                                    val profileKnownById = remember(
+                                        uiState.knownVideos,
+                                        uiState.shortDramas,
+                                        uiState.animeDramas,
+                                        uiState.history,
+                                        uiState.offlineEpisodes,
+                                        uiState.episodeReminders
+                                    ) {
+                                        resolveProfileKnownCards(uiState).associateBy { it.id }
+                                    }
+                                    uiState.customCollections.forEachIndexed { idx, col ->
+                                        HorizontalDivider(
+                                            color = auraColors.borderSubtle.copy(alpha = 0.7f),
+                                            thickness = 0.65.dp,
+                                            modifier = Modifier.padding(horizontal = 14.dp)
+                                        )
+                                        val firstCover = remember(col.videoIds, profileKnownById) {
+                                            col.videoIds.firstNotNullOfOrNull { id ->
+                                                profileKnownById[id]?.cover?.takeIf { it.isNotBlank() }
+                                            }.orEmpty()
+                                        }
+                                        YouTubeLibraryRow(
+                                            icon = Icons.Default.FolderSpecial,
+                                            iconTint = auraColors.accent,
+                                            iconBg = auraColors.accentSoft,
+                                            title = col.name,
+                                            subtitle = if (col.videoIds.isNotEmpty()) {
+                                                "${col.videoIds.size} ${if (col.videoIds.size == 1) "drama" else "dramas"}"
+                                            } else {
+                                                "Empty list"
+                                            },
+                                            previewCover = firstCover,
+                                            onClick = {
+                                                viewModel.pushSubScreen(SubScreen.ProfileCollection("collection:${col.id}"))
+                                            },
+                                            modifier = Modifier.testTag("profile_collection_row_${col.id}")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (showNewCollectionDialog) {
+                            CreateOrRenameCollectionDialog(
+                                title = "New Collection",
+                                confirmLabel = "Create",
+                                onConfirm = { name -> viewModel.createDramaCollection(name) },
+                                onDismiss = { showNewCollectionDialog = false }
+                            )
                         }
                     }
                 }
@@ -2439,10 +2568,18 @@ fun ProfileCollectionDetailScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val title = when (section) {
-        "favorites" -> "Favorites"
-        "watch_later" -> "Watch Later"
-        "reminders" -> "Release Reminders"
+    val customCollectionId = remember(section) {
+        if (section.startsWith("collection:")) section.removePrefix("collection:") else null
+    }
+    val customCollection = remember(uiState.customCollections, customCollectionId) {
+        customCollectionId?.let { id -> uiState.customCollections.firstOrNull { it.id == id } }
+    }
+    val title = when {
+        customCollection != null -> customCollection.name
+        customCollectionId != null -> "Collection"
+        section == "favorites" -> "Favorites"
+        section == "watch_later" -> "Watch Later"
+        section == "reminders" -> "Release Reminders"
         else -> "Watch History"
     }
 
@@ -2456,7 +2593,7 @@ fun ProfileCollectionDetailScreen(
         uiState.offlineEpisodes,
         uiState.episodeReminders
     ) {
-        if (section == "favorites" || section == "watch_later") {
+        if (section == "favorites" || section == "watch_later" || customCollectionId != null) {
             resolveProfileKnownCards(uiState)
         } else {
             emptyList()
@@ -2468,17 +2605,37 @@ fun ProfileCollectionDetailScreen(
     val watchLaterCards = remember(uiState.watchLater, allKnownCards) {
         if (section == "watch_later") allKnownCards.filter { uiState.watchLater.contains(it.id) } else emptyList()
     }
+    val customCollectionCards = remember(customCollection, allKnownCards) {
+        val col = customCollection ?: return@remember emptyList()
+        val byId = allKnownCards.associateBy { it.id }
+        col.videoIds.map { vid ->
+            byId[vid] ?: VideoCard(id = vid, title = "Drama #$vid", cover = "")
+        }
+    }
+    LaunchedEffect(customCollection?.id, customCollection?.videoIds, uiState.offlineOnlyMode) {
+        val col = customCollection ?: return@LaunchedEffect
+        if (uiState.offlineOnlyMode || !viewModel.isNetworkAvailable()) return@LaunchedEffect
+        val knownIds = allKnownCards.mapTo(HashSet()) { it.id }
+        col.videoIds
+            .filter { it > 0 && it !in knownIds }
+            .take(12)
+            .forEach { vid ->
+                viewModel.ensureVideoDetailLoaded(vid, 1, forceRefreshPlay = false)
+            }
+    }
     val totalNewReminderEps = remember(uiState.episodeReminders) {
         uiState.episodeReminders.sumOf { it.newEpisodeCount }
     }
-    val sectionCount = when (section) {
-        "favorites" -> favoriteCards.size
-        "watch_later" -> watchLaterCards.size
-        "reminders" -> uiState.episodeReminders.size
+    val sectionCount = when {
+        customCollection != null -> customCollectionCards.size
+        section == "favorites" -> favoriteCards.size
+        section == "watch_later" -> watchLaterCards.size
+        section == "reminders" -> uiState.episodeReminders.size
         else -> uiState.history.size
     }
 
     var confirmClearSection by remember { mutableStateOf<String?>(null) }
+    var showRenameDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -2508,7 +2665,9 @@ fun ProfileCollectionDetailScreen(
                     text = title,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.ExtraBold,
-                    color = auraColors.textPrimary
+                    color = auraColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = buildString {
@@ -2522,13 +2681,33 @@ fun ProfileCollectionDetailScreen(
                     color = if (section == "reminders" && totalNewReminderEps > 0) auraColors.accent else auraColors.textMuted
                 )
             }
-            when (section) {
-                "favorites" -> if (favoriteCards.isNotEmpty()) {
+            when {
+                customCollection != null -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { showRenameDialog = true },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("collection_rename_button")
+                        ) {
+                            Text("Rename", color = auraColors.accent, fontWeight = FontWeight.Bold)
+                        }
+                        TextButton(
+                            onClick = { confirmClearSection = section },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("collection_delete_button")
+                        ) {
+                            Text("Delete", color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                section == "favorites" -> if (favoriteCards.isNotEmpty()) {
                     TextButton(onClick = { confirmClearSection = "favorites" }) {
                         Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
                     }
                 }
-                "watch_later" -> if (watchLaterCards.isNotEmpty()) {
+                section == "watch_later" -> if (watchLaterCards.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { viewModel.downloadAllWatchLater() }) {
                             Text(stringResource(R.string.action_download_all), color = auraColors.accent, fontWeight = FontWeight.Bold)
@@ -2538,7 +2717,7 @@ fun ProfileCollectionDetailScreen(
                         }
                     }
                 }
-                "reminders" -> if (uiState.episodeReminders.isNotEmpty()) {
+                section == "reminders" -> if (uiState.episodeReminders.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (totalNewReminderEps > 0) {
                             TextButton(
@@ -2595,6 +2774,7 @@ fun ProfileCollectionDetailScreen(
         ) {
             val favoriteRows = remember(favoriteCards) { favoriteCards.chunked(2) }
             val watchLaterRows = remember(watchLaterCards) { watchLaterCards.chunked(2) }
+            val customCollectionRows = remember(customCollectionCards) { customCollectionCards.chunked(2) }
             val dedupedHistory = remember(uiState.history) {
                 val seenTitles = HashSet<String>()
                 uiState.history.distinctBy { it.id }.filter { entry ->
@@ -2608,8 +2788,42 @@ fun ProfileCollectionDetailScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                when (section) {
-                    "favorites" -> {
+                when {
+                    customCollectionId != null -> {
+                        if (customCollection == null || customCollectionCards.isEmpty()) {
+                            item {
+                                EmptyStateBox(
+                                    icon = Icons.Default.CollectionsBookmark,
+                                    title = "Collection Is Empty",
+                                    subtitle = "Tap More -> Save to Collection while watching to add dramas here.",
+                                    ctaLabel = "Explore Dramas",
+                                    onCtaClick = { viewModel.selectTab(PrimaryTab.CATEGORIES) }
+                                )
+                            }
+                        } else {
+                            items(
+                                customCollectionRows,
+                                key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                            ) { rowCards ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    rowCards.forEach { card ->
+                                        DramaPosterCard(
+                                            video = card,
+                                            isSaved = true,
+                                            onClick = { viewModel.openDramaInFeed(card, customCollectionCards) },
+                                            onToggleSave = { viewModel.removeVideoFromCollection(customCollection.id, card.id) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (rowCards.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                    section == "favorites" -> {
                         if (favoriteCards.isEmpty()) {
                             item {
                                 EmptyStateBox(
@@ -2643,7 +2857,7 @@ fun ProfileCollectionDetailScreen(
                             }
                         }
                     }
-                    "watch_later" -> {
+                    section == "watch_later" -> {
                         if (watchLaterCards.isEmpty()) {
                             item {
                                 EmptyStateBox(
@@ -2677,7 +2891,7 @@ fun ProfileCollectionDetailScreen(
                             }
                         }
                     }
-                    "reminders" -> {
+                    section == "reminders" -> {
                         if (uiState.episodeReminders.isEmpty()) {
                             item {
                                 EmptyStateBox(
@@ -2937,11 +3151,23 @@ fun ProfileCollectionDetailScreen(
         }
     }
 
+    if (showRenameDialog && customCollection != null) {
+        CreateOrRenameCollectionDialog(
+            title = "Rename Collection",
+            initialName = customCollection.name,
+            confirmLabel = "Rename",
+            onConfirm = { newName -> viewModel.renameDramaCollection(customCollection.id, newName) },
+            onDismiss = { showRenameDialog = false }
+        )
+    }
+
     confirmClearSection?.let { targetSection ->
-        val titleText = when (targetSection) {
-            "favorites" -> "Clear Favorites?"
-            "watch_later" -> "Clear Watch Later?"
-            "reminders" -> "Clear Release Reminders?"
+        val isCustomDelete = targetSection.startsWith("collection:")
+        val titleText = when {
+            isCustomDelete -> "Delete Collection?"
+            targetSection == "favorites" -> "Clear Favorites?"
+            targetSection == "watch_later" -> "Clear Watch Later?"
+            targetSection == "reminders" -> "Clear Release Reminders?"
             else -> "Clear Watch History?"
         }
         val historyClearCount = remember(uiState.history) {
@@ -2951,10 +3177,11 @@ fun ProfileCollectionDetailScreen(
                 norm.isEmpty() || seenTitles.add(norm)
             }
         }
-        val bodyText = when (targetSection) {
-            "favorites" -> "Remove all ${formatCountLabel(favoriteCards.size, "saved drama", "saved dramas")} from Favorites?"
-            "watch_later" -> "Remove all ${formatCountLabel(watchLaterCards.size, "drama")} from Watch Later?"
-            "reminders" -> "Stop tracking episode releases for all ${formatCountLabel(uiState.episodeReminders.size, "drama")}?"
+        val bodyText = when {
+            isCustomDelete -> "Delete \"${customCollection?.name ?: "this collection"}\"? Saved dramas will remain in your Favorites and Watch History."
+            targetSection == "favorites" -> "Remove all ${formatCountLabel(favoriteCards.size, "saved drama", "saved dramas")} from Favorites?"
+            targetSection == "watch_later" -> "Remove all ${formatCountLabel(watchLaterCards.size, "drama")} from Watch Later?"
+            targetSection == "reminders" -> "Stop tracking episode releases for all ${formatCountLabel(uiState.episodeReminders.size, "drama")}?"
             else -> "Clear all ${formatCountLabel(historyClearCount, "drama")} from Watch History?"
         }
         AlertDialog(
@@ -2965,16 +3192,33 @@ fun ProfileCollectionDetailScreen(
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = auraColors.danger),
                     onClick = {
-                        when (targetSection) {
-                            "favorites" -> viewModel.clearFavorites()
-                            "watch_later" -> viewModel.clearWatchLater()
-                            "reminders" -> viewModel.clearEpisodeReminders()
-                            else -> viewModel.clearWatchHistory()
+                        when {
+                            isCustomDelete -> {
+                                val delId = targetSection.removePrefix("collection:")
+                                viewModel.deleteDramaCollection(delId)
+                                confirmClearSection = null
+                                onBack()
+                            }
+                            targetSection == "favorites" -> {
+                                viewModel.clearFavorites()
+                                confirmClearSection = null
+                            }
+                            targetSection == "watch_later" -> {
+                                viewModel.clearWatchLater()
+                                confirmClearSection = null
+                            }
+                            targetSection == "reminders" -> {
+                                viewModel.clearEpisodeReminders()
+                                confirmClearSection = null
+                            }
+                            else -> {
+                                viewModel.clearWatchHistory()
+                                confirmClearSection = null
+                            }
                         }
-                        confirmClearSection = null
                     }
                 ) {
-                    Text(stringResource(R.string.action_clear), color = Color.White)
+                    Text(if (isCustomDelete) "Delete" else stringResource(R.string.action_clear), color = Color.White)
                 }
             },
             dismissButton = {

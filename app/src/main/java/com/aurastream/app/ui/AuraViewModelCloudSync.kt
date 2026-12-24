@@ -8,8 +8,10 @@ import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.CcStyle
 import com.aurastream.app.data.CcTextSize
+import com.aurastream.app.data.CloudUserLibrary
 import com.aurastream.app.data.CloudUserSettings
 import com.aurastream.app.data.CloudUserSyncRepository
+import com.aurastream.app.data.DecodedUserLibrary
 import com.aurastream.app.data.DownloadQuality
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.StreamQualityMode
@@ -91,6 +93,84 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
     cloudSettingsUploadJob = viewModelScope.launch {
         delay(450L)
         repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+    }
+}
+
+internal fun AuraViewModel.buildLocalDecodedLibrarySnapshotImpl(): DecodedUserLibrary {
+    val st = _uiState.value
+    return DecodedUserLibrary(
+        likes = st.likes,
+        favs = st.favs,
+        watchLater = st.watchLater,
+        follows = st.follows,
+        history = st.history,
+        reminders = st.episodeReminders,
+        collections = st.customCollections,
+        libraryUpdatedAtMs = st.libraryUpdatedAtMs
+    )
+}
+
+internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
+    if (suppressCloudUpload) return
+    val nowMs = System.currentTimeMillis()
+    lastLocalLibraryEditMs = nowMs
+    _uiState.update { st ->
+        if (st.libraryUpdatedAtMs >= nowMs) st else st.copy(libraryUpdatedAtMs = nowMs)
+    }
+    // Persist the bumped libraryUpdatedAtMs locally so offline edits survive app restarts
+    // and never get overwritten by an older cloud snapshot on reconnect.
+    saveLocalOnly()
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+    val repo = cloudSyncRepo ?: return
+    cloudLibraryUploadJob?.cancel()
+    cloudLibraryUploadJob = viewModelScope.launch {
+        delay(delayMs.coerceAtLeast(250L))
+        val encoded = CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
+        repo.saveUserLibrary(uid, encoded)
+    }
+}
+
+internal fun AuraViewModel.applyCloudUserLibraryImpl(cloud: CloudUserLibrary) {
+    if (AuraViewModel.shouldDeferInboundCloudSettings(
+            nowMs = System.currentTimeMillis(),
+            uploadActive = cloudLibraryUploadJob?.isActive == true,
+            lastLocalEditMs = lastLocalLibraryEditMs
+        )
+    ) {
+        return
+    }
+    val decodedCloud = CloudUserSyncRepository.decodeLibrarySnapshot(cloud)
+    val localSnapshot = buildLocalDecodedLibrarySnapshotImpl()
+    val (merged, shouldPushBack) = CloudUserSyncRepository.mergeLibrarySnapshots(
+        local = localSnapshot,
+        cloud = decodedCloud
+    )
+    if (merged == localSnapshot) {
+        if (shouldPushBack) {
+            scheduleCloudLibrarySyncImpl(delayMs = 1200L)
+        }
+        return
+    }
+    suppressCloudUpload = true
+    try {
+        _uiState.update { st ->
+            st.copy(
+                likes = merged.likes,
+                favs = merged.favs,
+                watchLater = merged.watchLater,
+                follows = merged.follows,
+                history = merged.history,
+                episodeReminders = sortEpisodeReminders(merged.reminders),
+                customCollections = merged.collections,
+                libraryUpdatedAtMs = merged.libraryUpdatedAtMs
+            )
+        }
+        saveLocalOnly()
+    } finally {
+        suppressCloudUpload = false
+    }
+    if (shouldPushBack) {
+        scheduleCloudLibrarySyncImpl(delayMs = 1200L)
     }
 }
 
@@ -202,6 +282,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
     cloudSyncInitJob?.cancel()
     cloudSettingsJob?.cancel()
     cloudApiKeysJob?.cancel()
+    cloudLibraryJob?.cancel()
     cloudSyncInitJob = viewModelScope.launch(Dispatchers.IO) {
         val repo = runCatching { CloudUserSyncRepository(appCtx) }.getOrNull() ?: return@launch
         withContext(Dispatchers.Main.immediate) {
@@ -304,7 +385,47 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                 }
             }
         }
-            backfillLocalSubtitlesToFirebaseSilentlyImpl(maxCount = 25)
+            cloudLibraryJob?.cancel()
+            cloudLibraryJob = viewModelScope.launch {
+                var seededInitialLibrary = false
+                repo.observeUserLibrary(uid).collect { result ->
+                    result.onSuccess { cloudLib ->
+                        if (cloudLib == null) {
+                            if (!seededInitialLibrary) {
+                                seededInitialLibrary = true
+                                val localSnap = buildLocalDecodedLibrarySnapshotImpl()
+                                val hasLocalLibraryData = localSnap.likes.isNotEmpty() ||
+                                    localSnap.favs.isNotEmpty() ||
+                                    localSnap.watchLater.isNotEmpty() ||
+                                    localSnap.follows.isNotEmpty() ||
+                                    localSnap.history.isNotEmpty() ||
+                                    localSnap.reminders.isNotEmpty() ||
+                                    localSnap.collections.isNotEmpty()
+                                if (hasLocalLibraryData) {
+                                    val stamped = localSnap.copy(
+                                        libraryUpdatedAtMs = localSnap.libraryUpdatedAtMs.takeIf { it > 0L }
+                                            ?: System.currentTimeMillis()
+                                    )
+                                    repo.saveUserLibrary(
+                                        uid,
+                                        CloudUserSyncRepository.encodeLibrarySnapshot(uid, stamped)
+                                    )
+                                }
+                            }
+                        } else {
+                            seededInitialLibrary = true
+                            applyCloudUserLibraryImpl(cloudLib)
+                        }
+                    }.onFailure { err ->
+                        val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
+                        if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED
+                        ) {
+                            _uiState.update { it.copy(isCloudSyncActive = false) }
+                        }
+                    }
+                }
+            }
         }
     }
 }

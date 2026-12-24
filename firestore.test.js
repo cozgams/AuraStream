@@ -65,31 +65,6 @@ function validApiKey(userId, ts = new Date(Date.now() - 10000)) {
   };
 }
 
-function validSharedSubtitle(
-  uid,
-  {
-    videoId = 12345,
-    epNum = 1,
-    engineVersion = 2,
-    cueCount = 2,
-    vtt = "WEBVTT\nNOTE EngineVersion: 2\nNOTE DetectedLanguage: Mandarin\n\n00:00:00.500 --> 00:00:02.400\nDo not leave yet.\n\n00:00:02.600 --> 00:00:05.000\nI need to tell you the truth.\n",
-    ts = new Date(Date.now() - 10000),
-  } = {}
-) {
-  return {
-    videoId,
-    epNum,
-    language: "en",
-    detectedLanguage: "Mandarin",
-    engineVersion,
-    cueCount,
-    vtt,
-    uploadedByUid: uid,
-    createdAt: ts,
-    updatedAt: ts,
-  };
-}
-
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
   testEnv = await initializeTestEnvironment({
@@ -110,7 +85,7 @@ beforeEach(async () => {
   if (testEnv) await testEnv.clearFirestore();
 });
 
-test("unauthenticated read and write are denied on user profiles, api_keys, and shared_subtitles", async () => {
+test("unauthenticated read and write are denied on user profiles and api_keys", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
   await assertFails(
@@ -128,12 +103,6 @@ test("unauthenticated read and write are denied on user profiles, api_keys, and 
       .set(validApiKey(ALICE_UID))
   );
   await assertFails(unauthDb.collection("shared_subtitles").doc("12345_1_en").get());
-  await assertFails(
-    unauthDb
-      .collection("shared_subtitles")
-      .doc("12345_1_en")
-      .set(validSharedSubtitle(ALICE_UID))
-  );
 });
 
 test("owner can create, read, partially update, list, and delete own profile and api_keys", async () => {
@@ -211,77 +180,12 @@ test("cross-user reads, writes, queries, and deletes are rejected", async () => 
   );
 });
 
-test("shared_subtitles allows direct get, create, and non-downgrade upgrades while blocking list, vandalism, and delete", async () => {
+test("deprecated shared_subtitles path is denied by default-deny rules (local-only subtitles)", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const created = new Date(Date.now() - 20000);
-  const subRefAlice = aliceDb.collection("shared_subtitles").doc("12345_1_en");
-  const subRefBob = bobDb.collection("shared_subtitles").doc("12345_1_en");
-
-  // Collection listing is always denied to prevent scraping
+  const subRef = aliceDb.collection("shared_subtitles").doc("12345_1_en");
+  await assertFails(subRef.get());
+  await assertFails(subRef.set({ videoId: 12345, epNum: 1, vtt: "WEBVTT\n\n" }));
   await assertFails(aliceDb.collection("shared_subtitles").get());
-
-  // Valid create succeeds
-  await assertSucceeds(
-    subRefAlice.set(validSharedSubtitle(ALICE_UID, { cueCount: 2, engineVersion: 2, ts: created }))
-  );
-
-  // Another signed-in user can fetch by exact ID
-  const bobSnap = await assertSucceeds(subRefBob.get());
-  assert.equal(bobSnap.data().videoId, 12345);
-  assert.equal(bobSnap.data().cueCount, 2);
-
-  // Same engineVersion with strictly more cues succeeds (preserving createdAt)
-  await assertSucceeds(
-    subRefBob.set({
-      ...validSharedSubtitle(BOB_UID, { cueCount: 5, engineVersion: 2, ts: created }),
-      updatedAt: new Date(Date.now() - 5000),
-    })
-  );
-
-  // Downgrade (fewer cues at same engineVersion) is rejected
-  await assertFails(
-    subRefAlice.set({
-      ...validSharedSubtitle(ALICE_UID, { cueCount: 1, engineVersion: 2, ts: created }),
-      updatedAt: new Date(Date.now() - 3000),
-    })
-  );
-
-  // Upgrade to higher engineVersion succeeds even with refined cueCount
-  await assertSucceeds(
-    subRefAlice.set({
-      ...validSharedSubtitle(ALICE_UID, { cueCount: 4, engineVersion: 3, ts: created }),
-      updatedAt: new Date(Date.now() - 2000),
-    })
-  );
-
-  // Mismatched doc ID vs videoId/epNum rejected
-  await assertFails(
-    aliceDb
-      .collection("shared_subtitles")
-      .doc("99999_1_en")
-      .set(validSharedSubtitle(ALICE_UID, { videoId: 12345, epNum: 1 }))
-  );
-
-  // Invalid VTT header rejected
-  await assertFails(
-    aliceDb
-      .collection("shared_subtitles")
-      .doc("12345_2_en")
-      .set(validSharedSubtitle(ALICE_UID, { epNum: 2, vtt: "NOT A VTT FILE" }))
-  );
-
-  // Spoofed uploadedByUid rejected
-  await assertFails(
-    aliceDb
-      .collection("shared_subtitles")
-      .doc("12345_3_en")
-      .set(validSharedSubtitle(BOB_UID, { epNum: 3 }))
-  );
-
-  // Delete is always rejected
-  await assertFails(subRefAlice.delete());
-  await assertFails(subRefBob.delete());
 });
 
 test("schema rules block extra fields, @DocumentId leakage, bad enums, future timestamps, and createdAt mutations", async () => {
@@ -382,3 +286,105 @@ test("schema rules block extra fields, @DocumentId leakage, bad enums, future ti
     })
   );
 });
+
+function validUserLibrary(userId, ts = new Date(Date.now() - 10000)) {
+  return {
+    userId,
+    likes: [101, 202],
+    favs: [101, 303],
+    watchLater: [404],
+    follows: [55],
+    historyJson: JSON.stringify([{ id: 101, ep: 3, t: 45, dur: 90, at: 1734500000000 }]),
+    remindersJson: JSON.stringify([{ videoId: 101, title: "Secret Heir", lastKnownEpisodeCount: 12, latestSeenEpisodeCount: 3 }]),
+    collectionsJson: JSON.stringify([{ id: "col_weekend", name: "Weekend Binge", videoIds: [101, 303] }]),
+    libraryUpdatedAtMs: 1734500000000,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+test("user library enforces owner-only access, main docId, schema bounds, and immutable createdAt", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const libRef = aliceDb.collection("users").doc(ALICE_UID).collection("library").doc("main");
+
+  // Unauthenticated denied
+  await assertFails(
+    unauthDb.collection("users").doc(ALICE_UID).collection("library").doc("main").get()
+  );
+  await assertFails(
+    unauthDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("library")
+      .doc("main")
+      .set(validUserLibrary(ALICE_UID))
+  );
+
+  // Wrong docId denied even for owner
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("library")
+      .doc("other")
+      .set(validUserLibrary(ALICE_UID))
+  );
+
+  // Extra field rejected
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), extraFlag: true })
+  );
+
+  // Oversized likes array (> 1000) rejected
+  await assertFails(
+    libRef.set({
+      ...validUserLibrary(ALICE_UID),
+      likes: Array.from({ length: 1001 }, (_, i) => i + 1),
+    })
+  );
+
+  // Future timestamp rejected
+  await assertFails(
+    libRef.set({
+      ...validUserLibrary(ALICE_UID),
+      updatedAt: new Date(Date.now() + 60000),
+    })
+  );
+
+  // Valid create, read, and update succeed for owner
+  await assertSucceeds(libRef.set(validUserLibrary(ALICE_UID)));
+  const snap = await assertSucceeds(libRef.get());
+  assert.equal(snap.data().userId, ALICE_UID);
+  assert.deepEqual(snap.data().favs, [101, 303]);
+
+  await assertSucceeds(
+    libRef.update({
+      favs: [101, 303, 505],
+      collectionsJson: JSON.stringify([
+        { id: "col_weekend", name: "Weekend Binge", videoIds: [101, 303, 505] },
+      ]),
+      libraryUpdatedAtMs: 1734500005000,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Immutable createdAt enforced on update
+  await assertFails(
+    libRef.update({
+      createdAt: new Date(Date.now() - 500),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Cross-user read, write, and delete denied
+  const bobLibRef = bobDb.collection("users").doc(ALICE_UID).collection("library").doc("main");
+  await assertFails(bobLibRef.get());
+  await assertFails(bobLibRef.set(validUserLibrary(ALICE_UID)));
+  await assertFails(bobLibRef.delete());
+
+  // Owner can delete own library doc
+  await assertSucceeds(libRef.delete());
+});
+

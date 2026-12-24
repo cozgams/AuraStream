@@ -3,10 +3,11 @@ package com.aurastream.app
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.aurastream.app.data.CcStyle
-import com.aurastream.app.data.CloudSubtitleRepository
-import com.aurastream.app.data.CloudUploadStatus
+import com.aurastream.app.data.CloudUserLibrary
 import com.aurastream.app.data.CloudUserSettings
 import com.aurastream.app.data.CloudUserSyncRepository
+import com.aurastream.app.data.DecodedUserLibrary
+import com.aurastream.app.data.DramaCollection
 import com.aurastream.app.data.EpisodeAudioExtractor
 import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.ExtractedAudioChunk
@@ -415,70 +416,46 @@ class CcAccuracyAndSyncTest {
     }
 
     @Test
-    fun cloudSubtitleCacheHitSkipsAiAndCompleteAiUploadPushesToCloud() = runBlocking {
+    fun localSubtitleCacheHitSkipsAiAndPersistsToDurableFilesDir() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         VoiceSubtitleEngine.resetForTesting()
         VoiceSubtitleEngine.clearOnlineCache(context)
         GeminiApiKeyPool.resetForTesting(context)
 
         try {
-            // Part A: Tier 2 Cloud Cache Hit skips AI completely and saves locally
             var aiInvocations = 0
-            CloudSubtitleRepository.testFetchOverride = { videoId, epNum ->
-                if (videoId == 44100 && epNum == 1) {
-                    EpisodeSubtitleTrack(
-                        videoId = videoId,
-                        epNum = epNum,
-                        detectedLanguage = "Mandarin",
-                        cues = listOf(SubtitleCue(800L, 2_900L, "Instant cloud subtitle!"))
-                    )
-                } else null
-            }
-            VoiceSubtitleEngine.testChunkTranscriberOverride = {
-                aiInvocations++
-                "Mandarin" to emptyList()
-            }
-
-            val cloudHitTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
-                context = context,
-                videoId = 44100,
-                epNum = 1,
-                mediaUrl = "file:///unused.mp4"
-            )
-            assertEquals("Cloud cache hit must skip AI generation", 0, aiInvocations)
-            assertEquals("Instant cloud subtitle!", cloudHitTrack.cues.single().text)
-            assertTrue(
-                "Cloud hit must persist into durable local storage",
-                VoiceSubtitleEngine.onlineSubtitleFile(context, 44100, 1).exists()
-            )
-
-            // Part B: Tier 3 AI completion triggers automatic background cloud upload
-            val uploaded = java.util.concurrent.atomic.AtomicReference<Pair<Int, Int>?>(null)
-            CloudSubtitleRepository.testFetchOverride = { _, _ -> null }
-            CloudSubtitleRepository.testUploadOverride = { vid, ep, _, cues ->
-                if (cues.isNotEmpty()) uploaded.set(vid to ep)
-                true
-            }
             VoiceSubtitleEngine.testAudioChunksOverride = {
                 listOf(ExtractedAudioChunk(0, 1, 0L, 20_000L, "audio/mp4", ByteArray(64) { 7 }))
             }
             VoiceSubtitleEngine.testChunkTranscriberOverride = {
-                "Mandarin" to listOf(SubtitleCue(1_000L, 3_000L, "Freshly generated subtitle."))
+                aiInvocations++
+                "Mandarin" to listOf(SubtitleCue(1_000L, 3_000L, "Freshly generated local subtitle."))
             }
 
-            val aiTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+            // First generation invokes AI once and persists to durable filesDir
+            val generated = VoiceSubtitleEngine.generateEpisodeSubtitles(
                 context = context,
                 videoId = 44200,
                 epNum = 3,
                 mediaUrl = "file:///unused2.mp4"
             )
-            assertFalse(aiTrack.isPartial)
-            // Wait briefly for fire-and-forget cloud upload coroutine
-            repeat(25) {
-                if (uploaded.get() != null) return@repeat
-                delay(20L)
-            }
-            assertEquals(44200 to 3, uploaded.get())
+            assertFalse(generated.isPartial)
+            assertEquals(1, aiInvocations)
+            assertTrue(
+                "Generated subtitle must persist into durable local storage",
+                VoiceSubtitleEngine.onlineSubtitleFile(context, 44200, 3).exists()
+            )
+
+            // Evicting memory cache and re-requesting must hit durable local disk with 0 AI calls
+            VoiceSubtitleEngine.evictFromMemory(44200, 3)
+            val diskHit = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = context,
+                videoId = 44200,
+                epNum = 3,
+                mediaUrl = "file:///unused2.mp4"
+            )
+            assertEquals("Local disk cache hit must skip AI generation", 1, aiInvocations)
+            assertEquals("Freshly generated local subtitle.", diskHit.cues.single().text)
         } finally {
             VoiceSubtitleEngine.resetForTesting()
             VoiceSubtitleEngine.clearOnlineCache(context)
@@ -524,45 +501,7 @@ class CcAccuracyAndSyncTest {
         }
     }
 
-    @Test
-    fun publicEditionWithoutApiKeyStillRestoresSharedCloudSubtitleCache() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        VoiceSubtitleEngine.resetForTesting()
-        VoiceSubtitleEngine.clearOnlineCache(context)
-        GeminiApiKeyPool.resetForTesting(context)
-        val offlineDir = File(context.cacheDir, "public_cloud_cc_${System.nanoTime()}").apply { mkdirs() }
-        try {
-            GeminiApiKeyPool.testEditionOverride = true // Public Edition with ZERO API keys
-            CloudSubtitleRepository.testFetchOverride = { videoId, epNum ->
-                if (videoId == 66100 && epNum == 2) {
-                    EpisodeSubtitleTrack(
-                        videoId = videoId,
-                        epNum = epNum,
-                        detectedLanguage = "Mandarin",
-                        cues = listOf(SubtitleCue(500L, 2_400L, "Shared cloud line without API key.")),
-                        sourceLabel = "Cloud CC"
-                    )
-                } else null
-            }
 
-            val restored = VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                context = context,
-                videoId = 66100,
-                epNum = 2,
-                offlineEpisodeDir = offlineDir
-            )
-            assertTrue("Public Edition must restore shared cloud CC without an API key", restored != null)
-            assertEquals("Shared cloud line without API key.", restored!!.cues.single().text)
-            assertTrue("Restored track must also save into offline bundle dir", restored.isFromOfflineBundle)
-            assertTrue(VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).exists())
-            assertTrue(VoiceSubtitleEngine.onlineSubtitleFile(context, 66100, 2).exists())
-        } finally {
-            VoiceSubtitleEngine.resetForTesting()
-            VoiceSubtitleEngine.clearOnlineCache(context)
-            GeminiApiKeyPool.resetForTesting(context)
-            runCatching { offlineDir.deleteRecursively() }
-        }
-    }
 
     @Test
     fun failedWorkerChunkClearsStaleLivePartialsAndRetriesMissingCleanly() = runBlocking {
@@ -648,64 +587,7 @@ class CcAccuracyAndSyncTest {
         }
     }
 
-    @Test
-    fun cloudSubtitleValidatesUtf8ByteLimitAndCachesNegativeMissUntilUpload() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        CloudSubtitleRepository.resetForTesting()
-        try {
-            // 25,000 em-dashes = 25,000 UTF-16 chars (<= 65,536), but 75,000 UTF-8 bytes (> 65,536 Firestore rule limit)
-            val multiByteOversizedVtt = "WEBVTT\n\n" + "\u2014".repeat(25_000)
-            assertTrue(multiByteOversizedVtt.length <= CloudSubtitleRepository.MAX_VTT_BYTES)
-            assertFalse(
-                "VTT exceeding 65,536 UTF-8 bytes must be rejected even if UTF-16 length is smaller",
-                CloudSubtitleRepository.isValidUploadVttPayload(multiByteOversizedVtt)
-            )
-            assertTrue(
-                "Normal valid WebVTT must pass UTF-8 byte validation",
-                CloudSubtitleRepository.isValidUploadVttPayload("WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nHello.\n")
-            )
 
-            // Negative-miss cache avoids redundant cloud fetches until an upload invalidates it
-            var fetchCalls = 0
-            var cloudHasSubtitle = false
-            CloudSubtitleRepository.testFetchOverride = { videoId, epNum ->
-                fetchCalls++
-                if (cloudHasSubtitle) {
-                    EpisodeSubtitleTrack(
-                        videoId = videoId,
-                        epNum = epNum,
-                        detectedLanguage = "Mandarin",
-                        cues = listOf(SubtitleCue(1_000L, 2_500L, "Freshly uploaded cloud CC."))
-                    )
-                } else null
-            }
-            CloudSubtitleRepository.testUploadOverride = { _, _, _, _ ->
-                cloudHasSubtitle = true
-                true
-            }
-
-            assertEquals(null, CloudSubtitleRepository.fetchSharedSubtitle(context, 77300, 4))
-            assertEquals(1, fetchCalls)
-            // Immediate second lookup must hit negative-miss cache without issuing another Firestore read
-            assertEquals(null, CloudSubtitleRepository.fetchSharedSubtitle(context, 77300, 4))
-            assertEquals("Second fetch within TTL must hit negative-miss cache", 1, fetchCalls)
-
-            // Uploading invalidates the negative-miss entry so subsequent fetches succeed immediately
-            val uploaded = CloudSubtitleRepository.uploadSharedSubtitle(
-                context = context,
-                videoId = 77300,
-                epNum = 4,
-                detectedLanguage = "Mandarin",
-                cues = listOf(SubtitleCue(1_000L, 2_500L, "Freshly uploaded cloud CC."))
-            )
-            assertTrue(uploaded)
-            val fetchedAfterUpload = CloudSubtitleRepository.fetchSharedSubtitle(context, 77300, 4)
-            assertEquals(2, fetchCalls)
-            assertEquals("Freshly uploaded cloud CC.", fetchedAfterUpload?.cues?.single()?.text)
-        } finally {
-            CloudSubtitleRepository.resetForTesting()
-        }
-    }
 
     @Test
     fun publicEditionStrictlyRejectsDeadRevokedExpiredRateLimitedAndUnsupportedKeys() = runBlocking {
@@ -922,84 +804,7 @@ class CcAccuracyAndSyncTest {
         }
     }
 
-    @Test
-    fun uploadSharedSubtitleDetailedReportsUploadedAlreadyInCloudAndFailedStatuses() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        CloudSubtitleRepository.resetForTesting()
-        try {
-            val cues = listOf(SubtitleCue(0L, 2_200L, "Everything is ready."))
-            CloudSubtitleRepository.testDetailedUploadOverride = { videoId, _, _, _ ->
-                when (videoId) {
-                    10 -> CloudUploadStatus.UPLOADED
-                    20 -> CloudUploadStatus.ALREADY_IN_CLOUD
-                    else -> CloudUploadStatus.FAILED
-                }
-            }
 
-            assertEquals(
-                CloudUploadStatus.UPLOADED,
-                CloudSubtitleRepository.uploadSharedSubtitleDetailed(context, 10, 1, "Mandarin", cues)
-            )
-            assertEquals(
-                CloudUploadStatus.ALREADY_IN_CLOUD,
-                CloudSubtitleRepository.uploadSharedSubtitleDetailed(context, 20, 1, "Mandarin", cues)
-            )
-            assertEquals(
-                CloudUploadStatus.FAILED,
-                CloudSubtitleRepository.uploadSharedSubtitleDetailed(context, 30, 1, "Mandarin", cues)
-            )
-            assertEquals(
-                CloudUploadStatus.FAILED,
-                CloudSubtitleRepository.uploadSharedSubtitleDetailed(context, 0, 1, "Mandarin", cues)
-            )
-            assertEquals(
-                CloudUploadStatus.FAILED,
-                CloudSubtitleRepository.uploadSharedSubtitleDetailed(context, 10, 1, "Mandarin", emptyList())
-            )
-            assertTrue(CloudSubtitleRepository.uploadSharedSubtitle(context, 10, 1, "Mandarin", cues))
-            assertTrue(CloudSubtitleRepository.uploadSharedSubtitle(context, 20, 1, "Mandarin", cues))
-            assertFalse(CloudSubtitleRepository.uploadSharedSubtitle(context, 30, 1, "Mandarin", cues))
-        } finally {
-            CloudSubtitleRepository.resetForTesting()
-        }
-    }
-
-    @Test
-    fun concurrentCloudSubtitleFetchesCoalesceIntoSingleLookup() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        CloudSubtitleRepository.resetForTesting()
-        try {
-            val lookupCount = AtomicInteger(0)
-            CloudSubtitleRepository.testFetchOverride = { videoId, epNum ->
-                lookupCount.incrementAndGet()
-                delay(120L)
-                EpisodeSubtitleTrack(
-                    videoId = videoId,
-                    epNum = epNum,
-                    detectedLanguage = "Mandarin",
-                    cues = listOf(SubtitleCue(500L, 2_300L, "Instant coalesced Firebase CC."))
-                )
-            }
-
-            assertFalse(CloudSubtitleRepository.isConfirmedInCloud(91500, 2))
-            val first = async { CloudSubtitleRepository.fetchSharedSubtitle(context, 91500, 2) }
-            delay(20L)
-            val second = async { CloudSubtitleRepository.fetchSharedSubtitle(context, 91500, 2) }
-
-            val firstTrack = first.await()
-            val secondTrack = second.await()
-
-            assertEquals("Concurrent prefetch + playback lookups must coalesce into 1 cloud read", 1, lookupCount.get())
-            assertEquals("Instant coalesced Firebase CC.", firstTrack?.cues?.single()?.text)
-            assertEquals("Instant coalesced Firebase CC.", secondTrack?.cues?.single()?.text)
-            assertTrue(
-                "Successful Firebase fetch must mark track confirmed in cloud for O(1) upload deduplication",
-                CloudSubtitleRepository.isConfirmedInCloud(91500, 2)
-            )
-        } finally {
-            CloudSubtitleRepository.resetForTesting()
-        }
-    }
 
     @Test
     fun localCcCacheMemoryLruAndDiskLruPreserveRecentlyWatchedEpisodes() {
@@ -1084,41 +889,7 @@ class CcAccuracyAndSyncTest {
         }
     }
 
-    @Test
-    fun coalescedCloudFetchSurvivesPrefetchCancellationWithoutPoisoningActivePlayer() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        CloudSubtitleRepository.resetForTesting()
-        try {
-            val lookupCount = AtomicInteger(0)
-            CloudSubtitleRepository.testFetchOverride = { videoId, epNum ->
-                lookupCount.incrementAndGet()
-                delay(140L)
-                EpisodeSubtitleTrack(
-                    videoId = videoId,
-                    epNum = epNum,
-                    detectedLanguage = "Mandarin",
-                    cues = listOf(SubtitleCue(400L, 2_100L, "Survived prefetch cancel."))
-                )
-            }
 
-            val prefetchJob = async { CloudSubtitleRepository.fetchSharedSubtitle(context, 94100, 3) }
-            delay(25L)
-            val playerJob = async { CloudSubtitleRepository.fetchSharedSubtitle(context, 94100, 3) }
-            delay(15L)
-            prefetchJob.cancel()
-
-            val playerTrack = playerJob.await()
-            assertEquals("Coalesced fetch must still issue only 1 cloud lookup", 1, lookupCount.get())
-            assertEquals(
-                "Cancelling background prefetch must never poison active player with null",
-                "Survived prefetch cancel.",
-                playerTrack?.cues?.single()?.text
-            )
-            assertTrue(CloudSubtitleRepository.isConfirmedInCloud(94100, 3))
-        } finally {
-            CloudSubtitleRepository.resetForTesting()
-        }
-    }
 
     @Test
     fun hasVerifiedLiveKeysSurvivesTransientErrorAndRejectsRevokedOrUntestedKeys() = runBlocking {
@@ -1487,23 +1258,13 @@ class CcAccuracyAndSyncTest {
         )
         val offlineDir = File(context.cacheDir, "test_offline_mem_cc_${System.nanoTime()}").apply { mkdirs() }
         try {
-            CloudSubtitleRepository.resetForTesting()
             VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
-            CloudSubtitleRepository.testFetchOverride = { vid, ep ->
-                if (vid == videoId && ep == epNum) {
-                    EpisodeSubtitleTrack(
-                        videoId = vid,
-                        epNum = ep,
-                        cues = cues,
-                        detectedLanguage = "Mandarin",
-                        isGenerating = false
-                    )
-                } else null
-            }
-            // Populate memory cache via cloud restore, then delete online disk file to simulate a memory-only hit
-            val restored = VoiceSubtitleEngine.tryRestoreFromCloudCache(context, videoId, epNum, offlineEpisodeDir = null)
-            assertTrue(restored != null && restored.cues.size == 2)
-            VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
+            // Populate memory cache from local disk, then delete online disk file to simulate a memory-only hit
+            val onlineFile = VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum)
+            assertTrue(VoiceSubtitleEngine.saveSubtitlesToFile(onlineFile, "Mandarin", cues))
+            val loaded = VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum)
+            assertTrue(loaded != null && loaded.cues.size == 2)
+            onlineFile.delete()
             assertFalse(VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).exists())
 
             val result = VoiceSubtitleEngine.generateEpisodeSubtitles(
@@ -1519,8 +1280,8 @@ class CcAccuracyAndSyncTest {
             assertTrue("Memory cache hit must still persist offline subtitle WebVTT file", offlineFile.exists())
             assertTrue(offlineFile.readText().contains("We need to leave before sunrise."))
         } finally {
-            CloudSubtitleRepository.resetForTesting()
             VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
+            VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum).delete()
             offlineDir.deleteRecursively()
         }
     }
@@ -2323,47 +2084,7 @@ class CcAccuracyAndSyncTest {
         ds.close()
     }
 
-    @Test
-    fun cloudSubtitleClearRecentMissesAllowsImmediateRetryAfterReconnect() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val videoId = 99441
-        val epNum = 3
-        val fetchCount = AtomicInteger(0)
-        try {
-            CloudSubtitleRepository.resetForTesting(context)
-            CloudSubtitleRepository.testFetchOverride = { _, _ ->
-                if (fetchCount.incrementAndGet() == 1) {
-                    null
-                } else {
-                    EpisodeSubtitleTrack(
-                        videoId = videoId,
-                        epNum = epNum,
-                        detectedLanguage = "Mandarin",
-                        cues = listOf(SubtitleCue(0L, 2_000L, "Back online.")),
-                        isGenerating = false,
-                        isPartial = false,
-                        completedChunks = 1,
-                        totalChunks = 1,
-                        sourceLabel = "Cloud CC"
-                    )
-                }
-            }
-            val first = CloudSubtitleRepository.fetchSharedSubtitle(context, videoId, epNum)
-            assertEquals(null, first)
-            assertTrue("Miss should be recorded initially", CloudSubtitleRepository.isRecentMissForTest(videoId, epNum))
 
-            // Simulate network reconnect clearing stale misses
-            CloudSubtitleRepository.clearRecentMisses()
-            assertFalse("clearRecentMisses must purge negative cache", CloudSubtitleRepository.isRecentMissForTest(videoId, epNum))
-
-            val second = CloudSubtitleRepository.fetchSharedSubtitle(context, videoId, epNum)
-            assertNotNull("After clearRecentMisses, cloud fetch must immediately retry and succeed", second)
-            assertEquals("Back online.", second?.cues?.firstOrNull()?.text)
-            assertEquals(2, fetchCount.get())
-        } finally {
-            CloudSubtitleRepository.resetForTesting(context)
-        }
-    }
 
     @Test
     fun audioChunkValidatorRejectsMoovlessAndCorruptPayloadsAndAcceptsValidContainers() {
@@ -2554,36 +2275,7 @@ class CcAccuracyAndSyncTest {
         )
     }
 
-    @Test
-    fun cloudSubtitleRepositoryCoalescesConcurrentFetchesSafely() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        CloudSubtitleRepository.resetForTesting(context)
-        val fetchCount = java.util.concurrent.atomic.AtomicInteger(0)
-        try {
-            CloudSubtitleRepository.testFetchOverride = { vId, ep ->
-                fetchCount.incrementAndGet()
-                kotlinx.coroutines.delay(80L)
-                EpisodeSubtitleTrack(
-                    videoId = vId,
-                    epNum = ep,
-                    detectedLanguage = "Mandarin",
-                    cues = listOf(SubtitleCue(100L, 1_500L, "Coalesced cue.")),
-                    sourceLabel = "Cloud CC"
-                )
-            }
-            val results = kotlinx.coroutines.coroutineScope {
-                (1..6).map {
-                    async(kotlinx.coroutines.Dispatchers.IO) {
-                        CloudSubtitleRepository.fetchSharedSubtitle(context, videoId = 555_123, epNum = 2)
-                    }
-                }.map { it.await() }
-            }
-            assertEquals("Concurrent callers must share a single cloud fetch", 1, fetchCount.get())
-            assertTrue(results.all { it?.cues?.firstOrNull()?.text == "Coalesced cue." })
-        } finally {
-            CloudSubtitleRepository.resetForTesting(context)
-        }
-    }
+
 
     @Test
     fun auraOkHttpDataSource_formatRangeHeaderPreventsLongOverflow() {
@@ -3860,6 +3552,410 @@ class CcAccuracyAndSyncTest {
             assertEquals(24, merged.episodeCount)
         } finally {
             com.aurastream.app.data.AuraApiClient.preferHevc = prevPreferHevc
+        }
+    }
+
+    @Test
+    fun v01284_localOnlySubtitlesCloudLibrarySyncCustomCollectionsCommunityTranslationAndOfflineBinge() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. CloudUserLibrary encode/decode/sanitize/create/update round-trip
+        val localSnapshot = DecodedUserLibrary(
+            likes = setOf(101, 202),
+            favs = setOf(101, 303),
+            watchLater = setOf(404),
+            follows = setOf(505),
+            history = listOf(
+                com.aurastream.app.data.WatchProgress(
+                    id = 101,
+                    title = "Midnight Crown",
+                    cover = "https://cdn.example.com/101.jpg",
+                    ep = 5,
+                    t = 82,
+                    dur = 90,
+                    at = 2_000L
+                )
+            ),
+            reminders = listOf(
+                com.aurastream.app.data.EpisodeReminder(
+                    videoId = 101,
+                    title = "Midnight Crown",
+                    cover = "https://cdn.example.com/101.jpg",
+                    lastKnownEpisodeCount = 12,
+                    latestSeenEpisodeCount = 10
+                )
+            ),
+            collections = listOf(
+                DramaCollection(
+                    id = "col_revenge",
+                    name = "Revenge Binges",
+                    videoIds = listOf(101, 202),
+                    createdAt = 1_000L,
+                    updatedAt = 2_000L
+                )
+            ),
+            libraryUpdatedAtMs = 2_000L
+        )
+        val encoded = CloudUserSyncRepository.encodeLibrarySnapshot("uid_lib_284", localSnapshot)
+        val createMap = CloudUserSyncRepository.toCreateLibraryMap(encoded)
+        val updateMap = CloudUserSyncRepository.toUpdateLibraryMap(encoded)
+        assertEquals("uid_lib_284", createMap["userId"])
+        assertFalse("Update map must omit immutable userId", updateMap.containsKey("userId"))
+        assertTrue(createMap.containsKey("collectionsJson"))
+        assertTrue(updateMap.containsKey("historyJson"))
+
+        val decoded = CloudUserSyncRepository.decodeLibrarySnapshot(encoded)
+        assertEquals(setOf(101, 202), decoded.likes)
+        assertEquals(setOf(101, 303), decoded.favs)
+        assertEquals(setOf(404), decoded.watchLater)
+        assertEquals(setOf(505), decoded.follows)
+        assertEquals(1, decoded.collections.size)
+        assertEquals("Revenge Binges", decoded.collections.first().name)
+        assertEquals(listOf(101, 202), decoded.collections.first().videoIds)
+        assertEquals(5, decoded.history.first().ep)
+
+        // 2. Deterministic cloud-vs-local library merge (newer cloud authoritative vs newer offline local edits)
+        val newerCloud = decoded.copy(
+            favs = setOf(101),
+            collections = listOf(
+                DramaCollection(
+                    id = "col_cloud",
+                    name = "Weekend Picks",
+                    videoIds = listOf(999),
+                    createdAt = 1_500L,
+                    updatedAt = 5_000L
+                )
+            ),
+            libraryUpdatedAtMs = 5_000L
+        )
+        val (mergedCloudWins, pushAfterCloudWin) = CloudUserSyncRepository.mergeLibrarySnapshots(
+            local = localSnapshot,
+            cloud = newerCloud
+        )
+        assertEquals(setOf(101), mergedCloudWins.favs)
+        assertEquals(listOf("col_cloud"), mergedCloudWins.collections.map { it.id })
+        assertFalse(pushAfterCloudWin)
+
+        val newerLocal = localSnapshot.copy(
+            favs = setOf(101, 303, 777),
+            libraryUpdatedAtMs = 9_000L
+        )
+        val (mergedLocalWins, pushAfterLocalWin) = CloudUserSyncRepository.mergeLibrarySnapshots(
+            local = newerLocal,
+            cloud = newerCloud
+        )
+        assertEquals(setOf(101, 303, 777), mergedLocalWins.favs)
+        assertEquals(listOf("col_revenge"), mergedLocalWins.collections.map { it.id })
+        assertTrue("Newer local offline edits must trigger cloud push-back", pushAfterLocalWin)
+
+        // Legacy pre-timestamp local vault (libraryUpdatedAtMs == 0L) merges additively with cloud
+        val legacyLocal = localSnapshot.copy(libraryUpdatedAtMs = 0L)
+        val (mergedLegacy, pushAfterLegacy) = CloudUserSyncRepository.mergeLibrarySnapshots(
+            local = legacyLocal,
+            cloud = newerCloud
+        )
+        assertTrue(mergedLegacy.collections.any { it.id == "col_revenge" })
+        assertTrue(mergedLegacy.collections.any { it.id == "col_cloud" })
+        assertTrue(pushAfterLegacy)
+
+        // 3. PersistedVaultState persists customCollections, offlineOnlyMode, and libraryUpdatedAtMs
+        val vaultRepo = com.aurastream.app.data.AuraRepository(context, accountKey = "test_v01284_vault_${System.nanoTime()}")
+        vaultRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                customCollections = localSnapshot.collections,
+                offlineOnlyMode = true,
+                libraryUpdatedAtMs = 9_876L
+            ),
+            commitNow = true
+        )
+        val reloadedVault = vaultRepo.loadVaultState(verifyOfflineFiles = false)
+        assertTrue(reloadedVault.offlineOnlyMode)
+        assertEquals(9_876L, reloadedVault.libraryUpdatedAtMs)
+        assertEquals(1, reloadedVault.customCollections.size)
+        assertEquals("Revenge Binges", reloadedVault.customCollections.first().name)
+
+        // 4. findWatchedOfflineEpisodeKeys selects completed/prior episodes and spares unwatched ones
+        val offlineEps = listOf(
+            com.aurastream.app.data.OfflineEpisode(101, 1, "Drama", "Ep 1", "", "file:///1.mp4", 10_000L, "HD", 1L),
+            com.aurastream.app.data.OfflineEpisode(101, 5, "Drama", "Ep 5", "", "file:///5.mp4", 10_000L, "HD", 2L),
+            com.aurastream.app.data.OfflineEpisode(101, 6, "Drama", "Ep 6", "", "file:///6.mp4", 10_000L, "HD", 3L),
+            com.aurastream.app.data.OfflineEpisode(202, 1, "Other", "Ep 1", "", "file:///o1.mp4", 10_000L, "HD", 4L)
+        )
+        val watched = com.aurastream.app.ui.findWatchedOfflineEpisodeKeys(
+            offlineEpisodes = offlineEps,
+            history = localSnapshot.history
+        )
+        assertEquals(
+            "Episodes < current (ep 1) and current >= 85% watched (ep 5 at 82/90) must be marked watched; unwatched ep 6 & 202:1 stay",
+            setOf(101 to 1, 101 to 5),
+            watched
+        )
+
+        // 5. Community card title formatter resolves live cached translations instead of "Chinese Article #XXXX"
+        val rawChinese = "霸道总裁的秘密婚礼"
+        com.aurastream.app.data.HybridDramaTranslator.putCached(
+            com.aurastream.app.data.TranslationFieldKind.TITLE,
+            rawChinese,
+            "The Billionaire's Secret Wedding"
+        )
+        val postWithPlaceholder = com.aurastream.app.data.PostItem(
+            id = 6024,
+            title = "Chinese Article #6024",
+            rawTitle = rawChinese,
+            desc = "",
+            content = "",
+            cover = "",
+            tags = emptyList(),
+            hot = 0
+        )
+        assertTrue(com.aurastream.app.ui.isCommunityPlaceholderTitle(postWithPlaceholder.title))
+        assertEquals(
+            "The Billionaire's Secret Wedding",
+            com.aurastream.app.ui.screens.formatCommunityCardTitle(postWithPlaceholder)
+        )
+    }
+
+    @Test
+    fun v01285_offlineBingeMultiSeriesRoutingAndDeletionSafeCloudMerge() {
+        // 1. Multi-series Play All Offline episode lookup matches BOTH videoId and episode number
+        val dramaA = com.aurastream.app.data.VideoCard(id = 1001, title = "Drama A", cover = "")
+        val dramaB = com.aurastream.app.data.VideoCard(id = 2002, title = "Drama B", cover = "")
+        val feedItems = listOf(dramaA, dramaA, dramaA, dramaB, dramaB, dramaB)
+        val epNums = listOf(1, 2, 3, 1, 2, 3)
+
+        assertEquals(
+            "Selecting Ep 2 on Drama B must resolve to index 4 (Drama B Ep 2), never index 1 (Drama A Ep 2)",
+            4,
+            com.aurastream.app.ui.findOfflineFeedEpisodePageIndex(feedItems, epNums, videoId = 2002, targetEp = 2)
+        )
+        assertEquals(
+            1,
+            com.aurastream.app.ui.findOfflineFeedEpisodePageIndex(feedItems, epNums, videoId = 1001, targetEp = 2)
+        )
+        assertEquals(
+            "Selecting an undownloaded episode must return -1",
+            -1,
+            com.aurastream.app.ui.findOfflineFeedEpisodePageIndex(feedItems, epNums, videoId = 2002, targetEp = 9)
+        )
+
+        // 2. Intentional offline deletion on newer local snapshot is NEVER resurrected by older cloud snapshot
+        val oldCloud = DecodedUserLibrary(
+            favs = setOf(1001, 2002),
+            collections = listOf(
+                DramaCollection(id = "col_keep", name = "Keep", videoIds = listOf(1001), createdAt = 1L, updatedAt = 1000L),
+                DramaCollection(id = "col_deleted", name = "Deleted Offline", videoIds = listOf(2002), createdAt = 2L, updatedAt = 1000L)
+            ),
+            libraryUpdatedAtMs = 5_000L
+        )
+        val localAfterOfflineDelete = DecodedUserLibrary(
+            favs = setOf(1001),
+            collections = listOf(
+                DramaCollection(id = "col_keep", name = "Keep", videoIds = listOf(1001), createdAt = 1L, updatedAt = 9000L)
+            ),
+            libraryUpdatedAtMs = 9_000L
+        )
+        val (merged, shouldPush) = CloudUserSyncRepository.mergeLibrarySnapshots(
+            local = localAfterOfflineDelete,
+            cloud = oldCloud
+        )
+        assertEquals(setOf(1001), merged.favs)
+        assertEquals(listOf("col_keep"), merged.collections.map { it.id })
+        assertTrue("Offline deletion must push updated state back to cloud", shouldPush)
+    }
+
+    @Test
+    fun v01286_adaptiveParallelCcPriorityClipboardKeysAndOfflineSafety() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        VoiceSubtitleEngine.resetForTesting()
+        VoiceSubtitleEngine.clearOnlineCache(ctx)
+        GeminiApiKeyPool.resetForTesting(ctx)
+        com.aurastream.app.data.OfflineMediaPipeline.resetForTesting()
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+
+            // 1. Single-pass short-drama threshold raised to 210s (3m 30s)
+            assertEquals(210_000L, EpisodeAudioExtractor.SINGLE_PASS_MAX_DURATION_MS)
+
+            // 2. Smart clipboard key extraction across raw text, cURL, and JSON with deduplication
+            val existingGemini = "AIzaSyExistingKey1234567890ABCDEFGHIJKLMN"
+            val newGemini = "AIzaSyFreshKey9876543210ZYXWVUTSRQPONML"
+            val newGroq = "gsk_FreshGroqWhisperKey1234567890ABCDEFGH"
+            val existingEntries = listOf(
+                com.aurastream.app.data.ApiKeyEntry(
+                    id = "existing_1",
+                    label = "Existing",
+                    maskedKey = GeminiApiKeyPool.maskApiKey(existingGemini),
+                    enabled = true,
+                    provider = com.aurastream.app.data.AiKeyProvider.GEMINI,
+                    status = com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE
+                )
+            )
+            val messyClipboard = """
+                curl "https://generativelanguage.googleapis.com/v1beta/models?key=$existingGemini" \
+                  -H "Authorization: Bearer $newGroq"
+                {"backup_key": "$newGemini", "repeat": "$newGroq"}
+            """.trimIndent()
+            val detected = GeminiApiKeyPool.extractNewCandidateKeysFromText(messyClipboard, existingEntries)
+            assertEquals(
+                "Clipboard scan must exclude already-saved keys, deduplicate repeats, and preserve new keys in order",
+                listOf(newGroq, newGemini),
+                detected
+            )
+
+            // 3. Adaptive 1..4x parallel CC worker calculation + immediate throttle fallback
+            fun makeActiveKey(idx: Int) = com.aurastream.app.data.ApiKeyEntry(
+                id = "k_$idx",
+                label = "Key $idx",
+                maskedKey = "AIza...00$idx",
+                enabled = true,
+                status = com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE
+            )
+            assertEquals(
+                1,
+                GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                    com.aurastream.app.data.ApiKeyPoolSnapshot(keys = emptyList())
+                )
+            )
+            assertEquals(
+                1,
+                GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                    com.aurastream.app.data.ApiKeyPoolSnapshot(keys = listOf(makeActiveKey(1)))
+                )
+            )
+            assertEquals(
+                2,
+                GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                    com.aurastream.app.data.ApiKeyPoolSnapshot(keys = (1..2).map(::makeActiveKey))
+                )
+            )
+            assertEquals(
+                3,
+                GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                    com.aurastream.app.data.ApiKeyPoolSnapshot(keys = (1..3).map(::makeActiveKey))
+                )
+            )
+            assertEquals(
+                4,
+                GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                    com.aurastream.app.data.ApiKeyPoolSnapshot(keys = (1..6).map(::makeActiveKey))
+                )
+            )
+            assertEquals(
+                "429 rate-limit throttling must immediately scale parallel CC workers down to 1",
+                1,
+                GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                    com.aurastream.app.data.ApiKeyPoolSnapshot(keys = (1..6).map(::makeActiveKey)),
+                    isRateLimitThrottled = true
+                )
+            )
+
+            // 4. Recent-series & Resume-EP priority sorting for offline CC backfill
+            val offlineQueue = listOf(
+                com.aurastream.app.data.OfflineEpisode(501, 1, "Older Series", "EP 1", "", "file:///501_1.mp4", 1_000L, "HD", 1_000L),
+                com.aurastream.app.data.OfflineEpisode(502, 1, "Active Series", "EP 1", "", "file:///502_1.mp4", 1_000L, "HD", 2_000L),
+                com.aurastream.app.data.OfflineEpisode(502, 2, "Active Series", "EP 2", "", "file:///502_2.mp4", 1_000L, "HD", 2_100L),
+                com.aurastream.app.data.OfflineEpisode(502, 3, "Active Series", "EP 3", "", "file:///502_3.mp4", 1_000L, "HD", 2_200L),
+                com.aurastream.app.data.OfflineEpisode(502, 4, "Active Series", "EP 4", "", "file:///502_4.mp4", 1_000L, "HD", 2_300L)
+            )
+            val watchHistory = listOf(
+                com.aurastream.app.data.WatchProgress(id = 502, title = "Active Series", cover = "", ep = 3, t = 25, dur = 90, at = 9_999L),
+                com.aurastream.app.data.WatchProgress(id = 501, title = "Older Series", cover = "", ep = 1, t = 10, dur = 90, at = 1_500L)
+            )
+            val sortedOrder = com.aurastream.app.data.OfflineMediaPipeline.sortEpisodesForOfflineCc(offlineQueue, watchHistory)
+                .map { it.videoId to it.epNum }
+            assertEquals(
+                "Active series Resume EP (502:3, 502:4) must precede earlier watched eps (502:1, 502:2), followed by older series",
+                listOf(502 to 3, 502 to 4, 502 to 1, 502 to 2, 501 to 1),
+                sortedOrder
+            )
+
+            // 5. Smart video frame sampling skips shared opening bumper
+            val longTsCandidates = com.aurastream.app.data.OfflineMediaPipeline.extractFrameTimestampCandidatesUs(90_000L)
+            assertTrue(
+                "First frame timestamp for 90s drama should sample well past intro (>= 10s)",
+                longTsCandidates.first() >= 10_000_000L
+            )
+            val tempHlsDir = File(ctx.cacheDir, "v01286_hls_frame_${System.nanoTime()}").apply { mkdirs() }
+            try {
+                repeat(8) { idx ->
+                    File(tempHlsDir, "seg_${idx.toString().padStart(2, '0')}.ts").writeBytes(ByteArray(8192) { 1 })
+                }
+                val chosenSeg = com.aurastream.app.data.OfflineMediaPipeline.findBestLocalMediaFileForFrame(
+                    "file://${File(tempHlsDir, "index.m3u8").absolutePath}",
+                    tempHlsDir
+                )
+                assertEquals("seg_02.ts", chosenSeg?.name)
+            } finally {
+                tempHlsDir.deleteRecursively()
+            }
+
+            // 6. OfflineMediaPipeline pause/resume & rate-limit backoff state transitions
+            assertFalse(com.aurastream.app.data.OfflineMediaPipeline.isPausedByUser.value)
+            assertTrue(com.aurastream.app.data.OfflineMediaPipeline.togglePausedByUser())
+            assertTrue(com.aurastream.app.data.OfflineMediaPipeline.isPausedByUser.value)
+            com.aurastream.app.data.OfflineMediaPipeline.setPausedByUser(false)
+            assertFalse(com.aurastream.app.data.OfflineMediaPipeline.isPausedByUser.value)
+            com.aurastream.app.data.OfflineMediaPipeline.recordRateLimitBackoff(15_000L)
+            assertEquals(1, com.aurastream.app.data.OfflineMediaPipeline.recommendedParallelCcWorkers.value)
+            com.aurastream.app.data.OfflineMediaPipeline.clearRateLimitBackoff()
+
+            // 7. VoiceSubtitleEngine foreground priority tracking and coalesced live progress listener streaming
+            assertFalse(VoiceSubtitleEngine.isForegroundCcActive())
+            val chunk0 = ExtractedAudioChunk(0, 2, 0L, 12_000L, "audio/mp4", ByteArray(128) { 1 })
+            val chunk1 = ExtractedAudioChunk(1, 2, 10_500L, 20_000L, "audio/mp4", ByteArray(128) { 2 })
+            val transcriberCalls = AtomicInteger(0)
+            val fgObservedUpdates = AtomicInteger(0)
+            var fgSawNonEmptyCues = false
+            VoiceSubtitleEngine.testAudioChunksOverride = { listOf(chunk0, chunk1) }
+            VoiceSubtitleEngine.testChunkTranscriberOverride = { chunk ->
+                transcriberCalls.incrementAndGet()
+                Thread.sleep(if (chunk.index == 0) 40L else 120L)
+                "Mandarin" to listOf(
+                    SubtitleCue(chunk.offsetMs + 200L, chunk.offsetMs + 1_800L, "Line ${chunk.index}")
+                )
+            }
+
+            val jobBg = async {
+                VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = ctx,
+                    videoId = 91286,
+                    epNum = 1,
+                    mediaUrl = "file:///fake_v01286.mp4",
+                    forceRegenerate = true,
+                    isForegroundPriority = false
+                )
+            }
+            delay(25L)
+            val jobFg = async {
+                VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = ctx,
+                    videoId = 91286,
+                    epNum = 1,
+                    mediaUrl = "file:///fake_v01286.mp4",
+                    forceRegenerate = false,
+                    isForegroundPriority = true
+                ) { track ->
+                    fgObservedUpdates.incrementAndGet()
+                    if (track.cues.isNotEmpty()) {
+                        fgSawNonEmptyCues = true
+                    }
+                }
+            }
+            delay(20L)
+            assertTrue("Foreground generation count should be active while running", VoiceSubtitleEngine.isForegroundCcActive())
+            val bgTrack = jobBg.await()
+            val fgTrack = jobFg.await()
+            assertFalse("Foreground count must cleanly decrement to zero after completion", VoiceSubtitleEngine.isForegroundCcActive())
+            assertEquals("Coalesced requests must transcribe the 2 chunks once total", 2, transcriberCalls.get())
+            assertEquals(2, bgTrack.cues.size)
+            assertEquals(2, fgTrack.cues.size)
+            assertTrue("Coalesced foreground listener must receive live progress updates", fgObservedUpdates.get() >= 2)
+            assertTrue("Coalesced foreground listener must receive non-empty cues", fgSawNonEmptyCues)
+        } finally {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.resetForTesting(ctx)
+            com.aurastream.app.data.OfflineMediaPipeline.resetForTesting()
         }
     }
 }

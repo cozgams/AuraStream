@@ -599,13 +599,23 @@ object BackgroundDownloadRunner {
             persistQueueStateBlocking(completedEpisode = completed)
             // Run permanent local thumbnail extraction AND parallel offline English CC generation
             // completely off the download worker slot so the next queued episode starts immediately.
+            val persisted = runCatching { repo.loadVaultState(verifyOfflineFiles = false) }.getOrNull()
+            val offlineOnly = persisted?.offlineOnlyMode == true
+            val effectiveWifiOnly = persisted?.wifiOnlyDownload ?: wifiOnly
+            val isOnline = runCatching {
+                repo.refreshNetworkStatusNow()
+                repo.isNetworkAvailable()
+            }.getOrDefault(false)
+            val allowCovers = isOnline && !offlineOnly
+            val allowAi = allowCovers && (!effectiveWifiOnly || repo.isOnWifi())
             OfflineMediaPipeline.enqueuePostDownload(
                 context = ctx,
                 accountKey = activeAccountKey,
                 offlineMediaRoot = repo.offlineMediaDir(),
                 episode = completed,
                 offlineEpisodeDir = targetDir,
-                allowAiGeneration = true
+                allowAiGeneration = allowAi,
+                allowNetworkForCovers = allowCovers
             )
             syncNotification(force = true)
         } catch (ce: CancellationException) {
@@ -712,10 +722,11 @@ object BackgroundDownloadRunner {
                         val repo = AuraRepository(finishedCtx, accountKey = finishedAccount)
                         val persisted = repo.loadVaultState(verifyOfflineFiles = false)
                         val missingCc = persisted.offlineEpisodes.filter { !it.hasOfflineSubtitles }
-                        if (missingCc.isNotEmpty()) {
+                        if (missingCc.isNotEmpty() && !persisted.offlineOnlyMode) {
                             repo.refreshNetworkStatusNow()
                             val isOnline = repo.isNetworkAvailable()
-                            val allowAi = isOnline && (!finishedWifiOnly || repo.isOnWifi())
+                            val effectiveWifiOnly = persisted.wifiOnlyDownload
+                            val allowAi = isOnline && (!effectiveWifiOnly || repo.isOnWifi())
                             OfflineMediaPipeline.backfillOfflineEpisodes(
                                 context = finishedCtx,
                                 accountKey = finishedAccount,
@@ -723,7 +734,8 @@ object BackgroundDownloadRunner {
                                 episodes = missingCc,
                                 allowNetworkForCovers = isOnline,
                                 allowParallelCc = true,
-                                allowAiGeneration = allowAi
+                                allowAiGeneration = allowAi,
+                                history = persisted.history
                             )
                         }
                     }

@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withPermit
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Emitted whenever a background parallel offline CC task completes so AuraViewModel
@@ -35,17 +36,31 @@ data class OfflineCcCompletedEvent(
     val track: EpisodeSubtitleTrack?
 )
 
+internal data class PendingOfflineCcTask(
+    val key: String,
+    val accountKey: String,
+    val videoId: Int,
+    val epNum: Int,
+    val localVideoUrl: String,
+    val offlineEpisodeDir: File,
+    val episodeLabel: String,
+    val allowAiGeneration: Boolean,
+    val downloadedAt: Long,
+    val enqueuedSeq: Long
+)
+
 /**
- * Process-scoped parallel post-download & offline media backfill engine.
+ * Process-scoped adaptive parallel post-download & offline media backfill engine.
  *
  * Runs completely decoupled from video download worker slots so:
  * 1. Downloading episode N+1 and generating offline English CC for episode N run in TRUE PARALLEL
  *    (both in foreground AuraViewModel and background BackgroundDownloadRunner).
  * 2. Every downloaded series and episode receives permanent local offline thumbnails
- *    (`offline_media/covers/series_<id>.img` + `<epDir>/thumb.jpg` extracted directly from the
- *    local video file via MediaMetadataRetriever) that render instantaneously even in Airplane Mode.
- * 3. Any downloaded episode missing English CC is automatically queued for background CC generation
- *    protected by DownloadForegroundService so Android never throttles or kills CC jobs after app exit.
+ *    (`offline_media/covers/series_<id>.img` + `<epDir>/thumb.jpg` sampled past shared drama
+ *    intro bumpers via MediaMetadataRetriever) that render instantaneously even in Airplane Mode.
+ * 3. Offline English CC scales dynamically (1x..4x workers) with healthy API keys, prioritizes
+ *    most-recent series and Resume EP first, automatically yields to active foreground player CC,
+ *    backs off cleanly on 429 limits, and supports instant Pause/Resume from Downloads.
  *
  * This App Created by AAA. All rights reserved.
  */
@@ -55,6 +70,9 @@ object OfflineMediaPipeline {
     private const val EPISODE_THUMB_FILE_NAME = "thumb.jpg"
     private const val MIN_VALID_IMAGE_BYTES = 128L
     private const val MAX_PARALLEL_CC_ATTEMPTS = 2
+    private const val MAX_PARALLEL_CC_WORKERS = 4
+    private const val DEFAULT_RATE_LIMIT_BACKOFF_MS = 25_000L
+    private const val FOREGROUND_YIELD_POLL_MS = 1_500L
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbScope = CoroutineScope(
@@ -62,15 +80,25 @@ object OfflineMediaPipeline {
     )
     @OptIn(ExperimentalCoroutinesApi::class)
     private val ccScope = CoroutineScope(
-        SupervisorJob() + Dispatchers.IO.limitedParallelism(2) + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+        SupervisorJob() + Dispatchers.IO.limitedParallelism(MAX_PARALLEL_CC_WORKERS) + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    )
+    private val schedulerScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
     )
 
     private val thumbSemaphore = Semaphore(permits = 2)
-    private val ccSemaphore = Semaphore(permits = 2)
+    private val queueLock = Any()
+    private val enqueueSeqCounter = AtomicLong(0L)
 
     private val inFlightThumbJobs = ConcurrentHashMap<String, Job>()
     private val inFlightCcJobs = ConcurrentHashMap<String, Job>()
+    private val pendingCcTasks = LinkedHashMap<String, PendingOfflineCcTask>()
     private val activeCcLabels = ConcurrentHashMap<String, String>()
+    private var historyByVideoSnapshot: Map<Int, WatchProgress> = emptyMap()
+    private var schedulerWakeJob: Job? = null
+
+    @Volatile
+    private var rateLimitBackoffUntilMs: Long = 0L
 
     @Volatile
     private var lastAppContext: Context? = null
@@ -87,8 +115,51 @@ object OfflineMediaPipeline {
     private val _ccCompletedEvents = MutableSharedFlow<OfflineCcCompletedEvent>(extraBufferCapacity = 64)
     val ccCompletedEvents: SharedFlow<OfflineCcCompletedEvent> = _ccCompletedEvents.asSharedFlow()
 
-    fun hasActiveCcTasks(): Boolean =
-        _activeCcKeys.value.isNotEmpty() || inFlightCcJobs.values.any { it.isActive }
+    private val _isPausedByUser = MutableStateFlow(false)
+    val isPausedByUser: StateFlow<Boolean> = _isPausedByUser.asStateFlow()
+
+    private val _isYieldingToForeground = MutableStateFlow(false)
+    val isYieldingToForeground: StateFlow<Boolean> = _isYieldingToForeground.asStateFlow()
+
+    private val _recommendedParallelCcWorkers = MutableStateFlow(
+        GeminiApiKeyPool.computeRecommendedParallelCcWorkers()
+    )
+    val recommendedParallelCcWorkers: StateFlow<Int> = _recommendedParallelCcWorkers.asStateFlow()
+
+    fun hasActiveCcTasks(): Boolean = synchronized(queueLock) {
+        inFlightCcJobs.values.any { it.isActive } || (!_isPausedByUser.value && pendingCcTasks.isNotEmpty())
+    }
+
+    fun togglePausedByUser(): Boolean {
+        val next = !_isPausedByUser.value
+        setPausedByUser(next)
+        return next
+    }
+
+    fun setPausedByUser(paused: Boolean) {
+        _isPausedByUser.value = paused
+        if (paused) {
+            _isYieldingToForeground.value = false
+        }
+        pumpCcScheduler()
+    }
+
+    fun recordRateLimitBackoff(durationMs: Long = DEFAULT_RATE_LIMIT_BACKOFF_MS) {
+        val targetUntil = System.currentTimeMillis() + durationMs.coerceIn(5_000L, 60_000L)
+        if (targetUntil > rateLimitBackoffUntilMs) {
+            rateLimitBackoffUntilMs = targetUntil
+        }
+        notifySchedulerStateChanged()
+    }
+
+    fun clearRateLimitBackoff() {
+        rateLimitBackoffUntilMs = 0L
+        notifySchedulerStateChanged()
+    }
+
+    fun notifySchedulerStateChanged() {
+        pumpCcScheduler()
+    }
 
     fun coversDir(offlineMediaRoot: File): File = File(offlineMediaRoot, COVERS_DIR_NAME)
 
@@ -164,6 +235,42 @@ object OfflineMediaPipeline {
     }
 
     /**
+     * Prioritizes offline episodes for background CC generation:
+     * 1. Most recently watched or downloaded series first (`max(history.at, max(downloadedAt))` desc).
+     * 2. Within each series, unwatched/current episodes starting from Resume EP ascending before
+     *    already-watched earlier episodes (or ascending from EP 1 when no watch history exists).
+     */
+    internal fun sortEpisodesForOfflineCc(
+        episodes: List<OfflineEpisode>,
+        history: List<WatchProgress>
+    ): List<OfflineEpisode> {
+        if (episodes.size <= 1) return episodes
+        val historyByVideo = history.associateBy { it.id }
+        val maxDownloadedAtByVideo = HashMap<Int, Long>()
+        episodes.forEach { ep ->
+            val prev = maxDownloadedAtByVideo[ep.videoId] ?: 0L
+            if (ep.downloadedAt > prev) {
+                maxDownloadedAtByVideo[ep.videoId] = ep.downloadedAt
+            }
+        }
+        fun seriesRecency(videoId: Int): Long {
+            val watchAt = historyByVideo[videoId]?.at ?: 0L
+            val dlAt = maxDownloadedAtByVideo[videoId] ?: 0L
+            return maxOf(watchAt, dlAt)
+        }
+        return episodes.sortedWith(
+            compareByDescending<OfflineEpisode> { seriesRecency(it.videoId) }
+                .thenByDescending { it.videoId }
+                .thenBy { ep ->
+                    val h = historyByVideo[ep.videoId]
+                    if (h == null || h.ep <= 1) 0 else if (ep.epNum >= h.ep) 0 else 1
+                }
+                .thenBy { it.epNum }
+                .thenByDescending { it.downloadedAt }
+        )
+    }
+
+    /**
      * Launches BOTH permanent local thumbnail capture/extraction AND parallel offline English CC
      * generation right after an episode finishes downloading — completely decoupled from download
      * worker slots so the next episode downloads at full speed simultaneously.
@@ -174,7 +281,8 @@ object OfflineMediaPipeline {
         offlineMediaRoot: File,
         episode: OfflineEpisode,
         offlineEpisodeDir: File,
-        allowAiGeneration: Boolean = true
+        allowAiGeneration: Boolean = true,
+        allowNetworkForCovers: Boolean = allowAiGeneration
     ) {
         val appCtx = context.applicationContext ?: context
         lastAppContext = appCtx
@@ -185,7 +293,7 @@ object OfflineMediaPipeline {
             localVideoUrl = episode.videoUrl,
             offlineEpisodeDir = offlineEpisodeDir,
             remoteCover = episode.cover,
-            allowNetwork = true
+            allowNetwork = allowNetworkForCovers
         )
         if (!episode.hasOfflineSubtitles) {
             enqueueParallelCc(
@@ -196,15 +304,16 @@ object OfflineMediaPipeline {
                 localVideoUrl = episode.videoUrl,
                 offlineEpisodeDir = offlineEpisodeDir,
                 episodeLabel = "${episode.title.ifBlank { "Episode" }} EP ${episode.epNum}",
-                allowAiGeneration = allowAiGeneration
+                allowAiGeneration = allowAiGeneration,
+                downloadedAt = episode.downloadedAt
             )
         }
     }
 
     /**
      * Automatically backfills missing local thumbnails (100% offline via video frame extraction
-     * or cover copy) and missing offline English CC (parallel queue) for already-downloaded episodes.
-     * Orders newest-downloaded episodes first so fresh downloads receive CC immediately.
+     * or cover copy) and missing offline English CC (adaptive parallel queue) for already-downloaded
+     * episodes, prioritizing most recent dramas and Resume EP first.
      */
     fun backfillOfflineEpisodes(
         context: Context,
@@ -213,12 +322,18 @@ object OfflineMediaPipeline {
         episodes: List<OfflineEpisode>,
         allowNetworkForCovers: Boolean,
         allowParallelCc: Boolean,
-        allowAiGeneration: Boolean = true
+        allowAiGeneration: Boolean = true,
+        history: List<WatchProgress> = emptyList()
     ) {
         if (episodes.isEmpty()) return
         val appCtx = context.applicationContext ?: context
         lastAppContext = appCtx
-        val prioritized = episodes.sortedByDescending { it.downloadedAt }
+        if (history.isNotEmpty()) {
+            synchronized(queueLock) {
+                historyByVideoSnapshot = history.associateBy { it.id }
+            }
+        }
+        val prioritized = sortEpisodesForOfflineCc(episodes, history)
         prioritized.forEach { ep ->
             val epDir = resolveEpisodeDir(offlineMediaRoot, ep.videoId, ep.epNum, ep.videoUrl) ?: return@forEach
             val needEpThumb = !episodeThumbFile(epDir).let { it.isFile && it.length() >= MIN_VALID_IMAGE_BYTES }
@@ -243,7 +358,8 @@ object OfflineMediaPipeline {
                     localVideoUrl = ep.videoUrl,
                     offlineEpisodeDir = epDir,
                     episodeLabel = "${ep.title.ifBlank { "Episode" }} EP ${ep.epNum}",
-                    allowAiGeneration = allowAiGeneration
+                    allowAiGeneration = allowAiGeneration,
+                    downloadedAt = ep.downloadedAt
                 )
             }
         }
@@ -339,11 +455,20 @@ object OfflineMediaPipeline {
         }
     }
 
-    private fun syncForegroundCcState(context: Context?) {
-        val ctx = context ?: lastAppContext ?: return
-        val activeKeys = _activeCcKeys.value
-        val label = activeKeys.firstOrNull()?.let { activeCcLabels[it] }.orEmpty()
-        DownloadForegroundService.syncParallelCc(ctx, activeKeys.size, label)
+    private fun refreshActiveCcKeysAndNotification(context: Context?) {
+        val ctx = context ?: lastAppContext
+        val mergedKeys = synchronized(queueLock) {
+            LinkedHashSet<String>(inFlightCcJobs.size + pendingCcTasks.size).apply {
+                addAll(inFlightCcJobs.keys)
+                addAll(pendingCcTasks.keys)
+            }
+        }
+        _activeCcKeys.value = mergedKeys
+        if (ctx != null) {
+            val activeCount = if (_isPausedByUser.value) 0 else mergedKeys.size
+            val label = mergedKeys.firstOrNull()?.let { activeCcLabels[it] }.orEmpty()
+            DownloadForegroundService.syncParallelCc(ctx, activeCount, label)
+        }
     }
 
     fun enqueueParallelCc(
@@ -354,104 +479,197 @@ object OfflineMediaPipeline {
         localVideoUrl: String,
         offlineEpisodeDir: File,
         episodeLabel: String = "Episode $epNum",
-        allowAiGeneration: Boolean = true
+        allowAiGeneration: Boolean = true,
+        downloadedAt: Long = 0L
     ) {
         val key = "$videoId:$epNum"
-        if (inFlightCcJobs[key]?.isActive == true) return
         val appCtx = context.applicationContext ?: context
         lastAppContext = appCtx
+        synchronized(queueLock) {
+            if (inFlightCcJobs[key]?.isActive == true) return
+            val existingPending = pendingCcTasks[key]
+            val seq = existingPending?.enqueuedSeq ?: enqueueSeqCounter.incrementAndGet()
+            pendingCcTasks[key] = PendingOfflineCcTask(
+                key = key,
+                accountKey = accountKey,
+                videoId = videoId,
+                epNum = epNum,
+                localVideoUrl = localVideoUrl,
+                offlineEpisodeDir = offlineEpisodeDir,
+                episodeLabel = episodeLabel,
+                allowAiGeneration = allowAiGeneration || (existingPending?.allowAiGeneration == true && allowAiGeneration),
+                downloadedAt = maxOf(downloadedAt, existingPending?.downloadedAt ?: 0L),
+                enqueuedSeq = seq
+            )
+            activeCcLabels[key] = episodeLabel
+            _failedCcErrors.update { it - key }
+        }
+        refreshActiveCcKeysAndNotification(appCtx)
+        pumpCcScheduler()
+    }
+
+    private fun sortPendingTasksLocked(): List<PendingOfflineCcTask> {
+        if (pendingCcTasks.size <= 1) return pendingCcTasks.values.toList()
+        val maxDlByVideo = HashMap<Int, Long>()
+        pendingCcTasks.values.forEach { t ->
+            val prev = maxDlByVideo[t.videoId] ?: 0L
+            if (t.downloadedAt > prev) maxDlByVideo[t.videoId] = t.downloadedAt
+        }
+        fun seriesRecency(videoId: Int): Long {
+            val watchAt = historyByVideoSnapshot[videoId]?.at ?: 0L
+            val dlAt = maxDlByVideo[videoId] ?: 0L
+            return maxOf(watchAt, dlAt)
+        }
+        return pendingCcTasks.values.sortedWith(
+            compareByDescending<PendingOfflineCcTask> { seriesRecency(it.videoId) }
+                .thenByDescending { it.videoId }
+                .thenBy { task ->
+                    val h = historyByVideoSnapshot[task.videoId]
+                    if (h == null || h.ep <= 1) 0 else if (task.epNum >= h.ep) 0 else 1
+                }
+                .thenBy { it.epNum }
+                .thenBy { it.enqueuedSeq }
+        )
+    }
+
+    private fun pumpCcScheduler() {
+        val ctx = lastAppContext
+        val toLaunch = mutableListOf<PendingOfflineCcTask>()
+        var wakeDelayMs: Long? = null
+
+        synchronized(queueLock) {
+            val now = System.currentTimeMillis()
+            val throttling = now < rateLimitBackoffUntilMs
+            val paused = _isPausedByUser.value
+            val foregroundActive = VoiceSubtitleEngine.isForegroundCcActive()
+            val recommended = GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
+                isRateLimitThrottled = throttling
+            )
+            _recommendedParallelCcWorkers.value = recommended
+            val hasWork = pendingCcTasks.isNotEmpty() || inFlightCcJobs.isNotEmpty()
+            _isYieldingToForeground.value = !paused && foregroundActive && hasWork
+
+            val targetWorkers = when {
+                paused -> 0
+                foregroundActive -> 0
+                else -> recommended
+            }
+
+            if (targetWorkers > 0 && pendingCcTasks.isNotEmpty() && inFlightCcJobs.size < targetWorkers) {
+                val sorted = sortPendingTasksLocked()
+                for (task in sorted) {
+                    if (inFlightCcJobs.size + toLaunch.size >= targetWorkers) break
+                    if (inFlightCcJobs[task.key]?.isActive == true) {
+                        pendingCcTasks.remove(task.key)
+                        continue
+                    }
+                    pendingCcTasks.remove(task.key)
+                    toLaunch.add(task)
+                }
+            }
+
+            if (!paused && pendingCcTasks.isNotEmpty() && toLaunch.isEmpty()) {
+                wakeDelayMs = when {
+                    foregroundActive -> FOREGROUND_YIELD_POLL_MS
+                    throttling -> (rateLimitBackoffUntilMs - now).coerceIn(1_000L, 26_000L)
+                    else -> null
+                }
+            }
+        }
+
+        toLaunch.forEach { task ->
+            launchCcWorker(task, ctx)
+        }
+        refreshActiveCcKeysAndNotification(ctx)
+
+        schedulerWakeJob?.cancel()
+        if (wakeDelayMs != null) {
+            schedulerWakeJob = schedulerScope.launch {
+                delay(wakeDelayMs!!)
+                pumpCcScheduler()
+            }
+        }
+    }
+
+    private fun launchCcWorker(task: PendingOfflineCcTask, context: Context?) {
+        val appCtx = context ?: lastAppContext ?: return
+        val key = task.key
         lateinit var job: Job
         job = ccScope.launch(start = CoroutineStart.LAZY) {
-            activeCcLabels[key] = episodeLabel
-            _activeCcKeys.update { it + key }
-            _failedCcErrors.update { it - key }
-            syncForegroundCcState(appCtx)
             try {
-                ccSemaphore.withPermit {
-                    if (!offlineEpisodeDir.isDirectory) return@withPermit
-                    val offlineFile = VoiceSubtitleEngine.offlineSubtitleFile(offlineEpisodeDir)
+                if (!task.offlineEpisodeDir.isDirectory) return@launch
+                val offlineFile = VoiceSubtitleEngine.offlineSubtitleFile(task.offlineEpisodeDir)
 
-                    // Fast path 1: Already saved inside offline episode folder
-                    if (offlineFile.isFile && offlineFile.length() > 12L) {
-                        val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, videoId, epNum, offlineEpisodeDir)
-                        persistOfflineCcFlag(appCtx, accountKey, videoId, epNum)
-                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(videoId, epNum, loaded))
-                        return@withPermit
+                // Fast path 1: Already saved inside offline episode folder (0 network)
+                if (offlineFile.isFile && offlineFile.length() > 12L) {
+                    val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)
+                    persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
+                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded))
+                    return@launch
+                }
+
+                // Fast path 2: Already exists in local app CC cache -> instant offline copy (0 network)
+                if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)) {
+                    val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)
+                    persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
+                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded))
+                    return@launch
+                }
+
+                if (!task.allowAiGeneration || _isPausedByUser.value) return@launch
+
+                val repo = AuraRepository(appCtx, accountKey = task.accountKey)
+                repo.refreshNetworkStatusNow()
+                if (!repo.isNetworkAvailable()) return@launch
+
+                // Ensure Firebase App Check is installed before any background AI subtitle call
+                ensureAppCheckConfigured(appCtx)
+
+                if (GeminiApiKeyPool.currentIsPublicEdition() &&
+                    VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                    !GeminiApiKeyPool.hasVerifiedLiveKeys()
+                ) {
+                    return@launch
+                }
+
+                // Full parallel generation directly from the local downloaded video file with
+                // bounded retry for transient network / reCAPTCHA / server hiccups.
+                var lastErr: String? = null
+                for (attempt in 1..MAX_PARALLEL_CC_ATTEMPTS) {
+                    val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                        context = appCtx,
+                        videoId = task.videoId,
+                        epNum = task.epNum,
+                        mediaUrl = task.localVideoUrl,
+                        offlineEpisodeDir = task.offlineEpisodeDir,
+                        forceRegenerate = false,
+                        isForegroundPriority = false
+                    )
+                    if (generatedTrack.cues.isNotEmpty() && offlineFile.isFile && offlineFile.length() > 12L) {
+                        persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
+                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, generatedTrack))
+                        lastErr = null
+                        break
                     }
-
-                    // Fast path 2: Already exists in local app CC cache -> instant offline copy (0 network)
-                    if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, videoId, epNum, offlineEpisodeDir)) {
-                        val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, videoId, epNum, offlineEpisodeDir)
-                        persistOfflineCcFlag(appCtx, accountKey, videoId, epNum)
-                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(videoId, epNum, loaded))
-                        return@withPermit
-                    }
-
-                    val repo = AuraRepository(appCtx, accountKey = accountKey)
-                    repo.refreshNetworkStatusNow()
-                    if (!repo.isNetworkAvailable()) return@withPermit
-
-                    // Ensure Firebase App Check is installed before any background cloud/AI subtitle call
-                    ensureAppCheckConfigured(appCtx)
-
-                    // Fast path 3: Shared Firebase cloud CC archive (free, zero AI key required)
-                    val cloudTrack = try {
-                        VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                            context = appCtx,
-                            videoId = videoId,
-                            epNum = epNum,
-                            offlineEpisodeDir = offlineEpisodeDir
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    if (cloudTrack != null && cloudTrack.cues.isNotEmpty() && offlineFile.isFile && offlineFile.length() > 12L) {
-                        persistOfflineCcFlag(appCtx, accountKey, videoId, epNum)
-                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(videoId, epNum, cloudTrack))
-                        return@withPermit
-                    }
-
-                    if (!allowAiGeneration) return@withPermit
-                    if (GeminiApiKeyPool.currentIsPublicEdition() &&
-                        VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
-                        !GeminiApiKeyPool.hasVerifiedLiveKeys()
+                    lastErr = generatedTrack.errorMessage
+                    if (!lastErr.isNullOrBlank() &&
+                        (lastErr.contains("429") ||
+                            lastErr.contains("quota", ignoreCase = true) ||
+                            lastErr.contains("rate limit", ignoreCase = true))
                     ) {
-                        return@withPermit
+                        recordRateLimitBackoff()
                     }
-
-                    // Full parallel generation directly from the local downloaded video file with
-                    // bounded retry for transient network / reCAPTCHA / server hiccups.
-                    var lastErr: String? = null
-                    for (attempt in 1..MAX_PARALLEL_CC_ATTEMPTS) {
-                        val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
-                            context = appCtx,
-                            videoId = videoId,
-                            epNum = epNum,
-                            mediaUrl = localVideoUrl,
-                            offlineEpisodeDir = offlineEpisodeDir,
-                            forceRegenerate = false
-                        )
-                        if (generatedTrack.cues.isNotEmpty() && offlineFile.isFile && offlineFile.length() > 12L) {
-                            persistOfflineCcFlag(appCtx, accountKey, videoId, epNum)
-                            _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(videoId, epNum, generatedTrack))
-                            lastErr = null
-                            break
-                        }
-                        lastErr = generatedTrack.errorMessage
-                        val shouldRetry = attempt < MAX_PARALLEL_CC_ATTEMPTS &&
-                            !lastErr.isNullOrBlank() &&
-                            !lastErr.contains("Public Edition needs", ignoreCase = true) &&
-                            !lastErr.contains("API key is invalid", ignoreCase = true) &&
-                            !lastErr.contains("Could not decode this episode's audio", ignoreCase = true) &&
-                            !lastErr.contains("Voice CC App Check failed", ignoreCase = true)
-                        if (!shouldRetry) break
-                        delay(3_500L * attempt)
-                    }
-                    if (!lastErr.isNullOrBlank()) {
-                        _failedCcErrors.update { it + (key to lastErr) }
-                    }
+                    val shouldRetry = attempt < MAX_PARALLEL_CC_ATTEMPTS &&
+                        !lastErr.isNullOrBlank() &&
+                        !lastErr.contains("Public Edition needs", ignoreCase = true) &&
+                        !lastErr.contains("API key is invalid", ignoreCase = true) &&
+                        !lastErr.contains("Could not decode this episode's audio", ignoreCase = true) &&
+                        !lastErr.contains("Voice CC App Check failed", ignoreCase = true)
+                    if (!shouldRetry) break
+                    delay(3_500L * attempt)
+                }
+                if (!lastErr.isNullOrBlank()) {
+                    _failedCcErrors.update { it + (key to lastErr) }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -461,11 +679,15 @@ object OfflineMediaPipeline {
                     _failedCcErrors.update { it + (key to msg) }
                 }
             } finally {
-                if (inFlightCcJobs.remove(key, job)) {
-                    _activeCcKeys.update { it - key }
-                    activeCcLabels.remove(key)
-                    syncForegroundCcState(appCtx)
+                val removed = inFlightCcJobs.remove(key, job)
+                if (removed) {
+                    val stillPending = synchronized(queueLock) { pendingCcTasks.containsKey(key) }
+                    if (!stillPending) {
+                        activeCcLabels.remove(key)
+                    }
                 }
+                refreshActiveCcKeysAndNotification(appCtx)
+                pumpCcScheduler()
             }
         }
         val prev = inFlightCcJobs.putIfAbsent(key, job)
@@ -484,29 +706,38 @@ object OfflineMediaPipeline {
     }
 
     fun cancelForKeys(keys: Set<String>) {
-        keys.forEach { key ->
-            inFlightThumbJobs.remove(key)?.cancel()
-            inFlightCcJobs.remove(key)?.cancel()
-            activeCcLabels.remove(key)
+        if (keys.isEmpty()) return
+        synchronized(queueLock) {
+            keys.forEach { key ->
+                pendingCcTasks.remove(key)
+                inFlightThumbJobs.remove(key)?.cancel()
+                inFlightCcJobs.remove(key)?.cancel()
+                activeCcLabels.remove(key)
+            }
         }
-        if (keys.isNotEmpty()) {
-            _activeCcKeys.update { it - keys }
-            _failedCcErrors.update { it - keys }
-            syncForegroundCcState(null)
-        }
+        _failedCcErrors.update { it - keys }
+        refreshActiveCcKeysAndNotification(null)
+        pumpCcScheduler()
     }
 
     fun cancelAll() {
         val thumbJobs = inFlightThumbJobs.values.toList()
         inFlightThumbJobs.clear()
-        val ccJobs = inFlightCcJobs.values.toList()
-        inFlightCcJobs.clear()
+        val ccJobs: List<Job>
+        synchronized(queueLock) {
+            pendingCcTasks.clear()
+            ccJobs = inFlightCcJobs.values.toList()
+            inFlightCcJobs.clear()
+            schedulerWakeJob?.cancel()
+            schedulerWakeJob = null
+        }
         activeCcLabels.clear()
         thumbJobs.forEach { it.cancel() }
         ccJobs.forEach { it.cancel() }
+        _isYieldingToForeground.value = false
         _activeCcKeys.value = emptySet()
         _failedCcErrors.value = emptyMap()
-        syncForegroundCcState(null)
+        refreshActiveCcKeysAndNotification(null)
     }
 
     fun deleteSeriesCover(offlineMediaRoot: File, videoId: Int) {
@@ -560,8 +791,26 @@ object OfflineMediaPipeline {
             }
             ?.sortedBy { it.name }
             .orEmpty()
-        // Pick segment #2 when available (segment #0 is often black fade-in / logo bumper)
+        // Pick ~25% into the segment list for multi-segment HLS folders so shared opening bumpers never repeat
+        if (candidates.size >= 4) {
+            val targetIdx = (candidates.size / 4).coerceIn(2, candidates.lastIndex)
+            return candidates[targetIdx]
+        }
         return candidates.getOrNull(1) ?: candidates.firstOrNull()
+    }
+
+    internal fun extractFrameTimestampCandidatesUs(durationMs: Long): List<Long> {
+        val list = mutableListOf<Long>()
+        if (durationMs > 8_000L) {
+            // Sample ~25% into the episode (clamped 5s..18s) to skip shared intro title cards
+            val smartMs = (durationMs * 0.25).toLong().coerceIn(5_000L, 18_000L)
+            list.add(smartMs * 1_000L)
+        }
+        list.add(4_500_000L)
+        list.add(2_500_000L)
+        list.add(500_000L)
+        list.add(0L)
+        return list.distinct()
     }
 
     private fun extractVideoFrameJpeg(localVideoUrl: String, offlineEpisodeDir: File): ByteArray? {
@@ -569,12 +818,21 @@ object OfflineMediaPipeline {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(mediaFile.absolutePath)
-            val rawFrame = retriever.getFrameAtTime(2_500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime(0L)
-                ?: return null
+            val durationMs = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            }.getOrDefault(0L)
+            val candidatesUs = extractFrameTimestampCandidatesUs(durationMs)
+            var rawFrame: Bitmap? = null
+            for (tsUs in candidatesUs) {
+                rawFrame = runCatching {
+                    if (tsUs == 0L) retriever.getFrameAtTime(0L)
+                    else retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }.getOrNull()
+                if (rawFrame != null) break
+            }
+            val bitmap = rawFrame ?: return null
             try {
-                val scaled = scaleBitmapDown(rawFrame, maxDim = 480)
+                val scaled = scaleBitmapDown(bitmap, maxDim = 480)
                 try {
                     val out = ByteArrayOutputStream(32 * 1024)
                     if (scaled.compress(Bitmap.CompressFormat.JPEG, 84, out)) {
@@ -583,10 +841,10 @@ object OfflineMediaPipeline {
                         null
                     }
                 } finally {
-                    if (scaled !== rawFrame && !scaled.isRecycled) scaled.recycle()
+                    if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
                 }
             } finally {
-                if (!rawFrame.isRecycled) rawFrame.recycle()
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         } catch (_: Throwable) {
             null
@@ -630,5 +888,16 @@ object OfflineMediaPipeline {
                 throw t
             }
         }.getOrDefault(false)
+    }
+
+    internal fun resetForTesting() {
+        cancelAll()
+        synchronized(queueLock) {
+            historyByVideoSnapshot = emptyMap()
+            rateLimitBackoffUntilMs = 0L
+        }
+        _isPausedByUser.value = false
+        _isYieldingToForeground.value = false
+        _recommendedParallelCcWorkers.value = GeminiApiKeyPool.computeRecommendedParallelCcWorkers()
     }
 }

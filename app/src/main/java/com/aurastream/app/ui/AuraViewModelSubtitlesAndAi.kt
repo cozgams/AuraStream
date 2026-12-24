@@ -4,12 +4,12 @@ import androidx.lifecycle.viewModelScope
 import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
-import com.aurastream.app.data.CloudSubtitleRepository
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.OfflineEpisode
+import com.aurastream.app.data.OfflineMediaPipeline
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.data.runSuspendCatching
 import kotlinx.coroutines.CancellationException
@@ -103,6 +103,7 @@ internal fun AuraViewModel.addGeminiApiKeysImpl(rawInput: String, label: String 
             if (totalAdded > 0) {
                 markOnboardingSeenLocally(ctx)
                 clearErrorOnlySubtitleTracks()
+                OfflineMediaPipeline.notifySchedulerStateChanged()
                 syncAllLocalKeysToCloudIfSignedIn()
                 scheduleCloudSettingsSync()
             }
@@ -149,6 +150,7 @@ internal fun AuraViewModel.addGeminiApiKeysImpl(rawInput: String, label: String 
 internal fun AuraViewModel.removeGeminiApiKeyImpl(keyId: String) {
     val ctx = repository.appContext ?: return
     GeminiApiKeyPool.removeKey(ctx, keyId)
+    OfflineMediaPipeline.notifySchedulerStateChanged()
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
     val repo = cloudSyncRepo
     if (uid != null && repo != null) {
@@ -163,6 +165,7 @@ internal fun AuraViewModel.removeGeminiApiKeyImpl(keyId: String) {
 internal fun AuraViewModel.setGeminiApiKeyEnabledImpl(keyId: String, enabled: Boolean) {
     val ctx = repository.appContext ?: return
     GeminiApiKeyPool.setKeyEnabled(ctx, keyId, enabled)
+    OfflineMediaPipeline.notifySchedulerStateChanged()
     if (enabled) {
         clearErrorOnlySubtitleTracks()
     } else {
@@ -174,6 +177,7 @@ internal fun AuraViewModel.setGeminiApiKeyEnabledImpl(keyId: String, enabled: Bo
 internal fun AuraViewModel.setApiKeyRoutingModeImpl(mode: ApiKeyRoutingMode) {
     val ctx = repository.appContext ?: return
     GeminiApiKeyPool.setRoutingMode(ctx, mode)
+    OfflineMediaPipeline.notifySchedulerStateChanged()
     scheduleCloudSettingsSync()
     showToast("AI routing set to ${mode.label}")
 }
@@ -227,6 +231,7 @@ internal fun AuraViewModel.testAllGeminiApiKeysImpl() {
 
 internal fun AuraViewModel.clearGeminiApiKeyCooldownsImpl() {
     GeminiApiKeyPool.clearAllCooldowns()
+    OfflineMediaPipeline.clearRateLimitBackoff()
     clearErrorOnlySubtitleTracks()
     showToast("Cleared API key cooldowns")
 }
@@ -236,6 +241,7 @@ internal fun AuraViewModel.removeInvalidGeminiApiKeysImpl() {
     val beforeIds = GeminiApiKeyPool.stateFlow.value.keys.map { it.id }.toSet()
     val removed = GeminiApiKeyPool.removeInvalidKeys(ctx)
     if (removed > 0) {
+        OfflineMediaPipeline.notifySchedulerStateChanged()
         val afterIds = GeminiApiKeyPool.stateFlow.value.keys.map { it.id }.toSet()
         val deletedIds = beforeIds - afterIds
         val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
@@ -376,6 +382,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
         activeJob.cancel()
     }
     if (forceRegenerate && !effectiveRetryMissingOnly) {
+        autoRecoveredPartialSubtitleKeys.remove(key)
         val immediateLoading = EpisodeSubtitleTrack(
             videoId = videoId,
             epNum = epNum,
@@ -409,7 +416,6 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     _uiState.update { st ->
                         st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
                     }
-                    syncTrackToFirebaseSilentlyIfNeeded(appCtx, videoId, epNum, cachedTrack)
                     scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
                     return@launch
                 }
@@ -421,31 +427,11 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     isGenerating = false,
                     errorMessage = "Connect to internet to generate English CC for this episode."
                 )
-                _uiState.update { st ->
-                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
-                }
-                return@launch
-            }
-            // Check Tier 2 Shared Cloud Subtitle Cache BEFORE requiring a Public Edition API key
-            // so signed-in users get instant free captions whenever any user already generated them.
-            if (!forceRegenerate && !effectiveRetryMissingOnly) {
-                val cloudTrack = VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                    context = appCtx,
-                    videoId = videoId,
-                    epNum = epNum,
-                    offlineEpisodeDir = offlineDir
-                )
-                if (cloudTrack != null) {
-                    if (offlineDir != null && cloudTrack.isFromOfflineBundle) {
-                        markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
-                    }
                     _uiState.update { st ->
-                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cloudTrack, 24))
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
                     }
-                    scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
                     return@launch
                 }
-            }
             if (GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
                 if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
                     val hasUntested = GeminiApiKeyPool.stateFlow.value.keys.any {
@@ -476,19 +462,44 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 headers = headers,
                 offlineEpisodeDir = offlineDir,
                 forceRegenerate = forceRegenerate,
-                retryMissingOnly = effectiveRetryMissingOnly
+                retryMissingOnly = effectiveRetryMissingOnly,
+                isForegroundPriority = true
             ) { progressTrack ->
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
                 }
             }
+            var finalTrack = resultTrack
+            if (!effectiveRetryMissingOnly &&
+                finalTrack.isPartial &&
+                finalTrack.missingChunkIndices.isNotEmpty() &&
+                repository.isNetworkAvailable() &&
+                !_uiState.value.offlineOnlyMode &&
+                autoRecoveredPartialSubtitleKeys.add(key)
+            ) {
+                finalTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = appCtx,
+                    videoId = videoId,
+                    epNum = epNum,
+                    mediaUrl = cleanUrl,
+                    headers = headers,
+                    offlineEpisodeDir = offlineDir,
+                    forceRegenerate = false,
+                    retryMissingOnly = true,
+                    isForegroundPriority = true
+                ) { progressTrack ->
+                    _uiState.update { st ->
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
+                    }
+                }
+            }
             if (offlineDir != null &&
-                resultTrack.cues.isNotEmpty() &&
+                finalTrack.cues.isNotEmpty() &&
                 VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).let { it.exists() && it.length() > 12L }
             ) {
                 markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
             }
-            if (resultTrack.cues.isNotEmpty() && !resultTrack.isPartial) {
+            if (finalTrack.cues.isNotEmpty() && !finalTrack.isPartial) {
                 scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
             }
         } catch (ce: CancellationException) {
@@ -540,8 +551,8 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
 }
 
 /**
- * Instant, zero-AI-cost background prefetch that checks durable local storage and Firebase
- * Firestore (`/shared_subtitles/{videoId}_{epNum}_en`) BEFORE playback URLs finish loading
+ * Instant, zero-AI-cost background prefetch that checks durable local storage
+ * (`filesDir/aura_subtitles` and offline episode folders) BEFORE playback URLs finish loading
  * or before the user swipes to the next video in the feed.
  */
 internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
@@ -560,7 +571,6 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
         _uiState.update { st ->
             st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, memTrack, 24))
         }
-        syncTrackToFirebaseSilentlyIfNeeded(appCtx, videoId, epNum, memTrack)
         return
     }
     if (!prefetchingSubtitleKeys.add(key)) return
@@ -578,23 +588,6 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, localTrack, 24))
                 }
-                syncTrackToFirebaseSilentlyIfNeeded(appCtx, videoId, epNum, localTrack)
-                return@launch
-            }
-            if (!repository.isNetworkAvailable()) return@launch
-            val cloudTrack = VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                context = appCtx,
-                videoId = videoId,
-                epNum = epNum,
-                offlineEpisodeDir = offlineDir
-            )
-            if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
-                if (offlineDir != null && cloudTrack.isFromOfflineBundle) {
-                    markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
-                }
-                _uiState.update { st ->
-                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cloudTrack, 24))
-                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -605,36 +598,11 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
     }
 }
 
-private fun AuraViewModel.syncTrackToFirebaseSilentlyIfNeeded(
-    appCtx: android.content.Context,
-    videoId: Int,
-    epNum: Int,
-    track: EpisodeSubtitleTrack
-) {
-    if (track.cues.isEmpty() || track.isPartial) return
-    if (authMode != AuthMode.GOOGLE || activeFirebaseUid.isNullOrBlank()) return
-    if (CloudSubtitleRepository.isConfirmedInCloud(appCtx, videoId, epNum)) return
-    if (!repository.isNetworkAvailable()) return
-    val cuesSnapshot = track.cues.toList()
-    val detectedLang = track.detectedLanguage
-    viewModelScope.launch(Dispatchers.IO) {
-        runCatching {
-            CloudSubtitleRepository.uploadSharedSubtitleDetailed(
-                context = appCtx,
-                videoId = videoId,
-                epNum = epNum,
-                detectedLanguage = detectedLang,
-                cues = cuesSnapshot
-            )
-        }
-    }
-}
-
 /**
- * Quietly pre-fetches from Firebase or pre-generates English AI CC for the upcoming episode
- * (epNum + 1, or the next Home feed drama in 1-EP mode / on the final episode) after a fast
- * 2-second settle delay so rapid feed swipes never waste AI quota while normal watching gets
- * instant 0ms captions and automatically populates Firebase Firestore in the background.
+ * Quietly pre-generates English AI CC for the upcoming episode (epNum + 1, or the next Home feed
+ * drama in 1-EP mode / on the final episode) after a fast 2-second settle delay and saves it to
+ * durable local storage so rapid feed swipes never waste AI quota while normal watching gets
+ * instant 0ms captions.
  */
 internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
     videoId: Int,
@@ -642,7 +610,7 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
 ) {
     val appCtx = repository.appContext ?: return
     val state = _uiState.value
-    if (!state.ccEnabled || !state.nextEpisodePreload) return
+    if (!state.ccEnabled || !state.nextEpisodePreload || state.offlineOnlyMode) return
 
     val knownTotalEps = maxOf(
         state.knownVideos[videoId]?.episodeCount ?: 0,
@@ -673,7 +641,7 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
             // Short 2s settle window so fast swipes cancel cleanly while normal viewing starts immediately
             delay(2_000L)
             val liveState = _uiState.value
-            if (!liveState.ccEnabled || !liveState.nextEpisodePreload) return@launch
+            if (!liveState.ccEnabled || !liveState.nextEpisodePreload || liveState.offlineOnlyMode) return@launch
             if (!repository.isNetworkAvailable()) return@launch
             val nextOfflineDir = resolveOfflineEpisodeDir(targetVideoId, targetEpNum)
             val alreadyCached = VoiceSubtitleEngine.loadCachedSubtitles(
@@ -685,22 +653,6 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
             if (alreadyCached != null && alreadyCached.cues.isNotEmpty()) {
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, alreadyCached, 24))
-                }
-                syncTrackToFirebaseSilentlyIfNeeded(appCtx, targetVideoId, targetEpNum, alreadyCached)
-                return@launch
-            }
-            val cloudNextTrack = VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                context = appCtx,
-                videoId = targetVideoId,
-                epNum = targetEpNum,
-                offlineEpisodeDir = nextOfflineDir
-            )
-            if (cloudNextTrack != null) {
-                _uiState.update { st ->
-                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, cloudNextTrack, 24))
-                }
-                if (nextOfflineDir != null && cloudNextTrack.isFromOfflineBundle) {
-                    markOfflineEpisodeHasSubtitlesImpl(targetVideoId, targetEpNum)
                 }
                 return@launch
             }
@@ -810,6 +762,10 @@ internal fun AuraViewModel.generateOfflineSubtitlesForEpisodeImpl(episode: Offli
             showToast("Saved offline English CC for EP ${episode.epNum}")
             return@launch
         }
+        if (_uiState.value.offlineOnlyMode) {
+            showToast("Offline-Only Mode is active · Turn it off to generate new CC")
+            return@launch
+        }
         if (!repository.isNetworkAvailable()) {
             showToast("Connect to internet to generate offline CC")
             return@launch
@@ -858,6 +814,17 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
             return@launch
         }
 
+        if (_uiState.value.offlineOnlyMode) {
+            computeAndPublishCacheBreakdown(appCtx)
+            val msg = if (copiedFromCache > 0) {
+                "Saved $copiedFromCache cached CC · Turn off Offline-Only Mode to generate remaining ${needGeneration.size}"
+            } else {
+                "Offline-Only Mode is active · Turn it off to generate new CC"
+            }
+            showToast(msg)
+            return@launch
+        }
+
         if (!repository.isNetworkAvailable()) {
             val msg = if (copiedFromCache > 0) {
                 "Saved $copiedFromCache cached CC · Connect to internet for remaining ${needGeneration.size}"
@@ -868,32 +835,7 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
             return@launch
         }
 
-        // First restore any available tracks from the free shared cloud subtitle archive before requiring an AI key
-        val remainingAfterCloud = mutableListOf<Pair<OfflineEpisode, File>>()
-        for ((ep, dir) in needGeneration) {
-            currentCoroutineContext().ensureActive()
-            val cloudTrack = VoiceSubtitleEngine.tryRestoreFromCloudCache(
-                context = appCtx,
-                videoId = ep.videoId,
-                epNum = ep.epNum,
-                offlineEpisodeDir = dir
-            )
-            if (cloudTrack != null && cloudTrack.isFromOfflineBundle) {
-                val key = VoiceSubtitleEngine.cacheKey(ep.videoId, ep.epNum)
-                _uiState.update { st ->
-                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cloudTrack, 24))
-                }
-                markOfflineEpisodeHasSubtitlesImpl(ep.videoId, ep.epNum)
-                copiedFromCache++
-            } else {
-                remainingAfterCloud.add(ep to dir)
-            }
-        }
-        if (remainingAfterCloud.isEmpty()) {
-            computeAndPublishCacheBreakdown(appCtx)
-            showToast("Saved offline English CC for $copiedFromCache ${if (copiedFromCache == 1) "episode" else "episodes"}")
-            return@launch
-        }
+        val remainingToGenerate = needGeneration.toList()
 
         if (GeminiApiKeyPool.currentIsPublicEdition() &&
             VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
@@ -901,7 +843,7 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
         ) {
             computeAndPublishCacheBreakdown(appCtx)
             val msg = if (copiedFromCache > 0) {
-                "Restored $copiedFromCache cloud CC · Add a Gemini or Groq key for remaining ${remainingAfterCloud.size}"
+                "Saved $copiedFromCache cached CC · Add a Gemini or Groq key for remaining ${remainingToGenerate.size}"
             } else {
                 "Public Edition needs a live verified Gemini or Groq API key"
             }
@@ -909,9 +851,9 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
             return@launch
         }
 
-        showToast("Generating offline English CC for ${remainingAfterCloud.size} ${if (remainingAfterCloud.size == 1) "episode" else "episodes"}...")
+        showToast("Generating offline English CC for ${remainingToGenerate.size} ${if (remainingToGenerate.size == 1) "episode" else "episodes"}...")
         var generatedCount = 0
-        for ((ep, dir) in remainingAfterCloud) {
+        for ((ep, dir) in remainingToGenerate) {
             currentCoroutineContext().ensureActive()
             val stillSaved = _uiState.value.offlineEpisodes.any { it.videoId == ep.videoId && it.epNum == ep.epNum }
             if (!stillSaved || !dir.isDirectory) continue
@@ -946,47 +888,6 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
             showToast("Saved offline English CC for $totalSaved ${if (totalSaved == 1) "episode" else "episodes"}")
         } else {
             showToast("Could not generate offline CC right now")
-        }
-    }
-}
-
-/**
- * Quietly uploads previously cached durable local WebVTT files to Firebase Firestore
- * right after Google Sign-In connects so locally generated captions automatically populate
- * the shared cloud archive without blocking startup or requiring any manual tap.
- */
-internal fun AuraViewModel.backfillLocalSubtitlesToFirebaseSilentlyImpl(maxCount: Int = 25) {
-    val appCtx = repository.appContext ?: return
-    if (authMode != AuthMode.GOOGLE || activeFirebaseUid.isNullOrBlank()) return
-    if (localCcBackfillJob?.isActive == true) return
-    localCcBackfillJob = viewModelScope.launch(Dispatchers.IO) {
-        try {
-            delay(2_500L)
-            if (authMode != AuthMode.GOOGLE || activeFirebaseUid.isNullOrBlank()) return@launch
-            if (!repository.isNetworkAvailable()) return@launch
-            VoiceSubtitleEngine.migrateLegacyOnlineCacheIfNeeded(appCtx)
-            val locals = VoiceSubtitleEngine.listDurableLocalSubtitles(appCtx)
-                .asSequence()
-                .filter { !CloudSubtitleRepository.isConfirmedInCloud(appCtx, it.videoId, it.epNum) }
-                .take(maxCount)
-                .toList()
-            for (ref in locals) {
-                currentCoroutineContext().ensureActive()
-                val parsed = runCatching { VoiceSubtitleEngine.parseLocalCachedWebVtt(ref.file.readText(Charsets.UTF_8)) }.getOrNull()
-                    ?: continue
-                if (parsed.second.isEmpty()) continue
-                CloudSubtitleRepository.uploadSharedSubtitleDetailed(
-                    context = appCtx,
-                    videoId = ref.videoId,
-                    epNum = ref.epNum,
-                    detectedLanguage = parsed.first,
-                    cues = parsed.second
-                )
-                delay(150L)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
         }
     }
 }

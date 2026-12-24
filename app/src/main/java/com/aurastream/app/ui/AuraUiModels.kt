@@ -189,6 +189,9 @@ data class AuraUiState(
     val isVerifyingNewApiKeys: Boolean = false,
     val lastApiKeyVerifyError: String? = null,
     val isCloudSyncActive: Boolean = false,
+    val customCollections: List<DramaCollection> = emptyList(),
+    val offlineOnlyMode: Boolean = false,
+    val libraryUpdatedAtMs: Long = 0L,
     val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
 )

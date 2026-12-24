@@ -49,6 +49,7 @@ import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.PrimaryTab
+import com.aurastream.app.ui.findWatchedOfflineEpisodeKeys
 import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.EmptyStateBox
 import com.aurastream.app.ui.components.LocalAuraScrollStates
@@ -152,10 +153,13 @@ fun DownloadsStudioScreen(
     val thumbVersion by OfflineMediaPipeline.thumbnailVersion.collectAsStateWithLifecycle()
     val activeParallelCcKeys by OfflineMediaPipeline.activeCcKeys.collectAsStateWithLifecycle()
     val failedParallelCcErrors by OfflineMediaPipeline.failedCcErrors.collectAsStateWithLifecycle()
+    val isCcPausedByUser by OfflineMediaPipeline.isPausedByUser.collectAsStateWithLifecycle()
+    val isCcYieldingForeground by OfflineMediaPipeline.isYieldingToForeground.collectAsStateWithLifecycle()
+    val parallelCcWorkers by OfflineMediaPipeline.recommendedParallelCcWorkers.collectAsStateWithLifecycle()
     val missingOfflineCcCount = remember(uiState.offlineEpisodes) {
         uiState.offlineEpisodes.count { !it.hasOfflineSubtitles }
     }
-    LaunchedEffect(uiState.offlineEpisodes.size) {
+    LaunchedEffect(uiState.offlineEpisodes.size, uiState.offlineOnlyMode) {
         if (uiState.offlineEpisodes.isNotEmpty()) {
             viewModel.backfillOfflineMediaIfNeeded()
         }
@@ -565,6 +569,158 @@ fun DownloadsStudioScreen(
                         }
                     }
 
+                    // Offline-Only Mode & Binge Quick-Actions Card
+                    item(key = "offline_binge_controls_card") {
+                        val watchedKeys = remember(uiState.offlineEpisodes, uiState.history) {
+                            findWatchedOfflineEpisodeKeys(uiState.offlineEpisodes, uiState.history)
+                        }
+                        val watchedBytes = remember(watchedKeys, uiState.offlineEpisodes) {
+                            if (watchedKeys.isEmpty()) 0L
+                            else uiState.offlineEpisodes
+                                .filter { watchedKeys.contains(it.videoId to it.epNum) }
+                                .sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = auraColors.surface1,
+                            shadowElevation = if (auraColors.isDark) 0.dp else 2.dp,
+                            border = BorderStroke(
+                                0.85.dp,
+                                if (uiState.offlineOnlyMode) auraColors.accent.copy(alpha = 0.55f) else auraColors.borderSubtle
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { viewModel.toggleOfflineOnlyMode() }
+                                        .padding(vertical = 2.dp)
+                                        .testTag("downloads_offline_only_toggle"),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(11.dp))
+                                            .background(
+                                                if (uiState.offlineOnlyMode) auraColors.accent.copy(alpha = 0.18f)
+                                                else auraColors.surface2
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (uiState.offlineOnlyMode) Icons.Default.CloudOff else Icons.Default.Flight,
+                                            contentDescription = stringResource(R.string.downloads_offline_only_title),
+                                            tint = if (uiState.offlineOnlyMode) auraColors.accent else auraColors.textSecondary,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = stringResource(R.string.downloads_offline_only_title),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = auraColors.textPrimary
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.downloads_offline_only_subtitle),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontSize = 11.sp,
+                                            color = auraColors.textMuted,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Switch(
+                                        checked = uiState.offlineOnlyMode,
+                                        onCheckedChange = { viewModel.setOfflineOnlyMode(it) }
+                                    )
+                                }
+
+                                if (uiState.offlineEpisodes.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            onClick = { viewModel.startOfflineBingeFeed() },
+                                            shape = RoundedCornerShape(50),
+                                            color = auraColors.accent,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("downloads_play_all_offline_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.PlayArrow,
+                                                    contentDescription = null,
+                                                    tint = auraColors.onAccent,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.downloads_play_all_offline),
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = auraColors.onAccent,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (watchedKeys.isNotEmpty()) {
+                                            Surface(
+                                                onClick = { viewModel.cleanWatchedOfflineEpisodes(null) },
+                                                shape = RoundedCornerShape(50),
+                                                color = auraColors.surface2,
+                                                border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("downloads_clean_watched_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.CleaningServices,
+                                                        contentDescription = null,
+                                                        tint = auraColors.accent,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Clean (${watchedKeys.size} · ${formatBytes(watchedBytes)})",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = auraColors.textPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Compact Device Storage Vault Card
                     item(key = "device_storage_card") {
                         val totalBytes = (storageStats?.totalBytes ?: 0L).coerceAtLeast(0L)
@@ -779,12 +935,23 @@ fun DownloadsStudioScreen(
                         }
                     }
 
-                    if (activeParallelCcKeys.isNotEmpty()) {
+                    if (activeParallelCcKeys.isNotEmpty() || (isCcPausedByUser && missingOfflineCcCount > 0)) {
                         item(key = "parallel_cc_status_bar") {
+                            val statusHeadline = when {
+                                isCcPausedByUser ->
+                                    "Parallel English CC · Paused ($missingOfflineCcCount remaining)"
+                                isCcYieldingForeground ->
+                                    "Parallel English CC · Yielding to player (${parallelCcWorkers}x)"
+                                else ->
+                                    "Parallel English CC (${parallelCcWorkers}x) · Syncing ${activeParallelCcKeys.size} offline ${if (activeParallelCcKeys.size == 1) "ep" else "eps"}"
+                            }
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = auraColors.accentSoft,
-                                border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.30f)),
+                                color = if (isCcPausedByUser) auraColors.surface1 else auraColors.accentSoft,
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (isCcPausedByUser) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.30f)
+                                ),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("downloads_parallel_cc_banner")
@@ -792,24 +959,58 @@ fun DownloadsStudioScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        strokeWidth = 2.dp,
-                                        color = auraColors.accent
-                                    )
+                                    if (isCcPausedByUser) {
+                                        Icon(
+                                            imageVector = Icons.Default.PauseCircle,
+                                            contentDescription = null,
+                                            tint = auraColors.textSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = auraColors.accent
+                                        )
+                                    }
                                     Text(
-                                        text = "Parallel English CC · Syncing ${activeParallelCcKeys.size} offline ${if (activeParallelCcKeys.size == 1) "episode" else "episodes"}",
+                                        text = statusHeadline,
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = auraColors.accent,
-                                        maxLines = 1,
+                                        color = if (isCcPausedByUser) auraColors.textPrimary else auraColors.accent,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    Surface(
+                                        onClick = { viewModel.toggleParallelCcPaused() },
+                                        shape = RoundedCornerShape(50),
+                                        color = if (isCcPausedByUser) auraColors.accent else auraColors.surface1,
+                                        border = if (isCcPausedByUser) {
+                                            null
+                                        } else {
+                                            BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.35f))
+                                        },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("downloads_parallel_cc_pause_btn")
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = if (isCcPausedByUser) "Resume" else "Pause",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isCcPausedByUser) auraColors.onAccent else auraColors.accent
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -856,8 +1057,7 @@ fun DownloadsStudioScreen(
                                     )
                                     Surface(
                                         onClick = {
-                                            com.aurastream.app.data.CloudSubtitleRepository.clearRecentMisses()
-                                            viewModel.backfillOfflineMediaIfNeeded()
+                                            viewModel.resumeParallelCcAndBackfill()
                                         },
                                         shape = RoundedCornerShape(50),
                                         color = auraColors.accent,
@@ -873,7 +1073,7 @@ fun DownloadsStudioScreen(
                                                 text = "Sync CC",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
-                                                color = Color.White
+                                                color = auraColors.onAccent
                                             )
                                         }
                                     }
@@ -1214,6 +1414,35 @@ fun DownloadsStudioScreen(
                                                         onClick = {
                                                             showFolderMenu = false
                                                             viewModel.generateMissingOfflineSubtitlesForSeries(videoId)
+                                                        }
+                                                    )
+                                                }
+                                                val folderWatchedKeys = findWatchedOfflineEpisodeKeys(
+                                                    offlineEpisodes = uiState.offlineEpisodes,
+                                                    history = uiState.history,
+                                                    videoIdFilter = videoId
+                                                )
+                                                if (folderWatchedKeys.isNotEmpty()) {
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                stringResource(
+                                                                    R.string.downloads_clean_watched_count,
+                                                                    folderWatchedKeys.size
+                                                                )
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                Icons.Default.CleaningServices,
+                                                                contentDescription = null,
+                                                                tint = auraColors.accent,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            showFolderMenu = false
+                                                            viewModel.cleanWatchedOfflineEpisodes(videoId)
                                                         }
                                                     )
                                                 }

@@ -46,9 +46,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.Author
+import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.TagGroup
 import com.aurastream.app.data.TagItem
@@ -91,6 +93,15 @@ fun CategoriesScreen(
     viewModel: AuraViewModel
 ) {
     val auraColors = LocalAuraColors.current
+    val translationVersion by HybridDramaTranslator.translationVersion.collectAsStateWithLifecycle()
+    val communityIdsKey = remember(uiState.communityPosts) {
+        uiState.communityPosts.joinToString(",") { it.id.toString() }
+    }
+    LaunchedEffect(communityIdsKey) {
+        if (uiState.communityPosts.isNotEmpty()) {
+            viewModel.ensureCommunityPostsTranslated(uiState.communityPosts)
+        }
+    }
     val shortDramas = remember(uiState.shortDramas, uiState.homeCatalog, uiState.isLoadingShortDramas) {
         if (uiState.shortDramas.isNotEmpty()) {
             uiState.shortDramas.distinctBy { it.id }
@@ -462,7 +473,7 @@ fun CategoriesScreen(
                                         viewModel.pushSubScreen(SubScreen.PostDetail(post))
                                     }
                             ) {
-                                val cardTitle = remember(post.id, post.title) {
+                                val cardTitle = remember(post.id, post.title, post.rawTitle, translationVersion) {
                                     formatCommunityCardTitle(post)
                                 }
                                 val galleryCount = post.galleryImages.size

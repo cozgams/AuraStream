@@ -16,10 +16,6 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidSubtitleId(id) {
-      return id is string && id.size() >= 6 && id.size() <= 48 && id.matches('^[0-9]+_[0-9]+_en$');
-    }
-
     function isNonEmptyString(val, maxLen) {
       return val is string && val.size() > 0 && val.size() <= maxLen;
     }
@@ -104,22 +100,21 @@ service cloud.firestore {
       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
     }
 
-    function isValidSharedSubtitle(subtitleId) {
+    function isValidUserLibrary(userId) {
       return incoming().keys().hasOnly([
-        'videoId', 'epNum', 'language', 'detectedLanguage',
-        'engineVersion', 'cueCount', 'vtt', 'uploadedByUid',
-        'createdAt', 'updatedAt'
+        'userId', 'likes', 'favs', 'watchLater', 'follows',
+        'historyJson', 'remindersJson', 'collectionsJson',
+        'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
       ]) &&
-      incoming().videoId is int && incoming().videoId >= 1 &&
-      incoming().epNum is int && incoming().epNum >= 1 && incoming().epNum <= 5000 &&
-      incoming().language == 'en' &&
-      subtitleId == string(incoming().videoId) + '_' + string(incoming().epNum) + '_' + incoming().language &&
-      isBoundedString(incoming().detectedLanguage, 40) &&
-      incoming().engineVersion is int && incoming().engineVersion >= 2 && incoming().engineVersion <= 100 &&
-      incoming().cueCount is int && incoming().cueCount >= 1 && incoming().cueCount <= 2000 &&
-      isNonEmptyString(incoming().vtt, 65536) &&
-      incoming().vtt.matches('^WEBVTT[\\s\\S]*') &&
-      incoming().uploadedByUid == request.auth.uid &&
+      incoming().userId == userId &&
+      incoming().likes is list && incoming().likes.size() <= 1000 &&
+      incoming().favs is list && incoming().favs.size() <= 1000 &&
+      incoming().watchLater is list && incoming().watchLater.size() <= 1000 &&
+      incoming().follows is list && incoming().follows.size() <= 500 &&
+      isBoundedString(incoming().historyJson, 120000) &&
+      isBoundedString(incoming().remindersJson, 40000) &&
+      isBoundedString(incoming().collectionsJson, 40000) &&
+      incoming().libraryUpdatedAtMs is int && incoming().libraryUpdatedAtMs >= 0 &&
       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
     }
@@ -149,28 +144,19 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt;
         allow delete: if isOwner(userId);
       }
-    }
 
-    // Shared crowd-cached episode subtitles keyed deterministically by {videoId}_{epNum}_en.
-    // Direct document get only (no collection listing), authenticated users only, non-downgradeable, non-deletable.
-    match /shared_subtitles/{subtitleId} {
-      allow get: if isSignedIn() && isValidSubtitleId(subtitleId);
-      allow list: if false;
-      allow create: if isSignedIn() &&
-        isValidSubtitleId(subtitleId) &&
-        isValidSharedSubtitle(subtitleId);
-      allow update: if isSignedIn() &&
-        isValidSubtitleId(subtitleId) &&
-        isValidSharedSubtitle(subtitleId) &&
-        incoming().videoId == existing().videoId &&
-        incoming().epNum == existing().epNum &&
-        incoming().language == existing().language &&
-        incoming().createdAt == existing().createdAt &&
-        (
-          incoming().engineVersion > existing().engineVersion ||
-          (incoming().engineVersion == existing().engineVersion && incoming().cueCount > existing().cueCount)
-        );
-      allow delete: if false;
+      match /library/{docId} {
+        allow read: if isOwner(userId) && docId == 'main';
+        allow create: if isOwner(userId) &&
+          docId == 'main' &&
+          isValidUserLibrary(userId);
+        allow update: if isOwner(userId) &&
+          docId == 'main' &&
+          isValidUserLibrary(userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId) && docId == 'main';
+      }
     }
 
     match /{document=**} {

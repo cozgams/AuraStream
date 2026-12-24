@@ -107,6 +107,7 @@ internal fun AuraViewModel.toggleEpisodeReminderImpl(video: VideoCard, detailOve
         )
     }
     persistVault()
+    scheduleCloudLibrarySync()
     val statusMsg = if (isFinished) {
         "Reminder saved · All $latestKnown episodes available"
     } else {
@@ -122,6 +123,7 @@ internal fun AuraViewModel.removeEpisodeReminderImpl(videoId: Int) {
         state.copy(episodeReminders = state.episodeReminders.filterNot { it.videoId == videoId })
     }
     persistVault()
+    scheduleCloudLibrarySync()
     if (_uiState.value.episodeReminders.none { it.hasNewEpisodes }) {
         EpisodeReleaseNotifier.cancel(repository.appContext)
     }
@@ -132,6 +134,7 @@ internal fun AuraViewModel.clearEpisodeRemindersImpl() {
     if (_uiState.value.episodeReminders.isEmpty()) return
     _uiState.update { it.copy(episodeReminders = emptyList()) }
     persistVault()
+    scheduleCloudLibrarySync()
     EpisodeReleaseNotifier.cancel(repository.appContext)
     showToast("Release reminders cleared")
 }
@@ -167,6 +170,7 @@ internal fun AuraViewModel.markReminderEpisodesSeenImpl(
     }
     if (!didChange) return
     persistVault()
+    scheduleCloudLibrarySync()
     if (_uiState.value.episodeReminders.none { it.hasNewEpisodes }) {
         EpisodeReleaseNotifier.cancel(repository.appContext)
     }
@@ -185,6 +189,7 @@ internal fun AuraViewModel.markAllReminderEpisodesSeenImpl() {
         state.copy(episodeReminders = sortEpisodeRemindersImpl(updated))
     }
     persistVault()
+    scheduleCloudLibrarySync()
     EpisodeReleaseNotifier.cancel(repository.appContext)
     showToast("All release alerts marked seen")
 }
@@ -317,6 +322,10 @@ internal fun AuraViewModel.checkEpisodeRemindersImpl(manual: Boolean = false) {
     val currentReminders = snap.episodeReminders
     if (currentReminders.isEmpty()) {
         if (manual) showToast("No episode reminders set yet")
+        return
+    }
+    if (snap.offlineOnlyMode) {
+        if (manual) showToast("Offline-Only Mode is active · Turn it off in Downloads to check online")
         return
     }
     if (!repository.isNetworkAvailable()) {
@@ -564,6 +573,7 @@ internal fun AuraViewModel.toggleFollowAuthorImpl(authorId: Int, authorName: Str
         state.copy(follows = next)
     }
     persistVault()
+    scheduleCloudLibrarySync()
     showToast(
         if (_uiState.value.follows.contains(safeId)) "Following $authorName"
         else "Unfollowed $authorName"

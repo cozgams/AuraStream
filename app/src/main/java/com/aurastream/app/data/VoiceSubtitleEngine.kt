@@ -86,11 +86,11 @@ object VoiceSubtitleEngine {
     private const val PARALLEL_TRANSCRIPTION_WORKERS = 3
     private const val MAX_CHUNK_TRANSIENT_ATTEMPTS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
-    private val cloudUploadScope = kotlinx.coroutines.CoroutineScope(
+    private val localCacheIoScope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() +
             Dispatchers.IO +
             kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
-                Log.w(TAG, "Background cloud subtitle upload failed: ${t.message}")
+                Log.w(TAG, "Local subtitle cache warmup failed: ${t.message}")
             }
     )
     internal const val MAX_LINE_CHARS = 34
@@ -330,6 +330,43 @@ object VoiceSubtitleEngine {
     private val partialCheckpoints = ConcurrentHashMap<String, PartialSubtitleCheckpoint>()
     private val inFlightGenerations = ConcurrentHashMap<String, CompletableDeferred<EpisodeSubtitleTrack>>()
     private val inFlightJobs = ConcurrentHashMap<String, Job>()
+    private val inFlightProgressListeners = ConcurrentHashMap<String, MutableSet<(EpisodeSubtitleTrack) -> Unit>>()
+    private val inFlightLatestTracks = ConcurrentHashMap<String, EpisodeSubtitleTrack>()
+    private val _foregroundActiveCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun isForegroundCcActive(): Boolean = _foregroundActiveCount.get() > 0
+
+    private fun registerProgressListener(
+        key: String,
+        listener: ((EpisodeSubtitleTrack) -> Unit)?
+    ) {
+        if (listener == null) return
+        val set = inFlightProgressListeners.getOrPut(key) { ConcurrentHashMap.newKeySet() }
+        set.add(listener)
+    }
+
+    private fun unregisterProgressListener(
+        key: String,
+        listener: ((EpisodeSubtitleTrack) -> Unit)?
+    ) {
+        if (listener == null) return
+        val set = inFlightProgressListeners[key] ?: return
+        set.remove(listener)
+        if (set.isEmpty()) {
+            inFlightProgressListeners.remove(key, set)
+        }
+    }
+
+    private fun dispatchInFlightProgress(key: String, track: EpisodeSubtitleTrack) {
+        if (track.isGenerating) {
+            inFlightLatestTracks[key] = track
+        } else {
+            inFlightLatestTracks.remove(key)
+        }
+        inFlightProgressListeners[key]?.forEach { listener ->
+            runCatching { listener.invoke(track) }
+        }
+    }
 
     private fun putPartialCheckpoint(key: String, checkpoint: PartialSubtitleCheckpoint) {
         if (partialCheckpoints.size >= MAX_PARTIAL_CHECKPOINTS && !partialCheckpoints.containsKey(key)) {
@@ -375,7 +412,7 @@ object VoiceSubtitleEngine {
      */
     fun warmUpLocalCacheIndexAsync(context: Context) {
         val appCtx = context.applicationContext
-        cloudUploadScope.launch {
+        localCacheIoScope.launch {
             runCatching {
                 migrateLegacyOnlineCacheIfNeeded(appCtx)
                 ensureLocalDiskIndex(appCtx)
@@ -697,39 +734,6 @@ object VoiceSubtitleEngine {
     }
 
     /**
-     * Checks the shared cloud subtitle cache (Tier 2) without invoking any AI model.
-     * On a hit, persists the track into durable local storage (and optional offline episode folder)
-     * so signed-in users across both Personal and Public editions receive instant captions with zero API key needed.
-     */
-    suspend fun tryRestoreFromCloudCache(
-        context: Context,
-        videoId: Int,
-        epNum: Int,
-        offlineEpisodeDir: File? = null
-    ): EpisodeSubtitleTrack? = withContext(Dispatchers.IO) {
-        val cloudTrack = CloudSubtitleRepository.fetchSharedSubtitle(context, videoId, epNum)
-            ?: return@withContext null
-        if (cloudTrack.cues.isEmpty()) return@withContext null
-        val key = cacheKey(videoId, epNum)
-        val onlineFile = onlineSubtitleFile(context, videoId, epNum)
-        saveSubtitlesToFile(onlineFile, cloudTrack.detectedLanguage, cloudTrack.cues)
-        maybePruneOnlineSubtitleCache(context)
-        var finalCloudTrack = cloudTrack
-        if (offlineEpisodeDir != null) {
-            val savedOffline = saveSubtitlesToFile(
-                offlineSubtitleFile(offlineEpisodeDir),
-                cloudTrack.detectedLanguage,
-                cloudTrack.cues
-            )
-            if (savedOffline) {
-                finalCloudTrack = cloudTrack.copy(isFromOfflineBundle = true)
-            }
-        }
-        putMemoryCache(key, finalCloudTrack)
-        finalCloudTrack
-    }
-
-    /**
      * Generates real synced English CC directly from the episode's voice audio track,
      * emitting progressive updates as each audio pass completes so captions appear quickly
      * during playback while remaining tightly synchronized across short and long episodes.
@@ -743,9 +747,15 @@ object VoiceSubtitleEngine {
         offlineEpisodeDir: File? = null,
         forceRegenerate: Boolean = false,
         retryMissingOnly: Boolean = false,
+        isForegroundPriority: Boolean = false,
         onProgress: ((EpisodeSubtitleTrack) -> Unit)? = null
     ): EpisodeSubtitleTrack = withContext(Dispatchers.IO) {
         val key = cacheKey(videoId, epNum)
+        if (isForegroundPriority) {
+            _foregroundActiveCount.incrementAndGet()
+            OfflineMediaPipeline.notifySchedulerStateChanged()
+        }
+        try {
         val checkpointToReuse = if (retryMissingOnly) partialCheckpoints[key] else null
         if (forceRegenerate && !retryMissingOnly) {
             partialCheckpoints.remove(key)
@@ -766,12 +776,6 @@ object VoiceSubtitleEngine {
                 onProgress?.invoke(cached)
                 return@withContext cached
             }
-            // Tier 2: Check shared Firebase Firestore cloud subtitle archive (~100ms, 0 AI calls)
-            val cloudTrack = tryRestoreFromCloudCache(context, videoId, epNum, offlineEpisodeDir)
-            if (cloudTrack != null) {
-                onProgress?.invoke(cloudTrack)
-                return@withContext cloudTrack
-            }
         }
 
         // Coalesce concurrent requests for the same episode (e.g. online playback + offline download)
@@ -783,6 +787,7 @@ object VoiceSubtitleEngine {
             // or missing-chunk retry never runs concurrently with an old worker and double-spends quota.
             inFlightJobs.remove(key)?.cancel(CancellationException("Superseded by forced subtitle regeneration"))
             inFlightGenerations.remove(key)?.cancel(CancellationException("Superseded by forced subtitle regeneration"))
+            inFlightLatestTracks.remove(key)
             val candidate = CompletableDeferred<EpisodeSubtitleTrack>()
             inFlightGenerations[key] = candidate
             if (currentJob != null) {
@@ -801,8 +806,9 @@ object VoiceSubtitleEngine {
                     }
                     break
                 }
+                val latestLive = inFlightLatestTracks[key]
                 onProgress?.invoke(
-                    EpisodeSubtitleTrack(
+                    latestLive ?: EpisodeSubtitleTrack(
                         videoId = videoId,
                         epNum = epNum,
                         isGenerating = true,
@@ -810,6 +816,7 @@ object VoiceSubtitleEngine {
                         sourceLabel = "Syncing voice CC..."
                     )
                 )
+                registerProgressListener(key, onProgress)
                 val sharedResult = try {
                     existing.await()
                 } catch (_: CancellationException) {
@@ -817,6 +824,8 @@ object VoiceSubtitleEngine {
                     null
                 } catch (_: Throwable) {
                     null
+                } finally {
+                    unregisterProgressListener(key, onProgress)
                 }
                 if (sharedResult != null) {
                     if (offlineEpisodeDir != null && sharedResult.cues.isNotEmpty()) {
@@ -841,6 +850,7 @@ object VoiceSubtitleEngine {
             }
         }
 
+        registerProgressListener(key, onProgress)
         try {
         val initialState = EpisodeSubtitleTrack(
             videoId = videoId,
@@ -849,7 +859,7 @@ object VoiceSubtitleEngine {
             isPartial = true,
             sourceLabel = "Analyzing voice..."
         )
-        onProgress?.invoke(initialState)
+        dispatchInFlightProgress(key, initialState)
 
         val stateLock = Any()
         val cuesByChunk = TreeMap<Int, List<SubtitleCue>>()
@@ -912,7 +922,7 @@ object VoiceSubtitleEngine {
                     sourceLabel = if (dominantLang.isNotBlank()) "Auto ($dominantLang)" else "Auto English CC"
                 )
             }
-            onProgress?.invoke(partialTrack)
+            dispatchInFlightProgress(key, partialTrack)
         }
 
         fun recordChunkCompletion(chunk: ExtractedAudioChunk, lang: String, chunkCues: List<SubtitleCue>) {
@@ -1200,7 +1210,7 @@ object VoiceSubtitleEngine {
                     )
                 }
                 ownedDeferred?.complete(errTrack)
-                onProgress?.invoke(errTrack)
+                dispatchInFlightProgress(key, errTrack)
                 return@withContext errTrack
             }
 
@@ -1233,7 +1243,7 @@ object VoiceSubtitleEngine {
                     errorMessage = errMsg
                 )
                 ownedDeferred?.complete(emptyTrack)
-                onProgress?.invoke(emptyTrack)
+                dispatchInFlightProgress(key, emptyTrack)
                 return@withContext emptyTrack
             }
 
@@ -1249,21 +1259,6 @@ object VoiceSubtitleEngine {
                 maybePruneOnlineSubtitleCache(context)
                 if (offlineEpisodeDir != null) {
                     saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), detectedLang, finalCues)
-                }
-                // Automatically archive complete tracks to shared Firestore cloud cache in background
-                // so future views, reinstalls, and other devices load in ~100ms with zero AI calls.
-                val appCtxForCloud = context.applicationContext
-                val cuesSnapshot = finalCues.toList()
-                cloudUploadScope.launch {
-                    runCatching {
-                        CloudSubtitleRepository.uploadSharedSubtitle(
-                            context = appCtxForCloud,
-                            videoId = videoId,
-                            epNum = epNum,
-                            detectedLanguage = detectedLang,
-                            cues = cuesSnapshot
-                        )
-                    }
                 }
             } else {
                 val checkpoint = synchronized(stateLock) {
@@ -1298,15 +1293,25 @@ object VoiceSubtitleEngine {
                 putMemoryCache(key, completedTrack)
             }
             ownedDeferred.complete(completedTrack)
-            onProgress?.invoke(completedTrack)
+            dispatchInFlightProgress(key, completedTrack)
             completedTrack
         } finally {
+            unregisterProgressListener(key, onProgress)
+            inFlightLatestTracks.remove(key)
             inFlightGenerations.remove(key, ownedDeferred)
             if (!ownedDeferred.isCompleted) {
                 ownedDeferred.cancel()
             }
             if (currentJob != null) {
                 inFlightJobs.remove(key, currentJob)
+            }
+        }
+        } finally {
+            if (isForegroundPriority) {
+                if (_foregroundActiveCount.decrementAndGet() <= 0) {
+                    _foregroundActiveCount.set(0)
+                    OfflineMediaPipeline.notifySchedulerStateChanged()
+                }
             }
         }
     }
@@ -2980,6 +2985,9 @@ object VoiceSubtitleEngine {
         savesSinceLastPrune.set(0)
         inFlightGenerations.clear()
         inFlightJobs.clear()
+        inFlightProgressListeners.clear()
+        inFlightLatestTracks.clear()
+        _foregroundActiveCount.set(0)
         testChunkTranscriberOverride = null
         testLiveChunkTranscriberOverride = null
         testFirebaseStreamOverride = null
@@ -2987,6 +2995,5 @@ object VoiceSubtitleEngine {
         testAppCheckRefreshOverride = null
         testWavTranscodeOverride = null
         EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = null
-        CloudSubtitleRepository.resetForTesting()
     }
 }

@@ -1001,13 +1001,18 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
             // Launch permanent offline thumbnail capture/frame extraction AND parallel English CC generation
             // decoupled from the download worker slot so the next queued episode downloads at full speed simultaneously.
             if (appCtxForCc != null) {
+                val st = _uiState.value
+                val isOnline = repository.isNetworkAvailable()
+                val allowNetForCovers = isOnline && !st.offlineOnlyMode
+                val allowAi = allowNetForCovers && (!st.wifiOnlyDownload || repository.isOnWifi())
                 OfflineMediaPipeline.enqueuePostDownload(
                     context = appCtxForCc,
                     accountKey = repository.activeAccountKey,
                     offlineMediaRoot = repository.offlineMediaDir(),
                     episode = completed,
                     offlineEpisodeDir = targetDir,
-                    allowAiGeneration = true
+                    allowAiGeneration = allowAi,
+                    allowNetworkForCovers = allowNetForCovers
                 )
             }
             showToast("Downloaded $finalTitle EP $epNum (${api.formatBytes(totalBytes)})")

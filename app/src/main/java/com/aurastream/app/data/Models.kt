@@ -389,4 +389,11 @@ data class EpisodeReminder(
         get() = newEpisodeCount > 0
 }
 
-
+@Serializable
+data class DramaCollection(
+    val id: String,
+    val name: String,
+    val videoIds: List<Int> = emptyList(),
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)

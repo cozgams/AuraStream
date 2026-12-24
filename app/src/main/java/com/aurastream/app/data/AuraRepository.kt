@@ -74,7 +74,10 @@ data class PersistedVaultState(
     val ccTextScale: Float = 0f,
     val ccBgOpacity: Float = 0.80f,
     val ccPosXLandscape: Float = 0.50f,
-    val ccPosYLandscape: Float = 0.86f
+    val ccPosYLandscape: Float = 0.86f,
+    val customCollections: List<DramaCollection> = emptyList(),
+    val offlineOnlyMode: Boolean = false,
+    val libraryUpdatedAtMs: Long = 0L
 )
 
 class AuraRepository internal constructor(

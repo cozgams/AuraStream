@@ -97,31 +97,33 @@
         "updatedAt"
       ]
     },
-    "SharedSubtitle": {
-      "title": "SharedSubtitle",
-      "description": "Shared cloud-cached WebVTT English subtitle track keyed by {videoId}_{epNum}_en.",
+    "UserLibrary": {
+      "title": "UserLibrary",
+      "description": "Per-user synced library including favorites, likes, watch later, follows, custom collections, episode reminders, and watch progress.",
       "type": "object",
       "properties": {
-        "videoId": { "type": "integer", "description": "Drama video identifier." },
-        "epNum": { "type": "integer", "description": "1-based episode number." },
-        "language": { "type": "string", "enum": ["en"] },
-        "detectedLanguage": { "type": "string", "description": "Detected source spoken language." },
-        "engineVersion": { "type": "integer", "description": "Subtitle engine schema version." },
-        "cueCount": { "type": "integer", "description": "Number of parsed WebVTT cues." },
-        "vtt": { "type": "string", "description": "Complete serialized WebVTT subtitle payload." },
-        "uploadedByUid": { "type": "string", "description": "Firebase Auth UID that uploaded this version." },
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "likes": { "type": "array", "items": { "type": "integer" } },
+        "favs": { "type": "array", "items": { "type": "integer" } },
+        "watchLater": { "type": "array", "items": { "type": "integer" } },
+        "follows": { "type": "array", "items": { "type": "integer" } },
+        "historyJson": { "type": "string", "description": "Serialized JSON array of WatchProgress items." },
+        "remindersJson": { "type": "string", "description": "Serialized JSON array of EpisodeReminder items." },
+        "collectionsJson": { "type": "string", "description": "Serialized JSON array of DramaCollection items." },
+        "libraryUpdatedAtMs": { "type": "integer", "description": "Client wall-clock timestamp in ms of the latest library mutation." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "videoId",
-        "epNum",
-        "language",
-        "detectedLanguage",
-        "engineVersion",
-        "cueCount",
-        "vtt",
-        "uploadedByUid",
+        "userId",
+        "likes",
+        "favs",
+        "watchLater",
+        "follows",
+        "historyJson",
+        "remindersJson",
+        "collectionsJson",
+        "libraryUpdatedAtMs",
         "createdAt",
         "updatedAt"
       ]
@@ -136,9 +138,9 @@
       "schema": "SyncedApiKey",
       "description": "Per-user encrypted API key entries for automatic cross-device restore."
     },
-    "/shared_subtitles/{subtitleId}": {
-      "schema": "SharedSubtitle",
-      "description": "Shared cloud-cached WebVTT subtitle documents keyed by {videoId}_{epNum}_en."
+    "/users/{userId}/library/{docId}": {
+      "schema": "UserLibrary",
+      "description": "Per-user synced library document (docId = 'main') storing favorites, watch later, follows, watch progress, reminders, and custom collections."
     }
   }
 }

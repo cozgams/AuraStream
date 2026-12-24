@@ -1,9 +1,11 @@
 package com.aurastream.app.ui.components
 
+import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -48,11 +50,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aurastream.app.R
 import com.aurastream.app.data.AiKeyProvider
+import com.aurastream.app.data.ApiKeyEntry
 import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyPoolSnapshot
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.ui.theme.GoogleBrandColors
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
@@ -77,10 +84,38 @@ fun ApiKeyOnboardingDialog(
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var rawKeyInput by remember { mutableStateOf("") }
     var labelInput by remember { mutableStateOf("") }
     var showRawInput by remember { mutableStateOf(false) }
     var pendingClearAfterVerify by remember { mutableStateOf(false) }
+    var clipboardDetectedKeys by remember { mutableStateOf<List<String>>(emptyList()) }
+    var dismissedClipSignature by remember { mutableStateOf<String?>(null) }
+
+    val latestSnapshotKeys by rememberUpdatedState(snapshot.keys)
+    val latestRawKeyInput by rememberUpdatedState(rawKeyInput)
+
+    DisposableEffect(lifecycleOwner, snapshot.keys) {
+        val scanClipboard = {
+            val found = readClipboardCandidateKeys(context, latestSnapshotKeys)
+            val sig = found.joinToString("\n")
+            clipboardDetectedKeys = if (found.isNotEmpty() && sig != dismissedClipSignature && latestRawKeyInput.isBlank()) {
+                found
+            } else if (found.isEmpty()) {
+                emptyList()
+            } else {
+                clipboardDetectedKeys
+            }
+        }
+        scanClipboard()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME || event == Lifecycle.Event.ON_START) {
+                scanClipboard()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val verifiedCount = snapshot.verifiedLiveCount
     val hasAnyReady = snapshot.activeHealthyCount > 0
@@ -91,6 +126,7 @@ fun ApiKeyOnboardingDialog(
             if (verifyFeedbackError.isNullOrBlank()) {
                 rawKeyInput = ""
                 labelInput = ""
+                clipboardDetectedKeys = emptyList()
             }
         }
     }
@@ -371,11 +407,7 @@ fun ApiKeyOnboardingDialog(
                         buttonLabel = "Get Key",
                         buttonTag = "onboarding_get_gemini_btn",
                         onOpenSite = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GEMINI.consoleUrl))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }
+                            launchProviderConsoleCustomTab(context, AiKeyProvider.GEMINI.consoleUrl)
                         }
                     )
                     ProviderGuideCard(
@@ -384,17 +416,33 @@ fun ApiKeyOnboardingDialog(
                         buttonLabel = "Get Key",
                         buttonTag = "onboarding_get_groq_btn",
                         onOpenSite = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GROQ.consoleUrl))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }
+                            launchProviderConsoleCustomTab(context, AiKeyProvider.GROQ.consoleUrl)
                         }
                     )
                 }
 
                 // Step 2: Paste & Verify Live
                 OnboardingStepRow(stepNumber = 2, title = "Paste your key below & verify live")
+
+                if (clipboardDetectedKeys.isNotEmpty() && !isVerifyingKeys) {
+                    ClipboardDetectedKeysBanner(
+                        detectedKeys = clipboardDetectedKeys,
+                        bannerTag = "onboarding_clipboard_detected_banner",
+                        addButtonTag = "onboarding_clipboard_add_btn",
+                        onVerifyAndAdd = {
+                            val joined = clipboardDetectedKeys.joinToString("\n")
+                            rawKeyInput = joined
+                            clipboardDetectedKeys = emptyList()
+                            pendingClearAfterVerify = true
+                            if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                            onAddAndVerifyKeys(joined, labelInput.trim())
+                        },
+                        onDismiss = {
+                            dismissedClipSignature = clipboardDetectedKeys.joinToString("\n")
+                            clipboardDetectedKeys = emptyList()
+                        }
+                    )
+                }
 
                 OutlinedTextField(
                     value = labelInput,
@@ -712,6 +760,134 @@ private fun ProviderGuideCard(
                 tint = badgeColor,
                 modifier = Modifier.size(13.dp)
             )
+        }
+    }
+}
+
+internal fun launchProviderConsoleCustomTab(context: Context, url: String) {
+    val uri = Uri.parse(url)
+    val launchedCustomTab = runCatching {
+        val customTabsIntent = CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .setUrlBarHidingEnabled(false)
+            .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+            .build()
+        if (context !is Activity) {
+            customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        customTabsIntent.launchUrl(context, uri)
+    }.isSuccess
+    if (!launchedCustomTab) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+}
+
+internal fun readClipboardCandidateKeys(
+    context: Context,
+    existingEntries: List<ApiKeyEntry>
+): List<String> {
+    return runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipText = cm?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            .orEmpty()
+        GeminiApiKeyPool.extractNewCandidateKeysFromText(clipText, existingEntries)
+    }.getOrDefault(emptyList())
+}
+
+@Composable
+internal fun ClipboardDetectedKeysBanner(
+    detectedKeys: List<String>,
+    bannerTag: String,
+    addButtonTag: String,
+    onVerifyAndAdd: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (detectedKeys.isEmpty()) return
+    val auraColors = LocalAuraColors.current
+    val firstKey = detectedKeys.first()
+    val providerLabel = if (firstKey.startsWith("gsk_")) "Groq" else "Gemini"
+    val maskedPreview = GeminiApiKeyPool.maskApiKey(firstKey)
+    val titleText = if (detectedKeys.size == 1) {
+        "Found new $providerLabel key in clipboard ($maskedPreview)"
+    } else {
+        "Found ${detectedKeys.size} new API keys in clipboard"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = auraColors.accentSoft,
+        border = BorderStroke(0.9.dp, auraColors.accent.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(bannerTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Key,
+                contentDescription = null,
+                tint = auraColors.accent,
+                modifier = Modifier.size(17.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = titleText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = auraColors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Tap Verify & Add to import automatically",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = auraColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Surface(
+                onClick = onVerifyAndAdd,
+                shape = RoundedCornerShape(10.dp),
+                color = auraColors.accent,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag(addButtonTag)
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Verify & Add",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.onAccent
+                    )
+                }
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss clipboard key",
+                    tint = auraColors.textMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }

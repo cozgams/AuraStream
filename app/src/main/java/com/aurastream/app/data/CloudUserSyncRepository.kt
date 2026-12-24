@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -116,6 +118,33 @@ data class RestoredCloudApiKey(
     val keyFingerprint: String,
     val enabled: Boolean,
     val addedAtMs: Long
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CloudUserLibrary(
+    val userId: String = "",
+    val likes: List<Long> = emptyList(),
+    val favs: List<Long> = emptyList(),
+    val watchLater: List<Long> = emptyList(),
+    val follows: List<Long> = emptyList(),
+    val historyJson: String = "[]",
+    val remindersJson: String = "[]",
+    val collectionsJson: String = "[]",
+    val libraryUpdatedAtMs: Long = 0L,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class DecodedUserLibrary(
+    val likes: Set<Int> = emptySet(),
+    val favs: Set<Int> = emptySet(),
+    val watchLater: Set<Int> = emptySet(),
+    val follows: Set<Int> = emptySet(),
+    val history: List<WatchProgress> = emptyList(),
+    val reminders: List<EpisodeReminder> = emptyList(),
+    val collections: List<DramaCollection> = emptyList(),
+    val libraryUpdatedAtMs: Long = 0L
 )
 
 /**
@@ -276,6 +305,80 @@ class CloudUserSyncRepository(
                     true
                 } ?: throw IllegalStateException("Cloud settings sync timed out")
                 if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud settings sync incomplete"))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.WRITE, path)
+                Result.failure(e)
+            }
+        }
+
+    fun observeUserLibrary(uid: String): Flow<Result<CloudUserLibrary?>> = flow {
+        val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_LIBRARY/$DOC_LIBRARY_MAIN"
+        val verifiedUid = try {
+            if (uid.isBlank()) throw IllegalArgumentException("User ID is required for cloud library sync.")
+            requireActiveUid(uid)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            emit(Result.failure(e))
+            return@flow
+        }
+        emitAll(
+            db.collection(COLLECTION_USERS)
+                .document(verifiedUid)
+                .collection(SUBCOLLECTION_LIBRARY)
+                .document(DOC_LIBRARY_MAIN)
+                .snapshots(MetadataChanges.EXCLUDE)
+                .map { snap ->
+                    if (!snap.exists()) {
+                        Result.success(null)
+                    } else {
+                        val parsed = snap.toObject(
+                            CloudUserLibrary::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                        Result.success(parsed)
+                    }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    val firestoreErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    handleFirestoreError(firestoreErr ?: error, OperationType.GET, path)
+                    emit(Result.failure(firestoreErr ?: error))
+                }
+        )
+    }
+
+    suspend fun saveUserLibrary(uid: String, library: CloudUserLibrary): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_LIBRARY/$DOC_LIBRARY_MAIN"
+            try {
+                requireActiveUid(uid)
+                val sanitized = sanitizeLibrary(uid, library)
+                val docRef = db.collection(COLLECTION_USERS)
+                    .document(uid)
+                    .collection(SUBCOLLECTION_LIBRARY)
+                    .document(DOC_LIBRARY_MAIN)
+                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
+                    val existing = docRef.get().await()
+                    if (!existing.exists()) {
+                        docRef.set(toCreateLibraryMap(sanitized)).await()
+                    } else {
+                        try {
+                            docRef.update(toUpdateLibraryMap(sanitized)).await()
+                        } catch (ffe: FirebaseFirestoreException) {
+                            if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                                docRef.set(toCreateLibraryMap(sanitized)).await()
+                            } else {
+                                throw ffe
+                            }
+                        }
+                    }
+                    true
+                } ?: throw IllegalStateException("Cloud library sync timed out")
+                if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud library sync incomplete"))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -563,6 +666,252 @@ class CloudUserSyncRepository(
             put("videoScaleMode", s.videoScaleMode)
             put("onboardingCompleted", s.onboardingCompleted)
             put("updatedAt", FieldValue.serverTimestamp())
+        }
+
+        const val SUBCOLLECTION_LIBRARY = "library"
+        const val DOC_LIBRARY_MAIN = "main"
+        private const val MAX_HISTORY_JSON_CHARS = 120_000
+        private const val MAX_REMINDERS_JSON_CHARS = 40_000
+        private const val MAX_COLLECTIONS_JSON_CHARS = 40_000
+
+        private val libraryJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = false
+        }
+
+        internal fun encodeLibrarySnapshot(
+            uid: String,
+            decoded: DecodedUserLibrary
+        ): CloudUserLibrary {
+            val safeHistory = decoded.history.distinctBy { it.id }.take(40)
+            var historyStr = runCatching { libraryJson.encodeToString(safeHistory) }.getOrDefault("[]")
+            if (historyStr.length > MAX_HISTORY_JSON_CHARS) {
+                var trimmed = safeHistory
+                while (trimmed.isNotEmpty() && historyStr.length > MAX_HISTORY_JSON_CHARS) {
+                    trimmed = trimmed.dropLast(1)
+                    historyStr = runCatching { libraryJson.encodeToString(trimmed) }.getOrDefault("[]")
+                }
+            }
+            val safeReminders = decoded.reminders.distinctBy { it.videoId }.take(120)
+            var remindersStr = runCatching { libraryJson.encodeToString(safeReminders) }.getOrDefault("[]")
+            if (remindersStr.length > MAX_REMINDERS_JSON_CHARS) {
+                var trimmed = safeReminders
+                while (trimmed.isNotEmpty() && remindersStr.length > MAX_REMINDERS_JSON_CHARS) {
+                    trimmed = trimmed.dropLast(1)
+                    remindersStr = runCatching { libraryJson.encodeToString(trimmed) }.getOrDefault("[]")
+                }
+            }
+            val safeCollections = decoded.collections
+                .distinctBy { it.id }
+                .take(40)
+                .map { col ->
+                    col.copy(
+                        name = col.name.trim().take(40).ifBlank { "Collection" },
+                        videoIds = col.videoIds.filter { it > 0 }.distinct().take(200)
+                    )
+                }
+            var collectionsStr = runCatching { libraryJson.encodeToString(safeCollections) }.getOrDefault("[]")
+            if (collectionsStr.length > MAX_COLLECTIONS_JSON_CHARS) {
+                var trimmed = safeCollections
+                while (trimmed.isNotEmpty() && collectionsStr.length > MAX_COLLECTIONS_JSON_CHARS) {
+                    trimmed = trimmed.dropLast(1)
+                    collectionsStr = runCatching { libraryJson.encodeToString(trimmed) }.getOrDefault("[]")
+                }
+            }
+            return sanitizeLibrary(
+                uid = uid,
+                raw = CloudUserLibrary(
+                    userId = uid,
+                    likes = decoded.likes.filter { it > 0 }.distinct().take(1000).map { it.toLong() },
+                    favs = decoded.favs.filter { it > 0 }.distinct().take(1000).map { it.toLong() },
+                    watchLater = decoded.watchLater.filter { it > 0 }.distinct().take(1000).map { it.toLong() },
+                    follows = decoded.follows.filter { it > 0 }.distinct().take(500).map { it.toLong() },
+                    historyJson = historyStr,
+                    remindersJson = remindersStr,
+                    collectionsJson = collectionsStr,
+                    libraryUpdatedAtMs = decoded.libraryUpdatedAtMs.coerceAtLeast(0L)
+                )
+            )
+        }
+
+        internal fun decodeLibrarySnapshot(cloud: CloudUserLibrary): DecodedUserLibrary {
+            val history = runCatching {
+                libraryJson.decodeFromString<List<WatchProgress>>(cloud.historyJson.ifBlank { "[]" })
+            }.getOrDefault(emptyList()).distinctBy { it.id }.take(40)
+            val reminders = runCatching {
+                libraryJson.decodeFromString<List<EpisodeReminder>>(cloud.remindersJson.ifBlank { "[]" })
+            }.getOrDefault(emptyList()).distinctBy { it.videoId }.take(120)
+            val collections = runCatching {
+                libraryJson.decodeFromString<List<DramaCollection>>(cloud.collectionsJson.ifBlank { "[]" })
+            }.getOrDefault(emptyList())
+                .filter { it.id.isNotBlank() && it.name.isNotBlank() }
+                .distinctBy { it.id }
+                .take(40)
+                .map { col ->
+                    col.copy(
+                        name = col.name.trim().take(40),
+                        videoIds = col.videoIds.filter { it > 0 }.distinct().take(200)
+                    )
+                }
+            return DecodedUserLibrary(
+                likes = cloud.likes.mapNotNull { it.toInt().takeIf { id -> id > 0 } }.toSet(),
+                favs = cloud.favs.mapNotNull { it.toInt().takeIf { id -> id > 0 } }.toSet(),
+                watchLater = cloud.watchLater.mapNotNull { it.toInt().takeIf { id -> id > 0 } }.toSet(),
+                follows = cloud.follows.mapNotNull { it.toInt().takeIf { id -> id > 0 } }.toSet(),
+                history = history,
+                reminders = reminders,
+                collections = collections,
+                libraryUpdatedAtMs = cloud.libraryUpdatedAtMs.coerceAtLeast(0L)
+            )
+        }
+
+        internal fun sanitizeLibrary(uid: String, raw: CloudUserLibrary): CloudUserLibrary {
+            return raw.copy(
+                userId = uid,
+                likes = raw.likes.filter { it > 0L }.distinct().take(1000),
+                favs = raw.favs.filter { it > 0L }.distinct().take(1000),
+                watchLater = raw.watchLater.filter { it > 0L }.distinct().take(1000),
+                follows = raw.follows.filter { it > 0L }.distinct().take(500),
+                historyJson = raw.historyJson.ifBlank { "[]" }.take(MAX_HISTORY_JSON_CHARS),
+                remindersJson = raw.remindersJson.ifBlank { "[]" }.take(MAX_REMINDERS_JSON_CHARS),
+                collectionsJson = raw.collectionsJson.ifBlank { "[]" }.take(MAX_COLLECTIONS_JSON_CHARS),
+                libraryUpdatedAtMs = raw.libraryUpdatedAtMs.coerceAtLeast(0L)
+            )
+        }
+
+        internal fun toCreateLibraryMap(lib: CloudUserLibrary): Map<String, Any> = buildMap {
+            put("userId", lib.userId)
+            put("likes", lib.likes)
+            put("favs", lib.favs)
+            put("watchLater", lib.watchLater)
+            put("follows", lib.follows)
+            put("historyJson", lib.historyJson)
+            put("remindersJson", lib.remindersJson)
+            put("collectionsJson", lib.collectionsJson)
+            put("libraryUpdatedAtMs", lib.libraryUpdatedAtMs)
+            put("createdAt", FieldValue.serverTimestamp())
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
+
+        internal fun toUpdateLibraryMap(lib: CloudUserLibrary): Map<String, Any> = buildMap {
+            put("likes", lib.likes)
+            put("favs", lib.favs)
+            put("watchLater", lib.watchLater)
+            put("follows", lib.follows)
+            put("historyJson", lib.historyJson)
+            put("remindersJson", lib.remindersJson)
+            put("collectionsJson", lib.collectionsJson)
+            put("libraryUpdatedAtMs", lib.libraryUpdatedAtMs)
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
+
+        /**
+         * Merges local and cloud library snapshots deterministically so switching devices or
+         * logging back in restores full favorites, watch later, collections, reminders, and
+         * watch progress without dropping newer edits.
+         */
+        internal fun mergeLibrarySnapshots(
+            local: DecodedUserLibrary,
+            cloud: DecodedUserLibrary
+        ): Pair<DecodedUserLibrary, Boolean> {
+            val localIsEmpty = local.likes.isEmpty() &&
+                local.favs.isEmpty() &&
+                local.watchLater.isEmpty() &&
+                local.follows.isEmpty() &&
+                local.history.isEmpty() &&
+                local.reminders.isEmpty() &&
+                local.collections.isEmpty()
+            if (localIsEmpty) {
+                return cloud to false
+            }
+
+            val cloudIsAuthoritative = cloud.libraryUpdatedAtMs >= local.libraryUpdatedAtMs
+            val isLegacyLocalMigration = local.libraryUpdatedAtMs == 0L && cloud.libraryUpdatedAtMs > 0L
+
+            // Merge watch progress by keeping the most recent entry per drama ID.
+            val mergedHistoryMap = LinkedHashMap<Int, WatchProgress>()
+            (local.history + cloud.history).forEach { entry ->
+                val existing = mergedHistoryMap[entry.id]
+                if (existing == null || entry.at > existing.at || (entry.at == existing.at && entry.ep > existing.ep)) {
+                    mergedHistoryMap[entry.id] = entry
+                }
+            }
+            val mergedHistory = mergedHistoryMap.values
+                .sortedByDescending { it.at }
+                .take(40)
+
+            // When both sides carry real libraryUpdatedAtMs timestamps, strictly newer side is authoritative
+            // for sets/collections/reminders so intentional deletions or removals on either device are never
+            // resurrected. Only fall back to additive union during first-time migration of unstamped local data.
+            val mergedLikes = when {
+                isLegacyLocalMigration -> local.likes + cloud.likes
+                cloudIsAuthoritative -> cloud.likes
+                else -> local.likes
+            }
+            val mergedFavs = when {
+                isLegacyLocalMigration -> local.favs + cloud.favs
+                cloudIsAuthoritative -> cloud.favs
+                else -> local.favs
+            }
+            val mergedWatchLater = when {
+                isLegacyLocalMigration -> local.watchLater + cloud.watchLater
+                cloudIsAuthoritative -> cloud.watchLater
+                else -> local.watchLater
+            }
+            val mergedFollows = when {
+                isLegacyLocalMigration -> local.follows + cloud.follows
+                cloudIsAuthoritative -> cloud.follows
+                else -> local.follows
+            }
+
+            val mergedReminders = when {
+                isLegacyLocalMigration -> {
+                    val byId = LinkedHashMap<Int, EpisodeReminder>()
+                    (cloud.reminders + local.reminders).forEach { rem ->
+                        val prev = byId[rem.videoId]
+                        byId[rem.videoId] = if (prev == null) rem else rem.copy(
+                            lastKnownEpisodeCount = maxOf(prev.lastKnownEpisodeCount, rem.lastKnownEpisodeCount),
+                            latestSeenEpisodeCount = maxOf(prev.latestSeenEpisodeCount, rem.latestSeenEpisodeCount),
+                            isFinished = prev.isFinished || rem.isFinished
+                        )
+                    }
+                    byId.values.toList()
+                }
+                cloudIsAuthoritative -> cloud.reminders
+                else -> local.reminders
+            }
+
+            val mergedCollections = when {
+                isLegacyLocalMigration -> {
+                    val byId = LinkedHashMap<String, DramaCollection>()
+                    cloud.collections.forEach { byId[it.id] = it }
+                    local.collections.forEach { loc ->
+                        val prev = byId[loc.id]
+                        byId[loc.id] = if (prev == null) {
+                            loc
+                        } else {
+                            val newer = if (loc.updatedAt >= prev.updatedAt) loc else prev
+                            newer.copy(videoIds = (prev.videoIds + loc.videoIds).distinct().take(200))
+                        }
+                    }
+                    byId.values.sortedByDescending { it.updatedAt }.take(40)
+                }
+                cloudIsAuthoritative -> cloud.collections
+                else -> local.collections
+            }
+
+            val merged = DecodedUserLibrary(
+                likes = mergedLikes,
+                favs = mergedFavs,
+                watchLater = mergedWatchLater,
+                follows = mergedFollows,
+                history = mergedHistory,
+                reminders = mergedReminders,
+                collections = mergedCollections,
+                libraryUpdatedAtMs = maxOf(local.libraryUpdatedAtMs, cloud.libraryUpdatedAtMs)
+            )
+            val shouldPushBackToCloud = merged != cloud
+            return merged to shouldPushBackToCloud
         }
     }
 }

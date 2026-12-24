@@ -66,6 +66,7 @@ import androidx.compose.material.icons.automirrored.filled.Comment
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
@@ -1220,6 +1221,13 @@ fun DownloadAndBatchSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            val remainingFromCurrent = remember(downloadableEpisodes, safeCurrentEp) {
+                downloadableEpisodes.filter { it >= safeCurrentEp }
+            }
+            val next10FromCurrent = remember(remainingFromCurrent) {
+                remainingFromCurrent.take(10)
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1248,6 +1256,81 @@ fun DownloadAndBatchSheet(
                         onClick = { selectedEpisodes = emptySet() }
                     ) {
                         Text(stringResource(R.string.action_clear))
+                    }
+                }
+            }
+
+            if (remainingFromCurrent.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val next10Active = next10FromCurrent.isNotEmpty() && validSelected == next10FromCurrent.toSet()
+                    val remainingActive = validSelected == remainingFromCurrent.toSet()
+                    Surface(
+                        onClick = { selectedEpisodes = next10FromCurrent.toSet() },
+                        shape = RoundedCornerShape(50),
+                        color = if (next10Active) auraColors.accent else auraColors.surface2,
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (next10Active) auraColors.accent else auraColors.borderSubtle
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("batch_select_next_10")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FastForward,
+                                contentDescription = null,
+                                tint = if (next10Active) auraColors.onAccent else auraColors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${stringResource(R.string.action_next_10)} (${next10FromCurrent.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (next10Active) auraColors.onAccent else auraColors.textPrimary
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { selectedEpisodes = remainingFromCurrent.toSet() },
+                        shape = RoundedCornerShape(50),
+                        color = if (remainingActive) auraColors.accent else auraColors.surface2,
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (remainingActive) auraColors.accent else auraColors.borderSubtle
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("batch_select_remaining")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = null,
+                                tint = if (remainingActive) auraColors.onAccent else auraColors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${stringResource(R.string.action_remaining)} (${remainingFromCurrent.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (remainingActive) auraColors.onAccent else auraColors.textPrimary
+                            )
+                        }
                     }
                 }
             }
@@ -1367,6 +1450,7 @@ internal fun MoreControlsSheet(
     videoScaleMode: VideoScaleMode,
     onSetVideoScaleMode: (VideoScaleMode) -> Unit,
     onEnterCleanView: () -> Unit,
+    onOpenCollections: () -> Unit = {},
     onShareDrama: () -> Unit,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
@@ -1473,6 +1557,66 @@ internal fun MoreControlsSheet(
                     onClick = onShareDrama,
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            // 1b. Save to Custom Collection Row
+            val memberCollectionsCount = remember(uiState.customCollections, video.id) {
+                uiState.customCollections.count { it.videoIds.contains(video.id) }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(sectionBg)
+                    .clickable(onClick = onOpenCollections)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("more_save_to_collection_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CollectionsBookmark,
+                        contentDescription = null,
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Save to Collection",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = if (memberCollectionsCount > 0) {
+                            "In $memberCollectionsCount ${if (memberCollectionsCount == 1) "list" else "lists"}"
+                        } else {
+                            "Organize"
+                        },
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (memberCollectionsCount > 0) auraColors.accent else auraColors.textMuted
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Save to Collection",
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
 
             // 2. Unified Playback & Display Card (single-row segmented tracks — zero orphan wraps)
@@ -1675,7 +1819,7 @@ internal fun MoreControlsSheet(
                                 val sourceNote = when {
                                     subtitleTrack.isPartial && subtitleTrack.missingChunkIndices.isNotEmpty() ->
                                         "Partial (${subtitleTrack.missingChunkIndices.size} missing)"
-                                    subtitleTrack.isPartial -> "Partial"
+                                    subtitleTrack.isPartial -> "Partial (stream interrupted)"
                                     subtitleTrack.isFromOfflineBundle -> "Offline"
                                     subtitleTrack.sourceLabel.startsWith("API Key") -> subtitleTrack.sourceLabel
                                     isFullyCached -> "Cached"

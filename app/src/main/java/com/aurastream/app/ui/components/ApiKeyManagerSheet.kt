@@ -32,6 +32,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aurastream.app.R
 import com.aurastream.app.data.AiKeyProvider
 import com.aurastream.app.data.ApiKeyEntry
@@ -39,6 +42,7 @@ import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyPoolSnapshot
 import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 import com.aurastream.app.ui.theme.ProviderColors
@@ -76,6 +80,7 @@ fun ApiKeyManagerSheet(
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var labelInput by remember { mutableStateOf("") }
@@ -84,6 +89,33 @@ fun ApiKeyManagerSheet(
     var renamingEntry by remember { mutableStateOf<ApiKeyEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var pendingClearAfterVerify by remember { mutableStateOf(false) }
+    var clipboardDetectedKeys by remember { mutableStateOf<List<String>>(emptyList()) }
+    var dismissedClipSignature by remember { mutableStateOf<String?>(null) }
+
+    val latestSnapshotKeys by rememberUpdatedState(snapshot.keys)
+    val latestRawKeysInput by rememberUpdatedState(rawKeysInput)
+
+    DisposableEffect(lifecycleOwner, snapshot.keys) {
+        val scanClipboard = {
+            val found = readClipboardCandidateKeys(context, latestSnapshotKeys)
+            val sig = found.joinToString("\n")
+            clipboardDetectedKeys = if (found.isNotEmpty() && sig != dismissedClipSignature && latestRawKeysInput.isBlank()) {
+                found
+            } else if (found.isEmpty()) {
+                emptyList()
+            } else {
+                clipboardDetectedKeys
+            }
+        }
+        scanClipboard()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME || event == Lifecycle.Event.ON_START) {
+                scanClipboard()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(isVerifyingNewKeys, verifyFeedbackError) {
         if (!isVerifyingNewKeys && pendingClearAfterVerify) {
@@ -91,6 +123,7 @@ fun ApiKeyManagerSheet(
             if (verifyFeedbackError.isNullOrBlank()) {
                 rawKeysInput = ""
                 labelInput = ""
+                clipboardDetectedKeys = emptyList()
             }
         }
     }
@@ -328,6 +361,37 @@ fun ApiKeyManagerSheet(
                     )
                 }
 
+                val recommendedParallelWorkers = GeminiApiKeyPool.computeRecommendedParallelCcWorkers(snapshot)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(auraColors.surface1.copy(alpha = 0.72f))
+                        .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("apikey_parallel_speed_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Parallel Offline CC Speed",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = auraColors.textSecondary,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = if (recommendedParallelWorkers > 1) {
+                            "${recommendedParallelWorkers}x concurrent workers"
+                        } else {
+                            "1x standard (add 2+ keys for faster sync)"
+                        },
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (recommendedParallelWorkers > 1) auraColors.success else auraColors.accent
+                    )
+                }
+
                 // Test All, Clear Cooldowns & Remove Invalid Action Bar
                 val hasInvalidAny = snapshot.keys.any { it.status == ApiKeyHealthStatus.INVALID }
                 val hasResettable = snapshot.coolingDownCount > 0 || snapshot.keys.any { it.status == ApiKeyHealthStatus.ERROR }
@@ -470,11 +534,7 @@ fun ApiKeyManagerSheet(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GEMINI.consoleUrl))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }
+                            launchProviderConsoleCustomTab(context, AiKeyProvider.GEMINI.consoleUrl)
                         },
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.45f)),
@@ -493,11 +553,7 @@ fun ApiKeyManagerSheet(
                     }
                     OutlinedButton(
                         onClick = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiKeyProvider.GROQ.consoleUrl))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }
+                            launchProviderConsoleCustomTab(context, AiKeyProvider.GROQ.consoleUrl)
                         },
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(0.75.dp, ProviderColors.Groq.copy(alpha = 0.5f)),
@@ -514,6 +570,26 @@ fun ApiKeyManagerSheet(
                             color = ProviderColors.Groq
                         )
                     }
+                }
+
+                if (clipboardDetectedKeys.isNotEmpty() && !isVerifyingNewKeys) {
+                    ClipboardDetectedKeysBanner(
+                        detectedKeys = clipboardDetectedKeys,
+                        bannerTag = "apikey_clipboard_detected_banner",
+                        addButtonTag = "apikey_clipboard_add_btn",
+                        onVerifyAndAdd = {
+                            val joined = clipboardDetectedKeys.joinToString("\n")
+                            rawKeysInput = joined
+                            clipboardDetectedKeys = emptyList()
+                            pendingClearAfterVerify = true
+                            if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                            onAddKeys(joined, labelInput.trim())
+                        },
+                        onDismiss = {
+                            dismissedClipSignature = clipboardDetectedKeys.joinToString("\n")
+                            clipboardDetectedKeys = emptyList()
+                        }
+                    )
                 }
 
                 OutlinedTextField(

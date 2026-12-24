@@ -600,6 +600,61 @@ object GeminiApiKeyPool {
     }
 
     /**
+     * Scans clipboard / snippet text for valid Gemini (`AIza...` / `AQ....`) or Groq (`gsk_...`)
+     * keys that are NOT already stored in the pool, returning distinct candidates in appearance order.
+     */
+    fun extractNewCandidateKeysFromText(
+        rawText: String,
+        existingEntries: List<ApiKeyEntry> = _stateFlow.value.keys
+    ): List<String> {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val existingFps = synchronized(stateLock) {
+            val fpById = cachedRecords.associate { it.id to it.keyFingerprint }
+            val out = HashSet<String>()
+            existingEntries.forEach { entry ->
+                fpById[entry.id]?.let { out.add(it) }
+            }
+            if (existingEntries === _stateFlow.value.keys) {
+                cachedRecords.forEach { out.add(it.keyFingerprint) }
+            }
+            out
+        }
+        val existingMasks = existingEntries.map { it.maskedKey }.toHashSet()
+        val seenFps = HashSet<String>()
+        val result = mutableListOf<String>()
+        EMBEDDED_PROVIDER_KEY_REGEX.findAll(trimmed).forEach { match ->
+            val candidate = match.value.trim()
+            if (!isValidCandidateKey(candidate)) return@forEach
+            val fp = fingerprintKey(candidate)
+            if (fp in existingFps) return@forEach
+            if (maskApiKey(candidate) in existingMasks && existingFps.isEmpty()) return@forEach
+            if (seenFps.add(fp)) {
+                result.add(candidate)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Dynamically scales background parallel CC concurrency (1..4 workers) based on healthy ready keys,
+     * dropping back to 1 worker immediately whenever a 429 rate-limit backoff is active.
+     */
+    fun computeRecommendedParallelCcWorkers(
+        snapshot: ApiKeyPoolSnapshot = _stateFlow.value,
+        isRateLimitThrottled: Boolean = false
+    ): Int {
+        if (isRateLimitThrottled) return 1
+        val ready = snapshot.activeHealthyCount
+        return when {
+            ready >= 4 -> 4
+            ready == 3 -> 3
+            ready == 2 -> 2
+            else -> 1
+        }
+    }
+
+    /**
      * Adds one or multiple Gemini (`AIza...` / `AQ....`) or Groq (`gsk_...`) API keys into
      * the per-account encrypted vault, including smart extraction from cURL/JSON/env/URL pastes.
      */
@@ -679,6 +734,9 @@ object GeminiApiKeyPool {
                 persistToDiskLocked(context)
                 publishSnapshotLocked()
             }
+        }
+        if (added > 0) {
+            OfflineMediaPipeline.notifySchedulerStateChanged()
         }
         return AddKeysResult(added, duplicates, invalid, capReached, addedIds)
     }
@@ -944,6 +1002,7 @@ object GeminiApiKeyPool {
                 }
                 persistToDiskLocked(context)
                 publishSnapshotLocked()
+                OfflineMediaPipeline.notifySchedulerStateChanged()
             }
         }
     }
@@ -956,6 +1015,7 @@ object GeminiApiKeyPool {
             persistToDiskLocked(context)
             publishSnapshotLocked()
         }
+        OfflineMediaPipeline.notifySchedulerStateChanged()
     }
 
     fun clearAllCooldowns() {
@@ -975,6 +1035,8 @@ object GeminiApiKeyPool {
             }
             publishSnapshotLocked()
         }
+        OfflineMediaPipeline.clearRateLimitBackoff()
+        OfflineMediaPipeline.notifySchedulerStateChanged()
     }
 
     fun shouldUseApiKeysFirst(isPublicEdition: Boolean = currentIsPublicEdition()): Boolean {
@@ -1088,6 +1150,9 @@ object GeminiApiKeyPool {
                 persistToDiskLocked(null)
             }
             publishSnapshotLocked()
+            if (updated.status == ApiKeyHealthStatus.RATE_LIMITED) {
+                OfflineMediaPipeline.recordRateLimitBackoff()
+            }
         }
     }
 

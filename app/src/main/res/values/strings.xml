@@ -132,7 +132,13 @@
     <string name="tab_community_posts_count">Community Posts (%1$d)</string>
     <string name="update_dialog_version_title">AuraStream v%1$s</string>
     <string name="settings_cc_cache_title">Saved AI Subtitles</string>
-    <string name="settings_cc_cache_subtitle">Durable local + shared cloud WebVTT · Offline CC stays saved</string>
+    <string name="settings_cc_cache_subtitle">Durable local subtitle cache · Offline CC stays saved</string>
+    <string name="action_next_10">Next 10</string>
+    <string name="action_remaining">Remaining</string>
+    <string name="downloads_offline_only_title">Offline-Only Mode</string>
+    <string name="downloads_offline_only_subtitle">Pause background network &amp; play saved episodes only</string>
+    <string name="downloads_play_all_offline">Play All Offline</string>
+    <string name="downloads_clean_watched_count">Clean Watched (%1$d)</string>
     <string name="apikey_mandatory_title">Live AI API Key Required</string>
     <string name="apikey_mandatory_badge">REQUIRED · LIVE KEY ONLY</string>
     <string name="apikey_mandatory_subtitle">Public Edition · Verify a real live Gemini or Groq key to unlock</string>

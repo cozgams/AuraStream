@@ -184,7 +184,6 @@ class MainActivity : FragmentActivity() {
             runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
             runCatching { com.aurastream.app.data.VoiceSubtitleEngine.warmUpLocalCacheIndexAsync(appCtx) }
-            runCatching { com.aurastream.app.data.CloudSubtitleRepository.warmUpIndex(appCtx) }
         }
         setContent {
             AuraStreamRoot()

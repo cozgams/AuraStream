@@ -93,6 +93,7 @@ class AuraViewModel(
     internal var nextEpisodeCcPreGenJob: Job? = null
     internal var localCcBackfillJob: Job? = null
     internal val prefetchingSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    internal val autoRecoveredPartialSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val subtitleJobs = ConcurrentHashMap<String, Job>()
     internal val subtitleJobUrls = ConcurrentHashMap<String, String>()
     private var networkObserverJob: Job? = null
@@ -113,8 +114,12 @@ class AuraViewModel(
     internal var cloudSettingsJob: Job? = null
     internal var cloudApiKeysJob: Job? = null
     internal var cloudSettingsUploadJob: Job? = null
+    internal var cloudLibraryJob: Job? = null
+    internal var cloudLibraryUploadJob: Job? = null
     @Volatile
     internal var lastLocalSettingsEditMs: Long = 0L
+    @Volatile
+    internal var lastLocalLibraryEditMs: Long = 0L
     @Volatile
     internal var activeFirebaseUid: String? = firebaseUid?.takeIf { it.isNotBlank() }
     @Volatile
@@ -331,7 +336,10 @@ class AuraViewModel(
                 },
                 ccBgOpacity = com.aurastream.app.ui.screens.clampCcBgOpacity(vault.ccBgOpacity),
                 ccPosXLandscape = VoiceSubtitleEngine.clampCcPosition(vault.ccPosXLandscape, vault.ccPosYLandscape).first,
-                ccPosYLandscape = VoiceSubtitleEngine.clampCcPosition(vault.ccPosXLandscape, vault.ccPosYLandscape).second
+                ccPosYLandscape = VoiceSubtitleEngine.clampCcPosition(vault.ccPosXLandscape, vault.ccPosYLandscape).second,
+                customCollections = vault.customCollections.distinctBy { c -> c.id }.take(40),
+                offlineOnlyMode = vault.offlineOnlyMode,
+                libraryUpdatedAtMs = vault.libraryUpdatedAtMs.coerceAtLeast(0L)
             )
         }
 
@@ -506,19 +514,21 @@ class AuraViewModel(
 
     fun backfillOfflineMediaIfNeeded() {
         val appCtx = repository.appContext ?: return
-        val episodes = _uiState.value.offlineEpisodes
+        val snap = _uiState.value
+        val episodes = snap.offlineEpisodes
         if (episodes.isEmpty()) return
         val isOnline = repository.isNetworkAvailable()
-        val wifiOnly = _uiState.value.wifiOnlyDownload
-        val canUseNetForCc = isOnline && (!wifiOnly || repository.isOnWifi())
+        val allowNet = isOnline && !snap.offlineOnlyMode
+        val canUseNetForCc = allowNet && (!snap.wifiOnlyDownload || repository.isOnWifi())
         com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
             context = appCtx,
             accountKey = repository.activeAccountKey,
             offlineMediaRoot = repository.offlineMediaDir(),
             episodes = episodes,
-            allowNetworkForCovers = isOnline,
+            allowNetworkForCovers = allowNet,
             allowParallelCc = true,
-            allowAiGeneration = canUseNetForCc
+            allowAiGeneration = canUseNetForCc,
+            history = snap.history
         )
     }
 
@@ -540,7 +550,6 @@ class AuraViewModel(
                     }
                     if (internetReturned) {
                         AesImageDecryptor.clearFailedUrls()
-                        com.aurastream.app.data.CloudSubtitleRepository.clearRecentMisses()
                         HybridDramaTranslator.onNetworkRestored()
                         val snap = _uiState.value
                         snap.communityPosts.take(20).forEach { post ->
@@ -830,7 +839,12 @@ class AuraViewModel(
         cloudApiKeysJob = null
         cloudSettingsUploadJob?.cancel()
         cloudSettingsUploadJob = null
+        cloudLibraryJob?.cancel()
+        cloudLibraryJob = null
+        cloudLibraryUploadJob?.cancel()
+        cloudLibraryUploadJob = null
         lastLocalSettingsEditMs = 0L
+        lastLocalLibraryEditMs = 0L
         activeFirebaseUid = null
         cloudSyncRepo = null
         _uiState.update { it.copy(isCloudSyncActive = false) }
@@ -854,9 +868,14 @@ class AuraViewModel(
         cloudApiKeysJob = null
         cloudSettingsUploadJob?.cancel()
         cloudSettingsUploadJob = null
+        cloudLibraryJob?.cancel()
+        cloudLibraryJob = null
+        cloudLibraryUploadJob?.cancel()
+        cloudLibraryUploadJob = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
         lastLocalSettingsEditMs = 0L
+        lastLocalLibraryEditMs = 0L
         cloudSyncRepo = null
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
@@ -885,12 +904,15 @@ class AuraViewModel(
         } else {
             false
         }
-        val missingCcEpisodes = if (!isSigningOutForClear && appCtx != null) {
+        val missingCcEpisodes = if (!isSigningOutForClear && appCtx != null && !snap.offlineOnlyMode) {
             snap.offlineEpisodes.filter { !it.hasOfflineSubtitles }
         } else {
             emptyList()
         }
-        if (missingCcEpisodes.isNotEmpty() && appCtx != null) {
+        if (missingCcEpisodes.isNotEmpty() &&
+            appCtx != null &&
+            !com.aurastream.app.data.OfflineMediaPipeline.isPausedByUser.value
+        ) {
             val isOnline = repository.isNetworkAvailable()
             val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
             com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
@@ -900,7 +922,8 @@ class AuraViewModel(
                 episodes = missingCcEpisodes,
                 allowNetworkForCovers = isOnline,
                 allowParallelCc = true,
-                allowAiGeneration = canUseNetForCc
+                allowAiGeneration = canUseNetForCc,
+                history = snap.history
             )
         }
         if (handedOff) {
@@ -1001,7 +1024,10 @@ class AuraViewModel(
             ccTextScale = VoiceSubtitleEngine.clampCcTextScale(s.ccTextScale),
             ccBgOpacity = com.aurastream.app.ui.screens.clampCcBgOpacity(s.ccBgOpacity),
             ccPosXLandscape = s.ccPosXLandscape,
-            ccPosYLandscape = s.ccPosYLandscape
+            ccPosYLandscape = s.ccPosYLandscape,
+            customCollections = s.customCollections.distinctBy { it.id }.take(40),
+            offlineOnlyMode = s.offlineOnlyMode,
+            libraryUpdatedAtMs = s.libraryUpdatedAtMs.coerceAtLeast(0L)
         )
     }
 
@@ -2425,7 +2451,7 @@ class AuraViewModel(
         isContextFeed: Boolean
     ) {
         val state = _uiState.value
-        if (!state.nextEpisodePreload || !repository.isNetworkAvailable()) return
+        if (state.offlineOnlyMode || !state.nextEpisodePreload || !repository.isNetworkAvailable()) return
 
         val (targetVideoId, targetEp) = when {
             state.stopAfterOneEp && !isContextFeed && nextFeedVideo != null ->
@@ -3047,11 +3073,13 @@ class AuraViewModel(
             )
         }
         saveLocalOnly()
+        scheduleCloudLibrarySyncImpl(delayMs = 2500L)
     }
 
     fun clearWatchHistory() {
         _uiState.update { it.copy(history = emptyList()) }
         saveLocalOnly()
+        scheduleCloudLibrarySyncImpl()
         showToast("Watch history cleared")
     }
 
@@ -3062,6 +3090,7 @@ class AuraViewModel(
             state.copy(history = state.history.filterNot { it.id == videoId })
         }
         saveLocalOnly()
+        scheduleCloudLibrarySyncImpl()
         showToast("Removed from watch history")
     }
 
@@ -3071,12 +3100,14 @@ class AuraViewModel(
             state.copy(likes = next)
         }
         persistVault()
+        scheduleCloudLibrarySyncImpl()
     }
 
     fun ensureLiked(videoId: Int) {
         if (!_uiState.value.likes.contains(videoId)) {
             _uiState.update { it.copy(likes = it.likes + videoId) }
             persistVault()
+            scheduleCloudLibrarySyncImpl()
         }
     }
 
@@ -3088,6 +3119,7 @@ class AuraViewModel(
             state.copy(favs = next)
         }
         persistVault()
+        scheduleCloudLibrarySyncImpl()
         showToast(if (_uiState.value.favs.contains(video.id)) "Saved to Favorites" else "Removed from Favorites")
     }
 
@@ -3099,20 +3131,67 @@ class AuraViewModel(
             state.copy(watchLater = next)
         }
         persistVault()
+        scheduleCloudLibrarySyncImpl()
         showToast(if (_uiState.value.watchLater.contains(video.id)) "Added to Watch Later" else "Removed from Watch Later")
     }
 
     fun clearFavorites() {
         _uiState.update { it.copy(favs = emptySet()) }
         persistVault()
+        scheduleCloudLibrarySyncImpl()
         showToast("Favorites cleared")
     }
 
     fun clearWatchLater() {
         _uiState.update { it.copy(watchLater = emptySet()) }
         persistVault()
+        scheduleCloudLibrarySyncImpl()
         showToast("Watch Later cleared")
     }
+
+    fun createDramaCollection(name: String, initialVideo: VideoCard? = null): DramaCollection? =
+        createDramaCollectionImpl(name, initialVideo)
+
+    fun renameDramaCollection(collectionId: String, name: String) =
+        renameDramaCollectionImpl(collectionId, name)
+
+    fun deleteDramaCollection(collectionId: String) =
+        deleteDramaCollectionImpl(collectionId)
+
+    fun toggleVideoInCollection(collectionId: String, video: VideoCard) =
+        toggleVideoInCollectionImpl(collectionId, video)
+
+    fun removeVideoFromCollection(collectionId: String, videoId: Int) =
+        removeVideoFromCollectionImpl(collectionId, videoId)
+
+    fun setOfflineOnlyMode(enabled: Boolean) = setOfflineOnlyModeImpl(enabled)
+
+    fun toggleOfflineOnlyMode() = setOfflineOnlyModeImpl(!_uiState.value.offlineOnlyMode)
+
+    fun toggleParallelCcPaused(): Boolean {
+        val paused = com.aurastream.app.data.OfflineMediaPipeline.togglePausedByUser()
+        if (!paused) {
+            backfillOfflineMediaIfNeeded()
+        }
+        showToast(if (paused) "Background English CC paused" else "Background English CC resumed")
+        return paused
+    }
+
+    fun resumeParallelCcAndBackfill() {
+        com.aurastream.app.data.OfflineMediaPipeline.setPausedByUser(false)
+        backfillOfflineMediaIfNeeded()
+    }
+
+    fun cleanWatchedOfflineEpisodes(videoIdFilter: Int? = null): Int =
+        cleanWatchedOfflineEpisodesImpl(videoIdFilter)
+
+    fun startOfflineBingeFeed(): Boolean = startOfflineBingeFeedImpl()
+
+    fun ensureCommunityPostsTranslated(posts: List<PostItem>) =
+        ensureCommunityPostsTranslatedImpl(posts)
+
+    internal fun scheduleCloudLibrarySync(delayMs: Long = 900L) =
+        scheduleCloudLibrarySyncImpl(delayMs)
 
     internal fun sortEpisodeReminders(items: List<EpisodeReminder>): List<EpisodeReminder> =
         sortEpisodeRemindersImpl(items)
@@ -3708,8 +3787,9 @@ class AuraViewModel(
     internal fun shouldAllowFullEpisodeCache(
         fullCacheEnabled: Boolean = _uiState.value.fullEpisodePreCache,
         wifiOnly: Boolean = _uiState.value.wifiOnlyDownload,
-        onWifi: Boolean = repository.isOnWifi()
-    ): Boolean = fullCacheEnabled && (!wifiOnly || onWifi)
+        onWifi: Boolean = repository.isOnWifi(),
+        offlineOnly: Boolean = _uiState.value.offlineOnlyMode
+    ): Boolean = !offlineOnly && fullCacheEnabled && (!wifiOnly || onWifi)
 
     fun cacheFullOnlineEpisode(
         videoId: Int,

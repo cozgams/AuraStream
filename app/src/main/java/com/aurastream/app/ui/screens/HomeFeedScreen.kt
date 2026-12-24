@@ -252,7 +252,8 @@ internal enum class ActivePlayerSheet {
     COMMENTS,
     DOWNLOAD,
     MORE,
-    API_KEYS
+    API_KEYS,
+    COLLECTIONS
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1078,7 +1079,12 @@ fun HomeFeedScreen(
                 onOpenMore = { activeSheet = ActivePlayerSheet.MORE },
                 onSelectEpisode = { targetEp ->
                     if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
-                        val targetIdx = contextEpisodeNumbers.indexOf(targetEp)
+                        val targetIdx = com.aurastream.app.ui.findOfflineFeedEpisodePageIndex(
+                            feedItems = feedItems,
+                            contextEpisodeNumbers = contextEpisodeNumbers,
+                            videoId = currentVideo.id,
+                            targetEp = targetEp
+                        )
                         if (targetIdx in feedItems.indices) {
                             coroutineScope.launch {
                                 try {
@@ -1091,7 +1097,7 @@ fun HomeFeedScreen(
                                 }
                             }
                         } else {
-                            viewModel.selectEpisode(currentVideo, targetEp)
+                            viewModel.showToast("Episode $targetEp is not downloaded for offline viewing")
                         }
                     } else {
                         viewModel.selectEpisode(currentVideo, targetEp)
@@ -1317,7 +1323,7 @@ fun HomeFeedScreen(
                             Icon(
                                 imageVector = Icons.Default.VisibilityOff,
                                 contentDescription = null,
-                                tint = Color.Black.copy(alpha = 0.45f),
+                                tint = Color.Black.copy(alpha = 0.70f),
                                 modifier = Modifier
                                     .offset(y = 1.dp)
                                     .size(20.dp)
@@ -1346,7 +1352,7 @@ fun HomeFeedScreen(
                             Icon(
                                 imageVector = muteIcon,
                                 contentDescription = null,
-                                tint = Color.Black.copy(alpha = 0.45f),
+                                tint = Color.Black.copy(alpha = 0.70f),
                                 modifier = Modifier
                                     .offset(y = 1.dp)
                                     .size(21.dp)
@@ -1413,7 +1419,7 @@ fun HomeFeedScreen(
                             Icon(
                                 imageVector = muteIcon,
                                 contentDescription = null,
-                                tint = Color.Black.copy(alpha = 0.45f),
+                                tint = Color.Black.copy(alpha = 0.70f),
                                 modifier = Modifier
                                     .offset(y = 1.dp)
                                     .size(21.dp)
@@ -1463,8 +1469,13 @@ fun HomeFeedScreen(
                         viewModel.toggleEpisodeReminder(currentVideo, uiState.detailCache[currentVideo.id])
                     },
                     onSelectEpisode = { ep ->
-                        val offlineIdx = contextEpisodeNumbers?.indexOf(ep) ?: -1
                         if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
+                            val offlineIdx = com.aurastream.app.ui.findOfflineFeedEpisodePageIndex(
+                                feedItems = feedItems,
+                                contextEpisodeNumbers = contextEpisodeNumbers,
+                                videoId = currentVideo.id,
+                                targetEp = ep
+                            )
                             if (offlineIdx in feedItems.indices) {
                                 coroutineScope.launch {
                                     try {
@@ -1569,6 +1580,9 @@ fun HomeFeedScreen(
                     onOpenApiKeys = {
                         activeSheet = ActivePlayerSheet.API_KEYS
                     },
+                    onOpenCollections = {
+                        activeSheet = ActivePlayerSheet.COLLECTIONS
+                    },
                     onOpenCcLayoutEditor = {
                         val activeUrl = activeBridge.activeStreamUrl ?: currentVerifiedOfflineUrl
                         activeSheet = ActivePlayerSheet.NONE
@@ -1644,6 +1658,19 @@ fun HomeFeedScreen(
                     onClearCooldowns = { viewModel.clearGeminiApiKeyCooldowns() },
                     onRemoveInvalidKeys = { viewModel.removeInvalidGeminiApiKeys() },
                     onRenameKey = { id, label -> viewModel.renameGeminiApiKey(id, label) },
+                    onDismiss = { activeSheet = ActivePlayerSheet.NONE }
+                )
+            }
+            ActivePlayerSheet.COLLECTIONS -> {
+                SaveToCollectionSheet(
+                    video = currentVideo,
+                    collections = uiState.customCollections,
+                    onToggleInCollection = { colId ->
+                        viewModel.toggleVideoInCollection(colId, currentVideo)
+                    },
+                    onCreateCollection = { name ->
+                        viewModel.createDramaCollection(name, initialVideo = currentVideo)
+                    },
                     onDismiss = { activeSheet = ActivePlayerSheet.NONE }
                 )
             }
