@@ -1443,7 +1443,7 @@ fun ProfileScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(
-                                            if (totalNewEps > 0) auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.28f else 0.75f)
+                                            if (totalNewEps > 0) auraColors.accentSoft
                                             else Color.Transparent
                                         )
                                         .clickable { viewModel.pushSubScreen(SubScreen.ProfileCollection("reminders")) }

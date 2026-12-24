@@ -46,12 +46,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.Author
+import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.TagItem
 import com.aurastream.app.data.TopicCard
+import com.aurastream.app.data.TranslationFieldKind
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
 import com.aurastream.app.ui.AuraViewModel
@@ -284,16 +287,17 @@ fun CommunityPostsScreen(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     post.tags.forEach { tag ->
+                                        val displayTag = remember(tag) { formatGenreTagLabel(tag) }
                                         Surface(
                                             onClick = {
-                                                viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
+                                                viewModel.pushSubScreen(SubScreen.TagDetail(viewModel.resolveTagItem(tag)))
                                             },
                                             modifier = Modifier.minimumInteractiveComponentSize(),
                                             shape = RoundedCornerShape(6.dp),
                                             color = auraColors.accentSoft
                                         ) {
                                             Text(
-                                                text = "#$tag",
+                                                text = "#$displayTag",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = auraColors.accent,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -397,8 +401,20 @@ fun PostDetailScreen(
     val pagerState = rememberPagerState(pageCount = { galleryImages.size.coerceAtLeast(1) })
     val pagerScope = rememberCoroutineScope()
 
+    val translationVersion by HybridDramaTranslator.translationVersion.collectAsStateWithLifecycle()
+    val isTranslatingArticle = remember(
+        translationVersion,
+        resolvedPost.rawTitle,
+        resolvedPost.rawContent,
+        resolvedPost.rawDesc
+    ) {
+        (resolvedPost.rawTitle.isNotBlank() && HybridDramaTranslator.isPendingOrInFlight(TranslationFieldKind.TITLE, resolvedPost.rawTitle)) ||
+            (resolvedPost.rawContent.isNotBlank() && HybridDramaTranslator.isPendingOrInFlight(TranslationFieldKind.DESC, resolvedPost.rawContent)) ||
+            (resolvedPost.rawDesc.isNotBlank() && HybridDramaTranslator.isPendingOrInFlight(TranslationFieldKind.DESC, resolvedPost.rawDesc))
+    }
     val isUntranslatedNotice = isTitlePinyinWall ||
         isBodyPinyinWall ||
+        cleanTitle.startsWith("Chinese Article #", ignoreCase = true) ||
         cleanBody.startsWith(com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE)
     val displayBody = remember(cleanBody, isUntranslatedNotice) {
         if (isUntranslatedNotice && cleanBody.startsWith(com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE)) {
@@ -817,11 +833,11 @@ fun PostDetailScreen(
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text(
-                                text = "CHINESE SOURCE",
+                                text = if (isTranslatingArticle) "TRANSLATING" else "CHINESE SOURCE",
                                 fontFamily = JetBrainsMono,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = auraColors.textSecondary
+                                color = if (isTranslatingArticle) auraColors.accent else auraColors.textSecondary
                             )
                         }
                     }
@@ -845,20 +861,63 @@ fun PostDetailScreen(
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = "Translation unavailable offline",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = auraColors.textPrimary
-                                )
-                                Text(
-                                    text = displayBody,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    lineHeight = 22.sp,
-                                    color = auraColors.textSecondary
-                                )
+                                if (isTranslatingArticle) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = auraColors.accent
+                                        )
+                                        Text(
+                                            text = "Translating thread to English...",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = auraColors.textPrimary
+                                        )
+                                    }
+                                    Text(
+                                        text = "Fetching English translation for this community article.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textSecondary
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Translation unavailable",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                    Text(
+                                        text = displayBody,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        lineHeight = 22.sp,
+                                        color = auraColors.textSecondary
+                                    )
+                                    OutlinedButton(
+                                        onClick = { viewModel.retryPostTranslation(resolvedPost) },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("post_retry_translation_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = null,
+                                            tint = auraColors.accent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Retry Translation",
+                                            color = auraColors.accent,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -879,7 +938,7 @@ fun PostDetailScreen(
                         resolvedPost.tags.forEach { tag ->
                             AssistChip(
                                 onClick = {
-                                    viewModel.pushSubScreen(SubScreen.TagDetail(TagItem(id = 0, name = tag, slug = tag)))
+                                    viewModel.pushSubScreen(SubScreen.TagDetail(viewModel.resolveTagItem(tag)))
                                 },
                                 label = { Text(stringResource(R.string.hashtag_label, formatGenreTagLabel(tag))) },
                                 colors = AssistChipDefaults.assistChipColors(

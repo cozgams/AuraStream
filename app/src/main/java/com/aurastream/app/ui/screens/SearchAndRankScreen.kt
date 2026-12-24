@@ -731,10 +731,10 @@ fun SearchScreen(
                                     ) {
                                         Surface(
                                             shape = RoundedCornerShape(50),
-                                            color = if (auraColors.isDark) auraColors.surface2 else auraColors.accentSoft.copy(alpha = 0.55f),
+                                            color = if (auraColors.isDark) auraColors.surface2 else auraColors.accentSoft,
                                             border = BorderStroke(
                                                 0.75.dp,
-                                                if (auraColors.isDark) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.18f)
+                                                if (auraColors.isDark) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.20f)
                                             )
                                         ) {
                                             Row(

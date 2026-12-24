@@ -123,6 +123,7 @@ object AuraApiClient {
     internal val dxSessions = ConcurrentHashMap<String, Dx150Session>()
     internal val dxHandshakeLocks = ConcurrentHashMap<String, Mutex>()
     private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val edgeEnvelopeDisabledHosts = ConcurrentHashMap.newKeySet<String>()
     internal val parallelRangeDisabledHosts = ConcurrentHashMap.newKeySet<String>()
     private val parallelRangeDisabledHostLock = Any()
 
@@ -481,6 +482,7 @@ object AuraApiClient {
                 lineEpoch.incrementAndGet()
                 memoryCache.clear()
                 hostCooldownUntilMs.clear()
+                edgeEnvelopeDisabledHosts.clear()
                 cancelAndClearInFlightRequests()
             }
         }
@@ -493,6 +495,7 @@ object AuraApiClient {
         memoryCache.clear()
         dxSessions.clear()
         hostCooldownUntilMs.clear()
+        edgeEnvelopeDisabledHosts.clear()
         discoveredLines = emptyList()
         lastMirrorDiscoveryMonoMs = null
         lastNetworkError = null
@@ -595,6 +598,7 @@ object AuraApiClient {
             dxSessions.clear()
             pruneDxHandshakeLocks(maxEntries = 0)
             hostCooldownUntilMs.clear()
+            edgeEnvelopeDisabledHosts.clear()
         }
         cancelAndClearInFlightRequests()
         retireOkHttpClients(
@@ -615,6 +619,7 @@ object AuraApiClient {
             dxSessions.clear()
             pruneDxHandshakeLocks(maxEntries = 0)
             hostCooldownUntilMs.clear()
+            edgeEnvelopeDisabledHosts.clear()
             cancelAndClearInFlightRequests()
             return size
         }
@@ -807,6 +812,21 @@ object AuraApiClient {
             val candidates = healthyCandidates.ifEmpty { allCandidates }
 
             var lastErr: String? = null
+            var deterministicBadRequest = false
+            suspend fun tryEdgeIfEnabled(base: String, statusOut: IntArray): Any? {
+                if (edgeEnvelopeDisabledHosts.contains(base)) return null
+                val edgeStatus = intArrayOf(0)
+                val edgeRes = tryEdgeEnvelopeCall(client, base, method, path, bodyJson, edgeStatus)
+                if (edgeRes != null) return edgeRes
+                if (edgeStatus[0] == 404 || edgeStatus[0] == 503) {
+                    if (edgeEnvelopeDisabledHosts.size >= 64) edgeEnvelopeDisabledHosts.clear()
+                    edgeEnvelopeDisabledHosts.add(base)
+                }
+                if (statusOut[0] == 0 && edgeStatus[0] > 0) {
+                    statusOut[0] = edgeStatus[0]
+                }
+                return null
+            }
             suspend fun tryCandidateBase(base: String, totalCandidates: Int): Any? {
                 currentCoroutineContext().ensureActive()
                 if (lineEpoch.get() != startEpoch) return null
@@ -814,12 +834,19 @@ object AuraApiClient {
                     val lastStatus = intArrayOf(0)
                     val result = if (preferDx150) {
                         tryDx150Call(client, base, method, path, bodyJson)
-                            ?: tryEdgeEnvelopeCall(client, base, method, path, bodyJson, lastStatus)
                             ?: tryDirectCall(client, base, method, path, bodyJson, lastStatus)
+                            ?: tryEdgeIfEnabled(base, lastStatus)
                     } else {
-                        tryEdgeEnvelopeCall(client, base, method, path, bodyJson, lastStatus)
-                            ?: tryDirectCall(client, base, method, path, bodyJson, lastStatus)
-                            ?: tryDx150Call(client, base, method, path, bodyJson)
+                        val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus)
+                        if (directRes != null) {
+                            directRes
+                        } else if (lastStatus[0] == 400) {
+                            deterministicBadRequest = true
+                            null
+                        } else {
+                            tryEdgeIfEnabled(base, lastStatus)
+                                ?: tryDx150Call(client, base, method, path, bodyJson)
+                        }
                     }
                     if (result != null) {
                         hostCooldownUntilMs.remove(base)
@@ -858,10 +885,11 @@ object AuraApiClient {
                 currentCoroutineContext().ensureActive()
                 if (lineEpoch.get() != startEpoch) break
                 tryCandidateBase(base, candidates.size)?.let { return@withContext it }
+                if (deterministicBadRequest) break
             }
 
             // If all initial candidates failed on real upstream nodes and mirror discovery has not run yet, discover mirrors once and try any new ones
-            if (lineEpoch.get() == startEpoch && !isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
+            if (!deterministicBadRequest && lineEpoch.get() == startEpoch && !isLocalLoopback && autoLineFailover && discoveredLines.isEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val discovered = runSuspendCatching { discoverMirrors(force = true) }.getOrNull().orEmpty()
                 val newMirrors = discovered.map { it.url }.filterNot { it in candidates }
@@ -869,6 +897,7 @@ object AuraApiClient {
                     currentCoroutineContext().ensureActive()
                     if (lineEpoch.get() != startEpoch) break
                     tryCandidateBase(base, candidates.size + newMirrors.size)?.let { return@withContext it }
+                    if (deterministicBadRequest) break
                 }
             }
 
@@ -923,26 +952,27 @@ object AuraApiClient {
             if (!forceRefresh) {
                 getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
             }
+            val requestSort = if (sort.equals("score", ignoreCase = true)) "hot" else sort
             val path = if (cate == "original") {
-                "/api/videos?is_original=1&page=$page&size=24&sort=$sort"
+                "/api/videos?is_original=1&page=$page&size=24&sort=$requestSort"
             } else {
-                "/api/videos/category/$cate?page=$page&size=24&sort=$sort"
+                "/api/videos/category/$cate?page=$page&size=24&sort=$requestSort"
             }
             var parsed = parseVideoCards(requestUpstream("GET", path), fallbackCate = cate)
             if (parsed.isEmpty() && cate != "original") {
                 parsed = parseVideoCards(
-                    requestUpstream("GET", "/api/videos?cate=$cate&page=$page&size=24&sort=$sort"),
+                    requestUpstream("GET", "/api/videos?cate=$cate&page=$page&size=24&sort=$requestSort"),
                     fallbackCate = cate
                 )
             }
             if (parsed.isEmpty() && cate == "ai-manju") {
                 for (altSlug in listOf("manju", "dongman", "anime")) {
                     val alt = parseVideoCards(
-                        requestUpstream("GET", "/api/videos/category/$altSlug?page=$page&size=24&sort=$sort"),
+                        requestUpstream("GET", "/api/videos/category/$altSlug?page=$page&size=24&sort=$requestSort"),
                         fallbackCate = cate
                     ).ifEmpty {
                         parseVideoCards(
-                            requestUpstream("GET", "/api/videos?cate=$altSlug&page=$page&size=24&sort=$sort"),
+                            requestUpstream("GET", "/api/videos?cate=$altSlug&page=$page&size=24&sort=$requestSort"),
                             fallbackCate = cate
                         )
                     }
@@ -952,7 +982,7 @@ object AuraApiClient {
                     }
                 }
             }
-            if (parsed.isEmpty() && sort != "hot") {
+            if (parsed.isEmpty() && requestSort != "hot") {
                 val hotFallbackPath = if (cate == "original") {
                     "/api/videos?is_original=1&page=$page&size=24&sort=hot"
                 } else {
@@ -984,6 +1014,9 @@ object AuraApiClient {
                         feedCards
                     }
                 }
+            }
+            if (parsed.isNotEmpty() && sort.equals("score", ignoreCase = true)) {
+                parsed = parsed.sortedWith(compareByDescending<VideoCard> { it.score }.thenByDescending { it.hot })
             }
             if (parsed.isNotEmpty()) {
                 putMemoryCache(cacheKey, 3 * 60 * 1000L, parsed)
@@ -1041,25 +1074,29 @@ object AuraApiClient {
             } else {
                 (1..epCount).map { ep -> Episode(epNum = ep, title = "Episode $ep") }
             }
+            val rawDescStr = obj.cleanStr("description", "intro", "desc")
+            val countsObj = obj.optJSONObject("counts") ?: remote.optJSONObject("counts")
             val detail = Detail(
                 id = obj.optInt("id", id),
                 title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle.ifBlank { "Series #$id" } },
-                description = DramaTranslator.formatDramaDesc(obj.cleanStr("description", "intro", "desc")),
+                description = DramaTranslator.formatDramaDesc(rawDescStr),
                 cover = extractCoverUrl(obj),
                 tags = parseTags(obj),
                 score = obj.optDouble("score", 0.0).let { if (it.isNaN() || it <= 0.0) 0.0 else it },
                 episodeCount = epCount,
                 totalEpisodes = totalEp,
                 episodes = finalEpisodes,
-                likeCount = obj.optInt("like_count", obj.optInt("likes", 0)),
-                collectCount = obj.optInt("collect_count", obj.optInt("fav_count", 0)),
-                commentCount = obj.optInt("comment_count", obj.optInt("comments", 0)),
-                hotCount = obj.optInt("hot", obj.optInt("views", obj.optInt("play_count", 0))),
+                likeCount = parseCountMetric(obj, remote, countsObj, "like_count", "likes", "like"),
+                collectCount = parseCountMetric(obj, remote, countsObj, "collect_count", "fav_count", "collect"),
+                commentCount = parseCountMetric(obj, remote, countsObj, "comment_count", "comments", "comment"),
+                hotCount = parseCountMetric(obj, remote, countsObj, "hot", "views", "play_count"),
                 author = parseAuthor(obj),
                 videoUrl = resolveMediaUrl(obj.cleanStr("video_url", "play_url", "hls", "url")),
                 videoUrlHevc = resolveMediaUrl(obj.cleanStr("video_url_hevc", "hevc_url", "hevc")),
                 isFinished = obj.optBoolean("is_finished", obj.optInt("is_finished", 1) == 1),
-                isOriginal = obj.optInt("is_original", 0)
+                isOriginal = obj.optInt("is_original", 0),
+                rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
+                rawDescription = DramaTranslator.normalizeRawDescKey(rawDescStr)
             )
             putMemoryCache(cacheKey, 5 * 60 * 1000L, detail)
             detail
@@ -1270,13 +1307,29 @@ object AuraApiClient {
         }
     }
 
-    suspend fun fetchTopicVideos(slug: String): List<VideoCard> = withContext(Dispatchers.IO) {
-        val enc = URLEncoder.encode(slug, "UTF-8")
-        val direct = parseVideoCards(requestUpstream("GET", "/api/topics/$enc"))
-        if (direct.isNotEmpty()) return@withContext direct
-        val byQuery = parseVideoCards(requestUpstream("GET", "/api/topics?slug=$enc"))
-        if (byQuery.isNotEmpty()) return@withContext byQuery
-        parseVideoCards(requestUpstream("GET", "/api/videos?topic=$enc"))
+    suspend fun fetchTopicVideos(slug: String, forceRefresh: Boolean = false): List<VideoCard> {
+        val cleanSlug = slug.trim()
+        if (cleanSlug.isEmpty()) return emptyList()
+        val cacheKey = "topic:$cleanSlug"
+        if (!forceRefresh) {
+            getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return it }
+        }
+        return coalesceInFlight(cacheKey, forceRefresh) {
+            if (!forceRefresh) {
+                getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
+            }
+            val enc = URLEncoder.encode(cleanSlug, "UTF-8")
+            val direct = parseVideoCards(requestUpstream("GET", "/api/topics/$enc"))
+            val resolved = if (direct.isNotEmpty()) {
+                direct
+            } else {
+                parseVideoCards(requestUpstream("GET", "/api/topics?slug=$enc"))
+            }
+            if (resolved.isNotEmpty()) {
+                putMemoryCache(cacheKey, 3 * 60 * 1000L, resolved)
+            }
+            resolved
+        }
     }
 
     suspend fun fetchTagGroups(): List<TagGroup> {
@@ -1305,7 +1358,8 @@ object AuraApiClient {
                                 name = name,
                                 slug = t.cleanStr("slug").ifBlank { rawTag.ifBlank { name } },
                                 hotScore = t.optInt("hot_score", t.optInt("hot", t.optInt("count", 0))),
-                                isHot = t.optBoolean("is_hot", t.optInt("is_hot", 0) == 1)
+                                isHot = t.optBoolean("is_hot", t.optInt("is_hot", 0) == 1),
+                                rawName = rawTag
                             )
                         )
                     }
@@ -1330,7 +1384,8 @@ object AuraApiClient {
                                 name = name,
                                 slug = item.cleanStr("slug").ifBlank { rawTag.ifBlank { name } },
                                 hotScore = item.optInt("hot_score", item.optInt("hot", item.optInt("count", 0))),
-                                isHot = item.optBoolean("is_hot", item.optInt("is_hot", 0) == 1)
+                                isHot = item.optBoolean("is_hot", item.optInt("is_hot", 0) == 1),
+                                rawName = rawTag
                             )
                         )
                     }
@@ -1347,62 +1402,90 @@ object AuraApiClient {
         }
     }
 
+    internal fun buildTagVideoQueryCandidates(
+        tagSlug: String,
+        tagName: String = "",
+        rawTagName: String = ""
+    ): List<String> {
+        val ordered = linkedSetOf<String>()
+        val cleanRaw = rawTagName.trim()
+        val cleanName = tagName.trim()
+        val cleanSlug = tagSlug.trim()
+
+        // 1. Exact upstream raw tag name first (e.g. "乡村" -> /api/videos/tag/%E4%B9%A1%E6%9D%91)
+        if (cleanRaw.isNotEmpty()) ordered.add(cleanRaw)
+        // 2. Any already-CJK tag name or slug
+        if (cleanName.isNotEmpty() && DramaTranslator.containsCjk(cleanName)) ordered.add(cleanName)
+        if (cleanSlug.isNotEmpty() && DramaTranslator.containsCjk(cleanSlug)) ordered.add(cleanSlug)
+        // 3. Reverse-translated CJK equivalents for translated English tag labels (e.g. "Village" -> "乡村")
+        if (cleanName.isNotEmpty() && !DramaTranslator.containsCjk(cleanName)) {
+            DramaTranslator.reverseTagLookupAll(cleanName).forEach { term ->
+                val t = term.trim()
+                if (t.isNotEmpty()) ordered.add(t)
+            }
+        }
+        if (cleanSlug.isNotEmpty() && !DramaTranslator.containsCjk(cleanSlug)) {
+            DramaTranslator.reverseTagLookupAll(cleanSlug).forEach { term ->
+                val t = term.trim()
+                if (t.isNotEmpty()) ordered.add(t)
+            }
+        }
+        // 4. Direct slug/name fallbacks for non-CJK or English-slugged upstream tags
+        if (cleanSlug.isNotEmpty()) ordered.add(cleanSlug)
+        if (cleanName.isNotEmpty()) ordered.add(cleanName)
+        return ordered.take(6)
+    }
+
     suspend fun fetchTagVideos(
         tagSlug: String,
         page: Int = 1,
         tagName: String = "",
-        tagId: Int = 0
-    ): List<VideoCard> = withContext(Dispatchers.IO) {
-        val candidates = linkedSetOf<String>()
-        if (tagSlug.isNotBlank()) candidates.add(tagSlug.trim())
-        if (tagName.isNotBlank()) candidates.add(tagName.trim())
-
-        for (candidate in candidates) {
-            val enc = URLEncoder.encode(candidate, "UTF-8")
-            val byQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$enc&page=$page&size=24"))
-            if (byQuery.isNotEmpty()) return@withContext byQuery
-            val byPath = parseVideoCards(requestUpstream("GET", "/api/tags/$enc?page=$page&size=24"))
-            if (byPath.isNotEmpty()) return@withContext byPath
+        tagId: Int = 0,
+        rawTagName: String = "",
+        forceRefresh: Boolean = false
+    ): List<VideoCard> {
+        val candidates = buildTagVideoQueryCandidates(
+            tagSlug = tagSlug,
+            tagName = tagName,
+            rawTagName = rawTagName
+        )
+        if (candidates.isEmpty()) return emptyList()
+        val cacheKey = "tag_videos:${candidates.first()}:$tagSlug:$page"
+        if (!forceRefresh) {
+            getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return it }
         }
-
-        if (tagId > 0) {
-            val byIdQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag_id=$tagId&page=$page&size=24"))
-            if (byIdQuery.isNotEmpty()) return@withContext byIdQuery
-            if (tagSlug.trim() != tagId.toString()) {
-                val byIdPath = parseVideoCards(requestUpstream("GET", "/api/tags/$tagId?page=$page&size=24"))
-                if (byIdPath.isNotEmpty()) return@withContext byIdPath
+        return coalesceInFlight(cacheKey, forceRefresh) {
+            if (!forceRefresh) {
+                getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
             }
-        }
-
-        val cjkCandidates = linkedSetOf<String>()
-        candidates.forEach { term ->
-            if (DramaTranslator.containsCjk(term)) {
-                cjkCandidates.add(term)
-            } else {
-                cjkCandidates.addAll(DramaTranslator.reverseTagLookupAll(term))
+            // Primary upstream tag endpoint: GET /api/videos/tag/{tagName}?page={page}&size=24
+            for (candidate in candidates) {
+                val enc = URLEncoder.encode(candidate, "UTF-8").replace("+", "%20")
+                val byTagPath = parseVideoCards(
+                    requestUpstream("GET", "/api/videos/tag/$enc?page=$page&size=24")
+                )
+                if (byTagPath.isNotEmpty()) {
+                    putMemoryCache(cacheKey, 3 * 60 * 1000L, byTagPath)
+                    return@coalesceInFlight byTagPath
+                }
             }
-        }
 
-        for (rawCjkTag in cjkCandidates) {
-            val rawEnc = URLEncoder.encode(rawCjkTag, "UTF-8")
-            val byRawQuery = parseVideoCards(requestUpstream("GET", "/api/videos?tag=$rawEnc&page=$page&size=24"))
-            if (byRawQuery.isNotEmpty()) return@withContext byRawQuery
-            val byRawPath = parseVideoCards(requestUpstream("GET", "/api/tags/$rawEnc?page=$page&size=24"))
-            if (byRawPath.isNotEmpty()) return@withContext byRawPath
-        }
-
-        if (page == 1) {
-            val searchCandidates = linkedSetOf<String>()
-            searchCandidates.addAll(cjkCandidates)
-            if (tagName.isNotBlank()) searchCandidates.add(tagName.trim())
-            if (tagSlug.isNotBlank()) searchCandidates.add(tagSlug.trim())
-            for (searchQuery in searchCandidates) {
-                val searchEnc = URLEncoder.encode(searchQuery, "UTF-8")
-                val bySearch = parseVideoCards(requestUpstream("GET", "/api/search?q=$searchEnc&page=1&size=24&type=video"))
-                if (bySearch.isNotEmpty()) return@withContext bySearch
+            // Secondary fallback on page 1: vector search for community/custom hashtags without a dedicated tag catalog
+            if (page == 1) {
+                val searchCandidates = candidates.take(2)
+                for (searchQuery in searchCandidates) {
+                    val searchEnc = URLEncoder.encode(searchQuery, "UTF-8")
+                    val bySearch = parseVideoCards(
+                        requestUpstream("GET", "/api/search?q=$searchEnc&page=1&size=24&type=video")
+                    )
+                    if (bySearch.isNotEmpty()) {
+                        putMemoryCache(cacheKey, 3 * 60 * 1000L, bySearch)
+                        return@coalesceInFlight bySearch
+                    }
+                }
             }
+            emptyList()
         }
-        emptyList()
     }
 
     // Post JSON parsing lives in AuraApiParsers.kt.
@@ -1448,61 +1531,70 @@ object AuraApiClient {
         }
     }
 
-    suspend fun fetchHotSearches(): List<HotSearchVideo> = withContext(Dispatchers.IO) {
-        val rankRemote = requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
-        val rankArr = extractVideoArray(rankRemote) ?: extractArray(rankRemote)
-        val out = mutableListOf<HotSearchVideo>()
-        if (rankArr != null) {
-            for (i in 0 until rankArr.length()) {
-                val rawItem = rankArr.optJSONObject(i) ?: continue
-                val item = rawItem.optJSONObject("video") ?: rawItem
-                val vid = resolveVideoEntityId(rawItem)
-                val rawTitle = item.cleanStr("title", "keyword", "word", "name")
-                    .ifBlank { rawItem.cleanStr("title", "keyword", "word", "name") }
-                val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
-                if (title.isBlank()) continue
-                val plays = rawItem.optInt(
-                    "play_count",
-                    rawItem.optInt("hot", rawItem.optInt("heat", rawItem.optInt("views", item.optInt("hot", 0))))
-                )
-                out.add(
-                    HotSearchVideo(
-                        videoId = vid,
-                        title = title,
-                        plays = if (plays > 0) formatCount(plays) else ""
+    suspend fun fetchHotSearches(): List<HotSearchVideo> {
+        val cacheKey = "hot_searches"
+        getValidMemoryCache<List<HotSearchVideo>>(cacheKey)?.let { return it }
+        return coalesceInFlight(cacheKey, forceRefresh = false) {
+            getValidMemoryCache<List<HotSearchVideo>>(cacheKey)?.let { return@coalesceInFlight it }
+            val rankRemote = requestUpstream("GET", "/api/ranks/hot?page=1&size=10")
+            val rankArr = extractVideoArray(rankRemote) ?: extractArray(rankRemote)
+            val out = mutableListOf<HotSearchVideo>()
+            if (rankArr != null) {
+                for (i in 0 until rankArr.length()) {
+                    val rawItem = rankArr.optJSONObject(i) ?: continue
+                    val item = rawItem.optJSONObject("video") ?: rawItem
+                    val vid = resolveVideoEntityId(rawItem)
+                    val rawTitle = item.cleanStr("title", "keyword", "word", "name")
+                        .ifBlank { rawItem.cleanStr("title", "keyword", "word", "name") }
+                    val title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                    if (title.isBlank()) continue
+                    val plays = rawItem.optInt(
+                        "play_count",
+                        rawItem.optInt("hot", rawItem.optInt("heat", rawItem.optInt("views", item.optInt("hot", 0))))
                     )
-                )
-            }
-        }
-        if (out.isEmpty()) {
-            val remote = requestUpstream("GET", "/api/search/hot")
-            val arr = extractArray(remote) ?: return@withContext emptyList()
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val vid = item.optInt(
-                    "video_id",
-                    item.optInt("drama_id", item.optJSONObject("video")?.optInt("id", 0) ?: 0)
-                )
-                val rawTitle = item.cleanStr("title", "keyword", "word", "name")
-                val title = if (vid > 0) {
-                    DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
-                } else {
-                    DramaTranslator.formatDramaTag(rawTitle).ifBlank {
-                        DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
-                    }
+                    out.add(
+                        HotSearchVideo(
+                            videoId = vid,
+                            title = title,
+                            plays = if (plays > 0) formatCount(plays) else ""
+                        )
+                    )
                 }
-                if (title.isBlank()) continue
-                val plays = item.optInt("play_count", item.optInt("hot", item.optInt("heat", item.optInt("views", 0))))
-                out.add(
-                    HotSearchVideo(
-                        videoId = vid,
-                        title = title,
-                        plays = if (plays > 0) formatCount(plays) else ""
-                    )
-                )
             }
+            if (out.isEmpty()) {
+                val remote = requestUpstream("GET", "/api/search/hot")
+                val arr = extractArray(remote) ?: return@coalesceInFlight emptyList()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val vid = item.optInt(
+                        "video_id",
+                        item.optInt("drama_id", item.optJSONObject("video")?.optInt("id", 0) ?: 0)
+                    )
+                    val rawTitle = item.cleanStr("title", "keyword", "word", "name")
+                    val title = if (vid > 0) {
+                        DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                    } else {
+                        DramaTranslator.formatDramaTag(rawTitle).ifBlank {
+                            DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+                        }
+                    }
+                    if (title.isBlank()) continue
+                    val plays = item.optInt("play_count", item.optInt("hot", item.optInt("heat", item.optInt("views", 0))))
+                    out.add(
+                        HotSearchVideo(
+                            videoId = vid,
+                            title = title,
+                            plays = if (plays > 0) formatCount(plays) else ""
+                        )
+                    )
+                }
+            }
+            val unique = out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase(Locale.ROOT)}" }
+            if (unique.isNotEmpty()) {
+                putMemoryCache(cacheKey, 3 * 60 * 1000L, unique)
+            }
+            unique
         }
-        out.distinctBy { if (it.videoId > 0) "id:${it.videoId}" else "t:${it.title.lowercase(Locale.ROOT)}" }
     }
 
     suspend fun searchVideos(query: String, page: Int = 1): List<VideoCard> = withContext(Dispatchers.IO) {
@@ -1652,45 +1744,102 @@ object AuraApiClient {
         return withContext(Dispatchers.IO) {
             val started = monotonicMs()
             val client = buildHttpClient(5L)
-            try {
-                val envelope = JSONObject().apply {
-                    put("method", "GET")
-                    put("path", "/api/videos?page=1&size=1")
-                    put("body", "")
-                    put("content_type", "")
-                }
-                val req = Request.Builder()
-                    .url("${line.url}/api/edge/request")
-                    .header("Accept", "application/json")
-                    .header("Origin", line.url)
-                    .header("Referer", "${line.url}/")
-                    .header("User-Agent", USER_AGENT)
-                    .post(envelope.toString().toRequestBody("application/json".toMediaType()))
-                    .build()
+            fun executeProbeRequest(req: Request): Triple<Boolean, Int, String?> {
                 val call = client.newCall(req)
                 val cancelHandle = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
                     if (cause != null) call.cancel()
                 }
-                try {
+                return try {
                     call.execute().use { resp ->
-                        val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
                         val code = resp.code
                         val body = resp.body?.string().orEmpty()
                         val validJson = parseEnvelopeData(body) != null
                         val ok = resp.isSuccessful && validJson
-                        LineProbeResult(
-                            url = line.url,
-                            name = line.name,
-                            host = line.host,
-                            ok = ok,
-                            ms = elapsed,
-                            status = code,
-                            error = if (ok) null else if (!resp.isSuccessful) "HTTP $code" else "Non-JSON response"
-                        )
+                        val err = if (ok) null else if (!resp.isSuccessful) "HTTP $code" else "Non-JSON response"
+                        Triple(ok, code, err)
                     }
                 } finally {
                     cancelHandle?.dispose()
                 }
+            }
+            try {
+                // Probe direct catalog REST first; fall back to legacy /api/edge/request only if direct fails
+                val directReq = Request.Builder()
+                    .url("${line.url}/api/videos?page=1&size=1")
+                    .header("Accept", "application/json")
+                    .header("Origin", line.url)
+                    .header("Referer", "${line.url}/")
+                    .header("User-Agent", USER_AGENT)
+                    .get()
+                    .build()
+                val (directOk, directCode, directErr) = executeProbeRequest(directReq)
+                if (directOk) {
+                    val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
+                    return@withContext LineProbeResult(
+                        url = line.url,
+                        name = line.name,
+                        host = line.host,
+                        ok = true,
+                        ms = elapsed,
+                        status = directCode,
+                        error = null
+                    )
+                }
+
+                if (!edgeEnvelopeDisabledHosts.contains(line.url)) {
+                    val envelope = JSONObject().apply {
+                        put("method", "GET")
+                        put("path", "/api/videos?page=1&size=1")
+                        put("body", "")
+                        put("content_type", "")
+                    }
+                    val edgeReq = Request.Builder()
+                        .url("${line.url}/api/edge/request")
+                        .header("Accept", "application/json")
+                        .header("Origin", line.url)
+                        .header("Referer", "${line.url}/")
+                        .header("User-Agent", USER_AGENT)
+                        .post(envelope.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    val (edgeOk, edgeCode, edgeErr) = executeProbeRequest(edgeReq)
+                    if (edgeOk) {
+                        val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
+                        return@withContext LineProbeResult(
+                            url = line.url,
+                            name = line.name,
+                            host = line.host,
+                            ok = true,
+                            ms = elapsed,
+                            status = edgeCode,
+                            error = null
+                        )
+                    }
+                    if (edgeCode == 404 || edgeCode == 503) {
+                        if (edgeEnvelopeDisabledHosts.size >= 64) edgeEnvelopeDisabledHosts.clear()
+                        edgeEnvelopeDisabledHosts.add(line.url)
+                    }
+                    val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
+                    return@withContext LineProbeResult(
+                        url = line.url,
+                        name = line.name,
+                        host = line.host,
+                        ok = false,
+                        ms = elapsed,
+                        status = directCode.takeIf { it > 0 } ?: edgeCode,
+                        error = directErr ?: edgeErr
+                    )
+                }
+
+                val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
+                LineProbeResult(
+                    url = line.url,
+                    name = line.name,
+                    host = line.host,
+                    ok = false,
+                    ms = elapsed,
+                    status = directCode,
+                    error = directErr
+                )
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (e: Exception) {

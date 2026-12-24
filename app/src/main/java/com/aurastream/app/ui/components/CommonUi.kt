@@ -986,7 +986,7 @@ fun EmptyStateBox(
             modifier = Modifier
                 .size(62.dp)
                 .clip(CircleShape)
-                .background(auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.45f else 0.72f))
+                .background(auraColors.accentSoft)
                 .border(1.dp, auraColors.accent.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center
         ) {

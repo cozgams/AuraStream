@@ -29,7 +29,9 @@ data class VideoCard(
     val isFinished: Boolean = true,
     val isOriginal: Int = 1,
     val cate: String = "ai-duanju",
-    val author: Author = Author(0, "", "", 0)
+    val author: Author = Author(0, "", "", 0),
+    val rawTitle: String = "",
+    val rawDescription: String = ""
 )
 
 @Serializable
@@ -61,7 +63,9 @@ data class Detail(
     val videoUrl: String,
     val videoUrlHevc: String = "",
     val isFinished: Boolean = true,
-    val isOriginal: Int = 1
+    val isOriginal: Int = 1,
+    val rawTitle: String = "",
+    val rawDescription: String = ""
 )
 
 @Serializable
@@ -149,7 +153,10 @@ data class PostItem(
     val commentCount: Int = 0,
     val collectCount: Int = 0,
     val createdAt: String = "",
-    val images: List<String> = emptyList()
+    val images: List<String> = emptyList(),
+    val rawTitle: String = "",
+    val rawDesc: String = "",
+    val rawContent: String = ""
 ) {
     val hasVideo: Boolean
         get() = videoUrl.isNotBlank() || videoId > 0
@@ -177,7 +184,8 @@ data class TagItem(
     val name: String,
     val slug: String,
     val hotScore: Int = 0,
-    val isHot: Boolean = false
+    val isHot: Boolean = false,
+    val rawName: String = ""
 )
 
 @Serializable

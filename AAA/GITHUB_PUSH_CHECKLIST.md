@@ -1,31 +1,33 @@
-# AuraStream v0.1.278 GitHub Push & Antigravity Handoff Checklist
+# AuraStream v0.1.281 GitHub Push & Antigravity Handoff Checklist
 
 This App Created by AAA. All rights reserved.
 
-## 1. Current Verified Build Status (v0.1.278 / versionCode 378)
+## 1. Current Verified Build Status (v0.1.281 / versionCode 381)
 
-- `app/build.gradle.kts`: `versionCode = 378`, `versionName = "0.1.278"`
-- `README.md`: `# AuraStream — v0.1.278`
-- `docs/store-site/version.json`: updated to `v0.1.278`
-- `docs/release-notes/v0.1.278.md`: added
-- Unit & Compose UI tests: `384/384` passed (0 failures, 0 errors, 0 skipped) on both Personal and Public editions
+- `app/build.gradle.kts`: `versionCode = 381`, `versionName = "0.1.281"`
+- `README.md`: `# AuraStream — v0.1.281`
+- `docs/store-site/version.json`: updated to `v0.1.281`
+- `docs/release-notes/v0.1.281.md`: added
+- Unit & Compose UI tests: `387/387` passed (0 failures, 0 errors, 0 skipped) on both Personal and Public editions
 - `AAA/` release artifacts verified on disk:
-  - `AuraStream_v0.1.278_personal_release.apk` (`com.aurastream.app`, Ad-Free) — 9,704,420 bytes
-  - `AuraStream_v0.1.278_public_ads_release.apk` (`com.aurastream.publicapp`, Ads Enabled) — 9,704,356 bytes
-  - `AuraStream_v0.1.278_release.zip` — bundled and verified with `unzip -t`
+  - `AuraStream_v0.1.281_personal_release.apk` (`com.aurastream.app`, Ad-Free) — 9,720,956 bytes
+  - `AuraStream_v0.1.281_public_ads_release.apk` (`com.aurastream.publicapp`, Ads Enabled) — 9,720,900 bytes
+  - `AuraStream_v0.1.281_release.zip` — bundled and verified with `unzip -t`
   - `SHA256SUMS.txt` and `README.txt`
 - APK verification passed on both editions:
   - APK Signature Scheme v2: `true`
   - Signing cert SHA-256: `8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1`
   - `DebugAppCheckProvider` DEX hits: `0`
 
-## 2. Key Improvements Shipped in v0.1.278
+## 2. Key Improvements Shipped in v0.1.281
 
-- Added pure helper guards `shouldPreparePlayerStream` and `shouldPlayPlayerNow` in `HomePlayerMedia.kt` and gated `HomeDramaPlayerPage` stream preparation, `playWhenReady` sync, `pendingCodecRecovery`, and `shouldKeepScreenOn` on `pageState.isHostForeground` so late async stream URLs never allocate hardware codecs or start audio while backgrounded.
-- Gated `CcLayoutEditorScreen` preview stream preparation and `playWhenReady` sync on `isEditorForeground`.
-- Fixed `HomeFeedScreen.suspendPlayerCodecsForBackground` to check `latestActiveBridge.isPlayingState.value` without requiring `player.playWhenReady`, closing a same-frame race where forced-ad or App Lock pauses could drop `wasPlayingBeforeBackground` before PiP/background resume.
-- Updated `.github/workflows/release.yml` to extract and pass `-PaurastreamReleaseCertSha256` across all signing modes (including default keystore fallback) and enforce `apksigner verify` (Scheme v2) plus zero `DebugAppCheckProvider` DEX hits on both release APKs.
-- Removed the last unused `LocalConfiguration` import (`HomePlayerOverlayLayer.kt`), aligned `README.md` strictly with shipped features, and added regression unit test `v01278_backgroundStreamPrepareAndPlayGuards` (`384/384` tests passing on both editions).
+- Enabled real zero-API-key, zero-Firebase-quota batched online English translation in `HybridDramaTranslator` (with multi-provider fallback, cooldowns, multi-paragraph preservation, and persistent caching), fixing raw Pinyin drama titles and `"Chinese Article #XXXX"` / `"Translation unavailable offline"` Community posts.
+- Added `rawTitle`, `rawDescription`, `rawDesc`, and `rawContent` on `VideoCard`, `Detail`, and `PostItem` plus collision-free `delta.rawToTranslated` patching in `AuraViewModelSearchAndSocial.kt` and `MainActivity.kt` early translator initialization.
+- Expanded `DramaTranslator` glossary and aliases (`Elopement`, `Short Story`, `Father & Daughter`, `Brother & Sister`, `Sister & Brother`, `Teacher & Student`, `Taboo Family`, `Younger Partner`, `Older Partner`, `Crime`, `J-Drama`, `Widow`, `Grocery Store`, `College Student`, `Girlfriend`, `Heroine`).
+- Added live translating indicators, 48dp `Retry Translation` button, and resolved tag navigation (`resolveTagItem`) to Community cards and threads.
+- Fixed Light Mode `accentSoft.copy(alpha = 0.55f..0.75f)` contrast bug across `CategoryAndDiscoverScreen.kt`, `SearchAndRankScreen.kt`, `CommonUi.kt`, `DownloadsScreen.kt`, and `ProfileScreen.kt`.
+- Removed `AAA/*.zip` from `.gitignore` so the versioned release ZIP bundle is visible in the `AAA/` folder in File Explorer.
+- Added regression unit test `v01281_onlineTranslationParsersCollisionFreePostPatchingAndTagGlossary` (`387/387` tests passing on both editions).
 
 ## 3. Exact 9 Active GitHub Repository Secrets
 
@@ -40,5 +42,5 @@ Do NOT add deprecated secrets (`GOOGLE_SERVICES_JSON_BASE64`, `ANDROID_KEY_BASE6
 
 ## 4. Note on GitHub `AAA/` Folder vs GitHub Releases
 
-- `.gitignore` excludes `*.apk` and `AAA/*.zip` (and AI Studio Explorer / GitHub Sync blocks binary `.apk`/`.zip` uploads), so syncing source code updates `AAA/README.txt`, `AAA/SHA256SUMS.txt`, and `AAA/GITHUB_PUSH_CHECKLIST.md` while leaving legacy tracked zips untouched.
-- Pushing code changes to `main` automatically runs `.github/workflows/release.yml`, which builds, signs, and publishes both `v0.1.278` APKs + `SHA256SUMS.txt` to GitHub Releases (`https://github.com/cozgams/AuraStream/releases/tag/v0.1.278`) and uploads the Public APK + `release.json` to Cloudflare R2.
+- `.gitignore` excludes loose `*.apk` files while keeping `AAA/AuraStream_v0.1.281_release.zip`, `AAA/README.txt`, `AAA/SHA256SUMS.txt`, and `AAA/GITHUB_PUSH_CHECKLIST.md` visible in the `AAA/` folder.
+- Pushing code changes to `main` automatically runs `.github/workflows/release.yml`, which builds, signs, and publishes both `v0.1.281` APKs + `SHA256SUMS.txt` to GitHub Releases (`https://github.com/cozgams/AuraStream/releases/tag/v0.1.281`) and uploads the Public APK + `release.json` to Cloudflare R2.

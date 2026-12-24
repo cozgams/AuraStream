@@ -1653,10 +1653,10 @@ fun TagsDirectoryScreen(
                                     ) {
                                         Surface(
                                             shape = RoundedCornerShape(50),
-                                            color = if (auraColors.isDark) auraColors.surface2 else auraColors.accentSoft.copy(alpha = 0.55f),
+                                            color = if (auraColors.isDark) auraColors.surface2 else auraColors.accentSoft,
                                             border = BorderStroke(
                                                 0.75.dp,
-                                                if (auraColors.isDark) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.18f)
+                                                if (auraColors.isDark) auraColors.borderSubtle else auraColors.accent.copy(alpha = 0.20f)
                                             )
                                         ) {
                                             Row(
@@ -1701,8 +1701,9 @@ fun TagDetailScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val coroutineScope = rememberCoroutineScope()
-    val listState = rememberPreservedLazyListState("sub:tag:${tag.slug}")
-    val loadedTagList = uiState.tagVideos[tag.slug]
+    val tagStateKey = remember(tag) { tag.slug.ifBlank { tag.rawName.ifBlank { tag.name } } }
+    val listState = rememberPreservedLazyListState("sub:tag:$tagStateKey")
+    val loadedTagList = uiState.tagVideos[tagStateKey]
     val isLoading = loadedTagList == null
     // Wait for remote tag response while loading so cards never swap from local fallback to remote list right before a tap
     val matches = remember(tag, loadedTagList, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {
@@ -1712,7 +1713,8 @@ fun TagDetailScreen(
             else -> {
                 val targetLabel = formatGenreTagLabel(tag.name)
                 val reversedTerms = (
-                    com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(tag.name) +
+                    listOfNotNull(tag.rawName.trim().takeIf { it.isNotEmpty() }) +
+                        com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(tag.name) +
                         com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(targetLabel) +
                         com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(tag.slug)
                     ).distinct()
@@ -1731,14 +1733,21 @@ fun TagDetailScreen(
         }
     }
     val rows = remember(matches) { matches.distinctBy { it.id }.chunked(2) }
-    val hasMoreTag = uiState.tagHasMoreBySlug[tag.slug] ?: ((loadedTagList?.size ?: 0) >= 8)
+    val hasMoreTag = uiState.tagHasMoreBySlug[tagStateKey] ?: ((loadedTagList?.size ?: 0) >= 8)
     InfiniteScrollTrigger(
         listState = listState,
         bufferItems = 3,
         enabled = hasMoreTag,
         isLoading = uiState.isLoadingMoreTag,
         itemCount = rows.size,
-        onLoadMore = { viewModel.loadMoreTagVideos(tag.slug, tagName = tag.name, tagId = tag.id) }
+        onLoadMore = {
+            viewModel.loadMoreTagVideos(
+                slug = tag.slug,
+                tagName = tag.name,
+                tagId = tag.id,
+                rawTagName = tag.rawName
+            )
+        }
     )
 
     Column(
@@ -1766,7 +1775,15 @@ fun TagDetailScreen(
         }
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,
-            onRefresh = { viewModel.loadTagVideos(tag.slug, pullRefresh = true, tagName = tag.name, tagId = tag.id) },
+            onRefresh = {
+                viewModel.loadTagVideos(
+                    slug = tag.slug,
+                    pullRefresh = true,
+                    tagName = tag.name,
+                    tagId = tag.id,
+                    rawTagName = tag.rawName
+                )
+            },
             modifier = Modifier.fillMaxSize()
         ) {
             if (isLoading && matches.isEmpty()) {
@@ -1777,7 +1794,15 @@ fun TagDetailScreen(
                     title = "No Dramas Found for #${tag.name}",
                     subtitle = "Unable to load series tagged with #${tag.name} right now.",
                     ctaLabel = "Retry",
-                    onCtaClick = { viewModel.loadTagVideos(tag.slug, pullRefresh = true, tagName = tag.name, tagId = tag.id) }
+                    onCtaClick = {
+                        viewModel.loadTagVideos(
+                            slug = tag.slug,
+                            pullRefresh = true,
+                            tagName = tag.name,
+                            tagId = tag.id,
+                            rawTagName = tag.rawName
+                        )
+                    }
                 )
             } else {
                 LazyColumn(
@@ -1810,7 +1835,7 @@ fun TagDetailScreen(
                     }
                     item(key = "tag_load_more_footer") {
                         PaginatedListFooter(
-                            keyToken = tag.slug,
+                            keyToken = tagStateKey,
                             itemCount = matches.size,
                             hasMore = hasMoreTag,
                             isLoading = uiState.isLoadingMoreTag,
@@ -1818,7 +1843,14 @@ fun TagDetailScreen(
                             loadMoreLabel = "Load More Series",
                             endLabel = "All ${formatCountLabel(matches.size, "tagged title")} loaded",
                             buttonTestTag = "tag_load_more_button",
-                            onLoadMore = { viewModel.loadMoreTagVideos(tag.slug, tagName = tag.name, tagId = tag.id) },
+                            onLoadMore = {
+                                viewModel.loadMoreTagVideos(
+                                    slug = tag.slug,
+                                    tagName = tag.name,
+                                    tagId = tag.id,
+                                    rawTagName = tag.rawName
+                                )
+                            },
                             onBackToTop = {
                                 coroutineScope.launch { listState.animateScrollToItem(0) }
                             }

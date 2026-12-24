@@ -3348,6 +3348,342 @@ class CcAccuracyAndSyncTest {
             )
         )
     }
+
+    @Test
+    fun v01279_tagVideosDirectEndpointRawNameAndTopicNestedVideos() = runBlocking {
+        // 1. Candidate ordering prioritizes exact upstream rawName and CJK reverse lookup before pinyin/English slugs
+        val withRaw = com.aurastream.app.data.AuraApiClient.buildTagVideoQueryCandidates(
+            tagSlug = "xiangcun",
+            tagName = "Village",
+            rawTagName = "乡村"
+        )
+        assertEquals("乡村", withRaw.first())
+        assertTrue(withRaw.contains("xiangcun"))
+
+        val withoutRaw = com.aurastream.app.data.AuraApiClient.buildTagVideoQueryCandidates(
+            tagSlug = "xiangcun",
+            tagName = "Village",
+            rawTagName = ""
+        )
+        assertEquals(
+            "Even without rawTagName, English tag 'Village' must resolve CJK '乡村' ahead of pinyin slug",
+            "乡村",
+            withoutRaw.first()
+        )
+
+        // 2. extractVideoArray parses nested topic payload { data: { topic: {...}, videos: { items: [...] } } }
+        val topicPayload = org.json.JSONObject(
+            """{"topic":{"id":27,"title":"Originals"},"videos":{"items":[{"id":777,"title":"Village Legend","episode_count":20}],"pagination":{"total":1}}}"""
+        )
+        val extracted = com.aurastream.app.data.extractVideoArray(topicPayload)
+        assertNotNull("Nested data.videos.items object must extract cleanly", extracted)
+        assertEquals(1, extracted!!.length())
+        assertEquals(777, extracted.getJSONObject(0).getInt("id"))
+
+        // 3. End-to-end fetchTagGroups + fetchTagVideos against local HTTP server proves direct /api/videos/tag/{rawName} works on first request
+        val prevBase = com.aurastream.app.data.AuraApiClient.currentBase
+        val prevStrict = com.aurastream.app.data.AuraApiClient.strictSecurity
+        val prevFailover = com.aurastream.app.data.AuraApiClient.autoLineFailover
+        val requestedPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = try { server.accept() } catch (_: Exception) { break }
+                    Thread {
+                        try {
+                            val reader = java.io.BufferedReader(java.io.InputStreamReader(socket.getInputStream()))
+                            val reqLine = reader.readLine() ?: ""
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                            requestedPaths.add(path)
+                            val (statusLine, body) = when {
+                                path == "/api/tags" -> {
+                                    "HTTP/1.1 200 OK" to
+                                        """{"status":1,"data":{"categories":[{"id":28,"name":"短剧题材","tags":[{"id":53,"name":"乡村","slug":"xiangcun","hot_score":104066}]}]}}"""
+                                }
+                                path.startsWith("/api/videos/tag/%E4%B9%A1%E6%9D%91") -> {
+                                    "HTTP/1.1 200 OK" to
+                                        """{"status":1,"data":{"items":[{"id":9001,"title":"乡村逆袭短剧","cover":"https://example.com/c.jpg","episode_count":60,"tags":["乡村"]}],"pagination":{"page":1,"total":82}}}"""
+                                }
+                                else -> {
+                                    "HTTP/1.1 404 Not Found" to """{"status":0,"msg":"not found"}"""
+                                }
+                            }
+                            val bytes = body.toByteArray(Charsets.UTF_8)
+                            val out = socket.getOutputStream()
+                            out.write(
+                                ("$statusLine\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+                                    .toByteArray(Charsets.UTF_8)
+                            )
+                            out.write(bytes)
+                            out.flush()
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching { socket.close() }
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            com.aurastream.app.data.AuraApiClient.setStrictSecurityEnabled(false)
+            com.aurastream.app.data.AuraApiClient.autoLineFailover = false
+            com.aurastream.app.data.AuraApiClient.setLine("http://127.0.0.1:${server.localPort}", custom = true)
+            com.aurastream.app.data.AuraApiClient.clearApiCache()
+
+            val groups = com.aurastream.app.data.AuraApiClient.fetchTagGroups()
+            val villageTag = groups.flatMap { it.tags }.firstOrNull { it.slug == "xiangcun" }
+            assertNotNull("fetchTagGroups must parse xiangcun tag", villageTag)
+            assertEquals("乡村", villageTag!!.rawName)
+
+            requestedPaths.clear()
+            val videos = com.aurastream.app.data.AuraApiClient.fetchTagVideos(
+                tagSlug = villageTag.slug,
+                page = 1,
+                tagName = villageTag.name,
+                tagId = villageTag.id,
+                rawTagName = villageTag.rawName,
+                forceRefresh = true
+            )
+            assertEquals("Tag videos must load cleanly from /api/videos/tag/{rawName}", 1, videos.size)
+            assertEquals(9001, videos.first().id)
+            assertEquals(
+                "Must hit /api/videos/tag/%E4%B9%A1%E6%9D%91 directly on the very first request without dead edge/query calls",
+                listOf("/api/videos/tag/%E4%B9%A1%E6%9D%91?page=1&size=24"),
+                requestedPaths.toList()
+            )
+        } finally {
+            runCatching { server.close() }
+            runCatching { serverThread.join(1000L) }
+            com.aurastream.app.data.AuraApiClient.autoLineFailover = prevFailover
+            com.aurastream.app.data.AuraApiClient.setStrictSecurityEnabled(prevStrict)
+            com.aurastream.app.data.AuraApiClient.setLine(prevBase, custom = false)
+            com.aurastream.app.data.AuraApiClient.clearApiCache()
+        }
+    }
+
+    @Test
+    fun v01280_probeLineDirectRestNestedCountsAndScoreSort() = runBlocking {
+        val prevBase = com.aurastream.app.data.AuraApiClient.currentBase
+        val prevStrict = com.aurastream.app.data.AuraApiClient.strictSecurity
+        val prevFailover = com.aurastream.app.data.AuraApiClient.autoLineFailover
+        val requestedPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = try { server.accept() } catch (_: Exception) { break }
+                    Thread {
+                        try {
+                            val reader = java.io.BufferedReader(java.io.InputStreamReader(socket.getInputStream()))
+                            val reqLine = reader.readLine() ?: ""
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                            requestedPaths.add(path)
+                            val (statusLine, body) = when {
+                                path.startsWith("/api/edge/request") -> {
+                                    "HTTP/1.1 503 Service Unavailable" to """{"status":0,"msg":"disabled"}"""
+                                }
+                                path.startsWith("/api/videos?page=1&size=1") -> {
+                                    "HTTP/1.1 200 OK" to """{"status":1,"data":{"items":[{"id":12,"title":"Probe OK"}]}}"""
+                                }
+                                path == "/api/videos/12" -> {
+                                    "HTTP/1.1 200 OK" to
+                                        """{"status":1,"data":{"id":12,"title":"Detail Counts","episode_count":40,"counts":{"like":406880,"collect":139755,"comment":1524,"hot":69532989}}}"""
+                                }
+                                path == "/api/posts/65" -> {
+                                    "HTTP/1.1 200 OK" to
+                                        """{"status":1,"data":{"id":65,"title":"Community Thread","desc":"Body","publish_time":"2026-12-20","counts":{"like":3170,"collect":550,"comment":6,"hot":105063}}}"""
+                                }
+                                path.startsWith("/api/videos/category/ai-duanju") && path.contains("sort=hot") -> {
+                                    "HTTP/1.1 200 OK" to
+                                        """{"status":1,"data":{"items":[{"id":101,"title":"Lower Rated","score":7.4,"hot":9000,"episode_count":20},{"id":102,"title":"Top Rated","score":9.6,"hot":4000,"episode_count":30}]}}"""
+                                }
+                                else -> {
+                                    "HTTP/1.1 400 Bad Request" to """{"status":0,"msg":"bad param"}"""
+                                }
+                            }
+                            val bytes = body.toByteArray(Charsets.UTF_8)
+                            val out = socket.getOutputStream()
+                            out.write(
+                                ("$statusLine\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+                                    .toByteArray(Charsets.UTF_8)
+                            )
+                            out.write(bytes)
+                            out.flush()
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching { socket.close() }
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val localUrl = "http://127.0.0.1:${server.localPort}"
+            com.aurastream.app.data.AuraApiClient.setStrictSecurityEnabled(false)
+            com.aurastream.app.data.AuraApiClient.autoLineFailover = false
+            com.aurastream.app.data.AuraApiClient.setLine(localUrl, custom = true)
+            com.aurastream.app.data.AuraApiClient.clearApiCache()
+
+            // 1. probeLine succeeds via direct GET even when /api/edge/request returns 503
+            val probe = com.aurastream.app.data.AuraApiClient.probeLine(
+                com.aurastream.app.data.LineItem("Local Node", localUrl, "127.0.0.1", "custom")
+            )
+            assertTrue("probeLine must succeed via direct REST when /api/edge/request is retired", probe.ok)
+            assertEquals(200, probe.status)
+
+            // 2. fetchDetail reads nested counts object
+            val detail = com.aurastream.app.data.AuraApiClient.fetchDetail(12, forceRefresh = true)
+            assertNotNull(detail)
+            assertEquals(406880, detail!!.likeCount)
+            assertEquals(139755, detail.collectCount)
+            assertEquals(1524, detail.commentCount)
+            assertEquals(69532989, detail.hotCount)
+
+            // 3. fetchPostDetail reads nested counts object
+            val post = com.aurastream.app.data.AuraApiClient.fetchPostDetail(65)
+            assertNotNull(post)
+            assertEquals(3170, post!!.likeCount)
+            assertEquals(550, post.collectCount)
+            assertEquals(6, post.commentCount)
+            assertEquals(105063, post.hot)
+
+            // 4. fetchCategory(sort = "score") requests valid sort=hot and sorts descending by score
+            requestedPaths.clear()
+            val scored = com.aurastream.app.data.AuraApiClient.fetchCategory("ai-duanju", sort = "score", page = 1, forceRefresh = true)
+            assertEquals(2, scored.size)
+            assertEquals("Highest-scored drama must appear first", 102, scored[0].id)
+            assertEquals(101, scored[1].id)
+            assertTrue(
+                "Must never send rejected sort=score query param upstream",
+                requestedPaths.none { it.contains("sort=score") }
+            )
+        } finally {
+            runCatching { server.close() }
+            runCatching { serverThread.join(1000L) }
+            com.aurastream.app.data.AuraApiClient.autoLineFailover = prevFailover
+            com.aurastream.app.data.AuraApiClient.setStrictSecurityEnabled(prevStrict)
+            com.aurastream.app.data.AuraApiClient.setLine(prevBase, custom = false)
+            com.aurastream.app.data.AuraApiClient.clearApiCache()
+        }
+    }
+
+    @Test
+    fun v01281_onlineTranslationParsersCollisionFreePostPatchingAndTagGlossary() = runBlocking {
+        val hybrid = com.aurastream.app.data.HybridDramaTranslator
+        hybrid.resetForTesting()
+        try {
+            // 1. Google Translate JSON & batch separator parser
+            val googleJson = """[[["Dongdong Grocery Store\n<<<AURA_SEP>>>\n","洞洞杂货店\n<<<AURA_SEP>>>\n",null,null,3],["I work as a teacher in the widow's village","我在寡妇村当老师",null,null,3]],null,"zh-CN"]"""
+            val combined = hybrid.parseGoogleTranslateJson(googleJson)
+            assertNotNull(combined)
+            val split = hybrid.splitBatchResponse(combined!!, 2)
+            assertEquals(listOf("Dongdong Grocery Store", "I work as a teacher in the widow's village"), split)
+
+            // 2. MyMemory JSON parser & quota-exceeded detection
+            val myMemOk = """{"responseData":{"translatedText":"Hole-in-the-wall grocery store"},"quotaFinished":false,"responseStatus":200}"""
+            assertEquals("Hole-in-the-wall grocery store", hybrid.parseMyMemoryJson(myMemOk))
+            val myMemQuota = """{"responseData":{"translatedText":"MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS"},"quotaFinished":true,"responseStatus":429}"""
+            assertEquals("__QUOTA_EXCEEDED__", hybrid.parseMyMemoryJson(myMemQuota))
+
+            // 3. Multi-paragraph DESC sanitization preserves paragraph breaks and up to 1800 chars
+            val multiPara = hybrid.sanitizeOutput(
+                com.aurastream.app.data.TranslationFieldKind.DESC,
+                "first paragraph text.\n\nsecond paragraph text.\n\n\nthird paragraph."
+            )
+            assertEquals("First paragraph text.\n\nSecond paragraph text.\n\nThird paragraph.", multiPara)
+
+            // 4. Upgraded tag glossary & display aliases fix screenshot defects
+            assertEquals("Elopement", com.aurastream.app.data.DramaTranslator.formatDramaTag("私奔"))
+            assertEquals("Elopement", com.aurastream.app.data.DramaTranslator.formatDramaTag("Si Ben"))
+            assertEquals("Father & Daughter", com.aurastream.app.data.DramaTranslator.formatDramaTag("父女"))
+            assertEquals("Teacher & Student", com.aurastream.app.data.DramaTranslator.formatDramaTag("师生"))
+            assertEquals("Taboo Family", com.aurastream.app.data.DramaTranslator.formatDramaTag("乱伦"))
+            assertEquals("Younger Partner", com.aurastream.app.data.DramaTranslator.formatDramaTag("年下"))
+            assertEquals("Short Story", com.aurastream.app.data.DramaTranslator.formatDramaTag("短篇"))
+            assertEquals("Crime", com.aurastream.app.data.DramaTranslator.formatDramaTag("犯罪"))
+
+            // 5. Collision-free raw-key patching: two distinct posts sharing UNTRANSLATED_ARTICLE_NOTICE get their own exact translations
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v01281_post_patch_test")
+            val vm = com.aurastream.app.ui.AuraViewModel(repo)
+            val uiStateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val mutableState = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            val postA = com.aurastream.app.data.PostItem(
+                id = 1001,
+                title = "Chinese Article #0001",
+                desc = com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE,
+                content = com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE,
+                cover = "",
+                tags = listOf("Elopement"),
+                hot = 100,
+                rawTitle = "第一篇社区文章标题测试内容很长很长",
+                rawContent = "第一篇社区文章正文内容段落一。\n\n第一篇段落二。"
+            )
+            val postB = com.aurastream.app.data.PostItem(
+                id = 1002,
+                title = "Chinese Article #0002",
+                desc = com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE,
+                content = com.aurastream.app.data.DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE,
+                cover = "",
+                tags = listOf("Campus"),
+                hot = 200,
+                rawTitle = "第二篇社区文章标题测试内容很长很长",
+                rawContent = "第二篇社区文章正文内容段落一。\n\n第二篇段落二。"
+            )
+            mutableState.value = mutableState.value.copy(
+                communityPosts = listOf(postA, postB),
+                postDetailCache = mapOf(1001 to postA, 1002 to postB),
+                tagGroups = listOf(
+                    com.aurastream.app.data.TagGroup(
+                        id = 1,
+                        name = "Short Drama",
+                        tags = listOf(
+                            com.aurastream.app.data.TagItem(id = 77, name = "Village", slug = "village", rawName = "乡村")
+                        )
+                    )
+                )
+            )
+            vm.applyTranslationDelta(
+                com.aurastream.app.data.TranslationBatchDelta(
+                    fallbackToTranslated = emptyMap(),
+                    rawToTranslated = mapOf(
+                        postA.rawTitle to "First Community Story",
+                        postA.rawContent to "Paragraph one of post A.\n\nParagraph two of post A.",
+                        postB.rawTitle to "Second Community Story",
+                        postB.rawContent to "Paragraph one of post B.\n\nParagraph two of post B."
+                    )
+                )
+            )
+            val patchedA = vm.uiState.value.postDetailCache[1001]!!
+            val patchedB = vm.uiState.value.postDetailCache[1002]!!
+            assertEquals("First Community Story", patchedA.title)
+            assertEquals("Paragraph one of post A.\n\nParagraph two of post A.", patchedA.content)
+            assertEquals("Second Community Story", patchedB.title)
+            assertEquals("Paragraph one of post B.\n\nParagraph two of post B.", patchedB.content)
+
+            // 6. resolveTagItem resolves real id, slug, and rawName from tagGroups
+            val resolvedTag = vm.resolveTagItem("Village")
+            assertEquals(77, resolvedTag.id)
+            assertEquals("乡村", resolvedTag.rawName)
+            assertEquals("village", resolvedTag.slug)
+        } finally {
+            hybrid.resetForTesting()
+        }
+    }
 }
 
 

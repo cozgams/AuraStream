@@ -176,11 +176,11 @@ class MainActivity : FragmentActivity() {
             val budget = DeviceMemoryProfile.detect(appCtx)
             AesImageDecryptor.configureForMemory(budget, cacheRootDir = appCtx.cacheDir)
         }
+        runCatching { DramaTranslator.init(appCtx) }
         enableEdgeToEdge()
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { AuraAdsManager.initialize(appCtx) }
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
-            runCatching { DramaTranslator.init(appCtx) }
             runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
             runCatching { com.aurastream.app.data.VoiceSubtitleEngine.warmUpLocalCacheIndexAsync(appCtx) }

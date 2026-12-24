@@ -130,6 +130,8 @@ internal fun extractVideoArray(payload: Any?): JSONArray? {
             val arr = payload.optJSONArray(key)
             if (arr != null) return arr
         }
+        val videosObj = payload.optJSONObject("videos")
+        if (videosObj != null) return extractVideoArray(videosObj)
         val nested = payload.opt("data")
         if (nested is JSONArray) return nested
         if (nested is JSONObject) return extractVideoArray(nested)
@@ -256,32 +258,65 @@ internal fun AuraApiClient.parseVideoCards(payload: Any?, fallbackCate: String =
             .ifBlank { fallbackCate }
         val coverUrl = extractCoverUrl(item).ifBlank { extractCoverUrl(rawItem) }
         val titleText = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle }
+        val rawDescStr = item.cleanStr("description", "intro", "desc", "summary")
+            .ifBlank { rawItem.cleanStr("description", "intro", "desc", "summary") }
+        val countsObj = item.optJSONObject("counts") ?: rawItem.optJSONObject("counts")
         out.add(
             VideoCard(
                 id = id,
                 title = titleText,
                 cover = coverUrl,
-                description = DramaTranslator.formatDramaDesc(
-                    item.cleanStr("description", "intro", "desc", "summary")
-                        .ifBlank { rawItem.cleanStr("description", "intro", "desc", "summary") }
-                ),
+                description = DramaTranslator.formatDramaDesc(rawDescStr),
                 tags = tags,
                 score = scoreVal,
                 episodeCount = epCount,
                 totalEpisodes = totalEp,
                 duration = item.cleanStr("duration"),
-                hot = item.optInt("hot", item.optInt("views", item.optInt("play_count", rawItem.optInt("hot", 0)))),
-                likeCount = item.optInt("like_count", item.optInt("likes", rawItem.optInt("like_count", 0))),
-                collectCount = item.optInt("collect_count", item.optInt("fav_count", rawItem.optInt("collect_count", 0))),
-                commentCount = item.optInt("comment_count", item.optInt("comments", rawItem.optInt("comment_count", 0))),
+                hot = parseCountMetric(item, rawItem, countsObj, "hot", "views", "play_count"),
+                likeCount = parseCountMetric(item, rawItem, countsObj, "like_count", "likes", "like"),
+                collectCount = parseCountMetric(item, rawItem, countsObj, "collect_count", "fav_count", "collect"),
+                commentCount = parseCountMetric(item, rawItem, countsObj, "comment_count", "comments", "comment"),
                 isFinished = item.optBoolean("is_finished", item.optInt("is_finished", 1) == 1),
                 isOriginal = item.optInt("is_original", rawItem.optInt("is_original", 0)),
                 cate = cateVal,
-                author = parseAuthor(item)
+                author = parseAuthor(item),
+                rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
+                rawDescription = DramaTranslator.normalizeRawDescKey(rawDescStr)
             )
         )
     }
     return out.distinctBy { it.id }
+}
+
+internal fun parseCountMetric(
+    primary: JSONObject,
+    fallback: JSONObject? = null,
+    countsObj: JSONObject? = null,
+    vararg keys: String
+): Int {
+    for (k in keys) {
+        if (primary.has(k) && !primary.isNull(k)) {
+            val v = primary.optInt(k, -1)
+            if (v >= 0) return v
+        }
+    }
+    if (countsObj != null) {
+        for (k in keys) {
+            if (countsObj.has(k) && !countsObj.isNull(k)) {
+                val v = countsObj.optInt(k, -1)
+                if (v >= 0) return v
+            }
+        }
+    }
+    if (fallback != null && fallback !== primary) {
+        for (k in keys) {
+            if (fallback.has(k) && !fallback.isNull(k)) {
+                val v = fallback.optInt(k, -1)
+                if (v >= 0) return v
+            }
+        }
+    }
+    return 0
 }
 
 private fun parseSubtitlesJson(obj: JsonObject): List<SubtitleCue> {
@@ -598,6 +633,7 @@ internal fun AuraApiClient.parsePostItemJson(item: JSONObject, fallbackId: Int =
         .map { it.trim() }
         .filter { it.isNotBlank() }
         .distinct()
+    val countsObj = item.optJSONObject("counts")
     return PostItem(
         id = id,
         title = title,
@@ -605,14 +641,17 @@ internal fun AuraApiClient.parsePostItemJson(item: JSONObject, fallbackId: Int =
         content = DramaTranslator.formatDramaDesc(rawContent),
         cover = resolvedCover,
         tags = parseTags(item),
-        hot = item.optInt("hot", item.optInt("views", 0)),
+        hot = parseCountMetric(item, null, countsObj, "hot", "views", "play_count"),
         videoUrl = resolveMediaUrl(rawVideoUrl),
         videoId = resolvedVideoId,
         author = parseAuthor(item),
-        likeCount = item.optInt("like_count", item.optInt("likes", 0)),
-        commentCount = item.optInt("comment_count", item.optInt("comments", 0)),
-        collectCount = item.optInt("collect_count", 0),
-        createdAt = DramaTranslator.formatRelativeTime(item.cleanStr("created_at")),
-        images = orderedImages
+        likeCount = parseCountMetric(item, null, countsObj, "like_count", "likes", "like"),
+        commentCount = parseCountMetric(item, null, countsObj, "comment_count", "comments", "comment"),
+        collectCount = parseCountMetric(item, null, countsObj, "collect_count", "fav_count", "collect"),
+        createdAt = DramaTranslator.formatRelativeTime(item.cleanStr("created_at", "publish_time")),
+        images = orderedImages,
+        rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
+        rawDesc = DramaTranslator.normalizeRawDescKey(rawDesc),
+        rawContent = DramaTranslator.normalizeRawDescKey(rawContent)
     )
 }

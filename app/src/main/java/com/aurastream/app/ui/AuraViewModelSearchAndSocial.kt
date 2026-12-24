@@ -685,7 +685,13 @@ internal suspend fun AuraViewModel.executeUpstreamSearchImpl(
                 it.name.contains(cleaned, ignoreCase = true)
         }
     val tagVideos = if (matchingTag != null) {
-        api.fetchTagVideos(matchingTag.slug, page = page, tagName = matchingTag.name, tagId = matchingTag.id)
+        api.fetchTagVideos(
+            tagSlug = matchingTag.slug,
+            page = page,
+            tagName = matchingTag.name,
+            tagId = matchingTag.id,
+            rawTagName = matchingTag.rawName
+        )
     } else {
         emptyList()
     }
@@ -1043,9 +1049,15 @@ internal fun AuraViewModel.applyTranslationDeltaImpl(delta: TranslationBatchDelt
         delta.rawToTranslated[current]?.let { return it }
         return current
     }
+    fun resolveField(rawKey: String, current: String): String {
+        if (rawKey.isNotBlank()) {
+            delta.rawToTranslated[rawKey]?.let { return it }
+        }
+        return resolveText(current)
+    }
     fun patchCard(card: VideoCard): VideoCard {
-        val newTitle = resolveText(card.title)
-        val newDesc = resolveText(card.description)
+        val newTitle = resolveField(card.rawTitle, card.title)
+        val newDesc = resolveField(card.rawDescription, card.description)
         val newAuthorName = resolveText(card.author.name)
         var tagsChanged = false
         val newTags = card.tags.map { tag ->
@@ -1064,8 +1076,8 @@ internal fun AuraViewModel.applyTranslationDeltaImpl(delta: TranslationBatchDelt
         )
     }
     fun patchDetail(detail: Detail): Detail {
-        val newTitle = resolveText(detail.title)
-        val newDesc = resolveText(detail.description)
+        val newTitle = resolveField(detail.rawTitle, detail.title)
+        val newDesc = resolveField(detail.rawDescription, detail.description)
         val newAuthorName = resolveText(detail.author.name)
         var tagsChanged = false
         val newTags = detail.tags.map { tag ->
@@ -1095,9 +1107,9 @@ internal fun AuraViewModel.applyTranslationDeltaImpl(delta: TranslationBatchDelt
         )
     }
     fun patchPost(post: PostItem): PostItem {
-        val newTitle = resolveText(post.title)
-        val newDesc = resolveText(post.desc)
-        val newContent = resolveText(post.content)
+        val newTitle = resolveField(post.rawTitle, post.title)
+        val newDesc = resolveField(post.rawDesc, post.desc)
+        val newContent = resolveField(post.rawContent, post.content)
         val newAuthorName = resolveText(post.author.name)
         var tagsChanged = false
         val newTags = post.tags.map { tag ->
@@ -1257,10 +1269,21 @@ internal fun mergePostDetailsImpl(base: PostItem, remote: PostItem): PostItem {
         .map { it.trim() }
         .filter { it.isNotBlank() }
         .distinct()
+    fun pickTranslated(remoteText: String, baseText: String): String {
+        val r = remoteText.trim()
+        val b = baseText.trim()
+        if (r.isEmpty()) return baseText
+        val rIsPlaceholder = r.startsWith("Chinese Article #", ignoreCase = true) ||
+            r == DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE
+        val bIsPlaceholder = b.isEmpty() ||
+            b.startsWith("Chinese Article #", ignoreCase = true) ||
+            b == DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE
+        return if (rIsPlaceholder && !bIsPlaceholder) baseText else remoteText
+    }
     return base.copy(
-        title = remote.title.ifBlank { base.title },
-        desc = remote.desc.ifBlank { base.desc },
-        content = remote.content.ifBlank { base.content },
+        title = pickTranslated(remote.title, base.title),
+        desc = pickTranslated(remote.desc, base.desc),
+        content = pickTranslated(remote.content, base.content),
         cover = mergedCover,
         tags = remote.tags.ifEmpty { base.tags },
         hot = maxOf(base.hot, remote.hot),
@@ -1271,8 +1294,40 @@ internal fun mergePostDetailsImpl(base: PostItem, remote: PostItem): PostItem {
         commentCount = maxOf(base.commentCount, remote.commentCount),
         collectCount = maxOf(base.collectCount, remote.collectCount),
         createdAt = remote.createdAt.ifBlank { base.createdAt },
-        images = mergedImages
+        images = mergedImages,
+        rawTitle = remote.rawTitle.ifBlank { base.rawTitle },
+        rawDesc = remote.rawDesc.ifBlank { base.rawDesc },
+        rawContent = remote.rawContent.ifBlank { base.rawContent }
     )
+}
+
+internal fun AuraViewModel.retryPostTranslationImpl(post: PostItem) {
+    val resolved = _uiState.value.postDetailCache[post.id] ?: post
+    var queued = false
+    if (resolved.rawTitle.isNotBlank()) {
+        HybridDramaTranslator.retryTranslation(
+            com.aurastream.app.data.TranslationFieldKind.TITLE,
+            resolved.rawTitle,
+            resolved.title
+        )
+        queued = true
+    }
+    if (resolved.rawContent.isNotBlank()) {
+        HybridDramaTranslator.retryTranslation(
+            com.aurastream.app.data.TranslationFieldKind.DESC,
+            resolved.rawContent
+        )
+        queued = true
+    } else if (resolved.rawDesc.isNotBlank()) {
+        HybridDramaTranslator.retryTranslation(
+            com.aurastream.app.data.TranslationFieldKind.DESC,
+            resolved.rawDesc
+        )
+        queued = true
+    }
+    if (!queued) {
+        loadPostDetail(resolved)
+    }
 }
 
 internal fun AuraViewModel.buildCommunityVideoCardImpl(post: PostItem, videoId: Int): VideoCard {

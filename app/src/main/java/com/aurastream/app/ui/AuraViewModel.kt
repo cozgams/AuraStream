@@ -1174,7 +1174,12 @@ class AuraViewModel(
                 com.aurastream.app.data.AuraAdsManager.onBrowseActionTriggered()
             }
             is SubScreen.TagDetail -> {
-                loadTagVideos(slug = screen.tag.slug, tagName = screen.tag.name, tagId = screen.tag.id)
+                loadTagVideos(
+                    slug = screen.tag.slug,
+                    tagName = screen.tag.name,
+                    tagId = screen.tag.id,
+                    rawTagName = screen.tag.rawName
+                )
                 com.aurastream.app.data.AuraAdsManager.onBrowseActionTriggered()
             }
             is SubScreen.Rankings -> {
@@ -1969,13 +1974,13 @@ class AuraViewModel(
 
     private fun mapChannelSortToApi(sort: String): String = when (sort) {
         "episodes", "latest" -> "latest"
-        "score" -> "score"
-        "hot" -> "hot"
+        "score", "hot" -> "hot"
         else -> sort
     }
 
     private fun orderChannelPageChunk(items: List<VideoCard>, sort: String): List<VideoCard> = when (sort) {
         "episodes" -> items.sortedByDescending { it.episodeCount }
+        "score" -> items.sortedWith(compareByDescending<VideoCard> { it.score }.thenByDescending { it.hot })
         else -> items
     }
 
@@ -2092,8 +2097,13 @@ class AuraViewModel(
                 _uiState.update { it.copy(isRefreshingSubScreen = true) }
             }
             try {
-                val items = api.fetchTopicVideos(slug)
+                val items = api.fetchTopicVideos(slug, forceRefresh = pullRefresh)
                 indexVideos(items)
+                AesImageDecryptor.prefetchCovers(
+                    urls = items.take(8).map { it.cover },
+                    requestedMaxDimPx = 360,
+                    refererBase = api.currentBase
+                )
                 _uiState.update {
                     it.copy(
                         topicVideos = it.topicVideos + (slug to items),
@@ -2114,12 +2124,71 @@ class AuraViewModel(
         }
     }
 
+    private fun resolveUpstreamTagMeta(
+        slug: String,
+        tagName: String,
+        tagId: Int,
+        rawTagName: String
+    ): Pair<String, Int> {
+        if (rawTagName.isNotBlank()) return rawTagName.trim() to tagId
+        val cleanSlug = slug.trim()
+        val cleanName = tagName.trim()
+        val normalizedName = DramaTranslator.formatDramaTag(cleanName)
+        val matched = _uiState.value.tagGroups
+            .asSequence()
+            .flatMap { it.tags.asSequence() }
+            .firstOrNull { t ->
+                val tDisplay = DramaTranslator.formatDramaTag(t.name)
+                (tagId > 0 && t.id == tagId) ||
+                    (cleanSlug.isNotEmpty() && (t.slug.equals(cleanSlug, ignoreCase = true) || t.rawName.equals(cleanSlug, ignoreCase = true))) ||
+                    (cleanName.isNotEmpty() && (
+                        t.name.equals(cleanName, ignoreCase = true) ||
+                            t.rawName.equals(cleanName, ignoreCase = true) ||
+                            tDisplay.equals(cleanName, ignoreCase = true) ||
+                            (normalizedName.isNotEmpty() && tDisplay.equals(normalizedName, ignoreCase = true))
+                        ))
+            }
+        val resolvedRaw = matched?.rawName?.trim().orEmpty()
+        val resolvedId = if (tagId > 0) tagId else (matched?.id ?: 0)
+        return resolvedRaw to resolvedId
+    }
+
+    fun resolveTagItem(tagLabel: String): TagItem {
+        val clean = tagLabel.trim()
+        val formatted = DramaTranslator.formatDramaTag(clean).ifBlank { clean }
+        val matched = _uiState.value.tagGroups
+            .asSequence()
+            .flatMap { it.tags.asSequence() }
+            .firstOrNull { t ->
+                val tDisplay = DramaTranslator.formatDramaTag(t.name)
+                t.name.equals(clean, ignoreCase = true) ||
+                    t.name.equals(formatted, ignoreCase = true) ||
+                    tDisplay.equals(formatted, ignoreCase = true) ||
+                    t.slug.equals(clean, ignoreCase = true) ||
+                    t.rawName.equals(clean, ignoreCase = true)
+            }
+        if (matched != null) {
+            return matched.copy(name = formatted.ifBlank { matched.name })
+        }
+        val reversedRaw = DramaTranslator.reverseTagLookup(formatted)
+            ?: DramaTranslator.reverseTagLookup(clean)
+            ?: ""
+        return TagItem(
+            id = 0,
+            name = formatted,
+            slug = clean,
+            rawName = reversedRaw
+        )
+    }
+
     fun loadTagVideos(
         slug: String,
         pullRefresh: Boolean = false,
         tagName: String = "",
-        tagId: Int = 0
+        tagId: Int = 0,
+        rawTagName: String = ""
     ) {
+        val stateKey = slug.ifBlank { rawTagName.ifBlank { tagName } }
         tagLoadJob?.cancel()
         tagLoadMoreJob?.cancel()
         tagLoadJob = viewModelScope.launch {
@@ -2127,14 +2196,27 @@ class AuraViewModel(
                 _uiState.update { it.copy(isRefreshingSubScreen = true) }
             }
             try {
-                tagConsecutiveEmptyBySlug[slug] = 0
-                val items = api.fetchTagVideos(slug, page = 1, tagName = tagName, tagId = tagId)
+                tagConsecutiveEmptyBySlug[stateKey] = 0
+                val (resolvedRawName, resolvedId) = resolveUpstreamTagMeta(slug, tagName, tagId, rawTagName)
+                val items = api.fetchTagVideos(
+                    tagSlug = slug,
+                    page = 1,
+                    tagName = tagName,
+                    tagId = resolvedId,
+                    rawTagName = resolvedRawName,
+                    forceRefresh = pullRefresh
+                )
                 indexVideos(items)
+                AesImageDecryptor.prefetchCovers(
+                    urls = items.take(8).map { it.cover },
+                    requestedMaxDimPx = 360,
+                    refererBase = api.currentBase
+                )
                 _uiState.update {
                     it.copy(
-                        tagVideos = it.tagVideos + (slug to items),
-                        tagPageBySlug = it.tagPageBySlug + (slug to 1),
-                        tagHasMoreBySlug = it.tagHasMoreBySlug + (slug to (items.size >= 8)),
+                        tagVideos = it.tagVideos + (stateKey to items),
+                        tagPageBySlug = it.tagPageBySlug + (stateKey to 1),
+                        tagHasMoreBySlug = it.tagHasMoreBySlug + (stateKey to (items.size >= 8)),
                         isRefreshingSubScreen = false
                     )
                 }
@@ -2142,10 +2224,10 @@ class AuraViewModel(
                 throw ce
             } catch (_: Throwable) {
                 _uiState.update { cur ->
-                    if (cur.tagVideos[slug] == null) {
+                    if (cur.tagVideos[stateKey] == null) {
                         cur.copy(
-                            tagVideos = cur.tagVideos + (slug to emptyList()),
-                            tagHasMoreBySlug = cur.tagHasMoreBySlug + (slug to false)
+                            tagVideos = cur.tagVideos + (stateKey to emptyList()),
+                            tagHasMoreBySlug = cur.tagHasMoreBySlug + (stateKey to false)
                         )
                     } else cur
                 }
@@ -2155,31 +2237,49 @@ class AuraViewModel(
         }
     }
 
-    fun loadMoreTagVideos(slug: String, tagName: String = "", tagId: Int = 0) {
+    fun loadMoreTagVideos(
+        slug: String,
+        tagName: String = "",
+        tagId: Int = 0,
+        rawTagName: String = ""
+    ) {
+        val stateKey = slug.ifBlank { rawTagName.ifBlank { tagName } }
         val state = _uiState.value
-        val hasMore = state.tagHasMoreBySlug[slug] ?: true
+        val hasMore = state.tagHasMoreBySlug[stateKey] ?: true
         if (state.isLoadingMoreTag || !hasMore || !repository.isNetworkAvailable()) return
-        val nextPage = (state.tagPageBySlug[slug] ?: 1) + 1
+        val nextPage = (state.tagPageBySlug[stateKey] ?: 1) + 1
         tagLoadMoreJob?.cancel()
         tagLoadMoreJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreTag = true) }
             try {
-                val nextItems = api.fetchTagVideos(slug, page = nextPage, tagName = tagName, tagId = tagId)
+                val (resolvedRawName, resolvedId) = resolveUpstreamTagMeta(slug, tagName, tagId, rawTagName)
+                val nextItems = api.fetchTagVideos(
+                    tagSlug = slug,
+                    page = nextPage,
+                    tagName = tagName,
+                    tagId = resolvedId,
+                    rawTagName = resolvedRawName
+                )
                 indexVideos(nextItems)
+                AesImageDecryptor.prefetchCovers(
+                    urls = nextItems.take(8).map { it.cover },
+                    requestedMaxDimPx = 360,
+                    refererBase = api.currentBase
+                )
                 _uiState.update { cur ->
-                    val existing = cur.tagVideos[slug].orEmpty()
+                    val existing = cur.tagVideos[stateKey].orEmpty()
                     val existingIds = existing.map { it.id }.toSet()
                     val fresh = nextItems.filterNot { existingIds.contains(it.id) }
                     val emptyCount = if (fresh.isEmpty()) {
-                        (tagConsecutiveEmptyBySlug[slug] ?: 0) + 1
+                        (tagConsecutiveEmptyBySlug[stateKey] ?: 0) + 1
                     } else {
                         0
                     }
-                    tagConsecutiveEmptyBySlug[slug] = emptyCount
+                    tagConsecutiveEmptyBySlug[stateKey] = emptyCount
                     cur.copy(
-                        tagVideos = cur.tagVideos + (slug to (existing + fresh).distinctBy { it.id }),
-                        tagPageBySlug = cur.tagPageBySlug + (slug to if (nextItems.isNotEmpty()) nextPage else (cur.tagPageBySlug[slug] ?: 1)),
-                        tagHasMoreBySlug = cur.tagHasMoreBySlug + (slug to (nextItems.isNotEmpty() && emptyCount < 2)),
+                        tagVideos = cur.tagVideos + (stateKey to (existing + fresh).distinctBy { it.id }),
+                        tagPageBySlug = cur.tagPageBySlug + (stateKey to if (nextItems.isNotEmpty()) nextPage else (cur.tagPageBySlug[stateKey] ?: 1)),
+                        tagHasMoreBySlug = cur.tagHasMoreBySlug + (stateKey to (nextItems.isNotEmpty() && emptyCount < 2)),
                         isLoadingMoreTag = false
                     )
                 }
@@ -3155,6 +3255,8 @@ class AuraViewModel(
     }
 
     fun loadPostDetail(post: PostItem) = loadPostDetailImpl(post)
+
+    fun retryPostTranslation(post: PostItem) = retryPostTranslationImpl(post)
 
     fun watchCommunityPostVideo(post: PostItem) = watchCommunityPostVideoImpl(post)
 

@@ -216,6 +216,19 @@ object DramaTranslator {
         Regex("第三季") to "Season 3 ",
         Regex("大结局") to "Grand Finale ",
         Regex("番外篇|番外") to "Special Chapter ",
+        Regex("女友") to "Girlfriend ",
+        Regex("男友") to "Boyfriend ",
+        Regex("寡妇") to "Widow ",
+        Regex("杂货店") to "Grocery Store ",
+        Regex("女大学生") to "Female College Student ",
+        Regex("大学生") to "College Student ",
+        Regex("女英雄") to "Heroine ",
+        Regex("私奔") to "Elopement ",
+        Regex("父女") to "Father & Daughter ",
+        Regex("兄妹") to "Brother & Sister ",
+        Regex("姐弟") to "Sister & Brother ",
+        Regex("师生") to "Teacher & Student ",
+        Regex("短篇|小篇") to "Short Story ",
         Regex("艳福风流传?") to "Charming Fortune: Romance Legend ",
         Regex("有五个姐姐的我") to "My Five Elder Sisters ",
         Regex("五个姐姐") to "Five Elder Sisters ",
@@ -522,7 +535,24 @@ object DramaTranslator {
         "诡事" to "Supernatural Tales",
         "异事" to "Supernatural Tales",
         "精选" to "Curated",
-        "热门" to "Trending"
+        "热门" to "Trending",
+        "私奔" to "Elopement",
+        "父女" to "Father & Daughter",
+        "兄妹" to "Brother & Sister",
+        "姐弟" to "Sister & Brother",
+        "师生" to "Teacher & Student",
+        "乱伦" to "Taboo Family",
+        "年下" to "Younger Partner",
+        "年上" to "Older Partner",
+        "短篇" to "Short Story",
+        "小篇" to "Short Story",
+        "犯罪" to "Crime",
+        "罪案" to "Crime",
+        "日系" to "Japanese Style",
+        "日剧" to "J-Drama",
+        "韩剧" to "K-Drama",
+        "女友" to "Girlfriend",
+        "寡妇" to "Widow"
     )
 
     private val TAG_DISPLAY_ALIASES = mapOf(
@@ -548,6 +578,15 @@ object DramaTranslator {
         "jie fang" to "Liberation",
         "zhi bo lu dian" to "Live Stream",
         "lu dian" to "Highlight",
+        "si ben" to "Elopement",
+        "nian xia" to "Younger Partner",
+        "nian shang" to "Older Partner",
+        "father lady" to "Father & Daughter",
+        "brother sister" to "Brother & Sister",
+        "sister brother" to "Sister & Brother",
+        "master life" to "Teacher & Student",
+        "chaos ethics" to "Taboo Family",
+        "little chapter" to "Short Story",
         "doctor courtyard" to "Medical",
         "great lord master" to "Male Lead",
         "strong female lead" to "Female Lead",
@@ -692,6 +731,19 @@ object DramaTranslator {
         }
     }
 
+    fun normalizeRawTitleKey(rawTitle: String?): String {
+        if (rawTitle.isNullOrBlank()) return ""
+        val clean = stripHtmlToCleanText(stripEmojis(rawTitle)).trim()
+        return if (clean.isNotEmpty() && CJK_REGEX.containsMatchIn(clean)) clean else ""
+    }
+
+    fun normalizeRawDescKey(rawDesc: String?, maxLen: Int = 1600): String {
+        if (rawDesc.isNullOrBlank()) return ""
+        val plain = stripHtmlToCleanText(stripEmojis(rawDesc)).trim()
+        if (plain.isEmpty() || !CJK_REGEX.containsMatchIn(plain)) return ""
+        return if (plain.length <= maxLen) plain else plain.take(maxLen).trim()
+    }
+
     fun formatDramaTitle(rawTitle: String?): String {
         if (rawTitle.isNullOrBlank()) return ""
         val title = stripEmojis(rawTitle).trim()
@@ -700,13 +752,16 @@ object DramaTranslator {
 
         // Tier 1: Curated glossary always takes precedence over stale disk cache entries
         KNOWN_DRAMAS[title]?.let { return it }
-        // Tier 0: Cached local glossary translation
+        // Tier 0: Cached online/local translation
         HybridDramaTranslator.getCached(TranslationFieldKind.TITLE, title)?.let { cached ->
             if (!isGenericPlaceholderTitle(cached, title)) return cached
         }
 
-        fallbackTitleMemo[title]?.let { return it }
-        // Tier 4: Instant semantic English fallback (prioritizing meaning over Pinyin) while queueing Tier 2+3 async translation
+        fallbackTitleMemo[title]?.let { memo ->
+            HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, title, memo)
+            return memo
+        }
+        // Tier 4: Instant semantic English fallback (prioritizing meaning over Pinyin) while queueing async online translation
         val fallback = buildInstantTitleFallback(title)
         memoPut(fallbackTitleMemo, title, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, title, fallback)
@@ -728,7 +783,9 @@ object DramaTranslator {
         }
 
         fallbackTagMemo[tag]?.let { cached ->
-            return TAG_DISPLAY_ALIASES[cached.trim().lowercase(Locale.ROOT)] ?: cached
+            val resolved = TAG_DISPLAY_ALIASES[cached.trim().lowercase(Locale.ROOT)] ?: cached
+            HybridDramaTranslator.enqueue(TranslationFieldKind.TAG, tag, resolved)
+            return resolved
         }
         val fallback = buildInstantTagFallback(tag).let { raw ->
             TAG_DISPLAY_ALIASES[raw.trim().lowercase(Locale.ROOT)] ?: raw
@@ -747,7 +804,10 @@ object DramaTranslator {
         HybridDramaTranslator.getCached(TranslationFieldKind.AUTHOR, author)?.let { return it }
         KNOWN_AUTHORS[author]?.let { return it }
 
-        fallbackAuthorMemo[author]?.let { return it }
+        fallbackAuthorMemo[author]?.let { memo ->
+            HybridDramaTranslator.enqueue(TranslationFieldKind.AUTHOR, author, memo)
+            return memo
+        }
         val base = buildInstantAuthorFallback(author)
         memoPut(fallbackAuthorMemo, author, base)
         HybridDramaTranslator.enqueue(TranslationFieldKind.AUTHOR, author, base)
@@ -810,14 +870,24 @@ object DramaTranslator {
 
     fun formatDramaDesc(rawDesc: String?): String {
         if (rawDesc.isNullOrBlank()) return ""
-        val plain = stripHtmlToCleanText(stripEmojis(rawDesc))
+        val plain = stripHtmlToCleanText(stripEmojis(rawDesc)).trim()
         if (plain.isEmpty()) return ""
+        if (!CJK_REGEX.containsMatchIn(plain)) {
+            val nonCjkParagraphs = plain.split(PARAGRAPH_SPLIT_REGEX)
+                .map { cleanPunctuation(it) }
+                .filter { it.isNotEmpty() }
+            return nonCjkParagraphs.joinToString("\n\n")
+        }
+
+        val fullKey = if (plain.length <= 1600) plain else plain.take(1600).trim()
+        HybridDramaTranslator.getCached(TranslationFieldKind.DESC, fullKey)?.let { return it }
+
         val paragraphs = plain.split(PARAGRAPH_SPLIT_REGEX)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (paragraphs.size > 1) {
             val formatted = paragraphs.mapNotNull { para ->
-                formatSingleDescParagraph(para).takeIf { it.isNotBlank() }
+                formatSingleDescParagraph(para, enqueueOnline = false).takeIf { it.isNotBlank() }
             }
             val collapsed = mutableListOf<String>()
             var addedNotice = false
@@ -833,19 +903,28 @@ object DramaTranslator {
                     collapsed.add(item)
                 }
             }
-            return collapsed.joinToString("\n\n")
+            val joinedFallback = collapsed.joinToString("\n\n")
+            val enqueueFallback = if (joinedFallback == UNTRANSLATED_ARTICLE_NOTICE) "" else joinedFallback
+            HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, fullKey, enqueueFallback)
+            return joinedFallback
         }
-        return formatSingleDescParagraph(plain)
+        return formatSingleDescParagraph(fullKey, enqueueOnline = true)
     }
 
-    private fun formatSingleDescParagraph(desc: String): String {
+    private fun formatSingleDescParagraph(desc: String, enqueueOnline: Boolean = true): String {
         if (desc.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(desc)) return cleanPunctuation(desc)
 
         HybridDramaTranslator.getCached(TranslationFieldKind.DESC, desc)?.let { return it }
         KNOWN_DRAMAS[desc]?.let { return it }
 
-        fallbackDescMemo[desc]?.let { return it }
+        fallbackDescMemo[desc]?.let { memo ->
+            if (enqueueOnline) {
+                val safeFb = if (memo == UNTRANSLATED_ARTICLE_NOTICE) "" else memo
+                HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, desc, safeFb)
+            }
+            return memo
+        }
         var translated = desc
         for ((pattern, replacement) in KEYWORD_MAP) {
             translated = pattern.replace(translated, replacement)
@@ -865,7 +944,10 @@ object DramaTranslator {
             cleanPunctuation(CJK_REGEX.replace(translated, " "))
         }
         memoPut(fallbackDescMemo, desc, fallback)
-        HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, desc, fallback)
+        if (enqueueOnline) {
+            val safeFb = if (fallback == UNTRANSLATED_ARTICLE_NOTICE) "" else fallback
+            HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, desc, safeFb)
+        }
         return fallback
     }
 
@@ -891,7 +973,10 @@ object DramaTranslator {
         HybridDramaTranslator.getCached(TranslationFieldKind.COMMENT, text)?.let { return it }
         COMMON_COMMENTS[text]?.let { return it }
 
-        fallbackCommentMemo[text]?.let { return it }
+        fallbackCommentMemo[text]?.let { memo ->
+            HybridDramaTranslator.enqueue(TranslationFieldKind.COMMENT, text, memo)
+            return memo
+        }
         val fallback = buildInstantCommentFallback(text)
         memoPut(fallbackCommentMemo, text, fallback)
         HybridDramaTranslator.enqueue(TranslationFieldKind.COMMENT, text, fallback)

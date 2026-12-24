@@ -17,9 +17,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -37,13 +43,15 @@ data class TranslationBatchDelta(
 )
 
 /**
- * Local Offline Drama Translation Cache & Deterministic Search Trope Expander.
+ * Hybrid Drama Translation Engine & Persistent Cache.
  * Combines:
  * 1. Persistent disk + memory cache (instant O(1) hits across restarts & offline)
- * 2. Curated deterministic English <-> Chinese trope search expansion and reverse cache lookup
+ * 2. Zero-API-key, zero-Firebase-quota batched online machine translation
+ *    (Google Translate public endpoint with automatic MyMemory fallback & backoff)
+ * 3. Curated deterministic English <-> Chinese trope search expansion and reverse cache lookup
  *
- * Strictly zero Firebase, ML Kit, or cloud AI dependencies.
- * Created by AAA.
+ * Strictly zero Firebase, ML Kit, or paid cloud AI quota usage.
+ * This App Created by AAA. All rights reserved.
  */
 object HybridDramaTranslator {
 
@@ -52,10 +60,17 @@ object HybridDramaTranslator {
     private const val KEY_CACHE_JSON = "entries_json_v1"
     private const val MAX_CACHE_ENTRIES = 2500
     private const val MAX_SEARCH_EXPANSION_ENTRIES = 128
-    private const val MAX_BATCH_SIZE = 24
+    private const val MAX_BATCH_SIZE = 12
+    private const val MAX_BATCH_CHARS = 2800
     private const val BATCH_DEBOUNCE_MS = 120L
+    private const val KEY_FAILURE_COOLDOWN_MS = 90_000L
+    private const val PROVIDER_COOLDOWN_MS = 120_000L
+    private const val MYMEMORY_CHUNK_MAX_CHARS = 420
+    private const val BATCH_SEP_TOKEN = "<<<AURA_SEP>>>"
+    private const val BATCH_SEP = "\n$BATCH_SEP_TOKEN\n"
 
     private const val TIER_LOCAL = 1
+    private const val TIER_ONLINE = 2
 
     private data class CachedTranslation(
         val text: String,
@@ -78,9 +93,31 @@ object HybridDramaTranslator {
     private val pendingQueue = ConcurrentHashMap<String, PendingEntry>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
     private val inFlightFallbacks = ConcurrentHashMap<String, MutableSet<String>>()
+    private val failedCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var prefs: SharedPreferences? = null
+
+    @Volatile
+    internal var onlineTranslationEnabled: Boolean = false
+
+    @Volatile
+    private var googleAtCooldownUntilMs: Long = 0L
+
+    @Volatile
+    private var googleGtxCooldownUntilMs: Long = 0L
+
+    @Volatile
+    private var myMemoryCooldownUntilMs: Long = 0L
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(7, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private val batchSchedulerLock = Any()
     private var scheduledBatchJob: Job? = null
@@ -107,12 +144,14 @@ object HybridDramaTranslator {
 
     fun init(context: Context) {
         val appCtx = context.applicationContext
+        onlineTranslationEnabled = true
         if (!initialized.compareAndSet(false, true)) return
         prefs = runCatching {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull()
         scope.launch {
             loadCacheFromDisk()
+            reconcilePendingAgainstDiskCache()
         }
     }
 
@@ -121,24 +160,57 @@ object HybridDramaTranslator {
         return cache[key]?.text?.takeIf { it.isNotBlank() }
     }
 
+    fun isPendingOrInFlight(kind: TranslationFieldKind, rawText: String): Boolean {
+        val cleanRaw = rawText.trim()
+        if (cleanRaw.isEmpty() || !DramaTranslator.containsCjk(cleanRaw)) return false
+        val key = buildCacheKey(kind, cleanRaw)
+        if (cache.containsKey(key)) return false
+        return pendingQueue.containsKey(key) || inFlightKeys.contains(key)
+    }
+
+    fun retryTranslation(kind: TranslationFieldKind, rawText: String, fallbackText: String = "") {
+        val cleanRaw = rawText.trim()
+        if (cleanRaw.isEmpty() || !DramaTranslator.containsCjk(cleanRaw)) return
+        val key = buildCacheKey(kind, cleanRaw)
+        failedCooldownUntilMs.remove(key)
+        clearCooldown()
+        enqueue(kind, cleanRaw, fallbackText)
+    }
+
+    private fun isGenericFallbackAlias(alias: String): Boolean {
+        val trimmed = alias.trim()
+        if (trimmed.isEmpty()) return true
+        return trimmed == DramaTranslator.UNTRANSLATED_ARTICLE_NOTICE ||
+            trimmed.equals("Short Drama", ignoreCase = true) ||
+            trimmed.equals("Drama", ignoreCase = true)
+    }
+
     fun enqueue(kind: TranslationFieldKind, rawText: String, fallbackText: String) {
         val cleanRaw = rawText.trim()
         if (cleanRaw.isEmpty() || !DramaTranslator.containsCjk(cleanRaw)) return
         val cacheKey = buildCacheKey(kind, cleanRaw)
         if (cache.containsKey(cacheKey)) return
-        if (testBatchTranslatorOverride == null) return
+        if (testBatchTranslatorOverride == null && !onlineTranslationEnabled) return
+
+        val now = System.currentTimeMillis()
+        val cooldownUntil = failedCooldownUntilMs[cacheKey]
+        if (cooldownUntil != null && now < cooldownUntil && testBatchTranslatorOverride == null) {
+            return
+        }
+
+        val safeFallback = if (isGenericFallbackAlias(fallbackText)) "" else fallbackText
         if (inFlightKeys.contains(cacheKey)) {
             val activeFallbacks = pendingQueue[cacheKey]?.fallbackTexts ?: inFlightFallbacks[cacheKey]
-            if (activeFallbacks != null && fallbackText.isNotBlank()) {
-                synchronized(activeFallbacks) { activeFallbacks.add(fallbackText) }
+            if (activeFallbacks != null && safeFallback.isNotBlank()) {
+                synchronized(activeFallbacks) { activeFallbacks.add(safeFallback) }
             }
             return
         }
         val entry = pendingQueue.computeIfAbsent(cacheKey) {
             PendingEntry(cacheKey = cacheKey, kind = kind, rawText = cleanRaw)
         }
-        if (fallbackText.isNotBlank()) {
-            synchronized(entry.fallbackTexts) { entry.fallbackTexts.add(fallbackText) }
+        if (safeFallback.isNotBlank()) {
+            synchronized(entry.fallbackTexts) { entry.fallbackTexts.add(safeFallback) }
         }
         scheduleBatchFlush()
     }
@@ -157,10 +229,11 @@ object HybridDramaTranslator {
         val existing = cache[key]
         if (existing != null && existing.tier > tier) return
         cache[key] = CachedTranslation(sanitized, tier, System.currentTimeMillis())
+        failedCooldownUntilMs.remove(key)
         schedulePersistToDisk()
         val fallbackMap = linkedMapOf<String, String>()
         fallbackAliases.forEach { alias ->
-            if (alias.isNotBlank() && alias != sanitized) {
+            if (!isGenericFallbackAlias(alias) && alias != sanitized) {
                 fallbackMap[alias] = sanitized
             }
         }
@@ -264,7 +337,12 @@ object HybridDramaTranslator {
 
     fun cachedEntryCount(): Int = cache.size
 
-    fun clearCooldown() = Unit
+    fun clearCooldown() {
+        googleAtCooldownUntilMs = 0L
+        googleGtxCooldownUntilMs = 0L
+        myMemoryCooldownUntilMs = 0L
+        failedCooldownUntilMs.clear()
+    }
 
     internal fun resetForTesting() {
         synchronized(batchSchedulerLock) {
@@ -279,6 +357,8 @@ object HybridDramaTranslator {
         pendingQueue.clear()
         inFlightKeys.clear()
         inFlightFallbacks.clear()
+        clearCooldown()
+        onlineTranslationEnabled = false
         testBatchTranslatorOverride = null
         testSearchExpanderOverride = null
         prefs?.edit { clear() }
@@ -286,6 +366,26 @@ object HybridDramaTranslator {
 
     private fun buildCacheKey(kind: TranslationFieldKind, rawText: String): String {
         return "${kind.prefix}:${rawText.trim()}"
+    }
+
+    private fun reconcilePendingAgainstDiskCache() {
+        if (pendingQueue.isEmpty()) return
+        val fallbackDelta = linkedMapOf<String, String>()
+        val rawDelta = linkedMapOf<String, String>()
+        val iter = pendingQueue.entries.iterator()
+        while (iter.hasNext()) {
+            val (key, entry) = iter.next()
+            val cached = cache[key]?.text?.takeIf { it.isNotBlank() } ?: continue
+            iter.remove()
+            rawDelta[entry.rawText] = cached
+            val fbSnapshot = synchronized(entry.fallbackTexts) { entry.fallbackTexts.toList() }
+            fbSnapshot.forEach { fb ->
+                if (!isGenericFallbackAlias(fb) && fb != cached) fallbackDelta[fb] = cached
+            }
+        }
+        if (rawDelta.isNotEmpty()) {
+            emitDelta(TranslationBatchDelta(fallbackDelta, rawDelta))
+        }
     }
 
     private fun scheduleBatchFlush() {
@@ -300,7 +400,9 @@ object HybridDramaTranslator {
                 } finally {
                     synchronized(batchSchedulerLock) {
                         scheduledBatchJob = null
-                        if (completedNormally && pendingQueue.isNotEmpty() && testBatchTranslatorOverride != null) {
+                        if (completedNormally && pendingQueue.isNotEmpty() &&
+                            (testBatchTranslatorOverride != null || onlineTranslationEnabled)
+                        ) {
                             scheduleBatchFlush()
                         }
                     }
@@ -310,49 +412,76 @@ object HybridDramaTranslator {
     }
 
     private suspend fun processPendingBatches() {
-        val override = testBatchTranslatorOverride ?: run {
+        val override = testBatchTranslatorOverride
+        if (override == null && !onlineTranslationEnabled) {
             pendingQueue.clear()
             return
         }
         while (pendingQueue.isNotEmpty()) {
             val batch = ArrayList<PendingEntry>(MAX_BATCH_SIZE)
+            var batchChars = 0
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext() && batch.size < MAX_BATCH_SIZE) {
                 val (key, entry) = iter.next()
+                val alreadyCached = cache[key]?.text?.takeIf { it.isNotBlank() }
+                if (alreadyCached != null) {
+                    iter.remove()
+                    val fbDelta = linkedMapOf<String, String>()
+                    synchronized(entry.fallbackTexts) { entry.fallbackTexts.toList() }.forEach { fb ->
+                        if (!isGenericFallbackAlias(fb) && fb != alreadyCached) fbDelta[fb] = alreadyCached
+                    }
+                    emitDelta(TranslationBatchDelta(fbDelta, mapOf(entry.rawText to alreadyCached)))
+                    continue
+                }
+                val nextLen = entry.rawText.length
+                if (batch.isNotEmpty() && batchChars + nextLen > MAX_BATCH_CHARS) {
+                    break
+                }
                 if (inFlightKeys.add(key)) {
                     iter.remove()
                     inFlightFallbacks[entry.cacheKey] = entry.fallbackTexts
                     batch.add(entry)
+                    batchChars += nextLen
                 }
             }
             if (batch.isEmpty()) break
             try {
                 val results = try {
-                    override(batch.map { it.cacheKey to it.rawText })
+                    if (override != null) {
+                        override(batch.map { it.cacheKey to it.rawText })
+                    } else {
+                        translateBatchOnline(batch)
+                    }
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "Batch translation error: ${e.message}")
                     emptyMap()
                 }
-                if (results.isNotEmpty()) {
-                    val fallbackDelta = linkedMapOf<String, String>()
-                    val rawDelta = linkedMapOf<String, String>()
-                    for (entry in batch) {
-                        val text = results[entry.cacheKey] ?: continue
-                        val clean = sanitizeOutput(entry.kind, text)
-                        if (clean.isNotBlank()) {
-                            cache[entry.cacheKey] = CachedTranslation(clean, TIER_LOCAL, System.currentTimeMillis())
-                            rawDelta[entry.rawText] = clean
-                            val fbSnapshot = synchronized(entry.fallbackTexts) { entry.fallbackTexts.toList() }
-                            fbSnapshot.forEach { fb ->
-                                if (fb.isNotBlank() && fb != clean) fallbackDelta[fb] = clean
-                            }
+                val now = System.currentTimeMillis()
+                val fallbackDelta = linkedMapOf<String, String>()
+                val rawDelta = linkedMapOf<String, String>()
+                val tier = if (override != null) TIER_LOCAL else TIER_ONLINE
+                for (entry in batch) {
+                    val text = results[entry.cacheKey]
+                    val clean = if (!text.isNullOrBlank()) sanitizeOutput(entry.kind, text) else ""
+                    if (clean.isNotBlank()) {
+                        cache[entry.cacheKey] = CachedTranslation(clean, tier, now)
+                        failedCooldownUntilMs.remove(entry.cacheKey)
+                        rawDelta[entry.rawText] = clean
+                        val fbSnapshot = synchronized(entry.fallbackTexts) { entry.fallbackTexts.toList() }
+                        fbSnapshot.forEach { fb ->
+                            if (!isGenericFallbackAlias(fb) && fb != clean) fallbackDelta[fb] = clean
                         }
+                    } else if (override == null) {
+                        failedCooldownUntilMs[entry.cacheKey] = now + KEY_FAILURE_COOLDOWN_MS
                     }
-                    if (rawDelta.isNotEmpty()) {
-                        schedulePersistToDisk()
-                        emitDelta(TranslationBatchDelta(fallbackDelta, rawDelta))
-                    }
+                }
+                if (rawDelta.isNotEmpty()) {
+                    schedulePersistToDisk()
+                    emitDelta(TranslationBatchDelta(fallbackDelta, rawDelta))
+                } else {
+                    _translationVersion.value = versionCounter.incrementAndGet()
                 }
             } finally {
                 batch.forEach {
@@ -361,6 +490,230 @@ object HybridDramaTranslator {
                 }
             }
         }
+    }
+
+    private fun translateBatchOnline(batch: List<PendingEntry>): Map<String, String> {
+        if (batch.isEmpty()) return emptyMap()
+        val now = System.currentTimeMillis()
+        val results = linkedMapOf<String, String>()
+
+        // 1. Primary: Google Translate mobile endpoint (POST form body, handles batched & multi-paragraph cleanly)
+        if (now >= googleAtCooldownUntilMs) {
+            val googleAt = translateViaGoogleBatch(
+                endpointUrl = "https://translate.google.com/translate_a/single?client=at&dt=t&sl=zh-CN&tl=en",
+                userAgent = "AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1",
+                batch = batch,
+                onRateLimited = { googleAtCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS }
+            )
+            results.putAll(googleAt)
+        }
+
+        // 2. Secondary: Google Translate gtx endpoint for any untranslated items
+        val afterAt = batch.filter { !results.containsKey(it.cacheKey) }
+        if (afterAt.isNotEmpty() && System.currentTimeMillis() >= googleGtxCooldownUntilMs) {
+            val googleGtx = translateViaGoogleBatch(
+                endpointUrl = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=zh-CN&tl=en",
+                userAgent = AuraApiClient.USER_AGENT,
+                batch = afterAt,
+                onRateLimited = { googleGtxCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS }
+            )
+            results.putAll(googleGtx)
+        }
+
+        // 3. Tertiary: MyMemory public REST endpoint (reliable fallback when Google rate-limits shared IPs)
+        val remaining = batch.filter { !results.containsKey(it.cacheKey) }
+        if (remaining.isNotEmpty() && System.currentTimeMillis() >= myMemoryCooldownUntilMs) {
+            for (entry in remaining) {
+                if (System.currentTimeMillis() < myMemoryCooldownUntilMs) break
+                val translated = translateViaMyMemory(entry.rawText)
+                if (!translated.isNullOrBlank()) {
+                    results[entry.cacheKey] = translated
+                }
+            }
+        }
+        return results
+    }
+
+    private fun translateViaGoogleBatch(
+        endpointUrl: String,
+        userAgent: String,
+        batch: List<PendingEntry>,
+        onRateLimited: () -> Unit
+    ): Map<String, String> {
+        if (batch.isEmpty()) return emptyMap()
+        val combined = batch.joinToString(BATCH_SEP) { it.rawText }
+        val translatedFull = executeGoogleTranslatePost(endpointUrl, userAgent, combined, onRateLimited)
+            ?: return emptyMap()
+
+        if (batch.size == 1) {
+            return mapOf(batch[0].cacheKey to translatedFull.trim())
+        }
+
+        val splitParts = splitBatchResponse(translatedFull, batch.size)
+        if (splitParts != null && splitParts.size == batch.size) {
+            val mapped = linkedMapOf<String, String>()
+            for (i in batch.indices) {
+                val part = splitParts[i].trim()
+                if (part.isNotEmpty()) {
+                    mapped[batch[i].cacheKey] = part
+                }
+            }
+            return mapped
+        }
+
+        // Fallback if separator was mangled: translate items individually (capped at 6 per batch to stay fast)
+        val mapped = linkedMapOf<String, String>()
+        for (entry in batch.take(6)) {
+            val single = executeGoogleTranslatePost(endpointUrl, userAgent, entry.rawText, onRateLimited)
+                ?: break
+            if (single.isNotBlank()) {
+                mapped[entry.cacheKey] = single.trim()
+            }
+        }
+        return mapped
+    }
+
+    private fun executeGoogleTranslatePost(
+        endpointUrl: String,
+        userAgent: String,
+        sourceText: String,
+        onRateLimited: () -> Unit
+    ): String? {
+        return runCatching {
+            val body = FormBody.Builder()
+                .add("q", sourceText)
+                .build()
+            val req = Request.Builder()
+                .url(endpointUrl)
+                .header("User-Agent", userAgent)
+                .header("Accept", "application/json, text/plain, */*")
+                .post(body)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 403 || resp.code == 503) {
+                    onRateLimited()
+                    return null
+                }
+                if (!resp.isSuccessful) return null
+                val rawBody = resp.body?.string()?.trim().orEmpty()
+                if (rawBody.isEmpty()) return null
+                parseGoogleTranslateJson(rawBody)
+            }
+        }.getOrNull()
+    }
+
+    internal fun parseGoogleTranslateJson(rawJson: String): String? {
+        return runCatching {
+            val root = JSONArray(rawJson)
+            val segments = root.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segments.length()) {
+                val seg = segments.optJSONArray(i) ?: continue
+                val piece = seg.optString(0, "")
+                if (piece.isNotEmpty() && piece != "null") {
+                    sb.append(piece)
+                }
+            }
+            sb.toString().trim().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    internal fun splitBatchResponse(translatedCombined: String, expectedCount: Int): List<String>? {
+        if (expectedCount <= 1) return listOf(translatedCombined.trim())
+        val exact = translatedCombined.split(BATCH_SEP_TOKEN)
+        if (exact.size == expectedCount) return exact.map { it.trim() }
+        val flexible = translatedCombined.split(FLEXIBLE_BATCH_SEP_REGEX)
+        if (flexible.size == expectedCount) return flexible.map { it.trim() }
+        return null
+    }
+
+    private val FLEXIBLE_BATCH_SEP_REGEX = Regex("""<<<\s*AURA[\s_]*SEP\s*>>>""", RegexOption.IGNORE_CASE)
+
+    private fun translateViaMyMemory(rawText: String): String? {
+        val chunks = chunkTextForMyMemory(rawText)
+        if (chunks.isEmpty()) return null
+        val translatedChunks = ArrayList<String>(chunks.size)
+        for (chunk in chunks) {
+            val encoded = URLEncoder.encode(chunk, "UTF-8")
+            val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=zh-CN|en"
+            val result = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", AuraApiClient.USER_AGENT)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 403) {
+                        myMemoryCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS
+                        return null
+                    }
+                    if (!resp.isSuccessful) return null
+                    val rawBody = resp.body?.string()?.trim().orEmpty()
+                    if (rawBody.isEmpty()) return null
+                    parseMyMemoryJson(rawBody)
+                }
+            }.getOrNull() ?: return null
+            if (result.equals("__QUOTA_EXCEEDED__")) {
+                myMemoryCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS
+                return null
+            }
+            translatedChunks.add(result)
+        }
+        return translatedChunks.joinToString("\n\n").trim().takeIf { it.isNotEmpty() }
+    }
+
+    internal fun parseMyMemoryJson(rawJson: String): String? {
+        return runCatching {
+            val root = JSONObject(rawJson)
+            if (root.optBoolean("quotaFinished", false)) return "__QUOTA_EXCEEDED__"
+            val status = root.optInt("responseStatus", 200)
+            if (status == 429) return "__QUOTA_EXCEEDED__"
+            val translated = root.optJSONObject("responseData")?.optString("translatedText", "")?.trim().orEmpty()
+            if (translated.isEmpty() || translated.startsWith("MYMEMORY WARNING:", ignoreCase = true)) {
+                return if (translated.contains("LIMIT", ignoreCase = true)) "__QUOTA_EXCEEDED__" else null
+            }
+            translated
+        }.getOrNull()
+    }
+
+    private fun chunkTextForMyMemory(text: String): List<String> {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return emptyList()
+        if (cleaned.length <= MYMEMORY_CHUNK_MAX_CHARS) return listOf(cleaned)
+        val out = mutableListOf<String>()
+        val paragraphs = cleaned.split(Regex("\\n{2,}")).map { it.trim() }.filter { it.isNotEmpty() }
+        val buf = StringBuilder()
+        for (para in paragraphs) {
+            if (para.length <= MYMEMORY_CHUNK_MAX_CHARS) {
+                if (buf.isNotEmpty() && buf.length + para.length + 2 > MYMEMORY_CHUNK_MAX_CHARS) {
+                    out.add(buf.toString())
+                    buf.clear()
+                }
+                if (buf.isNotEmpty()) buf.append("\n\n")
+                buf.append(para)
+            } else {
+                if (buf.isNotEmpty()) {
+                    out.add(buf.toString())
+                    buf.clear()
+                }
+                var idx = 0
+                while (idx < para.length && out.size < 4) {
+                    val end = (idx + MYMEMORY_CHUNK_MAX_CHARS).coerceAtMost(para.length)
+                    var splitAt = end
+                    if (end < para.length) {
+                        val punct = para.lastIndexOfAny(charArrayOf('。', '！', '？', '.', '!', '?', '\n'), end)
+                        if (punct > idx + 80) splitAt = punct + 1
+                    }
+                    out.add(para.substring(idx, splitAt).trim())
+                    idx = splitAt
+                }
+            }
+            if (out.size >= 4) break
+        }
+        if (buf.isNotEmpty() && out.size < 4) {
+            out.add(buf.toString())
+        }
+        return out
     }
 
     private val TITLE_LOWERCASE_STOPWORDS = setOf(
@@ -372,7 +725,7 @@ object HybridDramaTranslator {
         if (words.isEmpty()) return ""
         return words.mapIndexed { idx, word ->
             val lower = word.lowercase(Locale.ROOT)
-            if (word.length >= 2 && word.all { it.isUpperCase() } && word in setOf("CEO", "VIP", "DNA", "TV", "MD")) {
+            if (word.length >= 2 && word.all { it.isUpperCase() } && word in setOf("CEO", "VIP", "DNA", "TV", "MD", "AI", "NTR", "BL", "GL")) {
                 word
             } else if (idx > 0 && idx < words.lastIndex && lower in TITLE_LOWERCASE_STOPWORDS) {
                 lower
@@ -386,20 +739,42 @@ object HybridDramaTranslator {
         Regex("[\\u0E00-\\u0E7F\\u1100-\\u11FF\\u3000-\\u30FF\\u3130-\\u318F\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFF00-\\uFFEF]+")
     private val SANITIZE_BRACKETS_REGEX = Regex("[《》【】\\[\\]]")
     private val SANITIZE_WHITESPACE_REGEX = Regex("\\s+")
+    private val SANITIZE_HORIZONTAL_WS_REGEX = Regex("[ \\t]+")
+    private val SANITIZE_EXCESS_NEWLINES_REGEX = Regex("\\n{3,}")
     private val SANITIZE_AUTHOR_REGEX = Regex("[^A-Za-z0-9._-]")
 
     internal fun sanitizeOutput(kind: TranslationFieldKind, rawOutput: String): String {
-        val cleaned = DramaTranslator.stripEmojis(rawOutput)
+        val base = DramaTranslator.stripEmojis(rawOutput)
             .replace(SANITIZE_NON_LATIN_REGEX, " ")
             .replace(SANITIZE_BRACKETS_REGEX, "")
+        if (kind == TranslationFieldKind.DESC) {
+            val multiPara = base
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .split('\n')
+                .map { line ->
+                    val trimmedLine = line.replace(SANITIZE_HORIZONTAL_WS_REGEX, " ").trim()
+                    if (trimmedLine.isNotEmpty()) {
+                        trimmedLine.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+                    } else {
+                        ""
+                    }
+                }
+                .joinToString("\n")
+                .replace(SANITIZE_EXCESS_NEWLINES_REGEX, "\n\n")
+                .trim(' ', '\n', '"', '\'', ':', ',', ';', '-', '#')
+            if (multiPara.isEmpty()) return ""
+            return multiPara.take(1800)
+        }
+        val cleaned = base
             .replace(SANITIZE_WHITESPACE_REGEX, " ")
             .trim(' ', '"', '\'', ':', '.', ',', ';', '-', '#', '(', ')')
         if (cleaned.isEmpty()) return ""
         return when (kind) {
             TranslationFieldKind.AUTHOR -> cleaned.replace(SANITIZE_AUTHOR_REGEX, "").take(28)
             TranslationFieldKind.TAG -> toDramaTitleCase(cleaned).take(36)
-            TranslationFieldKind.TITLE -> toDramaTitleCase(cleaned).take(120)
-            TranslationFieldKind.DESC -> cleaned.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }.take(400)
+            TranslationFieldKind.TITLE -> toDramaTitleCase(cleaned).take(140)
+            TranslationFieldKind.DESC -> cleaned.take(1800)
             TranslationFieldKind.COMMENT -> cleaned.take(300)
         }
     }

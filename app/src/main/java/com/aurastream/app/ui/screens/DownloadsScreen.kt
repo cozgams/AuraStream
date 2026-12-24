@@ -1554,7 +1554,7 @@ fun DownloadsStudioScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clip(RoundedCornerShape(12.dp))
-                                                .background(auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.55f else 0.72f))
+                                                .background(auraColors.accentSoft)
                                                 .border(0.7.dp, auraColors.accent.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
                                                 .padding(horizontal = 11.dp, vertical = 7.dp)
                                                 .testTag("downloads_background_engine_badge"),
