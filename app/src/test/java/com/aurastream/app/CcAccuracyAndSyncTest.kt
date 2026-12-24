@@ -3684,7 +3684,182 @@ class CcAccuracyAndSyncTest {
             hybrid.resetForTesting()
         }
     }
+
+    @Test
+    fun v01282_systemicFixesTranslatorReconnectJobIdentityCoverPoolAndUpdateChecks() {
+        val hybrid = com.aurastream.app.data.HybridDramaTranslator
+        val prevTurbo = com.aurastream.app.data.AuraApiClient.wifiTurboMode
+        try {
+            hybrid.resetForTesting()
+
+            // 1. failedCooldownUntilMs is strictly bounded (<= 512) even under flaky network bursts
+            val now = System.currentTimeMillis()
+            for (i in 0 until 600) {
+                hybrid.recordFailedCooldownForTesting(
+                    kind = com.aurastream.app.data.TranslationFieldKind.TITLE,
+                    rawText = "测试短剧标题$i",
+                    nowMs = now + i
+                )
+            }
+            assertTrue(
+                "failedCooldownUntilMs must remain bounded at <= 512 entries, got ${hybrid.failedCooldownCount()}",
+                hybrid.failedCooldownCount() in 1..512
+            )
+
+            // 2. onNetworkRestored() clears failed cooldowns and bumps translationVersion immediately
+            val versionBefore = hybrid.translationVersion.value
+            hybrid.onNetworkRestored()
+            assertEquals(0, hybrid.failedCooldownCount())
+            assertTrue(
+                "onNetworkRestored() must increment translationVersion so screens re-enqueue untranslated text",
+                hybrid.translationVersion.value > versionBefore
+            )
+
+            // 3. AesImageDecryptor retires replaced OkHttpClient dispatcher when proxy/turbo config changes
+            val clientBefore = com.aurastream.app.data.AesImageDecryptor.getSharedCoverClientForTesting()
+            com.aurastream.app.data.AuraApiClient.wifiTurboMode = !prevTurbo
+            val clientAfter = com.aurastream.app.data.AesImageDecryptor.getSharedCoverClientForTesting()
+            assertTrue("Expected new cover OkHttpClient after turbo toggle", clientBefore !== clientAfter)
+            assertTrue(
+                "Retired cover OkHttpClient dispatcher executor must be shut down to prevent thread/pool leaks",
+                clientBefore.dispatcher.executorService.isShutdown
+            )
+
+            // 4. Error message domain masking hides upstream hostnames
+            val upstreamHost = com.aurastream.app.data.AuraApiClient.currentBase
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore('/')
+            val rawErr = "Unable to resolve host \"$upstreamHost\": No address associated with hostname"
+            val masked = com.aurastream.app.data.AuraSecurityGuard.maskSecretDomains(rawErr)
+            assertFalse(
+                "Masked error message must not expose raw upstream host: $masked",
+                masked.contains(upstreamHost, ignoreCase = true)
+            )
+
+            // 5. Cached update APK verification rejects invalid/non-matching files cleanly
+            val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+            val badApk = java.io.File(ctx.cacheDir, "v01282_bad_cached_update.apk")
+            badApk.writeText("not-a-valid-apk")
+            try {
+                assertFalse(com.aurastream.app.data.AppUpdater.verifyApkPackageMatches(ctx, badApk))
+                assertFalse(
+                    com.aurastream.app.data.AppUpdater.verifyApkSha256(
+                        badApk,
+                        "0000000000000000000000000000000000000000000000000000000000000000"
+                    )
+                )
+            } finally {
+                badApk.delete()
+            }
+        } finally {
+            com.aurastream.app.data.AuraApiClient.wifiTurboMode = prevTurbo
+            hybrid.resetForTesting()
+        }
+    }
+
+    @Test
+    fun v01283_backgroundDownloadQualityAndUrlRefreshVaultLoopPersistenceAndRawCardMerge() {
+        val prevPreferHevc = com.aurastream.app.data.AuraApiClient.preferHevc
+        try {
+            // 1. BackgroundDownloadRunner.resolveStreamUrl matches foreground STANDARD/HEVC/AUTO rules
+            val sameHevcInfo = com.aurastream.app.data.PlayInfo(
+                id = 91283,
+                epNum = 1,
+                videoUrl = "https://cdn.example.com/hevc.m3u8",
+                videoUrlHevc = "https://cdn.example.com/hevc.m3u8",
+                fallbackVideoUrl = "https://cdn.example.com/h264.m3u8",
+                duration = 90,
+                title = "Episode 1"
+            )
+            assertEquals(
+                "https://cdn.example.com/h264.m3u8",
+                com.aurastream.app.data.BackgroundDownloadRunner.resolveStreamUrlForTesting(
+                    sameHevcInfo,
+                    com.aurastream.app.data.DownloadQuality.STANDARD
+                )
+            )
+            assertEquals(
+                "https://cdn.example.com/hevc.m3u8",
+                com.aurastream.app.data.BackgroundDownloadRunner.resolveStreamUrlForTesting(
+                    sameHevcInfo,
+                    com.aurastream.app.data.DownloadQuality.HEVC
+                )
+            )
+            com.aurastream.app.data.AuraApiClient.preferHevc = false
+            assertEquals(
+                "https://cdn.example.com/h264.m3u8",
+                com.aurastream.app.data.BackgroundDownloadRunner.resolveStreamUrlForTesting(
+                    sameHevcInfo,
+                    com.aurastream.app.data.DownloadQuality.AUTO
+                )
+            )
+
+            // 2. BackgroundDownloadRunner.resolveAlternateStreamUrls yields untried distinct HTTP streams
+            val alts = com.aurastream.app.data.BackgroundDownloadRunner.resolveAlternateStreamUrlsForTesting(
+                playInfo = sameHevcInfo,
+                excludeUrls = setOf("https://cdn.example.com/hevc.m3u8")
+            )
+            assertEquals(listOf("https://cdn.example.com/h264.m3u8"), alts)
+
+            // 3. formatFriendlyDownloadError masks upstream hostnames and handles background verification failure
+            val upstreamHost = com.aurastream.app.data.AuraApiClient.currentBase
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore('/')
+            val formattedHostErr = com.aurastream.app.ui.AuraViewModel.formatFriendlyDownloadError(
+                "Stream failed on $upstreamHost"
+            )
+            assertFalse(
+                "Friendly download error must not expose upstream host: $formattedHostErr",
+                formattedHostErr.contains(upstreamHost, ignoreCase = true)
+            )
+            assertEquals(
+                "File verification failed",
+                com.aurastream.app.ui.AuraViewModel.formatFriendlyDownloadError(
+                    "Downloaded episode file failed verification"
+                )
+            )
+
+            // 4. PersistedVaultState persists and restores loopSingleEpisode across repository save/load
+            val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+            val testRepo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "test_v01283_loop_vault")
+            testRepo.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(loopSingleEpisode = true),
+                commitNow = true
+            )
+            val reloaded = testRepo.loadVaultState(verifyOfflineFiles = false)
+            assertTrue("loopSingleEpisode must persist locally in PersistedVaultState", reloaded.loopSingleEpisode)
+
+            // 5. mergeVideoCardForIndex preserves rawTitle and rawDescription when incoming card lacks them
+            val existing = com.aurastream.app.data.VideoCard(
+                id = 91283,
+                title = "Golden Crown",
+                rawTitle = "黄金王冠",
+                cover = "https://cdn.example.com/cover.jpg",
+                description = "A drama about loyalty.",
+                rawDescription = "关于忠诚的故事。",
+                episodeCount = 24,
+                totalEpisodes = 24
+            )
+            val incomingPartial = com.aurastream.app.data.VideoCard(
+                id = 91283,
+                title = "Short Drama",
+                rawTitle = "",
+                cover = "",
+                description = "",
+                rawDescription = "",
+                episodeCount = 1,
+                totalEpisodes = 1
+            )
+            val merged = com.aurastream.app.ui.AuraViewModelHelpers.mergeVideoCardForIndex(existing, incomingPartial)
+            assertEquals("Golden Crown", merged.title)
+            assertEquals("黄金王冠", merged.rawTitle)
+            assertEquals("A drama about loyalty.", merged.description)
+            assertEquals("关于忠诚的故事。", merged.rawDescription)
+            assertEquals(24, merged.episodeCount)
+        } finally {
+            com.aurastream.app.data.AuraApiClient.preferHevc = prevPreferHevc
+        }
+    }
 }
-
-
-

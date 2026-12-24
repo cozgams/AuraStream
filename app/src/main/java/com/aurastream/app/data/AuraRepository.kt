@@ -44,6 +44,7 @@ data class PersistedVaultState(
     val muteOnStartup: Boolean = false,
     val swipeEp: Boolean = true,
     val stopAfterOneEp: Boolean = false,
+    val loopSingleEpisode: Boolean = false,
     val preferHevc: Boolean = true,
     val autoLine: Boolean = true,
     val wifiTurboMode: Boolean = true,

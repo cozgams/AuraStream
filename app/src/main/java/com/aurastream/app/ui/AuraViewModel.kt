@@ -81,6 +81,7 @@ class AuraViewModel(
     private var topicLoadJob: Job? = null
     internal var creatorLoadJob: Job? = null
     private var communityRefreshJob: Job? = null
+    private var communityLoadMoreJob: Job? = null
     internal var rankingJob: Job? = null
     private var homeFeedJob: Job? = null
     private var homeLoadMoreJob: Job? = null
@@ -294,6 +295,7 @@ class AuraViewModel(
                 isMuted = vault.muteOnStartup,
                 swipeEp = vault.swipeEp,
                 stopAfterOneEp = vault.stopAfterOneEp,
+                loopSingleEpisode = vault.loopSingleEpisode,
                 preferHevc = vault.preferHevc,
                 autoLine = vault.autoLine,
                 wifiTurboMode = vault.wifiTurboMode,
@@ -539,7 +541,24 @@ class AuraViewModel(
                     if (internetReturned) {
                         AesImageDecryptor.clearFailedUrls()
                         com.aurastream.app.data.CloudSubtitleRepository.clearRecentMisses()
+                        HybridDramaTranslator.onNetworkRestored()
                         val snap = _uiState.value
+                        snap.communityPosts.take(20).forEach { post ->
+                            val rawT = post.rawTitle.trim()
+                            if (rawT.isNotEmpty() && DramaTranslator.containsCjk(rawT)) {
+                                HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, rawT, post.title)
+                            }
+                            val rawC = post.rawContent.trim()
+                            if (rawC.isNotEmpty() && DramaTranslator.containsCjk(rawC)) {
+                                HybridDramaTranslator.enqueue(TranslationFieldKind.DESC, rawC, post.content)
+                            }
+                        }
+                        snap.homeCatalog.take(12).forEach { card ->
+                            val rawT = card.rawTitle.trim()
+                            if (rawT.isNotEmpty() && DramaTranslator.containsCjk(rawT)) {
+                                HybridDramaTranslator.enqueue(TranslationFieldKind.TITLE, rawT, card.title)
+                            }
+                        }
                         if (snap.playErrorByKey.isNotEmpty()) {
                             _uiState.update { it.copy(playErrorByKey = emptyMap()) }
                         }
@@ -902,6 +921,7 @@ class AuraViewModel(
         topicLoadJob?.cancel()
         creatorLoadJob?.cancel()
         communityRefreshJob?.cancel()
+        communityLoadMoreJob?.cancel()
         rankingJob?.cancel()
         homeFeedJob?.cancel()
         homeLoadMoreJob?.cancel()
@@ -951,6 +971,7 @@ class AuraViewModel(
             muteOnStartup = s.muteOnStartup,
             swipeEp = s.swipeEp,
             stopAfterOneEp = s.stopAfterOneEp,
+            loopSingleEpisode = s.loopSingleEpisode,
             preferHevc = s.preferHevc,
             autoLine = s.autoLine,
             wifiTurboMode = s.wifiTurboMode,
@@ -1067,25 +1088,7 @@ class AuraViewModel(
             videos.forEach { card ->
                 val existing = merged[card.id]
                 if (existing != card) {
-                    val resolvedCard = if (existing != null) {
-                        val resolvedTitle = when {
-                            card.title.isNotBlank() && !isGenericDramaTitle(card.title) -> card.title
-                            existing.title.isNotBlank() && !isGenericDramaTitle(existing.title) -> existing.title
-                            else -> card.title.ifBlank { existing.title }
-                        }
-                        card.copy(
-                            title = resolvedTitle,
-                            cover = card.cover.ifBlank { existing.cover },
-                            description = card.description.ifBlank { existing.description },
-                            tags = card.tags.ifEmpty { existing.tags },
-                            score = if (card.score > 0.0) card.score else existing.score,
-                            episodeCount = maxOf(card.episodeCount, existing.episodeCount),
-                            totalEpisodes = maxOf(card.totalEpisodes, existing.totalEpisodes),
-                            isFinished = card.isFinished || existing.isFinished
-                        )
-                    } else {
-                        card
-                    }
+                    val resolvedCard = AuraViewModelHelpers.mergeVideoCardForIndex(existing, card)
                     if (existing != resolvedCard) {
                         merged.remove(card.id)
                         merged[card.id] = resolvedCard
@@ -1552,7 +1555,9 @@ class AuraViewModel(
                             isRefreshingHome = false,
                             isLoadingMoreFeed = false,
                             feedError = if (state.homeCatalog.isEmpty()) {
-                                api.lastNetworkError ?: "Unable to load feed right now. Pull down or tap Retry."
+                                com.aurastream.app.data.AuraSecurityGuard.maskSecretDomains(
+                                    api.lastNetworkError ?: "Unable to load feed right now. Pull down or tap Retry."
+                                )
                             } else state.feedError
                         )
                     }
@@ -1598,7 +1603,8 @@ class AuraViewModel(
         }
         val filter = state.homeFilter
         homeLoadMoreJob?.cancel()
-        homeLoadMoreJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             _uiState.update { it.copy(isLoadingMoreFeed = true, homeLoadMoreError = null) }
             try {
                 val existingIds = _uiState.value.homeCatalog.map { it.id }.toSet()
@@ -1672,9 +1678,13 @@ class AuraViewModel(
             } catch (_: Throwable) {
                 _uiState.update { it.copy(homeLoadMoreError = "Couldn't load more right now · Tap to retry") }
             } finally {
-                _uiState.update { it.copy(isLoadingMoreFeed = false) }
+                if (homeLoadMoreJob === currentJob) {
+                    _uiState.update { it.copy(isLoadingMoreFeed = false) }
+                }
             }
         }
+        homeLoadMoreJob = job
+        job.start()
     }
 
     fun refreshDiscoveryCatalog() {
@@ -1918,8 +1928,11 @@ class AuraViewModel(
 
     fun refreshCommunityPosts() {
         communityRefreshJob?.cancel()
-        communityRefreshJob = viewModelScope.launch {
-            _uiState.update { it.copy(isRefreshingSubScreen = true) }
+        communityLoadMoreJob?.cancel()
+        communityLoadMoreJob = null
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            _uiState.update { it.copy(isRefreshingSubScreen = true, isLoadingMoreCommunity = false) }
             try {
                 communityConsecutiveEmpty = 0
                 val posts = api.fetchCommunityPosts(page = 1, forceRefresh = true)
@@ -1935,16 +1948,22 @@ class AuraViewModel(
                 throw ce
             } catch (_: Throwable) {
             } finally {
-                _uiState.update { it.copy(isRefreshingSubScreen = false) }
+                if (communityRefreshJob === currentJob) {
+                    _uiState.update { it.copy(isRefreshingSubScreen = false) }
+                }
             }
         }
+        communityRefreshJob = job
+        job.start()
     }
 
     fun loadMoreCommunityPosts() {
         val state = _uiState.value
         if (state.isLoadingMoreCommunity || !state.hasMoreCommunity || !repository.isNetworkAvailable()) return
         val nextPage = state.communityPage + 1
-        viewModelScope.launch {
+        communityLoadMoreJob?.cancel()
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             _uiState.update { it.copy(isLoadingMoreCommunity = true) }
             try {
                 val nextPosts = api.fetchCommunityPosts(page = nextPage)
@@ -1967,9 +1986,13 @@ class AuraViewModel(
                 throw ce
             } catch (_: Throwable) {
             } finally {
-                _uiState.update { it.copy(isLoadingMoreCommunity = false) }
+                if (communityLoadMoreJob === currentJob) {
+                    _uiState.update { it.copy(isLoadingMoreCommunity = false) }
+                }
             }
         }
+        communityLoadMoreJob = job
+        job.start()
     }
 
     private fun mapChannelSortToApi(sort: String): String = when (sort) {
@@ -1991,7 +2014,8 @@ class AuraViewModel(
         if (switchingSort || forceRefresh) {
             com.aurastream.app.data.AuraAdsManager.onBrowseActionTriggered()
         }
-        channelLoadJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             _uiState.update { cur ->
                 cur.copy(
                     channelVideos = if (switchingSort && !forceRefresh) cur.channelVideos - cate else cur.channelVideos,
@@ -2034,9 +2058,13 @@ class AuraViewModel(
                 throw ce
             } catch (_: Throwable) {
             } finally {
-                _uiState.update { it.copy(isLoadingChannel = false, isRefreshingSubScreen = false) }
+                if (channelLoadJob === currentJob) {
+                    _uiState.update { it.copy(isLoadingChannel = false, isRefreshingSubScreen = false) }
+                }
             }
         }
+        channelLoadJob = job
+        job.start()
     }
 
     fun loadMoreChannelVideos(cate: String, sort: String = "latest") {
@@ -2050,7 +2078,8 @@ class AuraViewModel(
         if (state.isLoadingChannel || state.isLoadingMoreChannel || !hasMore || !repository.isNetworkAvailable()) return
         val nextPage = (state.channelPageByCate[cate] ?: 1) + 1
         channelLoadMoreJob?.cancel()
-        channelLoadMoreJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             _uiState.update { it.copy(isLoadingMoreChannel = true) }
             try {
                 val apiCate = if (cate == "originals") "original" else cate
@@ -2085,14 +2114,19 @@ class AuraViewModel(
                 throw ce
             } catch (_: Throwable) {
             } finally {
-                _uiState.update { it.copy(isLoadingMoreChannel = false) }
+                if (channelLoadMoreJob === currentJob) {
+                    _uiState.update { it.copy(isLoadingMoreChannel = false) }
+                }
             }
         }
+        channelLoadMoreJob = job
+        job.start()
     }
 
     fun loadTopicVideos(slug: String, pullRefresh: Boolean = false) {
         topicLoadJob?.cancel()
-        topicLoadJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             if (pullRefresh) {
                 _uiState.update { it.copy(isRefreshingSubScreen = true) }
             }
@@ -2119,9 +2153,13 @@ class AuraViewModel(
                     } else cur
                 }
             } finally {
-                _uiState.update { it.copy(isRefreshingSubScreen = false) }
+                if (topicLoadJob === currentJob) {
+                    _uiState.update { it.copy(isRefreshingSubScreen = false) }
+                }
             }
         }
+        topicLoadJob = job
+        job.start()
     }
 
     private fun resolveUpstreamTagMeta(
@@ -2191,7 +2229,8 @@ class AuraViewModel(
         val stateKey = slug.ifBlank { rawTagName.ifBlank { tagName } }
         tagLoadJob?.cancel()
         tagLoadMoreJob?.cancel()
-        tagLoadJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             if (pullRefresh) {
                 _uiState.update { it.copy(isRefreshingSubScreen = true) }
             }
@@ -2232,9 +2271,13 @@ class AuraViewModel(
                     } else cur
                 }
             } finally {
-                _uiState.update { it.copy(isRefreshingSubScreen = false) }
+                if (tagLoadJob === currentJob) {
+                    _uiState.update { it.copy(isRefreshingSubScreen = false) }
+                }
             }
         }
+        tagLoadJob = job
+        job.start()
     }
 
     fun loadMoreTagVideos(
@@ -2249,7 +2292,8 @@ class AuraViewModel(
         if (state.isLoadingMoreTag || !hasMore || !repository.isNetworkAvailable()) return
         val nextPage = (state.tagPageBySlug[stateKey] ?: 1) + 1
         tagLoadMoreJob?.cancel()
-        tagLoadMoreJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             _uiState.update { it.copy(isLoadingMoreTag = true) }
             try {
                 val (resolvedRawName, resolvedId) = resolveUpstreamTagMeta(slug, tagName, tagId, rawTagName)
@@ -2287,9 +2331,13 @@ class AuraViewModel(
                 throw ce
             } catch (_: Throwable) {
             } finally {
-                _uiState.update { it.copy(isLoadingMoreTag = false) }
+                if (tagLoadMoreJob === currentJob) {
+                    _uiState.update { it.copy(isLoadingMoreTag = false) }
+                }
             }
         }
+        tagLoadMoreJob = job
+        job.start()
     }
 
     fun getActiveEpisode(videoId: Int): Int {
@@ -3205,6 +3253,7 @@ class AuraViewModel(
     fun setLoopSingleEpisode(enabled: Boolean) {
         if (_uiState.value.loopSingleEpisode == enabled) return
         _uiState.update { it.copy(loopSingleEpisode = enabled) }
+        persistVault()
         scheduleCloudSettingsSync()
         showToast(
             if (enabled) "Loop Episode ON · Repeating current episode"

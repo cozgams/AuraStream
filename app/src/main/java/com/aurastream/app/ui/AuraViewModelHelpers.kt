@@ -1,5 +1,6 @@
 package com.aurastream.app.ui
 
+import com.aurastream.app.data.AuraSecurityGuard
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.extractSeasonBaseTitle
 import java.util.Locale
@@ -23,6 +24,31 @@ internal object AuraViewModelHelpers {
     fun normalizeSeriesKey(title: String): String {
         val base = extractSeasonBaseTitle(title) ?: title.trim()
         return base.lowercase(Locale.ROOT).replace(SERIES_KEY_STRIP_REGEX, "")
+    }
+
+    /**
+     * Merges an incoming VideoCard into an existing knownVideos entry without losing
+     * better display titles, cover metadata, or original raw CJK keys needed for live translation.
+     */
+    fun mergeVideoCardForIndex(existing: VideoCard?, incoming: VideoCard): VideoCard {
+        if (existing == null) return incoming
+        val resolvedTitle = when {
+            incoming.title.isNotBlank() && !isGenericDramaTitle(incoming.title) -> incoming.title
+            existing.title.isNotBlank() && !isGenericDramaTitle(existing.title) -> existing.title
+            else -> incoming.title.ifBlank { existing.title }
+        }
+        return incoming.copy(
+            title = resolvedTitle,
+            rawTitle = incoming.rawTitle.ifBlank { existing.rawTitle },
+            cover = incoming.cover.ifBlank { existing.cover },
+            description = incoming.description.ifBlank { existing.description },
+            rawDescription = incoming.rawDescription.ifBlank { existing.rawDescription },
+            tags = incoming.tags.ifEmpty { existing.tags },
+            score = if (incoming.score > 0.0) incoming.score else existing.score,
+            episodeCount = maxOf(incoming.episodeCount, existing.episodeCount),
+            totalEpisodes = maxOf(incoming.totalEpisodes, existing.totalEpisodes),
+            isFinished = incoming.isFinished || existing.isFinished
+        )
     }
 
     /**
@@ -74,7 +100,7 @@ internal object AuraViewModelHelpers {
     }
 
     fun formatFriendlyDownloadError(raw: String?): String {
-        val cleaned = raw.orEmpty().trim()
+        val cleaned = AuraSecurityGuard.maskSecretDomains(raw).trim()
         if (cleaned.isEmpty()) return "Stream unavailable"
         val lower = cleaned.lowercase(Locale.ROOT)
         return when {
@@ -93,7 +119,7 @@ internal object AuraViewModelHelpers {
             lower.contains("upstream returned") || lower.contains("valid hls playlist") ||
                 lower.contains("empty body") || lower.contains("source error") -> "Source error"
             lower.contains("unable to resolve stream url") -> "Stream unavailable"
-            lower.contains("local playback verification") -> "File verification failed"
+            lower.contains("local playback verification") || lower.contains("failed verification") -> "File verification failed"
             else -> cleaned.take(44)
         }
     }

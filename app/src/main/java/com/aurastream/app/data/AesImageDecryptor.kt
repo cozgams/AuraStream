@@ -98,18 +98,27 @@ object AesImageDecryptor {
         val signature = "${AuraApiClient.proxyMode.name}|${AuraApiClient.customProxyUrl}|${AuraApiClient.wifiTurboMode}"
         val existing = sharedCoverClient
         if (existing != null && cachedProxySignature == signature) return existing
-        return synchronized(this) {
+        var retiredClient: okhttp3.OkHttpClient? = null
+        val activeClient = synchronized(this) {
             val recheck = sharedCoverClient
             if (recheck != null && cachedProxySignature == signature) {
                 recheck
             } else {
+                retiredClient = recheck
                 AuraApiClient.createCoverHttpClient().also {
                     sharedCoverClient = it
                     cachedProxySignature = signature
                 }
             }
         }
+        retiredClient?.let { old ->
+            runCatching { old.connectionPool.evictAll() }
+            runCatching { old.dispatcher.executorService.shutdown() }
+        }
+        return activeClient
     }
+
+    internal fun getSharedCoverClientForTesting(): okhttp3.OkHttpClient = getSharedCoverClient()
 
     private fun createLruCache(maxBytes: Int): LruCache<String, Bitmap> {
         return object : LruCache<String, Bitmap>(maxBytes.coerceAtLeast(4 * 1024 * 1024)) {

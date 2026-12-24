@@ -111,29 +111,42 @@ internal fun AuraViewModel.checkForAppUpdateImpl(manual: Boolean = true): Boolea
     return true
 }
 
+private suspend fun verifyCachedUpdateApk(
+    appCtx: Context,
+    file: File,
+    expectedSha256: String
+): Boolean = withContext(Dispatchers.IO) {
+    AppUpdater.verifyApkPackageMatches(appCtx, file) &&
+        AppUpdater.verifyApkSha256(file, expectedSha256)
+}
+
 internal fun AuraViewModel.downloadAndInstallAppUpdateImpl(context: Context) {
     val state = _uiState.value.appUpdateState
     val update = state.availableUpdate ?: return
     if (state.isDownloading) return
 
     val cachedPath = state.downloadedApkPath
-    if (!cachedPath.isNullOrBlank()) {
-        val cachedFile = File(cachedPath)
-        if (AppUpdater.verifyInstallableApkArchive(cachedFile)) {
-            launchVerifiedUpdateInstallerImpl(context, cachedFile)
-            return
-        } else {
-            runCatching { cachedFile.delete() }
-            _uiState.update { cur ->
-                cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
-            }
-        }
-    }
-
     val appCtx = context.applicationContext
     val activityRef = WeakReference(AppUpdater.findActivity(context))
     appUpdateDownloadJob?.cancel()
     appUpdateDownloadJob = viewModelScope.launch {
+        if (!cachedPath.isNullOrBlank()) {
+            val cachedFile = File(cachedPath)
+            val cachedValid = verifyCachedUpdateApk(appCtx, cachedFile, update.sha256)
+            if (cachedValid) {
+                val launchCtx: Context = activityRef.get()
+                    ?.takeUnless { it.isFinishing || it.isDestroyed }
+                    ?: appCtx
+                launchVerifiedUpdateInstallerImpl(launchCtx, cachedFile)
+                return@launch
+            } else {
+                withContext(Dispatchers.IO) { runCatching { cachedFile.delete() } }
+                _uiState.update { cur ->
+                    cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+                }
+            }
+        }
+
         _uiState.update { cur ->
             cur.copy(
                 appUpdateState = cur.appUpdateState.copy(
@@ -178,7 +191,9 @@ internal fun AuraViewModel.downloadAndInstallAppUpdateImpl(context: Context) {
                     ?: appCtx
                 launchVerifiedUpdateInstallerImpl(launchCtx, apkFile)
             }.onFailure { err ->
-                val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Update download failed"
+                val msg = AuraSecurityGuard.maskSecretDomains(
+                    err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Update download failed"
+                )
                 _uiState.update { cur ->
                     cur.copy(
                         appUpdateState = cur.appUpdateState.copy(
@@ -206,41 +221,57 @@ internal fun AuraViewModel.downloadAndInstallAppUpdateImpl(context: Context) {
 
 internal fun AuraViewModel.refreshInstallPermissionStateImpl(context: Context) {
     val currentState = _uiState.value.appUpdateState
-    val cachedPath = currentState.downloadedApkPath
-    val cachedStillValid = cachedPath.isNullOrBlank() || AppUpdater.verifyInstallableApkArchive(File(cachedPath))
-    if (!cachedPath.isNullOrBlank() && !cachedStillValid) {
-        runCatching { File(cachedPath).delete() }
-    }
     val permissionGrantedNow = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
         currentState.needsInstallPermission &&
         context.packageManager.canRequestPackageInstalls()
-    if (permissionGrantedNow || !cachedStillValid) {
+    if (permissionGrantedNow) {
         _uiState.update { cur ->
             cur.copy(
                 appUpdateState = cur.appUpdateState.copy(
-                    needsInstallPermission = if (permissionGrantedNow) false else cur.appUpdateState.needsInstallPermission,
-                    downloadedApkPath = if (cachedStillValid) cur.appUpdateState.downloadedApkPath else null,
-                    errorMessage = if (permissionGrantedNow) null else cur.appUpdateState.errorMessage
+                    needsInstallPermission = false,
+                    errorMessage = null
                 )
             )
+        }
+    }
+    val cachedPath = currentState.downloadedApkPath ?: return
+    val expectedSha256 = currentState.availableUpdate?.sha256.orEmpty()
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+        val cachedFile = File(cachedPath)
+        val cachedStillValid = verifyCachedUpdateApk(appCtx, cachedFile, expectedSha256)
+        if (!cachedStillValid) {
+            withContext(Dispatchers.IO) { runCatching { cachedFile.delete() } }
+            _uiState.update { cur ->
+                if (cur.appUpdateState.downloadedApkPath == cachedPath) {
+                    cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+                } else cur
+            }
         }
     }
 }
 
 internal fun AuraViewModel.retryInstallDownloadedApkImpl(context: Context) {
-    val path = _uiState.value.appUpdateState.downloadedApkPath ?: return
-    val file = File(path)
-    if (AppUpdater.verifyInstallableApkArchive(file)) {
-        val launchCtx: Context = AppUpdater.findActivity(context)
+    val state = _uiState.value.appUpdateState
+    val path = state.downloadedApkPath ?: return
+    val expectedSha256 = state.availableUpdate?.sha256.orEmpty()
+    val appCtx = context.applicationContext
+    val activityRef = WeakReference(AppUpdater.findActivity(context))
+    viewModelScope.launch {
+        val file = File(path)
+        val valid = verifyCachedUpdateApk(appCtx, file, expectedSha256)
+        val launchCtx: Context = activityRef.get()
             ?.takeUnless { it.isFinishing || it.isDestroyed }
-            ?: context.applicationContext
-        launchVerifiedUpdateInstallerImpl(launchCtx, file)
-    } else {
-        runCatching { file.delete() }
-        _uiState.update { cur ->
-            cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+            ?: appCtx
+        if (valid) {
+            launchVerifiedUpdateInstallerImpl(launchCtx, file)
+        } else {
+            withContext(Dispatchers.IO) { runCatching { file.delete() } }
+            _uiState.update { cur ->
+                cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+            }
+            downloadAndInstallAppUpdate(launchCtx)
         }
-        downloadAndInstallAppUpdate(context)
     }
 }
 
@@ -461,7 +492,9 @@ internal fun AuraViewModel.autoRecoverAndRefreshFeedImpl() {
             _uiState.update {
                 it.copy(
                     isLoadingFeed = false,
-                    feedError = api.lastNetworkError ?: "Unable to recover streaming line. Tap Retry."
+                    feedError = AuraSecurityGuard.maskSecretDomains(
+                        api.lastNetworkError ?: "Unable to recover streaming line. Tap Retry."
+                    )
                 )
             }
         }
@@ -491,7 +524,8 @@ internal fun AuraViewModel.probeStreamingLinesImpl() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            showToast("Mirror probe failed: ${t.message?.take(60) ?: "network unavailable"}")
+            val safeErr = AuraSecurityGuard.maskSecretDomains(t.message).take(60).ifBlank { "network unavailable" }
+            showToast("Mirror probe failed: $safeErr")
         } finally {
             _uiState.update { it.copy(isProbingLines = false) }
         }
@@ -543,7 +577,8 @@ internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            showToast("Mirror switch failed: ${t.message?.take(60) ?: "network unavailable"}")
+            val safeErr = AuraSecurityGuard.maskSecretDomains(t.message).take(60).ifBlank { "network unavailable" }
+            showToast("Mirror switch failed: $safeErr")
         } finally {
             _uiState.update { it.copy(isProbingLines = false) }
         }
@@ -587,7 +622,8 @@ internal fun AuraViewModel.runNetworkDiagnosticsImpl() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            showToast("Network diagnostics failed: ${t.message?.take(60) ?: "unknown error"}")
+            val safeErr = AuraSecurityGuard.maskSecretDomains(t.message).take(60).ifBlank { "unknown error" }
+            showToast("Network diagnostics failed: $safeErr")
         } finally {
             _uiState.update { it.copy(isRunningDiag = false) }
         }

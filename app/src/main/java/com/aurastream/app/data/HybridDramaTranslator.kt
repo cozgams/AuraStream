@@ -25,7 +25,6 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -60,6 +59,7 @@ object HybridDramaTranslator {
     private const val KEY_CACHE_JSON = "entries_json_v1"
     private const val MAX_CACHE_ENTRIES = 2500
     private const val MAX_SEARCH_EXPANSION_ENTRIES = 128
+    private const val MAX_FAILED_COOLDOWN_ENTRIES = 512
     private const val MAX_BATCH_SIZE = 12
     private const val MAX_BATCH_CHARS = 2800
     private const val BATCH_DEBOUNCE_MS = 120L
@@ -110,14 +110,7 @@ object HybridDramaTranslator {
     @Volatile
     private var myMemoryCooldownUntilMs: Long = 0L
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(7, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private fun translatorHttpClient(): OkHttpClient = AuraApiClient.buildHttpClient(10L)
 
     private val batchSchedulerLock = Any()
     private var scheduledBatchJob: Job? = null
@@ -344,6 +337,40 @@ object HybridDramaTranslator {
         failedCooldownUntilMs.clear()
     }
 
+    /**
+     * Clears transient offline/provider cooldowns when connectivity returns and bumps
+     * [translationVersion] so active Compose screens can immediately re-enqueue untranslated text.
+     */
+    fun onNetworkRestored() {
+        clearCooldown()
+        _translationVersion.value = versionCounter.incrementAndGet()
+    }
+
+    private fun recordFailedCooldown(cacheKey: String, nowMs: Long) {
+        if (failedCooldownUntilMs.size >= MAX_FAILED_COOLDOWN_ENTRIES && !failedCooldownUntilMs.containsKey(cacheKey)) {
+            val expiredIter = failedCooldownUntilMs.entries.iterator()
+            while (expiredIter.hasNext()) {
+                if (expiredIter.next().value <= nowMs) {
+                    expiredIter.remove()
+                }
+            }
+            if (failedCooldownUntilMs.size >= MAX_FAILED_COOLDOWN_ENTRIES) {
+                val oldestKeys = failedCooldownUntilMs.entries
+                    .sortedBy { it.value }
+                    .take((MAX_FAILED_COOLDOWN_ENTRIES / 4).coerceAtLeast(1))
+                    .map { it.key }
+                oldestKeys.forEach { failedCooldownUntilMs.remove(it) }
+            }
+        }
+        failedCooldownUntilMs[cacheKey] = nowMs + KEY_FAILURE_COOLDOWN_MS
+    }
+
+    internal fun failedCooldownCount(): Int = failedCooldownUntilMs.size
+
+    internal fun recordFailedCooldownForTesting(kind: TranslationFieldKind, rawText: String, nowMs: Long) {
+        recordFailedCooldown(buildCacheKey(kind, rawText), nowMs)
+    }
+
     internal fun resetForTesting() {
         synchronized(batchSchedulerLock) {
             scheduledBatchJob?.cancel()
@@ -474,7 +501,7 @@ object HybridDramaTranslator {
                             if (!isGenericFallbackAlias(fb) && fb != clean) fallbackDelta[fb] = clean
                         }
                     } else if (override == null) {
-                        failedCooldownUntilMs[entry.cacheKey] = now + KEY_FAILURE_COOLDOWN_MS
+                        recordFailedCooldown(entry.cacheKey, now)
                     }
                 }
                 if (rawDelta.isNotEmpty()) {
@@ -589,7 +616,7 @@ object HybridDramaTranslator {
                 .header("Accept", "application/json, text/plain, */*")
                 .post(body)
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
+            translatorHttpClient().newCall(req).execute().use { resp ->
                 if (resp.code == 429 || resp.code == 403 || resp.code == 503) {
                     onRateLimited()
                     return null
@@ -642,7 +669,7 @@ object HybridDramaTranslator {
                     .header("User-Agent", AuraApiClient.USER_AGENT)
                     .get()
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
+                translatorHttpClient().newCall(req).execute().use { resp ->
                     if (resp.code == 429 || resp.code == 403) {
                         myMemoryCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS
                         return null

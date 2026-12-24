@@ -769,7 +769,8 @@ internal fun AuraViewModel.updateSearchQueryImpl(query: String) {
         )
     }
     if (!online) return
-    searchJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+        val currentJob = coroutineContext[Job]
         try {
             delay(260)
             val (videoResults, postResults) = executeUpstreamSearchImpl(trimmed, page = 1)
@@ -802,11 +803,15 @@ internal fun AuraViewModel.updateSearchQueryImpl(query: String) {
             throw ce
         } catch (_: Throwable) {
         } finally {
-            _uiState.update { cur ->
-                if (cur.searchQuery.trim() == trimmed) cur.copy(isSearching = false) else cur
+            if (searchJob === currentJob) {
+                _uiState.update { cur ->
+                    if (cur.searchQuery.trim() == trimmed) cur.copy(isSearching = false) else cur
+                }
             }
         }
     }
+    searchJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searchQuery, forceRefresh: Boolean = false) {
@@ -1034,7 +1039,10 @@ internal fun AuraViewModel.runSystemHealthDiagnosticsImpl() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            showToast("Health check failed: ${t.message?.take(60) ?: "unknown error"}")
+            val safeMsg = com.aurastream.app.data.AuraSecurityGuard.maskSecretDomains(t.message)
+                .take(60)
+                .ifBlank { "unknown error" }
+            showToast("Health check failed: $safeMsg")
         } finally {
             _uiState.update { it.copy(isRunningSystemHealthCheck = false) }
         }

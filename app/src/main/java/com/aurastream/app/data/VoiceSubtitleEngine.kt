@@ -1486,6 +1486,8 @@ object VoiceSubtitleEngine {
                     }
                     try {
                         withTimeout(timeoutMs) { streamFromFirebaseModel(model) }
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (retryErr: Exception) {
                         if (isAppCheckOrAuthFailure(retryErr)) {
                             appCheckRefreshedAndFailed = true

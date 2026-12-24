@@ -19,5 +19,7 @@
         <domain includeSubdomains="true">githubusercontent.com</domain>
         <domain includeSubdomains="true">r2.dev</domain>
         <domain includeSubdomains="true">workers.dev</domain>
+        <domain includeSubdomains="true">pages.dev</domain>
+        <domain includeSubdomains="true">mymemory.translated.net</domain>
     </domain-config>
 </network-security-config>
