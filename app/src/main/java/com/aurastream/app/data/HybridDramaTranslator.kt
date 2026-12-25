@@ -89,6 +89,7 @@ object HybridDramaTranslator {
         SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
     )
     private val initialized = AtomicBoolean(false)
+    private val resetGeneration = AtomicLong(0L)
     private val cache = ConcurrentHashMap<String, CachedTranslation>()
     private val pendingQueue = ConcurrentHashMap<String, PendingEntry>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
@@ -372,6 +373,7 @@ object HybridDramaTranslator {
     }
 
     internal fun resetForTesting() {
+        resetGeneration.incrementAndGet()
         synchronized(batchSchedulerLock) {
             scheduledBatchJob?.cancel()
             scheduledBatchJob = null
@@ -388,7 +390,7 @@ object HybridDramaTranslator {
         onlineTranslationEnabled = false
         testBatchTranslatorOverride = null
         testSearchExpanderOverride = null
-        prefs?.edit { clear() }
+        prefs?.edit(commit = true) { clear() }
     }
 
     private fun buildCacheKey(kind: TranslationFieldKind, rawText: String): String {
@@ -416,21 +418,25 @@ object HybridDramaTranslator {
     }
 
     private fun scheduleBatchFlush() {
+        val gen = resetGeneration.get()
         synchronized(batchSchedulerLock) {
             if (scheduledBatchJob?.isActive == true) return
             scheduledBatchJob = scope.launch {
                 var completedNormally = false
                 try {
                     delay(BATCH_DEBOUNCE_MS)
-                    processPendingBatches()
-                    completedNormally = true
+                    if (resetGeneration.get() != gen) return@launch
+                    processPendingBatches(gen)
+                    completedNormally = resetGeneration.get() == gen
                 } finally {
                     synchronized(batchSchedulerLock) {
-                        scheduledBatchJob = null
-                        if (completedNormally && pendingQueue.isNotEmpty() &&
-                            (testBatchTranslatorOverride != null || onlineTranslationEnabled)
-                        ) {
-                            scheduleBatchFlush()
+                        if (resetGeneration.get() == gen) {
+                            scheduledBatchJob = null
+                            if (completedNormally && pendingQueue.isNotEmpty() &&
+                                (testBatchTranslatorOverride != null || onlineTranslationEnabled)
+                            ) {
+                                scheduleBatchFlush()
+                            }
                         }
                     }
                 }
@@ -438,13 +444,14 @@ object HybridDramaTranslator {
         }
     }
 
-    private suspend fun processPendingBatches() {
+    private suspend fun processPendingBatches(gen: Long = resetGeneration.get()) {
         val override = testBatchTranslatorOverride
         if (override == null && !onlineTranslationEnabled) {
             pendingQueue.clear()
             return
         }
         while (pendingQueue.isNotEmpty()) {
+            if (resetGeneration.get() != gen) return
             val batch = ArrayList<PendingEntry>(MAX_BATCH_SIZE)
             var batchChars = 0
             val iter = pendingQueue.entries.iterator()
@@ -485,6 +492,7 @@ object HybridDramaTranslator {
                     Log.w(TAG, "Batch translation error: ${e.message}")
                     emptyMap()
                 }
+                if (resetGeneration.get() != gen) return
                 val now = System.currentTimeMillis()
                 val fallbackDelta = linkedMapOf<String, String>()
                 val rawDelta = linkedMapOf<String, String>()
@@ -511,9 +519,11 @@ object HybridDramaTranslator {
                     _translationVersion.value = versionCounter.incrementAndGet()
                 }
             } finally {
-                batch.forEach {
-                    inFlightKeys.remove(it.cacheKey)
-                    inFlightFallbacks.remove(it.cacheKey)
+                if (resetGeneration.get() == gen) {
+                    batch.forEach {
+                        inFlightKeys.remove(it.cacheKey)
+                        inFlightFallbacks.remove(it.cacheKey)
+                    }
                 }
             }
         }

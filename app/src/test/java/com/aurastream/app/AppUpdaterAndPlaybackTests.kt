@@ -1833,6 +1833,7 @@ class AppUpdaterAndPlaybackTests {
                                     val prev = maxConcurrentObserved.get()
                                     if (nowActive <= prev || maxConcurrentObserved.compareAndSet(prev, nowActive)) break
                                 }
+                                var decremented = false
                                 try {
                                     Thread.sleep(240)
                                     val tag = path.removePrefix("/media/").substringBefore(".mp4")
@@ -1841,9 +1842,11 @@ class AppUpdaterAndPlaybackTests {
                                         ("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${mp4Bytes.size}\r\nConnection: close\r\n\r\n")
                                             .toByteArray(Charsets.US_ASCII)
                                     )
+                                    activeMediaTransfers.decrementAndGet()
+                                    decremented = true
                                     out.write(mp4Bytes)
                                 } finally {
-                                    activeMediaTransfers.decrementAndGet()
+                                    if (!decremented) activeMediaTransfers.decrementAndGet()
                                 }
                             }
                             else -> {
@@ -2583,6 +2586,7 @@ class AppUpdaterAndPlaybackTests {
         val hybrid = com.aurastream.app.data.HybridDramaTranslator
         hybrid.init(ctx)
         hybrid.resetForTesting()
+        DramaTranslator.trimMemoryCache(0)
         try {
             val rawA = "苍穹孤舟踏浪行"
             val rawB = "幽冥古剑破长空"

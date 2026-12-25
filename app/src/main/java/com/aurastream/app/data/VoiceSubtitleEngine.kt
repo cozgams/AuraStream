@@ -3081,6 +3081,136 @@ object VoiceSubtitleEngine {
         return track
     }
 
+    data class BulkSubtitleImportResult(
+        val importedCount: Int,
+        val skippedCount: Int
+    )
+
+    private val ZIP_SUBTITLE_ENTRY_REGEX = Regex(
+        """^([1-9][0-9]{0,11})(?:_ep|_)([1-9][0-9]{0,4})(?:_en)?\.(vtt|srt)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private const val MAX_ZIP_IMPORT_ENTRIES = 5_000
+    private const val MAX_ZIP_ENTRY_BYTES = 120_000
+
+    /**
+     * Imports a bulk offline subtitle ZIP archive containing files named
+     * `{videoId}_ep{epNum}_en.vtt`, `{videoId}_{epNum}.vtt`, or `.srt` equivalents.
+     * Rejects directory entries, path traversal (`..`), absolute paths, and oversized entries.
+     */
+    fun importSubtitlesFromZipBytes(
+        context: Context,
+        zipBytes: ByteArray
+    ): BulkSubtitleImportResult {
+        if (zipBytes.size < 22) return BulkSubtitleImportResult(0, 0)
+        var imported = 0
+        var skipped = 0
+        var seenEntries = 0
+        val appCtx = context.applicationContext
+        val buf = ByteArray(4096)
+
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
+            while (seenEntries < MAX_ZIP_IMPORT_ENTRIES) {
+                val entry = zis.nextEntry ?: break
+                seenEntries++
+                try {
+                    if (entry.isDirectory) continue
+                    val rawName = entry.name.orEmpty().replace('\\', '/')
+                    if (rawName.isBlank() || rawName.startsWith("/") || rawName.contains("..")) {
+                        skipped++
+                        continue
+                    }
+                    val baseName = rawName.substringAfterLast('/')
+                    val match = ZIP_SUBTITLE_ENTRY_REGEX.matchEntire(baseName)
+                    if (match == null) {
+                        skipped++
+                        continue
+                    }
+                    val videoId = match.groupValues[1].toIntOrNull()
+                    val epNum = match.groupValues[2].toIntOrNull()
+                    if (videoId == null || epNum == null || videoId <= 0 || epNum <= 0) {
+                        skipped++
+                        continue
+                    }
+                    val out = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    var oversized = false
+                    while (true) {
+                        val read = zis.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_ZIP_ENTRY_BYTES) {
+                            oversized = true
+                            break
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    if (oversized || total == 0) {
+                        skipped++
+                        continue
+                    }
+                    val text = String(out.toByteArray(), Charsets.UTF_8)
+                    val (lang, cues) = parseImportedSubtitleText(text)
+                    if (cues.isEmpty()) {
+                        skipped++
+                        continue
+                    }
+                    val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(lang.ifBlank { "Imported" })
+                    val onlineFile = onlineSubtitleFile(appCtx, videoId, epNum)
+                    if (saveSubtitlesToFile(onlineFile, safeLang, cues)) {
+                        putMemoryCache(
+                            cacheKey(videoId, epNum),
+                            EpisodeSubtitleTrack(
+                                videoId = videoId,
+                                epNum = epNum,
+                                detectedLanguage = safeLang,
+                                cues = cues,
+                                isGenerating = false,
+                                isPartial = false,
+                                sourceLabel = "Imported"
+                            )
+                        )
+                        imported++
+                    } else {
+                        skipped++
+                    }
+                } finally {
+                    runCatching { zis.closeEntry() }
+                }
+            }
+        }
+        if (imported > 0) {
+            maybePruneOnlineSubtitleCache(appCtx)
+        }
+        return BulkSubtitleImportResult(importedCount = imported, skippedCount = skipped)
+    }
+
+    /**
+     * Reads and imports a bulk offline subtitle `.zip` archive from a SAF content Uri.
+     */
+    suspend fun importSubtitlePackFromUri(
+        context: Context,
+        uri: android.net.Uri
+    ): BulkSubtitleImportResult = withContext(Dispatchers.IO) {
+        val bytes = runCatching {
+            context.applicationContext.contentResolver.openInputStream(uri)?.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                val maxZipBytes = 95 * 1024 * 1024
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxZipBytes) return@use null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }.getOrNull() ?: return@withContext BulkSubtitleImportResult(0, 0)
+        importSubtitlesFromZipBytes(context, bytes)
+    }
+
     internal const val MAX_IMPORTED_SUBTITLE_CHARS = 512 * 1024
 
     private fun parseVttTimeMatch(match: MatchResult, startGroup: Int): Long {
@@ -3516,6 +3646,7 @@ object VoiceSubtitleEngine {
         testAppCheckRefreshOverride = null
         testWavTranscodeOverride = null
         CloudflareAiClient.testEndpointOverride = null
+        CloudSubtitleRepository.clearSessionDedupForTesting()
         EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = null
     }
 }

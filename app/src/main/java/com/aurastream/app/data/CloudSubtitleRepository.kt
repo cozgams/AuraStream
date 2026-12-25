@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.core.content.edit
+import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -24,8 +25,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 @Keep
@@ -42,9 +48,12 @@ data class SharedSubtitleRecord(
 )
 
 /**
- * Shared Cloud CC cache stored in Firestore at `/shared_subtitles/{videoId}_{epNum}`.
+ * Shared Cloud CC cache backed primarily by Cloudflare R2 CDN (`pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc`)
+ * with create-only contributions via `aurastream-cc-store.aaateam2.workers.dev/v1/cc/{docId}` and
+ * legacy Firestore `/shared_subtitles/{videoId}_{epNum}` read fallback.
  * Strictly enabled ONLY for the Personal Edition (`com.aurastream.app`). Public Edition
- * never reads from or writes to `/shared_subtitles` and uses manual subtitle import / local CC only.
+ * never reads from or writes to Cloudflare R2 Cloud CC or `/shared_subtitles` and uses
+ * manual subtitle import / local CC only.
  *
  * Includes a persistent backup ledger so already-uploaded episodes incur zero redundant writes
  * across app restarts, plus an automatic throttled background backup sweep that uploads any
@@ -55,6 +64,8 @@ data class SharedSubtitleRecord(
 object CloudSubtitleRepository {
     private const val TAG = "CloudSubtitleRepo"
     internal const val COLLECTION_SHARED_SUBTITLES = "shared_subtitles"
+    internal const val R2_CC_PUBLIC_BASE_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc"
+    internal const val R2_CC_UPLOAD_BASE_URL = "https://aurastream-cc-store.aaateam2.workers.dev/v1/cc"
     internal const val MAX_VTT_BYTES = 120_000
     internal const val MAX_CUE_COUNT = 2_000
     private const val DOWNLOAD_TIMEOUT_MS = 4_000L
@@ -67,6 +78,26 @@ object CloudSubtitleRepository {
     internal const val REMOTE_OWNED_PREFIX = "remote_owned:"
     internal const val REMOTE_OWNED_TTL_MS = 7L * 24L * 60L * 60L * 1_000L
     private val DOC_ID_REGEX = Regex("^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$")
+
+    @Volatile
+    internal var testR2DownloaderOverride: (suspend (docId: String) -> String?)? = null
+
+    @Volatile
+    internal var testR2UploaderOverride: (suspend (docId: String, vtt: String) -> Boolean)? = null
+
+    private val r2HttpClient: OkHttpClient by lazy {
+        AuraApiClient.buildHttpClient(timeoutSec = 6L)
+            .newBuilder()
+            .pingInterval(0L, TimeUnit.SECONDS)
+            .callTimeout(8L, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun isUnitTestMockTransportActive(): Boolean =
+        VoiceSubtitleEngine.testFirebaseStreamOverride != null ||
+            VoiceSubtitleEngine.testAudioChunksOverride != null ||
+            GeminiApiKeyPool.testHttpExecutorOverride != null ||
+            CloudflareAiClient.testEndpointOverride != null
 
     private val uploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uploadedHashByKey = ConcurrentHashMap<String, String>()
@@ -177,7 +208,9 @@ object CloudSubtitleRepository {
 
     /**
      * Attempts to download a shared English WebVTT subtitle track for Personal Edition only.
-     * Returns null immediately on Public Edition, when signed out, when offline, or when missing.
+     * Checks Cloudflare R2 CDN first (zero Firebase reads, works for Guest and Signed-In Personal
+     * users), then falls back to legacy Firestore `/shared_subtitles` when signed in.
+     * Returns null immediately on Public Edition, when offline, or when missing.
      */
     suspend fun tryDownloadIfPersonal(
         context: Context,
@@ -187,6 +220,32 @@ object CloudSubtitleRepository {
     ): EpisodeSubtitleTrack? = withContext(Dispatchers.IO) {
         if (!isCloudCcEnabledForCurrentEdition()) return@withContext null
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return@withContext null
+
+        // Path 1: Cloudflare R2 public CDN (Personal Edition only)
+        if (testR2DownloaderOverride != null || !isUnitTestMockTransportActive()) {
+            val r2Vtt = try {
+                fetchFromR2(docId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.d(TAG, "R2 Cloud CC lookup skipped for $docId: ${e.message}")
+                null
+            }
+            if (!r2Vtt.isNullOrBlank()) {
+                val track = persistDownloadedVtt(
+                    context = context,
+                    docId = docId,
+                    videoId = videoId,
+                    epNum = epNum,
+                    rawVtt = r2Vtt,
+                    languageHint = "",
+                    offlineEpisodeDir = offlineEpisodeDir
+                )
+                if (track != null) return@withContext track
+            }
+        }
+
+        // Path 2: Legacy Firestore /shared_subtitles fallback (signed-in Personal users only)
         if (getSignedInUidOrNull() == null) return@withContext null
         val db = getFirestoreOrNull(context) ?: return@withContext null
 
@@ -208,39 +267,21 @@ object CloudSubtitleRepository {
             ) {
                 return@withContext null
             }
-            if (!record.vtt.startsWith("WEBVTT") || !isUtf8ByteSizeWithinLimit(record.vtt)) {
-                return@withContext null
-            }
-            val (rawLang, cues) = VoiceSubtitleEngine.parseWebVtt(record.vtt)
-            if (cues.isEmpty()) return@withContext null
-
-            val lang = sanitizeSharedLanguage(record.detectedLanguage.ifBlank { rawLang })
-            val onlineFile = VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum)
-            VoiceSubtitleEngine.saveSubtitlesToFile(onlineFile, lang, cues)
-            val savedOffline = if (offlineEpisodeDir != null) {
-                VoiceSubtitleEngine.saveSubtitlesToFile(
-                    VoiceSubtitleEngine.offlineSubtitleFile(offlineEpisodeDir),
-                    lang,
-                    cues
-                )
-            } else {
-                false
-            }
-            val track = EpisodeSubtitleTrack(
+            val track = persistDownloadedVtt(
+                context = context,
+                docId = docId,
                 videoId = videoId,
                 epNum = epNum,
-                detectedLanguage = lang,
-                cues = cues,
-                isGenerating = false,
-                isPartial = false,
-                sourceLabel = "Cloud CC",
-                isFromOfflineBundle = savedOffline
+                rawVtt = record.vtt,
+                languageHint = record.detectedLanguage,
+                offlineEpisodeDir = offlineEpisodeDir
             )
-            // Persist downloaded hash so the auto-backup sweep never circularly re-uploads it.
-            val canonicalHash = CloudUserSyncRepository.sha256Hex(
-                VoiceSubtitleEngine.formatWebVtt(lang, cues)
-            )
-            recordLedgerEntry(context, docId, canonicalHash)
+            if (track != null && (testR2UploaderOverride != null || !isUnitTestMockTransportActive())) {
+                val canonicalVtt = VoiceSubtitleEngine.formatWebVtt(track.detectedLanguage, track.cues)
+                uploadScope.launch {
+                    runCatching { uploadToR2(docId, canonicalVtt) }
+                }
+            }
             track
         } catch (ce: CancellationException) {
             throw ce
@@ -248,6 +289,111 @@ object CloudSubtitleRepository {
             Log.d(TAG, "Cloud CC lookup skipped for $docId: ${e.message}")
             null
         }
+    }
+
+    private suspend fun fetchFromR2(docId: String): String? {
+        testR2DownloaderOverride?.let { override ->
+            return override(docId)
+        }
+        val req = Request.Builder()
+            .url("$R2_CC_PUBLIC_BASE_URL/$docId.vtt")
+            .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+            .get()
+            .build()
+        val call = r2HttpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                body.takeIf { it.isNotBlank() }
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun uploadToR2(docId: String, vtt: String): Boolean {
+        if (!isCloudCcEnabledForCurrentEdition()) return false
+        testR2UploaderOverride?.let { override ->
+            return override(docId, vtt)
+        }
+        if (isUnitTestMockTransportActive()) return false
+        val req = Request.Builder()
+            .url("$R2_CC_UPLOAD_BASE_URL/$docId")
+            .header("X-AuraStream-Edition", "personal")
+            .header("X-AuraStream-Version", BuildConfig.VERSION_NAME)
+            .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+            .post(vtt.toRequestBody("text/vtt; charset=utf-8".toMediaType()))
+            .build()
+        val call = r2HttpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
+                resp.isSuccessful
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } catch (e: Exception) {
+            Log.d(TAG, "R2 Cloud CC upload skipped for $docId: ${e.message}")
+            false
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private fun persistDownloadedVtt(
+        context: Context,
+        docId: String,
+        videoId: Int,
+        epNum: Int,
+        rawVtt: String,
+        languageHint: String,
+        offlineEpisodeDir: File?
+    ): EpisodeSubtitleTrack? {
+        val normalizedVtt = rawVtt.trimStart()
+        if (!normalizedVtt.startsWith("WEBVTT") || !isUtf8ByteSizeWithinLimit(normalizedVtt)) {
+            return null
+        }
+        val (rawLang, cues) = VoiceSubtitleEngine.parseWebVtt(normalizedVtt)
+        if (cues.isEmpty()) return null
+
+        val lang = sanitizeSharedLanguage(languageHint.ifBlank { rawLang })
+        val onlineFile = VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum)
+        VoiceSubtitleEngine.saveSubtitlesToFile(onlineFile, lang, cues)
+        val savedOffline = if (offlineEpisodeDir != null) {
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.offlineSubtitleFile(offlineEpisodeDir),
+                lang,
+                cues
+            )
+        } else {
+            false
+        }
+        val track = EpisodeSubtitleTrack(
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = lang,
+            cues = cues,
+            isGenerating = false,
+            isPartial = false,
+            sourceLabel = "Cloud CC",
+            isFromOfflineBundle = savedOffline
+        )
+        // Persist downloaded hash so the auto-backup sweep never circularly re-uploads it.
+        val canonicalHash = CloudUserSyncRepository.sha256Hex(
+            VoiceSubtitleEngine.formatWebVtt(lang, cues)
+        )
+        recordLedgerEntry(context, docId, canonicalHash)
+        return track
     }
 
     /**
@@ -284,7 +430,6 @@ object CloudSubtitleRepository {
         if (!isCloudCcEnabledForCurrentEdition()) return
         if (cues.isEmpty() || cues.size > MAX_CUE_COUNT) return
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return
-        if (getSignedInUidOrNull() == null) return
         val appCtx = context.applicationContext
         uploadScope.launch {
             ensureLedgerLoaded(appCtx)
@@ -299,14 +444,13 @@ object CloudSubtitleRepository {
 
     /**
      * Automatically backs up locally cached durable WebVTT tracks that have not yet been synced
-     * to `/shared_subtitles` (strictly Personal Edition only, signed in, gently throttled).
+     * to Cloudflare R2 Cloud CC (strictly Personal Edition only, gently throttled).
      */
     fun scheduleAutoBackupAllLocalIfPersonal(
         context: Context,
         initialDelayMs: Long = AUTO_BACKUP_INITIAL_DELAY_MS
     ) {
         if (!isCloudCcEnabledForCurrentEdition()) return
-        if (getSignedInUidOrNull() == null) return
         val appCtx = context.applicationContext
         val previous = activeBackupSweepJob.get()
         if (previous != null && previous.isActive) return
@@ -315,7 +459,6 @@ object CloudSubtitleRepository {
             try {
                 if (initialDelayMs > 0L) delay(initialDelayMs)
                 if (!isCloudCcEnabledForCurrentEdition()) return@launch
-                if (getSignedInUidOrNull() == null) return@launch
                 ensureLedgerLoaded(appCtx)
 
                 val localRefs = VoiceSubtitleEngine.listDurableLocalSubtitles(appCtx)
@@ -323,7 +466,7 @@ object CloudSubtitleRepository {
                 for (ref in localRefs) {
                     currentCoroutineContext().ensureActive()
                     if (uploadedCount >= AUTO_BACKUP_MAX_PER_SWEEP) break
-                    if (!isCloudCcEnabledForCurrentEdition() || getSignedInUidOrNull() == null) break
+                    if (!isCloudCcEnabledForCurrentEdition()) break
                     val docId = sharedSubtitleDocId(ref.videoId, ref.epNum) ?: continue
                     val parsed = runCatching {
                         VoiceSubtitleEngine.parseLocalCachedWebVtt(ref.file.readText(Charsets.UTF_8))
@@ -365,7 +508,7 @@ object CloudSubtitleRepository {
         }
     }
 
-    private suspend fun uploadSharedSubtitle(
+    internal suspend fun uploadSharedSubtitle(
         context: Context,
         docId: String,
         videoId: Int,
@@ -374,8 +517,6 @@ object CloudSubtitleRepository {
         cues: List<SubtitleCue>
     ): Boolean {
         if (!isCloudCcEnabledForCurrentEdition()) return false
-        val uid = getSignedInUidOrNull() ?: return false
-        val db = getFirestoreOrNull(context) ?: return false
         ensureLedgerLoaded(context)
 
         val safeLang = sanitizeSharedLanguage(detectedLanguage)
@@ -386,6 +527,19 @@ object CloudSubtitleRepository {
         }
         val payloadHash = CloudUserSyncRepository.sha256Hex(vtt)
         if (shouldSkipBackupForLedgerValue(uploadedHashByKey[docId], payloadHash)) return false
+
+        // Primary: Cloudflare R2 Cloud CC store (zero Firebase write quota, Personal Edition only)
+        if (testR2UploaderOverride != null || !isUnitTestMockTransportActive()) {
+            val r2Ok = uploadToR2(docId, vtt)
+            if (r2Ok) {
+                recordLedgerEntry(context, docId, payloadHash)
+                return true
+            }
+        }
+
+        // Legacy fallback: Firestore /shared_subtitles only if R2 upload failed and user is signed in
+        val uid = getSignedInUidOrNull() ?: return false
+        val db = getFirestoreOrNull(context) ?: return false
 
         val docRef = db.collection(COLLECTION_SHARED_SUBTITLES).document(docId)
         val updateMap = mapOf(
@@ -448,6 +602,8 @@ object CloudSubtitleRepository {
     private const val UPLOAD_OUTCOME_REMOTE_OWNED = 2
 
     internal fun clearSessionDedupForTesting() {
+        testR2DownloaderOverride = null
+        testR2UploaderOverride = null
         uploadedHashByKey.clear()
         ledgerLoadedFromDisk = false
         cancelPendingBackups()

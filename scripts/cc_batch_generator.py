@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""
+AuraStream open-source batch English CC generator & offline ZIP pack builder.
+
+Crawls the AuraStream catalog sorted by popularity (hot descending), skips episodes
+already present locally or in Cloudflare R2, extracts 16 kHz mono WAV via ffmpeg,
+transcribes/translates on GPU using open-source faster-whisper, filters BGM/outro
+hallucinations, saves offline WebVTT files, builds consolidated offline ZIP packs,
+and optionally uploads individual .vtt files, index.json, and ZIP packs to the
+Cloudflare R2 CC store (`aurastream-cc-store`).
+
+Environment variables:
+  CC_UPLOAD_TOKEN   Bearer token for aurastream-cc-store /admin/* routes (required for --upload-r2).
+                    Never commit or hardcode this token in source code or notebooks.
+
+This App Created by AAA. All rights reserved.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+UPSTREAM_BASES = [
+    "https://huangguoai.com",
+    "https://huangguoai.ai",
+    "https://huangguoai.io",
+]
+DEFAULT_R2_ADMIN_BASE = "https://aurastream-cc-store.aaateam2.workers.dev"
+DEFAULT_R2_PUBLIC_BASE = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev"
+PACK_FILENAME = "aurastream-cc-pack-all.zip"
+USER_AGENT = "AuraStream-BatchCC/0.1.301"
+
+MAX_VTT_BYTES = 120_000
+MAX_CUE_COUNT = 2_000
+BATCH_UPLOAD_SIZE = 25
+
+DOC_ID_RE = re.compile(r"^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$")
+LOCAL_VTT_RE = re.compile(r"^([1-9][0-9]{0,11})(?:_ep|_)([1-9][0-9]{0,4})(?:_en)?\.vtt$", re.IGNORECASE)
+TAG_RE = re.compile(r"</?[a-zA-Z][^>]{0,28}>|\{\\[^}]{1,80}\}")
+SPACE_RE = re.compile(r"\s+")
+
+WHISPER_HALLUCINATION_PHRASES = {
+    "thank you for watching",
+    "thanks for watching",
+    "thank you",
+    "thanks",
+    "please subscribe",
+    "don't forget to like",
+    "dont forget to like",
+    "subscribe and share",
+    "like and subscribe",
+    "like subscribe share",
+    "subtitles by",
+    "amara.org",
+    "bye",
+    "you",
+}
+
+WHISPER_HALLUCINATION_REGEXES = [
+    re.compile(r"请不吝点赞|点赞.*订阅|订阅.*转发|打赏支持|谢谢观看|感谢收看|欢迎订阅|字幕由"),
+    re.compile(
+        r"don'?t forget to like.*subscribe|like,\s*subscribe,?\s*(and\s*)?share|subscribe to (my|the|our) channel",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^(thank you|thanks)( very much)?( for watching)?[.!~]*$", re.IGNORECASE),
+    re.compile(r"^(subtitles|captions) (by|provided by)\b", re.IGNORECASE),
+]
+
+LANG_MAP = {
+    "zh": "Mandarin",
+    "yue": "Cantonese",
+    "ko": "Korean",
+    "ja": "Japanese",
+    "th": "Thai",
+    "en": "English",
+    "es": "Spanish",
+    "vi": "Vietnamese",
+    "hi": "Hindi",
+    "id": "Indonesian",
+    "ms": "Malay",
+    "fr": "French",
+    "pt": "Portuguese",
+    "tl": "Filipino",
+    "ru": "Russian",
+    "ar": "Arabic",
+}
+
+NLLB_LANG_CODES = {
+    "zh": "zho_Hans",
+    "yue": "yue_Hant",
+    "ko": "kor_Hang",
+    "ja": "jpn_Jpan",
+    "th": "tha_Thai",
+    "es": "spa_Latn",
+    "vi": "vie_Latn",
+    "hi": "hin_Deva",
+    "id": "ind_Latn",
+    "ms": "zsm_Latn",
+    "fr": "fra_Latn",
+    "pt": "por_Latn",
+    "tl": "tgl_Latn",
+    "ru": "rus_Cyrl",
+    "ar": "arb_Arab",
+}
+
+
+def format_ts(ms: int) -> str:
+    ms = max(0, int(ms))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, milli = divmod(rem, 1_000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{milli:03d}"
+
+
+def clean_text(raw: str) -> str:
+    text = TAG_RE.sub("", str(raw or "")).replace("\r", " ").replace("\n", " ")
+    return SPACE_RE.sub(" ", text).strip()
+
+
+def is_likely_hallucination(text: str, no_speech_prob: Optional[float] = None) -> bool:
+    if no_speech_prob is not None and no_speech_prob >= 0.72:
+        return True
+    cleaned = clean_text(text)
+    if not cleaned:
+        return True
+    if any(regex.search(cleaned) for regex in WHISPER_HALLUCINATION_REGEXES):
+        return True
+    normalized = re.sub(r"[.!?,~\"'`]", "", cleaned.lower()).strip()
+    if not normalized:
+        return True
+    return normalized in WHISPER_HALLUCINATION_PHRASES or "like subscribe share" in normalized
+
+
+def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List[Tuple[int, int, str]]:
+    cleaned: List[Tuple[int, int, str]] = []
+    for start_ms, end_ms, text, no_speech_prob in raw_cues:
+        if is_likely_hallucination(text, no_speech_prob):
+            continue
+        t = clean_text(text)
+        if not t or end_ms <= start_ms:
+            continue
+        cleaned.append((max(0, int(start_ms)), int(end_ms), t))
+    cleaned.sort(key=lambda c: (c[0], c[1]))
+
+    out: List[Tuple[int, int, str]] = []
+    prev_end = -1
+    for start_ms, end_ms, t in cleaned:
+        if start_ms < prev_end:
+            start_ms = prev_end
+        if end_ms <= start_ms:
+            continue
+        out.append((start_ms, end_ms, t))
+        prev_end = end_ms
+        if len(out) >= MAX_CUE_COUNT:
+            break
+    return out
+
+
+def format_webvtt(language: str, cues: List[Tuple[int, int, str]]) -> str:
+    safe_lang = SPACE_RE.sub(" ", language.replace("\r", " ").replace("\n", " ")).strip()[:64] or "English"
+    lines = ["WEBVTT", "NOTE EngineVersion: 3", f"NOTE Language: {safe_lang}", ""]
+    for idx, (start_ms, end_ms, text) in enumerate(cues, start=1):
+        lines.append(str(idx))
+        lines.append(f"{format_ts(start_ms)} --> {format_ts(end_ms)}")
+        lines.append(text)
+        lines.append("")
+    return "\n".join(lines)
+
+
+def http_json(
+    url: str,
+    method: str = "GET",
+    body: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 20,
+) -> dict:
+    hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
+    req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def find_working_base() -> str:
+    for base in UPSTREAM_BASES:
+        try:
+            data = http_json(f"{base}/api/videos?page=1&size=1", timeout=10)
+            if isinstance(data.get("data", {}).get("items"), list):
+                return base
+        except Exception:
+            continue
+    return UPSTREAM_BASES[0]
+
+
+def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict]:
+    by_id: Dict[int, dict] = {}
+    for page in range(1, 80):
+        try:
+            payload = http_json(f"{base}/api/videos?page={page}&size=100", timeout=20)
+        except Exception as exc:
+            print(f"[CATALOG] page {page} failed: {exc}")
+            break
+        data = payload.get("data") or {}
+        items = data.get("items") or []
+        if not items:
+            break
+        for item in items:
+            vid = int(item.get("id") or 0)
+            if vid <= 0:
+                continue
+            hot = int(item.get("hot") or 0)
+            ep_count = int(item.get("episode_count") or 0)
+            if ep_count <= 0 or hot < min_hot:
+                continue
+            prev = by_id.get(vid)
+            if prev is None or hot > int(prev.get("hot") or 0):
+                by_id[vid] = {
+                    "id": vid,
+                    "hot": hot,
+                    "episode_count": ep_count,
+                    "title": str(item.get("title") or ""),
+                }
+        if len(items) < 100 and not data.get("has_more"):
+            break
+
+    dramas = sorted(by_id.values(), key=lambda d: d["hot"], reverse=True)
+    if max_dramas > 0:
+        dramas = dramas[:max_dramas]
+    return dramas
+
+
+def resolve_stream_url(base: str, video_id: int, ep_num: int) -> Optional[str]:
+    # Modern POST endpoint first
+    try:
+        res = http_json(
+            f"{base}/api/videos/{video_id}/episodes/{ep_num}/playback",
+            method="POST",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+            timeout=15,
+        )
+        data = res.get("data") or res
+        for key in ("video_url", "play_url", "url", "m3u8_url", "hls_url"):
+            val = str(data.get(key) or "").strip()
+            if val.startswith(("http://", "https://")):
+                return val
+    except Exception:
+        pass
+
+    # Legacy GET fallback
+    try:
+        res = http_json(f"{base}/api/videos/{video_id}/play?ep={ep_num}", timeout=15)
+        data = res.get("data") or res
+        for key in ("video_url", "play_url", "url", "m3u8_url", "hls_url"):
+            val = str(data.get(key) or "").strip()
+            if val.startswith(("http://", "https://")):
+                return val
+    except Exception:
+        pass
+    return None
+
+
+def extract_wav(media_url: str, wav_path: str) -> None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-user_agent",
+        USER_AGENT,
+        "-i",
+        media_url,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "wav",
+        wav_path,
+    ]
+    subprocess.run(cmd, check=True, timeout=180)
+
+
+def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
+    existing: Set[str] = set()
+    cursor: Optional[str] = None
+    while True:
+        url = f"{admin_base}/admin/cc-list"
+        if cursor:
+            url += f"?cursor={urllib.request.quote(cursor)}"
+        res = http_json(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=20,
+        )
+        for key in res.get("keys") or []:
+            if isinstance(key, str) and key.startswith("cc/") and key.endswith(".vtt"):
+                doc_id = key[3:-4]
+                if DOC_ID_RE.match(doc_id):
+                    existing.add(doc_id)
+        if not res.get("truncated"):
+            break
+        cursor = res.get("cursor")
+        if not cursor:
+            break
+    return existing
+
+
+def scan_local_existing_ids(out_dir: Path) -> Set[str]:
+    existing: Set[str] = set()
+    if not out_dir.is_dir():
+        return existing
+    for f in out_dir.iterdir():
+        if not f.is_file() or f.stat().st_size <= 16:
+            continue
+        m = LOCAL_VTT_RE.match(f.name)
+        if m:
+            existing.add(f"{m.group(1)}_{m.group(2)}")
+    return existing
+
+
+def upload_vtt_batch(admin_base: str, token: str, items: List[dict]) -> dict:
+    if not items:
+        return {"ok": True, "uploaded": 0, "skipped": 0}
+    body = json.dumps({"items": items}).encode("utf-8")
+    return http_json(
+        f"{admin_base}/admin/cc-batch",
+        method="POST",
+        body=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        timeout=60,
+    )
+
+
+def build_and_upload_pack(
+    out_dir: Path,
+    pack_dir: Path,
+    upload_r2: bool,
+    admin_base: str,
+    public_base: str,
+    token: str,
+) -> None:
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = pack_dir / PACK_FILENAME
+    index_path = pack_dir / "index.json"
+    ids: List[str] = []
+
+    vtt_files = sorted(out_dir.glob("*.vtt"))
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for vtt_file in vtt_files:
+            m = LOCAL_VTT_RE.match(vtt_file.name)
+            if not m:
+                continue
+            size = vtt_file.stat().st_size
+            if size <= 16 or size > MAX_VTT_BYTES:
+                continue
+            zf.write(vtt_file, arcname=vtt_file.name)
+            ids.append(f"{m.group(1)}_{m.group(2)}")
+
+    ids = sorted(set(ids))
+    index_obj = {
+        "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "totalEpisodes": len(ids),
+        "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
+        "packBytes": zip_path.stat().st_size if zip_path.exists() else 0,
+        "ids": ids,
+    }
+    index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
+    index_path.write_bytes(index_bytes)
+    print(f"[PACK] Built {zip_path} ({len(ids)} episodes, {index_obj['packBytes']} bytes)")
+
+    if upload_r2 and token:
+        zip_bytes = zip_path.read_bytes()
+        req = urllib.request.Request(
+            f"{admin_base}/admin/cc-pack/{PACK_FILENAME}",
+            data=zip_bytes,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/zip",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
+
+        idx_res = http_json(
+            f"{admin_base}/admin/cc-index",
+            method="POST",
+            body=index_bytes,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            timeout=60,
+        )
+        print("[PACK] Uploaded index.json:", idx_res)
+
+
+def load_nllb_translator(device: str):
+    import torch
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+    model_name = "facebook/nllb-200-distilled-600M"
+    tok = AutoTokenizer.from_pretrained(model_name)
+    model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
+    if device == "cuda" and torch.cuda.is_available():
+        model = model.to("cuda").half()
+    return tok, model
+
+
+def translate_lines_nllb(nllb_bundle, lines: List[str], src_lang_code: str, device: str) -> List[str]:
+    if not lines:
+        return []
+    import torch
+
+    tok, model = nllb_bundle
+    nllb_src = NLLB_LANG_CODES.get(src_lang_code.lower(), "zho_Hans")
+    tok.src_lang = nllb_src
+    eng_id = tok.convert_tokens_to_ids("eng_Latn")
+    out: List[str] = []
+    batch_size = 16
+    for i in range(0, len(lines), batch_size):
+        batch = lines[i : i + batch_size]
+        enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256)
+        if device == "cuda" and torch.cuda.is_available():
+            enc = {k: v.to("cuda") for k, v in enc.items()}
+        with torch.no_grad():
+            gen = model.generate(**enc, forced_bos_token_id=eng_id, max_new_tokens=160)
+        out.extend(tok.batch_decode(gen, skip_special_tokens=True))
+    return out
+
+
+def detect_device(requested: str) -> str:
+    if requested in ("cuda", "cpu"):
+        return requested
+    try:
+        import torch
+
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AuraStream open-source GPU CC batch generator")
+    parser.add_argument("--mode", choices=["large-v3-translate", "turbo-nllb", "medium-translate"], default="large-v3-translate")
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
+    parser.add_argument("--compute-type", default="auto")
+    parser.add_argument("--out-dir", default="out_vtt")
+    parser.add_argument("--pack-dir", default="out_packs")
+    parser.add_argument("--max-dramas", type=int, default=0, help="0 = all dramas")
+    parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
+    parser.add_argument("--start-rank", type=int, default=0, help="Skip top N dramas in hot order")
+    parser.add_argument("--min-hot", type=int, default=0)
+    parser.add_argument("--pack-every", type=int, default=25)
+    parser.add_argument("--upload-r2", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--r2-admin-base", default=DEFAULT_R2_ADMIN_BASE)
+    parser.add_argument("--r2-public-base", default=DEFAULT_R2_PUBLIC_BASE)
+    args = parser.parse_args()
+
+    token = os.environ.get("CC_UPLOAD_TOKEN", "").strip()
+    if args.upload_r2 and not token:
+        raise SystemExit("CC_UPLOAD_TOKEN environment variable is required when using --upload-r2.")
+
+    out_dir = Path(args.out_dir)
+    pack_dir = Path(args.pack_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pack_dir.mkdir(parents=True, exist_ok=True)
+
+    device = detect_device(args.device)
+    if args.compute_type == "auto":
+        compute_type = "float16" if device == "cuda" else "int8"
+    else:
+        compute_type = args.compute_type
+
+    print(f"[INIT] mode={args.mode} device={device} compute_type={compute_type}")
+
+    from faster_whisper import WhisperModel
+
+    if args.mode == "turbo-nllb":
+        whisper_model_name = "large-v3-turbo"
+        whisper_task = "transcribe"
+        nllb_bundle = load_nllb_translator(device)
+    elif args.mode == "medium-translate":
+        whisper_model_name = "medium"
+        whisper_task = "translate"
+        nllb_bundle = None
+    else:
+        # Note: large-v3-turbo is transcribe-only; large-v3 supports reliable task="translate".
+        whisper_model_name = "large-v3"
+        whisper_task = "translate"
+        nllb_bundle = None
+
+    model = WhisperModel(whisper_model_name, device=device, compute_type=compute_type)
+    base = find_working_base()
+    print(f"[INIT] upstream={base}")
+
+    dramas = crawl_catalog(base, max_dramas=args.max_dramas, min_hot=args.min_hot)
+    if args.start_rank > 0:
+        dramas = dramas[args.start_rank :]
+    print(f"[INIT] dramas_queued={len(dramas)}")
+
+    known_ids: Set[str] = set()
+    if not args.force:
+        known_ids.update(scan_local_existing_ids(out_dir))
+        if args.upload_r2:
+            try:
+                remote_ids = fetch_existing_r2_ids(args.r2_admin_base, token)
+                known_ids.update(remote_ids)
+                print(f"[INIT] existing_r2={len(remote_ids)} total_skip={len(known_ids)}")
+            except Exception as exc:
+                print(f"[WARN] Could not list existing R2 keys: {exc}")
+
+    pending_uploads: List[dict] = []
+    done_count = 0
+    error_count = 0
+    skipped_count = 0
+    started_at = time.time()
+
+    try:
+        for d_idx, drama in enumerate(dramas, start=1):
+            vid = drama["id"]
+            ep_count = drama["episode_count"]
+            for ep_num in range(1, ep_count + 1):
+                if args.max_episodes > 0 and done_count >= args.max_episodes:
+                    raise StopIteration
+                doc_id = f"{vid}_{ep_num}"
+                if not args.force and doc_id in known_ids:
+                    skipped_count += 1
+                    continue
+
+                ep_t0 = time.time()
+                stream_url = resolve_stream_url(base, vid, ep_num)
+                if not stream_url:
+                    error_count += 1
+                    continue
+
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        wav_path = os.path.join(tmp, "audio.wav")
+                        extract_wav(stream_url, wav_path)
+                        segments_iter, info = model.transcribe(
+                            wav_path,
+                            task=whisper_task,
+                            vad_filter=True,
+                            beam_size=5,
+                            condition_on_previous_text=False,
+                        )
+                        seg_list = list(segments_iter)
+                        lang_code = (getattr(info, "language", "") or "").lower()
+                        lang_name = LANG_MAP.get(lang_code, lang_code[:24].capitalize() or "Unknown")
+
+                        if whisper_task == "transcribe" and nllb_bundle is not None and lang_code != "en":
+                            kept = [
+                                s for s in seg_list
+                                if not is_likely_hallucination(s.text, getattr(s, "no_speech_prob", None))
+                            ]
+                            translated = translate_lines_nllb(
+                                nllb_bundle, [s.text for s in kept], lang_code, device
+                            )
+                            raw_cues = [
+                                (int(s.start * 1000), int(s.end * 1000), tr_txt, None)
+                                for s, tr_txt in zip(kept, translated)
+                            ]
+                        else:
+                            raw_cues = [
+                                (
+                                    int(s.start * 1000),
+                                    int(s.end * 1000),
+                                    s.text,
+                                    getattr(s, "no_speech_prob", None),
+                                )
+                                for s in seg_list
+                            ]
+
+                    cues = sanitize_cues(raw_cues)
+                    if not cues:
+                        print(f"[EMPTY] {doc_id} (drama {d_idx}/{len(dramas)})")
+                        continue
+
+                    vtt = format_webvtt(lang_name, cues)
+                    vtt_bytes = vtt.encode("utf-8")
+                    if len(vtt_bytes) > MAX_VTT_BYTES:
+                        print(f"[SKIP_SIZE] {doc_id} {len(vtt_bytes)} bytes")
+                        continue
+
+                    out_path = out_dir / f"{vid}_ep{ep_num}_en.vtt"
+                    out_path.write_bytes(vtt_bytes)
+                    known_ids.add(doc_id)
+                    done_count += 1
+                    dt = time.time() - ep_t0
+                    print(
+                        f"[OK] {doc_id} cues={len(cues)} lang={lang_name} "
+                        f"bytes={len(vtt_bytes)} time={dt:.2f}s done={done_count} skipped={skipped_count}"
+                    )
+
+                    if args.upload_r2:
+                        pending_uploads.append({"docId": doc_id, "vtt": vtt})
+                        if len(pending_uploads) >= BATCH_UPLOAD_SIZE:
+                            res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                            print(f"[R2_BATCH] {res}")
+                            pending_uploads.clear()
+
+                    if args.pack_every > 0 and done_count % args.pack_every == 0:
+                        if args.upload_r2 and pending_uploads:
+                            res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                            print(f"[R2_BATCH] {res}")
+                            pending_uploads.clear()
+                        build_and_upload_pack(
+                            out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token
+                        )
+                except Exception as exc:
+                    error_count += 1
+                    print(f"[ERR] {doc_id}: {exc}")
+    except StopIteration:
+        pass
+    finally:
+        if args.upload_r2 and pending_uploads:
+            try:
+                res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                print(f"[R2_BATCH_FINAL] {res}")
+                pending_uploads.clear()
+            except Exception as exc:
+                print(f"[ERR] final batch upload failed: {exc}")
+        if done_count > 0 or list(out_dir.glob("*.vtt")):
+            try:
+                build_and_upload_pack(
+                    out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token
+                )
+            except Exception as exc:
+                print(f"[ERR] pack build/upload failed: {exc}")
+
+    elapsed = time.time() - started_at
+    print(f"[DONE] done={done_count} skipped={skipped_count} errors={error_count} elapsed={elapsed:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -9,14 +9,22 @@ Use this document on a machine with a GPU (free Google Colab T4, Kaggle GPU, or 
 ## 1. Architecture & Edition Rules
 
 - **Personal Edition (`com.aurastream.app`, Ad-Free):**
-  - Automatically checks Firestore `/shared_subtitles/{videoId}_{epNum}` before running remote OCR or AI generation.
-  - Supports both **Cloud CC** (automatic download/backup) and **manual `.vtt` / `.srt` import** inside the player `More` sheet.
+  - Checks **Cloudflare R2 Cloud CC CDN** (`https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc/{videoId}_{epNum}.vtt`) first (zero Firebase reads, works for Guest and Signed-In Personal users), falling back to legacy Firestore `/shared_subtitles/{videoId}_{epNum}` if missing on R2.
+  - Backs up completed captions to Cloudflare R2 (`https://aurastream-cc-store.aaateam2.workers.dev/v1/cc/{videoId}_{epNum}`, create-only) so Firebase Spark write quotas are preserved.
+  - Supports both **Cloud CC** (automatic download/backup) and **manual `.vtt` / `.srt` / bulk `.zip` pack import**.
 - **Public Edition (`com.aurastream.publicapp`, Ads Enabled):**
-  - Does **NOT** read from or write to `/shared_subtitles`.
-  - Supports **manual `.vtt` / `.srt` import** inside the player `More` sheet only (plus local/API-key generation).
+  - Does **NOT** read from or write to Cloudflare R2 Cloud CC or `/shared_subtitles`.
+  - Supports **manual `.vtt` / `.srt` import** inside the player `More` sheet only (plus user-provided Gemini/Groq API keys).
+- **Cloudflare R2 Offline Archive (Free Tier):**
+  - Individual tracks: `https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc/{videoId}_{epNum}.vtt`
+  - Consolidated offline archive: `https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc/packs/aurastream-cc-pack-all.zip`
+  - Catalog index: `https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc/index.json`
+- **Automated 1-Click Colab Pipeline:**
+  - Notebook: [`tools/AuraStream_OpenSource_CC_Colab.ipynb`](../tools/AuraStream_OpenSource_CC_Colab.ipynb)
+  - Batch script (crawls catalog sorted by `hot`, skips existing R2/local episodes, filters BGM hallucinations, builds offline `.zip` packs, uploads via `CC_UPLOAD_TOKEN`): [`scripts/cc_batch_generator.py`](../scripts/cc_batch_generator.py)
 - **Important Security Rule:**
-  - Never commit, hardcode, paste, or share API keys, GitHub tokens, `google-services.json`, or Firebase service account JSON files in public repositories or logs.
-  - Supply the Firebase service account path strictly through the `GOOGLE_APPLICATION_CREDENTIALS` environment variable on your local machine or private Colab secrets.
+  - Never commit, hardcode, paste, or share API keys, GitHub tokens, `CC_UPLOAD_TOKEN`, `google-services.json`, or Firebase service account JSON files in public repositories or logs.
+  - Supply `CC_UPLOAD_TOKEN` via Colab Secrets or environment variable, and `GOOGLE_APPLICATION_CREDENTIALS` strictly via environment variable if using legacy Firestore uploads.
 
 ---
 
@@ -118,7 +126,8 @@ pip install faster-whisper firebase-admin requests
 # Install ffmpeg using your OS package manager (winget / brew / apt)
 ```
 
-- With an NVIDIA GPU (`>= 6 GB` VRAM): use `model_size="large-v3-turbo"`, `device="cuda"`, `compute_type="float16"`.
+- With an NVIDIA GPU (`>= 6 GB` VRAM): use `model_size="large-v3"`, `device="cuda"`, `compute_type="float16"` for `task="translate"`.
+  - **Important:** `large-v3-turbo` is a distilled transcribe-only model; do NOT pair `large-v3-turbo` with `task="translate"` (it may output source-language text instead of English). Use `scripts/cc_batch_generator.py --mode turbo-nllb` if you want `large-v3-turbo` ASR paired with `facebook/nllb-200-distilled-600M` translation.
 - CPU-only fallback: use `model_size="small"` or `"medium"`, `device="cpu"`, `compute_type="int8"`.
 
 ---
@@ -356,7 +365,7 @@ def main() -> None:
     parser.add_argument("--input", type=str, help="Local video/audio path or HTTP/HLS URL")
     parser.add_argument("--manifest", type=str, help="Path to JSON list of {videoId, epNum, input, headers?}")
     parser.add_argument("--out-dir", type=str, default="out_vtt")
-    parser.add_argument("--model", type=str, default="large-v3-turbo")
+    parser.add_argument("--model", type=str, default="large-v3")
     parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu", "auto"])
     parser.add_argument("--compute-type", type=str, default="float16")
     parser.add_argument("--upload", action="store_true", help="Upload to Firestore /shared_subtitles")

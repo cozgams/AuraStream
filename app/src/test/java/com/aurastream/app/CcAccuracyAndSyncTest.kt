@@ -4857,5 +4857,130 @@ class CcAccuracyAndSyncTest {
             }
         }
     }
+
+    @Test
+    fun v01301_r2CloudCcPersonalFirstAndPublicBlocked() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        kotlinx.coroutines.runBlocking {
+            try {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                GeminiApiKeyPool.resetForTesting(ctx)
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+
+                val sampleVtt = "WEBVTT\nNOTE EngineVersion: 3\nNOTE Language: Mandarin\n\n" +
+                    "1\n00:00:00.500 --> 00:00:02.200\nR2 subtitle delivered fast.\n"
+                var dlCalls = 0
+                var ulCalls = 0
+                com.aurastream.app.data.CloudSubtitleRepository.testR2DownloaderOverride = { docId ->
+                    dlCalls++
+                    if (docId == "77001_1") sampleVtt else null
+                }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2UploaderOverride = { _, _ ->
+                    ulCalls++
+                    true
+                }
+
+                // 1. Personal Edition (even without Google Sign-In) reads from R2 first and caches locally
+                GeminiApiKeyPool.testEditionOverride = false
+                val track = com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(
+                    context = ctx,
+                    videoId = 77001,
+                    epNum = 1
+                )
+                assertEquals(1, dlCalls)
+                assertNotNull(track)
+                assertEquals("Cloud CC", track!!.sourceLabel)
+                assertEquals("Mandarin", track.detectedLanguage)
+                assertEquals(listOf("R2 subtitle delivered fast."), track.cues.map { it.text })
+                assertNotNull(VoiceSubtitleEngine.loadCachedSubtitles(ctx, 77001, 1))
+
+                // 2. Personal Edition upload goes to R2 without requiring Google Sign-In
+                val uploaded = com.aurastream.app.data.CloudSubtitleRepository.uploadSharedSubtitle(
+                    context = ctx,
+                    docId = "77002_1",
+                    videoId = 77002,
+                    epNum = 1,
+                    detectedLanguage = "Mandarin",
+                    cues = track.cues
+                )
+                assertTrue(uploaded)
+                assertEquals(1, ulCalls)
+
+                // 3. Public Edition makes zero R2 download or upload calls
+                dlCalls = 0
+                ulCalls = 0
+                GeminiApiKeyPool.testEditionOverride = true
+                val publicTrack = com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(
+                    context = ctx,
+                    videoId = 77001,
+                    epNum = 1
+                )
+                val publicUpload = com.aurastream.app.data.CloudSubtitleRepository.uploadSharedSubtitle(
+                    context = ctx,
+                    docId = "77003_1",
+                    videoId = 77003,
+                    epNum = 1,
+                    detectedLanguage = "Mandarin",
+                    cues = track.cues
+                )
+                org.junit.Assert.assertNull(publicTrack)
+                assertFalse(publicUpload)
+                assertEquals(0, dlCalls)
+                assertEquals(0, ulCalls)
+            } finally {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                GeminiApiKeyPool.resetForTesting(ctx)
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            }
+        }
+    }
+
+    @Test
+    fun v01301_bulkZipSubtitlePackImportSavesDurablyAndRejectsTraversal() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+
+            val baos = java.io.ByteArrayOutputStream()
+            java.util.zip.ZipOutputStream(baos).use { zos ->
+                fun putEntry(name: String, content: String) {
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                putEntry(
+                    "10583_ep1_en.vtt",
+                    "WEBVTT\nNOTE EngineVersion: 3\nNOTE Language: Mandarin\n\n1\n00:00:01.000 --> 00:00:03.000\nFirst packed line.\n"
+                )
+                putEntry(
+                    "nested/10584_2.vtt",
+                    "WEBVTT\nNOTE EngineVersion: 3\nNOTE Language: Korean\n\n1\n00:00:00.500 --> 00:00:02.000\nSecond packed line.\n"
+                )
+                putEntry(
+                    "../evil_1_1.vtt",
+                    "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\nBlocked traversal.\n"
+                )
+                putEntry("readme.txt", "ignore me")
+            }
+
+            val result = VoiceSubtitleEngine.importSubtitlesFromZipBytes(ctx, baos.toByteArray())
+            assertEquals(2, result.importedCount)
+            assertTrue("Expected traversal and readme skipped", result.skippedCount >= 2)
+
+            val t1 = VoiceSubtitleEngine.loadCachedSubtitles(ctx, 10583, 1)
+            val t2 = VoiceSubtitleEngine.loadCachedSubtitles(ctx, 10584, 2)
+            assertNotNull(t1)
+            assertNotNull(t2)
+            assertEquals(listOf("First packed line."), t1!!.cues.map { it.text })
+            assertEquals(listOf("Second packed line."), t2!!.cues.map { it.text })
+            org.junit.Assert.assertNull(VoiceSubtitleEngine.loadCachedSubtitles(ctx, 1, 1))
+        } finally {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+        }
+    }
 }
 
