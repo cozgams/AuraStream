@@ -53,7 +53,7 @@ USER_AGENT = "AuraStream-BatchCC/0.1.304"
 
 MAX_VTT_BYTES = 120_000
 MAX_CUE_COUNT = 2_000
-BATCH_UPLOAD_SIZE = 25
+BATCH_UPLOAD_SIZE = 5
 
 DOC_ID_RE = re.compile(r"^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$")
 LOCAL_VTT_RE = re.compile(r"^([1-9][0-9]{0,11})(?:_ep|_)([1-9][0-9]{0,4})(?:_en)?\.vtt$", re.IGNORECASE)
@@ -1532,6 +1532,7 @@ def main() -> None:
     error_count = 0
     skipped_count = 0
     started_at = time.time()
+    last_batch_upload_at = started_at
     stop_probe_event = threading.Event()
     total_dramas_queued = len(dramas)
 
@@ -1633,16 +1634,19 @@ def main() -> None:
 
                     if args.upload_r2:
                         pending_uploads.append({"docId": doc_id, "vtt": vtt})
-                        if len(pending_uploads) >= BATCH_UPLOAD_SIZE:
+                        now_up = time.time()
+                        if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 120.0):
                             res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
                             print(f"[R2_BATCH] {res}")
                             pending_uploads.clear()
+                            last_batch_upload_at = now_up
 
                     if args.pack_every > 0 and done_count % args.pack_every == 0:
                         if args.upload_r2 and pending_uploads:
                             res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
                             print(f"[R2_BATCH] {res}")
                             pending_uploads.clear()
+                            last_batch_upload_at = time.time()
                         build_and_upload_pack(
                             out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
                             uploaded_series_hashes=uploaded_series_hashes,

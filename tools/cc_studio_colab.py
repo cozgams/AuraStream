@@ -210,7 +210,7 @@ def launch_studio(
         layout=widgets.Layout(width="205px"),
     )
     pack_every_in = widgets.IntText(
-        value=25,
+        value=10 if "CPU Mode" in gpu_label else 25,
         description="Pack Every:",
         style={"description_width": "100px"},
         layout=widgets.Layout(width="205px"),
@@ -412,6 +412,13 @@ def launch_studio(
             cmd.append("--upload-r2")
         cmd.extend(extra_flags)
 
+        # Stop any orphaned prior batch process from previous cell runs before starting a fresh one.
+        if "--sync-series-only" not in extra_flags:
+            try:
+                subprocess.run(["pkill", "-TERM", "-f", "scripts/cc_batch_generator.py"], check=False, capture_output=True, timeout=3)
+            except Exception:
+                pass
+
         with state_lock:
             state["lines"] = ["[STUDIO] Starting AuraStream GPU CC pipeline..."]
             state["done"] = 0
@@ -428,6 +435,8 @@ def launch_studio(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             start_new_session=True,
         )
