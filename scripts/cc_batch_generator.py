@@ -24,6 +24,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -240,8 +241,124 @@ def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict
     return dramas
 
 
-def resolve_stream_url(base: str, video_id: int, ep_num: int) -> Optional[str]:
-    # Modern POST endpoint first
+def _resolve_media_url(raw: str, base: str) -> str:
+    val = str(raw or "").strip()
+    if not val or val.lower() in ("null", "undefined"):
+        return ""
+    if val.startswith(("http://", "https://")):
+        return val
+    if val.startswith("//"):
+        return f"https:{val}"
+    if val.startswith("/"):
+        return f"{base.rstrip('/')}{val}"
+    return ""
+
+
+def _parse_playback_payload(res: dict, base: str) -> Tuple[Optional[str], Dict[str, str]]:
+    data = res.get("data") if isinstance(res.get("data"), dict) else res
+    if not isinstance(data, dict):
+        return None, {}
+    obj = data.get("playback") if isinstance(data.get("playback"), dict) else None
+    if obj is None:
+        obj = data.get("episode") if isinstance(data.get("episode"), dict) else data
+
+    stream_keys = (
+        "main",
+        "hls",
+        "m3u8",
+        "default",
+        "hd",
+        "sd",
+        "play_url",
+        "video_url",
+        "url",
+        "mp4",
+        "hevc",
+        "hls_hevc",
+        "h265",
+        "video_url_hevc",
+    )
+    flat_keys = (
+        "video_url",
+        "play_url",
+        "hls",
+        "m3u8",
+        "m3u8_url",
+        "hls_url",
+        "url",
+        "src",
+        "mp4",
+        "video_url_hevc",
+        "hevc_url",
+        "hevc",
+        "h265",
+    )
+
+    chosen_url: Optional[str] = None
+    streams = obj.get("streams")
+    if isinstance(streams, dict):
+        for key in stream_keys:
+            resolved = _resolve_media_url(streams.get(key), base)
+            if resolved:
+                chosen_url = resolved
+                break
+
+    if not chosen_url:
+        for key in flat_keys:
+            resolved = _resolve_media_url(obj.get(key), base)
+            if resolved:
+                chosen_url = resolved
+                break
+
+    if not chosen_url:
+        for arr_key in ("streams", "sources", "urls"):
+            arr = obj.get(arr_key)
+            if not isinstance(arr, list):
+                continue
+            for entry in arr:
+                if isinstance(entry, str):
+                    resolved = _resolve_media_url(entry, base)
+                    if resolved:
+                        chosen_url = resolved
+                        break
+                elif isinstance(entry, dict):
+                    for ek in ("url", "src", "play_url", "hls", "video_url"):
+                        resolved = _resolve_media_url(entry.get(ek), base)
+                        if resolved:
+                            chosen_url = resolved
+                            break
+                    if chosen_url:
+                        break
+            if chosen_url:
+                break
+
+    if not chosen_url:
+        return None, {}
+
+    headers: Dict[str, str] = {}
+    cdn = obj.get("cdn") if isinstance(obj.get("cdn"), dict) else data.get("cdn")
+    if isinstance(cdn, dict):
+        auth_key = str(cdn.get("authKey") or cdn.get("auth_key") or "").strip()
+        auth_value = str(cdn.get("authValue") or cdn.get("auth_value") or cdn.get("token") or "").strip()
+        if auth_key and auth_value:
+            headers[auth_key] = auth_value
+
+    for container in (cdn, obj, data):
+        if not isinstance(container, dict):
+            continue
+        hdr_dict = container.get("headers")
+        if isinstance(hdr_dict, dict):
+            for k, v in hdr_dict.items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if ks and vs:
+                    headers[ks] = vs
+
+    return chosen_url, headers
+
+
+def resolve_stream_info(base: str, video_id: int, ep_num: int) -> Tuple[Optional[str], Dict[str, str]]:
+    # Modern POST endpoint first (mirrors AuraApiClient.fetchPlayInfo)
     try:
         res = http_json(
             f"{base}/api/videos/{video_id}/episodes/{ep_num}/playback",
@@ -250,28 +367,26 @@ def resolve_stream_url(base: str, video_id: int, ep_num: int) -> Optional[str]:
             headers={"Content-Type": "application/json"},
             timeout=15,
         )
-        data = res.get("data") or res
-        for key in ("video_url", "play_url", "url", "m3u8_url", "hls_url"):
-            val = str(data.get(key) or "").strip()
-            if val.startswith(("http://", "https://")):
-                return val
+        url, headers = _parse_playback_payload(res, base)
+        if url:
+            return url, headers
     except Exception:
         pass
 
     # Legacy GET fallback
     try:
         res = http_json(f"{base}/api/videos/{video_id}/play?ep={ep_num}", timeout=15)
-        data = res.get("data") or res
-        for key in ("video_url", "play_url", "url", "m3u8_url", "hls_url"):
-            val = str(data.get(key) or "").strip()
-            if val.startswith(("http://", "https://")):
-                return val
+        url, headers = _parse_playback_payload(res, base)
+        if url:
+            return url, headers
     except Exception:
         pass
-    return None
+
+    print(f"[WARN] {video_id}_{ep_num}: stream URL unavailable")
+    return None, {}
 
 
-def extract_wav(media_url: str, wav_path: str) -> None:
+def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]] = None) -> None:
     cmd = [
         "ffmpeg",
         "-y",
@@ -280,6 +395,12 @@ def extract_wav(media_url: str, wav_path: str) -> None:
         "error",
         "-user_agent",
         USER_AGENT,
+    ]
+    if headers:
+        header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
+        if header_blob:
+            cmd.extend(["-headers", header_blob])
+    cmd.extend([
         "-i",
         media_url,
         "-vn",
@@ -290,8 +411,8 @@ def extract_wav(media_url: str, wav_path: str) -> None:
         "-f",
         "wav",
         wav_path,
-    ]
-    subprocess.run(cmd, check=True, timeout=180)
+    ])
+    subprocess.run(cmd, check=True, timeout=120)
 
 
 def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
@@ -348,6 +469,40 @@ def upload_vtt_batch(admin_base: str, token: str, items: List[dict]) -> dict:
     )
 
 
+def sync_remote_vtts_to_local(
+    out_dir: Path,
+    admin_base: str,
+    public_base: str,
+    token: str,
+) -> int:
+    synced = 0
+    try:
+        remote_ids = fetch_existing_r2_ids(admin_base, token)
+    except Exception as exc:
+        print(f"[WARN] Could not list R2 IDs for pack sync: {exc}")
+        return 0
+    local_ids = scan_local_existing_ids(out_dir)
+    missing_ids = sorted(remote_ids - local_ids)
+    for doc_id in missing_ids:
+        parts = doc_id.split("_", 1)
+        if len(parts) != 2:
+            continue
+        vid, ep = parts
+        url = f"{public_base.rstrip('/')}/cc/{doc_id}.vtt"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+            if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
+                (out_dir / f"{vid}_ep{ep}_en.vtt").write_bytes(raw)
+                synced += 1
+        except Exception:
+            continue
+    if synced > 0:
+        print(f"[PACK] Synced {synced} existing R2 VTTs into {out_dir}")
+    return synced
+
+
 def build_and_upload_pack(
     out_dir: Path,
     pack_dir: Path,
@@ -357,6 +512,8 @@ def build_and_upload_pack(
     token: str,
 ) -> None:
     pack_dir.mkdir(parents=True, exist_ok=True)
+    if upload_r2 and token:
+        sync_remote_vtts_to_local(out_dir, admin_base, public_base, token)
     zip_path = pack_dir / PACK_FILENAME
     index_path = pack_dir / "index.json"
     ids: List[str] = []
@@ -459,6 +616,10 @@ def detect_device(requested: str) -> str:
 
 
 def main() -> None:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="AuraStream open-source GPU CC batch generator")
     parser.add_argument("--mode", choices=["large-v3-translate", "turbo-nllb", "medium-translate"], default="large-v3-translate")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
@@ -548,7 +709,7 @@ def main() -> None:
                     continue
 
                 ep_t0 = time.time()
-                stream_url = resolve_stream_url(base, vid, ep_num)
+                stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
                 if not stream_url:
                     error_count += 1
                     continue
@@ -556,7 +717,7 @@ def main() -> None:
                 try:
                     with tempfile.TemporaryDirectory() as tmp:
                         wav_path = os.path.join(tmp, "audio.wav")
-                        extract_wav(stream_url, wav_path)
+                        extract_wav(stream_url, wav_path, stream_headers)
                         segments_iter, info = model.transcribe(
                             wav_path,
                             task=whisper_task,
