@@ -29,6 +29,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import wave
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -408,11 +409,28 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         "1",
         "-ar",
         "16000",
+        "-c:a",
+        "pcm_s16le",
         "-f",
         "wav",
         wav_path,
     ])
     subprocess.run(cmd, check=True, timeout=120)
+
+
+def load_wav_float32(wav_path: str):
+    """Load 16 kHz mono pcm_s16le WAV directly as float32 numpy array, bypassing PyAV."""
+    import numpy as np
+
+    with wave.open(wav_path, "rb") as wf:
+        if wf.getsampwidth() != 2:
+            raise ValueError(f"Unsupported WAV sample width: {wf.getsampwidth()}")
+        channels = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1)
+    return pcm
 
 
 def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
@@ -718,8 +736,9 @@ def main() -> None:
                     with tempfile.TemporaryDirectory() as tmp:
                         wav_path = os.path.join(tmp, "audio.wav")
                         extract_wav(stream_url, wav_path, stream_headers)
+                        audio_pcm = load_wav_float32(wav_path)
                         segments_iter, info = model.transcribe(
-                            wav_path,
+                            audio_pcm,
                             task=whisper_task,
                             vad_filter=True,
                             beam_size=5,
