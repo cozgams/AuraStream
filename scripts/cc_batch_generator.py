@@ -23,20 +23,23 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import datetime
 import hashlib
+import heapq
 import json
 import os
 import re
+import shutil
 import site
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import wave
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 UPSTREAM_BASES = [
     "https://huangguoai.com",
@@ -531,6 +534,402 @@ def resolve_stream_info(base: str, video_id: int, ep_num: int) -> Tuple[Optional
     return None, {}
 
 
+SUB_URL_OR_HANDLE_RE = re.compile(r"(?:https?://|www\.|\.[a-z]{2,5}\b|@[a-z0-9_]{2,})", re.IGNORECASE)
+SUB_EP_LABEL_RE = re.compile(r"^(?:ep|episode|part|season|ch|chapter)\s*\d+(?:\s*/\s*\d+)?$", re.IGNORECASE)
+SUB_WATERMARK_NOISE = {
+    "huangguo",
+    "huangguoac",
+    "huangguoai",
+    "hgai21",
+    "watermark",
+    "copyright",
+    "official",
+    "subscribe",
+    "telegram",
+    "discord",
+    "domain",
+    "backup",
+    "permanent",
+}
+SUB_ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']*")
+
+
+def has_tesseract_binary() -> bool:
+    return shutil.which("tesseract") is not None
+
+
+def is_likely_english_sub_line(raw: str) -> bool:
+    cleaned = SPACE_RE.sub(" ", str(raw or "")).strip()
+    if len(cleaned) < 6 or SUB_URL_OR_HANDLE_RE.search(cleaned) or SUB_EP_LABEL_RE.match(cleaned):
+        return False
+    tokens = [w.strip(".,!?:;\"'").lower() for w in cleaned.split() if w]
+    if any(tok in SUB_WATERMARK_NOISE for tok in tokens):
+        return False
+    ascii_letters = sum(1 for ch in cleaned if ("A" <= ch <= "Z" or "a" <= ch <= "z"))
+    other_letters = sum(1 for ch in cleaned if ch.isalpha() and not ("A" <= ch <= "Z" or "a" <= ch <= "z"))
+    total_letters = ascii_letters + other_letters
+    if ascii_letters < 5 or total_letters == 0 or (ascii_letters / total_letters) < 0.72:
+        return False
+    return len(SUB_ASCII_WORD_RE.findall(cleaned)) >= 2
+
+
+def evaluate_ocr_frames(frame_texts: List[List[str]]) -> bool:
+    matching_frames = 0
+    distinct_lines: Set[str] = set()
+    for lines in frame_texts:
+        valid = [ln.strip() for ln in lines if is_likely_english_sub_line(ln)]
+        if valid:
+            matching_frames += 1
+            joined = re.sub(r"[^a-z0-9 ]+", " ", " ".join(valid).lower()).strip()
+            joined = SPACE_RE.sub(" ", joined)
+            if len(joined) >= 5:
+                distinct_lines.add(joined)
+    return matching_frames >= 2 and len(distinct_lines) >= 2
+
+
+def _has_soft_english_sub_in_payload(pb_res: dict) -> bool:
+    data = pb_res.get("data") if isinstance(pb_res.get("data"), dict) else pb_res
+    if not isinstance(data, dict):
+        return False
+    for container in (data, data.get("playback"), data.get("episode")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("subtitles", "captions", "tracks", "cc"):
+            val = container.get(key)
+            if isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, dict):
+                        lang = str(entry.get("lang") or entry.get("language") or entry.get("srclang") or "").lower()
+                        url = str(entry.get("url") or entry.get("src") or "").strip()
+                        if url and (not lang or lang.startswith("en")):
+                            return True
+                    elif isinstance(entry, str) and entry.strip():
+                        return True
+    return False
+
+
+def probe_drama_has_english_sub(base: str, video_id: int, ep_nums: List[int]) -> Optional[bool]:
+    probe_ep = ep_nums[0] if ep_nums else 1
+    duration_s = 120
+    try:
+        det = http_json(f"{base}/api/videos/{video_id}", timeout=10)
+        dobj = det.get("data") or det
+        eps = dobj.get("episodes") or []
+        if eps and isinstance(eps[0], dict):
+            duration_s = max(24, int(eps[0].get("duration") or 120))
+    except Exception:
+        pass
+
+    pb_payload: Optional[dict] = None
+    stream_url: Optional[str] = None
+    stream_headers: Dict[str, str] = {}
+    try:
+        pb_payload = http_json(
+            f"{base}/api/videos/{video_id}/episodes/{probe_ep}/playback",
+            method="POST",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+        if _has_soft_english_sub_in_payload(pb_payload):
+            return True
+        stream_url, stream_headers = _parse_playback_payload(pb_payload, base)
+    except Exception:
+        pass
+    if not stream_url:
+        stream_url, stream_headers = resolve_stream_info(base, video_id, probe_ep)
+    if not stream_url:
+        return None
+
+    header_blob = "".join(f"{k}: {v}\r\n" for k, v in stream_headers.items() if k and v)
+
+    # Check embedded soft subtitle streams first via ffprobe
+    try:
+        probe_cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-rw_timeout", "6000000"]
+        if header_blob:
+            probe_cmd.extend(["-headers", header_blob])
+        probe_cmd.append(stream_url)
+        p_probe = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=8)
+        if p_probe.returncode == 0 and p_probe.stdout:
+            streams = json.loads(p_probe.stdout).get("streams") or []
+            if any(str(s.get("codec_type") or "").lower() == "subtitle" for s in streams):
+                return True
+    except Exception:
+        pass
+
+    if not has_tesseract_binary():
+        return None
+
+    sample_secs = [max(4, min(duration_s - 2, int(duration_s * frac))) for frac in (0.20, 0.42, 0.64, 0.82)]
+    frame_lines: List[List[str]] = []
+    frames_extracted = 0
+    ocr_env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for idx, sec in enumerate(sample_secs):
+            img_path = os.path.join(tmp, f"p{idx}.png")
+            ff_cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-user_agent",
+                USER_AGENT,
+                "-rw_timeout",
+                "6000000",
+            ]
+            if header_blob:
+                ff_cmd.extend(["-headers", header_blob])
+            ff_cmd.extend([
+                "-ss",
+                str(sec),
+                "-i",
+                stream_url,
+                "-frames:v",
+                "1",
+                "-vf",
+                "crop=iw*0.88:ih*0.38:iw*0.06:ih*0.58,scale=min(640\\,iw):-2",
+                img_path,
+            ])
+            try:
+                subprocess.run(ff_cmd, capture_output=True, timeout=10)
+            except Exception:
+                continue
+            if not os.path.isfile(img_path):
+                continue
+            frames_extracted += 1
+            try:
+                ocr = subprocess.run(
+                    ["tesseract", img_path, "stdout", "-l", "eng", "--psm", "6"],
+                    capture_output=True,
+                    text=True,
+                    env=ocr_env,
+                    timeout=6,
+                )
+                lines = [ln.strip() for ln in (ocr.stdout or "").splitlines() if ln.strip()]
+                frame_lines.append(lines)
+                if evaluate_ocr_frames(frame_lines):
+                    return True
+            except Exception:
+                continue
+
+    if frames_extracted == 0:
+        return None
+    return evaluate_ocr_frames(frame_lines)
+
+
+def load_probe_cache(pack_dir: Path, upload_r2: bool, public_base: str) -> Dict[str, bool]:
+    cache_path = pack_dir / "sub_probe_cache.json"
+    merged: Dict[str, bool] = {}
+    if upload_r2:
+        try:
+            req = urllib.request.Request(
+                f"{public_base.rstrip('/')}/cc/probe-cache.json",
+                headers={"User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                remote = json.loads(resp.read().decode("utf-8"))
+            if isinstance(remote, dict):
+                for k, v in remote.items():
+                    if str(k).isdigit() and isinstance(v, bool):
+                        merged[str(k)] = v
+        except Exception:
+            pass
+    if cache_path.is_file():
+        try:
+            local = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(local, dict):
+                for k, v in local.items():
+                    if str(k).isdigit() and isinstance(v, bool):
+                        merged[str(k)] = v
+        except Exception:
+            pass
+    return merged
+
+
+def save_probe_cache(
+    pack_dir: Path,
+    cache: Dict[str, bool],
+    upload_r2: bool,
+    admin_base: str,
+    token: str,
+) -> None:
+    cache_path = pack_dir / "sub_probe_cache.json"
+    try:
+        payload = json.dumps(cache, separators=(",", ":"), sort_keys=True)
+        cache_path.write_text(payload, encoding="utf-8")
+    except Exception:
+        return
+    if upload_r2 and token:
+        try:
+            http_json(
+                f"{admin_base}/admin/cc-probe-cache",
+                method="POST",
+                body=payload.encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+                timeout=20,
+            )
+        except Exception:
+            pass
+
+
+def iter_prioritized_dramas(
+    dramas: List[dict],
+    known_ids: Set[str],
+    args,
+    base: str,
+    pack_dir: Path,
+    token: str,
+    stop_event: threading.Event,
+) -> Iterator[dict]:
+    if args.priority_mode == "hot-all" or args.series_id.strip():
+        for d in dramas:
+            yield d
+        return
+
+    if not has_tesseract_binary():
+        print("[WARN] tesseract OCR binary not found; install tesseract-ocr to enable missing-EN-sub first priority. Using hot-all order.")
+        for d in dramas:
+            yield d
+        return
+
+    probe_cache = load_probe_cache(pack_dir, args.upload_r2, args.r2_public_base)
+    cache_lock = threading.Lock()
+    dirty_probes = [0]
+
+    # Filter out dramas that already have every episode generated locally or in R2
+    pending_dramas: List[dict] = []
+    for d in dramas:
+        ep_list = d.get("ep_nums") or list(range(1, int(d.get("episode_count") or 0) + 1))
+        if args.max_eps_per_drama > 0:
+            ep_list = ep_list[: args.max_eps_per_drama]
+        if not args.force and ep_list and all(f"{d['id']}_{ep}" in known_ids for ep in ep_list):
+            continue
+        pending_dramas.append(d)
+
+    tier1_heap: List[Tuple[int, dict]] = []
+    tier2_heap: List[Tuple[int, dict]] = []
+    unprobed: List[Tuple[int, dict]] = []
+    counts = {"scanned": 0, "total": len(pending_dramas), "no_en": 0, "has_en": 0}
+
+    for rank_idx, d in enumerate(pending_dramas):
+        cached_val = probe_cache.get(str(d["id"]))
+        if cached_val is False:
+            heapq.heappush(tier1_heap, (rank_idx, d))
+            counts["scanned"] += 1
+            counts["no_en"] += 1
+        elif cached_val is True:
+            heapq.heappush(tier2_heap, (rank_idx, d))
+            counts["scanned"] += 1
+            counts["has_en"] += 1
+        else:
+            unprobed.append((rank_idx, d))
+
+    print(
+        f"[PROBE] cached_tier1(no_en)={counts['no_en']} cached_tier2(has_en)={counts['has_en']} "
+        f"unprobed={len(unprobed)} mode={args.priority_mode}"
+    )
+
+    cond = threading.Condition()
+    probing_done = [len(unprobed) == 0]
+
+    def _probe_worker() -> None:
+        workers = max(1, min(12, int(args.probe_workers or 6)))
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                idx = 0
+                batch_limit = workers * 2
+                while idx < len(unprobed) and not stop_event.is_set():
+                    slice_items = unprobed[idx : idx + batch_limit]
+                    idx += len(slice_items)
+                    futs = {}
+                    for r_idx, d_obj in slice_items:
+                        ep_list = d_obj.get("ep_nums") or list(range(1, int(d_obj.get("episode_count") or 0) + 1))
+                        futs[pool.submit(probe_drama_has_english_sub, base, d_obj["id"], ep_list)] = (r_idx, d_obj)
+                    for fut in as_completed(futs):
+                        if stop_event.is_set():
+                            break
+                        r_idx, d_obj = futs[fut]
+                        try:
+                            has_en = fut.result()
+                        except Exception:
+                            has_en = None
+                        with cond:
+                            counts["scanned"] += 1
+                            if has_en is True:
+                                counts["has_en"] += 1
+                                heapq.heappush(tier2_heap, (r_idx, d_obj))
+                            else:
+                                counts["no_en"] += 1
+                                heapq.heappush(tier1_heap, (r_idx, d_obj))
+                            if has_en is not None:
+                                with cache_lock:
+                                    probe_cache[str(d_obj["id"])] = has_en
+                                    dirty_probes[0] += 1
+                            if counts["scanned"] % 15 == 0 or counts["scanned"] == counts["total"]:
+                                print(
+                                    f"[PROBE] scanned={counts['scanned']}/{counts['total']} "
+                                    f"no_en={counts['no_en']} has_en={counts['has_en']}"
+                                )
+                            cond.notify_all()
+                        if dirty_probes[0] >= 25:
+                            with cache_lock:
+                                snapshot = dict(probe_cache)
+                                dirty_probes[0] = 0
+                            save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token)
+        finally:
+            with cache_lock:
+                snapshot = dict(probe_cache)
+                dirty_probes[0] = 0
+            if snapshot:
+                save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token)
+            with cond:
+                probing_done[0] = True
+                cond.notify_all()
+
+    probe_thread: Optional[threading.Thread] = None
+    if unprobed:
+        probe_thread = threading.Thread(target=_probe_worker, daemon=True)
+        probe_thread.start()
+
+    try:
+        while not stop_event.is_set():
+            next_item: Optional[dict] = None
+            with cond:
+                while not tier1_heap and not probing_done[0] and not stop_event.is_set():
+                    cond.wait(timeout=1.0)
+                if tier1_heap:
+                    _, next_item = heapq.heappop(tier1_heap)
+            if next_item is not None:
+                yield next_item
+                continue
+            if probing_done[0] and not tier1_heap:
+                break
+
+        if args.priority_mode == "missing-first" and not stop_event.is_set():
+            with cond:
+                tier2_count = len(tier2_heap)
+            if tier2_count > 0:
+                print(
+                    f"[PRIORITY] Tier 1 (No English Sub) complete! "
+                    f"Proceeding to Tier 2 (all remaining {tier2_count} dramas with built-in EN sub)..."
+                )
+            while not stop_event.is_set():
+                with cond:
+                    if not tier2_heap:
+                        break
+                    _, next_item = heapq.heappop(tier2_heap)
+                yield next_item
+    finally:
+        stop_event.set()
+        if probe_thread is not None:
+            probe_thread.join(timeout=3.0)
+
+
 def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]] = None) -> None:
     cmd = [
         "ffmpeg",
@@ -1003,6 +1402,13 @@ def main() -> None:
     parser.add_argument("--start-rank", type=int, default=0, help="Skip top N dramas in hot order")
     parser.add_argument("--min-hot", type=int, default=0)
     parser.add_argument("--pack-every", type=int, default=25)
+    parser.add_argument(
+        "--priority-mode",
+        choices=["missing-first", "missing-only", "hot-all"],
+        default="missing-first",
+        help="Priority 1: dramas missing built-in English subtitles, then remaining dramas (missing-first).",
+    )
+    parser.add_argument("--probe-workers", type=int, default=6, help="Parallel subtitle-probe workers")
     parser.add_argument("--upload-r2", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--sync-series-only", action="store_true", help="Sync existing R2 VTTs into per-series JSON bundles, manifest.json, and ZIP without running GPU inference")
@@ -1113,9 +1519,14 @@ def main() -> None:
     error_count = 0
     skipped_count = 0
     started_at = time.time()
+    stop_probe_event = threading.Event()
+    total_dramas_queued = len(dramas)
 
     try:
-        for d_idx, drama in enumerate(dramas, start=1):
+        for d_idx, drama in enumerate(
+            iter_prioritized_dramas(dramas, known_ids, args, base, pack_dir, token, stop_probe_event),
+            start=1,
+        ):
             vid = drama["id"]
             ep_count = drama["episode_count"]
             ep_list = drama.get("ep_nums") or list(range(1, ep_count + 1))
@@ -1186,7 +1597,7 @@ def main() -> None:
 
                     cues = sanitize_cues(raw_cues)
                     if not cues:
-                        print(f"[EMPTY] {doc_id} (drama {d_idx}/{len(dramas)})")
+                        print(f"[EMPTY] {doc_id} (drama {d_idx}/{total_dramas_queued})")
                         continue
 
                     vtt = format_webvtt(lang_name, cues)
@@ -1229,6 +1640,7 @@ def main() -> None:
     except StopIteration:
         pass
     finally:
+        stop_probe_event.set()
         if args.upload_r2 and pending_uploads:
             try:
                 res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)

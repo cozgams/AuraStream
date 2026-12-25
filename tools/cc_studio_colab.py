@@ -28,6 +28,7 @@ OK_LINE_RE = re.compile(
     r"\[OK\]\s+(\S+)\s+cues=(\d+)\s+lang=([^\s]+)\s+bytes=(\d+)\s+time=([0-9.]+)s.*done=(\d+)\s+skipped=(\d+)"
 )
 INIT_SKIP_RE = re.compile(r"\[INIT\]\s+existing_r2=(\d+)\s+total_skip=(\d+)")
+PROBE_LINE_RE = re.compile(r"\[PROBE\]\s+scanned=(\d+)/(\d+)\s+no_en=(\d+)\s+has_en=(\d+)")
 DONE_SUMMARY_RE = re.compile(r"\[DONE\]\s+done=(\d+)\s+skipped=(\d+)\s+errors=(\d+)")
 
 
@@ -147,15 +148,27 @@ def launch_studio(
         value="<div style='background:#0E1525;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;color:#CBD5E1;font-family:monospace;font-size:12px;'>Ready. Click Start / Resume GPU Studio to begin generating English WebVTT tracks.</div>"
     )
 
+    has_gpu = "CPU Mode" not in gpu_label
     mode_dd = widgets.Dropdown(
         options=[
-            ("Large-v3 Translate (Recommended Quality)", "large-v3-translate"),
-            ("Medium Translate (Faster CPU/GPU)", "medium-translate"),
+            ("Large-v3 Translate (Best on GPU)", "large-v3-translate"),
+            ("Medium Translate (Fastest on CPU / Good GPU)", "medium-translate"),
             ("Large-v3 + NLLB-1.3B (2-Stage)", "large-v3-nllb"),
             ("Turbo + NLLB-1.3B (Fastest 2-Stage)", "turbo-nllb"),
         ],
-        value="large-v3-translate",
+        value="large-v3-translate" if has_gpu else "medium-translate",
         description="Engine:",
+        style={"description_width": "120px"},
+        layout=widgets.Layout(width="420px"),
+    )
+    priority_dd = widgets.Dropdown(
+        options=[
+            ("1st: Missing EN Sub -> Then All (Recommended)", "missing-first"),
+            ("Only Dramas Without EN Sub", "missing-only"),
+            ("All by Popularity (Hot Desc)", "hot-all"),
+        ],
+        value="missing-first",
+        description="Priority:",
         style={"description_width": "120px"},
         layout=widgets.Layout(width="420px"),
     )
@@ -241,6 +254,7 @@ def launch_studio(
         "skipped": 0,
         "total_sec": 0.0,
         "last_ep": "-",
+        "probe_summary": "-",
         "status": "IDLE",
     }
 
@@ -293,12 +307,14 @@ def launch_studio(
             status_val = state["status"]
             skipped_val = state["skipped"]
             last_ep_val = state["last_ep"]
+            probe_val = state["probe_summary"]
             lines_tail = list(state["lines"][-120:])
         live_metrics_html.value = (
             "<div style='background:#0E1525;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;"
             "color:#E2E8F0;font-family:monospace;font-size:12px;'>"
             f"State: <b>{html.escape(status_val)}</b> &nbsp;|&nbsp; "
             f"Done: <b>{done}</b> &nbsp;|&nbsp; Skipped: <b>{skipped_val}</b> &nbsp;|&nbsp; "
+            f"Sub Scan: <b>{html.escape(probe_val)}</b> &nbsp;|&nbsp; "
             f"Last: <b>{html.escape(last_ep_val)}</b> &nbsp;|&nbsp; "
             f"Avg: <b>{avg_s:.1f}s/ep</b> (~<b>{rate:.0f} eps/hr</b>)"
             "</div>"
@@ -350,6 +366,8 @@ def launch_studio(
             "auto" if "CPU" not in gpu_label else "cpu",
             "--mode",
             str(mode_dd.value),
+            "--priority-mode",
+            str(priority_dd.value),
             "--out-dir",
             out_dir_in.value.strip() or default_out_dir,
             "--pack-dir",
@@ -412,10 +430,14 @@ def launch_studio(
                             if ms:
                                 state["skipped"] = int(ms.group(2))
                             else:
-                                md = DONE_SUMMARY_RE.search(line)
-                                if md:
-                                    state["done"] = int(md.group(1))
-                                    state["skipped"] = int(md.group(2))
+                                mp = PROBE_LINE_RE.search(line)
+                                if mp:
+                                    state["probe_summary"] = f"{mp.group(1)}/{mp.group(2)} (noEN:{mp.group(3)} hasEN:{mp.group(4)})"
+                                else:
+                                    md = DONE_SUMMARY_RE.search(line)
+                                    if md:
+                                        state["done"] = int(md.group(1))
+                                        state["skipped"] = int(md.group(2))
                     now = time.time()
                     if now - last_ui >= 1.5 or "[PACK]" in line or "[DONE]" in line or "[ERR]" in line:
                         last_ui = now
@@ -478,8 +500,9 @@ def launch_studio(
 
     controls_grid = widgets.VBox(
         [
-            widgets.HBox([mode_dd, series_id_in], layout=widgets.Layout(gap="12px", flex_flow="row wrap")),
-            widgets.HBox([out_dir_in, pack_dir_in], layout=widgets.Layout(gap="12px", flex_flow="row wrap")),
+            widgets.HBox([mode_dd, priority_dd], layout=widgets.Layout(gap="12px", flex_flow="row wrap")),
+            widgets.HBox([series_id_in, out_dir_in], layout=widgets.Layout(gap="12px", flex_flow="row wrap")),
+            widgets.HBox([pack_dir_in], layout=widgets.Layout(gap="12px", flex_flow="row wrap")),
             widgets.HBox(
                 [max_episodes_in, max_eps_drama_in, start_rank_in, pack_every_in],
                 layout=widgets.Layout(gap="8px", flex_flow="row wrap"),
