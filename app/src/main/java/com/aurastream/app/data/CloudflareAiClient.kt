@@ -18,6 +18,12 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
+ * Raised when Cloudflare Workers AI returns daily neuron quota exhaustion (HTTP 429 / 4006)
+ * so the subtitle engine fails over immediately to Firebase AI / Gemini / Groq without retrying.
+ */
+internal class CloudflareQuotaExhaustedException(message: String) : IOException(message)
+
+/**
  * Personal-Edition-only Cloudflare Workers AI client for free closed-caption generation
  * backed by Whisper (`@cf/openai/whisper-large-v3-turbo`) + LLM English subtitle translation.
  * Public Edition strictly blocks Cloudflare AI and never calls this endpoint.
@@ -32,11 +38,32 @@ internal object CloudflareAiClient {
     private const val TAG = "CloudflareAiClient"
     private const val MAX_ATTEMPTS = 2
     private const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+    private const val QUOTA_COOLDOWN_MS = 15 * 60_000L
 
     @Volatile
     internal var testEndpointOverride: (suspend (ExtractedAudioChunk, String, String) -> String)? = null
 
+    @Volatile
+    private var quotaCooldownUntilMs: Long = 0L
+
     private val workerConcurrencyGate = Semaphore(permits = 1)
+
+    fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < quotaCooldownUntilMs
+
+    internal fun clearCooldownForTesting() {
+        quotaCooldownUntilMs = 0L
+    }
+
+    internal fun isQuotaExhaustedError(statusCode: Int, responseBody: String): Boolean {
+        val lower = responseBody.lowercase(Locale.US)
+        return statusCode == 429 ||
+            "4006" in lower ||
+            "daily free allocation" in lower ||
+            "neurons" in lower ||
+            "quotaexhausted" in lower ||
+            "rate limit" in lower
+    }
 
     private val httpClient: OkHttpClient by lazy {
         AuraApiClient.buildHttpClient(timeoutSec = 60L)
@@ -65,6 +92,11 @@ internal object CloudflareAiClient {
         }
         testEndpointOverride?.let { override ->
             return override(chunk, langHint, contextHint)
+        }
+        if (isCoolingDown()) {
+            throw CloudflareQuotaExhaustedException(
+                "Cloudflare AI daily neuron quota cooling down; failing over immediately."
+            )
         }
         if (chunk.bytes.size < 32) {
             throw IllegalArgumentException("Audio chunk is too small for Cloudflare AI transcription.")
@@ -119,7 +151,13 @@ internal object CloudflareAiClient {
                         return bodyStr
                     }
                     val code = resp.code
-                    val retryable = code == 429 || code >= 500
+                    if (isQuotaExhaustedError(code, bodyStr)) {
+                        quotaCooldownUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
+                        throw CloudflareQuotaExhaustedException(
+                            "Cloudflare AI quota exhausted (HTTP $code): ${bodyStr.take(180)}"
+                        )
+                    }
+                    val retryable = code >= 500
                     lastError = IOException(
                         "Cloudflare AI HTTP $code: ${bodyStr.take(180).ifBlank { resp.message }}"
                     )
@@ -130,6 +168,8 @@ internal object CloudflareAiClient {
             } catch (ce: CancellationException) {
                 call.cancel()
                 throw ce
+            } catch (qe: CloudflareQuotaExhaustedException) {
+                throw qe
             } catch (e: Throwable) {
                 lastError = e
                 Log.w(TAG, "Attempt $attempt/$MAX_ATTEMPTS failed: ${e::class.java.simpleName}: ${e.message}")

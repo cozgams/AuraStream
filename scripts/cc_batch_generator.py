@@ -1069,23 +1069,27 @@ def main() -> None:
                         wav_path = os.path.join(tmp, "audio.wav")
                         extract_wav(stream_url, wav_path, stream_headers)
                         audio_pcm = load_wav_float32(wav_path)
-                        segments_iter, info = model.transcribe(
-                            audio_pcm,
-                            task=whisper_task,
-                            word_timestamps=True,
-                            vad_filter=True,
-                            vad_parameters={
+                        transcribe_kwargs = {
+                            "task": whisper_task,
+                            "word_timestamps": True,
+                            "vad_filter": True,
+                            "vad_parameters": {
                                 "threshold": 0.30,
                                 "min_speech_duration_ms": 180,
                                 "min_silence_duration_ms": 300,
                                 "speech_pad_ms": 180,
                             },
-                            no_speech_threshold=0.85,
-                            log_prob_threshold=-1.2,
-                            compression_ratio_threshold=2.6,
-                            beam_size=5,
-                            condition_on_previous_text=False,
-                        )
+                            "no_speech_threshold": 0.85,
+                            "log_prob_threshold": -1.2,
+                            "compression_ratio_threshold": 2.6,
+                            "beam_size": 5,
+                            "condition_on_previous_text": False,
+                        }
+                        if whisper_task == "translate":
+                            transcribe_kwargs["initial_prompt"] = (
+                                "Natural, idiomatic English closed captions for modern Mandarin short drama dialogue."
+                            )
+                        segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
                         seg_list = list(segments_iter)
                         lang_code = (getattr(info, "language", "") or "").lower()
                         lang_name = LANG_MAP.get(lang_code, lang_code[:24].capitalize() or "Unknown")

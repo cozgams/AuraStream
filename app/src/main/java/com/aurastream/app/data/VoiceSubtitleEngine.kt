@@ -1866,21 +1866,23 @@ object VoiceSubtitleEngine {
             }
 
             // Personal Edition: cascade cleanly across Firebase AI, Cloudflare Workers AI, and Gemini/Groq backup keys.
+            // If Cloudflare AI hit daily neuron quota exhaustion, temporarily demote it behind Firebase & backup keys.
             val hasBackupKeys = GeminiApiKeyPool.hasUsableKeys()
+            val cfCoolingDown = CloudflareAiClient.testEndpointOverride == null && CloudflareAiClient.isCoolingDown()
             val cascade: List<SubtitleEngineBackend> = when {
-                preferCloudflareFirst -> buildList {
+                preferCloudflareFirst && !cfCoolingDown -> buildList {
                     add(SubtitleEngineBackend.CLOUDFLARE_AI)
                     add(SubtitleEngineBackend.FIREBASE)
                     if (hasBackupKeys) add(SubtitleEngineBackend.API_KEY_POOL)
                 }
-                preferApiKeysFirst -> listOf(
-                    SubtitleEngineBackend.API_KEY_POOL,
-                    SubtitleEngineBackend.CLOUDFLARE_AI,
-                    SubtitleEngineBackend.FIREBASE
-                )
+                preferApiKeysFirst -> buildList {
+                    add(SubtitleEngineBackend.API_KEY_POOL)
+                    add(SubtitleEngineBackend.FIREBASE)
+                    if (!cfCoolingDown) add(SubtitleEngineBackend.CLOUDFLARE_AI)
+                }
                 else -> buildList {
                     add(SubtitleEngineBackend.FIREBASE)
-                    add(SubtitleEngineBackend.CLOUDFLARE_AI)
+                    if (!cfCoolingDown || preferCloudflareFirst) add(SubtitleEngineBackend.CLOUDFLARE_AI)
                     if (hasBackupKeys) add(SubtitleEngineBackend.API_KEY_POOL)
                 }
             }

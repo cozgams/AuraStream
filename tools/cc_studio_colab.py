@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 PUBLIC_R2_BASE = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev"
-USER_AGENT = "AuraStream-ColabStudio/0.1.302"
+USER_AGENT = "AuraStream-ColabStudio/0.1.303"
 
 OK_LINE_RE = re.compile(
     r"\[OK\]\s+(\S+)\s+cues=(\d+)\s+lang=([^\s]+)\s+bytes=(\d+)\s+time=([0-9.]+)s.*done=(\d+)\s+skipped=(\d+)"

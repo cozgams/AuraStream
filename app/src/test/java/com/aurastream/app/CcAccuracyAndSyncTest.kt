@@ -5086,5 +5086,36 @@ class CcAccuracyAndSyncTest {
             }
         }
     }
+
+    @Test
+    fun v01303_cloudflareQuotaExhaustedTriggersCooldownAndImmediateCascade() {
+        runBlocking {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            try {
+                GeminiApiKeyPool.resetForTesting(ctx)
+                GeminiApiKeyPool.testEditionOverride = false
+                VoiceSubtitleEngine.resetForTesting()
+                com.aurastream.app.data.CloudflareAiClient.clearCooldownForTesting()
+
+                assertTrue(
+                    com.aurastream.app.data.CloudflareAiClient.isQuotaExhaustedError(
+                        502,
+                        """{"error":"4006: you have used up your daily free allocation of 10,000 neurons"}"""
+                    )
+                )
+                assertTrue(
+                    com.aurastream.app.data.CloudflareAiClient.isQuotaExhaustedError(
+                        429,
+                        """{"quotaExhausted":true}"""
+                    )
+                )
+                assertFalse(com.aurastream.app.data.CloudflareAiClient.isQuotaExhaustedError(500, "internal error"))
+            } finally {
+                com.aurastream.app.data.CloudflareAiClient.clearCooldownForTesting()
+                VoiceSubtitleEngine.resetForTesting()
+                GeminiApiKeyPool.resetForTesting(ctx)
+            }
+        }
+    }
 }
 
