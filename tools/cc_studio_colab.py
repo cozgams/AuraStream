@@ -231,7 +231,7 @@ def launch_studio(
     btn_start = widgets.Button(description="Start / Resume GPU Studio", button_style="success", layout=widgets.Layout(width="220px", height="38px"))
     btn_stop = widgets.Button(description="Stop & Flush to R2", button_style="danger", layout=widgets.Layout(width="170px", height="38px"))
     btn_sync = widgets.Button(description="Sync Series DB & ZIP", button_style="info", layout=widgets.Layout(width="180px", height="38px"))
-    btn_refresh = widgets.Button(description="Refresh R2 Stats", button_style="", layout=widgets.Layout(width="150px", height="38px"))
+    btn_refresh = widgets.Button(description="Refresh Stats & Logs", button_style="", layout=widgets.Layout(width="170px", height="38px"))
 
     inspect_id_in = widgets.Text(
         value="2833_1",
@@ -296,8 +296,30 @@ def launch_studio(
         </div>
         """
 
-    def render_stats_async() -> None:
-        threading.Thread(target=render_stats, daemon=True).start()
+    def schedule_ui_refresh(include_stats: bool = False) -> None:
+        # Colab drops ipywidget comms emitted from secondary Python threads lacking parent_header;
+        # schedule on IPython/Tornado main loop when present, while also supporting Refresh click.
+        try:
+            import asyncio
+
+            loop = main_loop_ref[0]
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(render_console)
+                if include_stats:
+                    loop.call_soon_threadsafe(render_stats_async)
+                return
+        except Exception:
+            pass
+        render_console()
+        if include_stats:
+            render_stats_async()
+
+    try:
+        import asyncio
+
+        main_loop_ref = [asyncio.get_running_loop()]
+    except Exception:
+        main_loop_ref = [None]
 
     def render_console() -> None:
         with state_lock:
@@ -325,6 +347,9 @@ def launch_studio(
             "border:1px solid #1E293B;height:280px;overflow-y:auto;font-size:11.5px;line-height:1.45;'>"
             f"{escaped}</pre>"
         )
+
+    def render_stats_async() -> None:
+        threading.Thread(target=render_stats, daemon=True).start()
 
     def spawn_runner(extra_flags: list) -> None:
         with state_lock:
@@ -409,54 +434,61 @@ def launch_studio(
         with state_lock:
             state["proc"] = proc
 
+        log_file_path = Path("/tmp/aurastream_studio.log")
+
         def reader() -> None:
             last_ui = 0.0
             try:
                 assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip("\r\n")
-                    with state_lock:
-                        state["lines"].append(line)
-                        if len(state["lines"]) > 400:
-                            state["lines"] = state["lines"][-400:]
-                        m = OK_LINE_RE.search(line)
-                        if m:
-                            state["last_ep"] = f"{m.group(1)} ({m.group(2)} cues, {m.group(5)}s)"
-                            state["done"] = int(m.group(6))
-                            state["skipped"] = int(m.group(7))
-                            state["total_sec"] += float(m.group(5))
-                        else:
-                            ms = INIT_SKIP_RE.search(line)
-                            if ms:
-                                state["skipped"] = int(ms.group(2))
+                with log_file_path.open("w", encoding="utf-8", errors="replace") as lf:
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip("\r\n")
+                        lf.write(line + "\n")
+                        lf.flush()
+                        with state_lock:
+                            state["lines"].append(line)
+                            if len(state["lines"]) > 400:
+                                state["lines"] = state["lines"][-400:]
+                            m = OK_LINE_RE.search(line)
+                            if m:
+                                state["last_ep"] = f"{m.group(1)} ({m.group(2)} cues, {m.group(5)}s)"
+                                state["done"] = int(m.group(6))
+                                state["skipped"] = int(m.group(7))
+                                state["total_sec"] += float(m.group(5))
                             else:
-                                mp = PROBE_LINE_RE.search(line)
-                                if mp:
-                                    state["probe_summary"] = f"{mp.group(1)}/{mp.group(2)} (noEN:{mp.group(3)} hasEN:{mp.group(4)})"
+                                ms = INIT_SKIP_RE.search(line)
+                                if ms:
+                                    state["skipped"] = int(ms.group(2))
                                 else:
-                                    md = DONE_SUMMARY_RE.search(line)
-                                    if md:
-                                        state["done"] = int(md.group(1))
-                                        state["skipped"] = int(md.group(2))
-                    now = time.time()
-                    if now - last_ui >= 1.5 or "[PACK]" in line or "[DONE]" in line or "[ERR]" in line:
-                        last_ui = now
-                        render_console()
-                        if "[PACK]" in line or "[DONE]" in line:
-                            render_stats_async()
+                                    mp = PROBE_LINE_RE.search(line)
+                                    if mp:
+                                        state["probe_summary"] = f"{mp.group(1)}/{mp.group(2)} (noEN:{mp.group(3)} hasEN:{mp.group(4)})"
+                                    else:
+                                        md = DONE_SUMMARY_RE.search(line)
+                                        if md:
+                                            state["done"] = int(md.group(1))
+                                            state["skipped"] = int(md.group(2))
+                        now = time.time()
+                        if now - last_ui >= 1.5 or "[PACK]" in line or "[DONE]" in line or "[ERR]" in line:
+                            last_ui = now
+                            schedule_ui_refresh(include_stats=("[PACK]" in line or "[DONE]" in line))
             finally:
                 rc = proc.wait()
                 with state_lock:
                     state["status"] = "FINISHED" if rc == 0 else f"EXITED ({rc})"
                 btn_stop.disabled = False
-                render_console()
-                render_stats_async()
+                schedule_ui_refresh(include_stats=True)
 
         threading.Thread(target=reader, daemon=True).start()
 
     btn_start.on_click(lambda _: spawn_runner([]))
     btn_sync.on_click(lambda _: spawn_runner(["--sync-series-only"]))
-    btn_refresh.on_click(lambda _: render_stats_async())
+
+    def on_refresh(_btn) -> None:
+        render_console()
+        render_stats()
+
+    btn_refresh.on_click(on_refresh)
 
     def on_stop(_btn) -> None:
         with state_lock:
