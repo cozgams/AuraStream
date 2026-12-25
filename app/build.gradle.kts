@@ -67,8 +67,8 @@ android {
         applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 396
-        versionName = "0.1.296"
+        versionCode = 397
+        versionName = "0.1.297"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -98,6 +98,12 @@ android {
         buildConfigField("String", "RELEASE_CERT_SHA256", "\"$releaseCertSha256\"")
     }
 
+    val envKeystorePath = System.getenv("AURASTREAM_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
+    val envKeystoreFile = envKeystorePath?.let { file(it) }?.takeIf { it.exists() && it.isFile }
+    val envStorePass = System.getenv("AURASTREAM_KEYSTORE_PASS")?.trim().orEmpty()
+    val envKeyAlias = System.getenv("AURASTREAM_KEY_ALIAS")?.trim().orEmpty()
+    val envKeyPass = System.getenv("AURASTREAM_KEY_PASS")?.trim()?.takeIf { it.isNotEmpty() } ?: envStorePass
+
     signingConfigs {
         create("debugConfig") {
             val ks = file("${rootDir}/debug.keystore")
@@ -108,13 +114,24 @@ android {
                 keyPassword = "android"
             }
         }
+        if (envKeystoreFile != null && envStorePass.isNotEmpty() && envKeyAlias.isNotEmpty()) {
+            create("envReleaseConfig") {
+                storeFile = envKeystoreFile
+                storePassword = envStorePass
+                keyAlias = envKeyAlias
+                keyPassword = envKeyPass
+            }
+        }
     }
 
     buildTypes {
         debug {
-            val ks = file("${rootDir}/debug.keystore")
-            if (ks.exists()) {
-                signingConfig = signingConfigs.getByName("debugConfig")
+            val envCfg = signingConfigs.findByName("envReleaseConfig")
+            val dbgCfg = signingConfigs.findByName("debugConfig")
+            if (envCfg != null) {
+                signingConfig = envCfg
+            } else if (dbgCfg?.storeFile != null) {
+                signingConfig = dbgCfg
             }
         }
         release {
@@ -124,9 +141,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val ks = file("${rootDir}/debug.keystore")
-            if (ks.exists()) {
-                signingConfig = signingConfigs.getByName("debugConfig")
+            val envCfg = signingConfigs.findByName("envReleaseConfig")
+            val dbgCfg = signingConfigs.findByName("debugConfig")
+            if (envCfg != null) {
+                signingConfig = envCfg
+            } else if (dbgCfg?.storeFile != null) {
+                signingConfig = dbgCfg
             }
         }
     }

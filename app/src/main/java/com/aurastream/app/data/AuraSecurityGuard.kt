@@ -28,8 +28,10 @@ object AuraSecurityGuard {
     const val PUBLIC_PACKAGE_NAME = "com.aurastream.publicapp"
     private val ALLOWED_PACKAGE_NAMES = setOf(PERSONAL_PACKAGE_NAME, PUBLIC_PACKAGE_NAME)
 
-    // Authorized AAA signing certificate SHA-256 fingerprint
+    // Authorized AAA signing certificate SHA-256 fingerprints (permanent release + legacy project cert)
     private const val AUTHORIZED_CERT_SHA256 =
+        "8de316d077b49a84927aa29fdef563ade7064bcef4fb55d099f20644d236689f"
+    private const val LEGACY_AUTHORIZED_CERT_SHA256 =
         "8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1"
 
     private val MASK_A = intArrayOf(
@@ -322,6 +324,7 @@ object AuraSecurityGuard {
             } else {
                 val allowedFingerprints = buildSet {
                     add(AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
+                    add(LEGACY_AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
                     val customSha256 = BuildConfig.RELEASE_CERT_SHA256.trim().lowercase(Locale.US)
                     if (customSha256.length == 64) {
                         add(customSha256)

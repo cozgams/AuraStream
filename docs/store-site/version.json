@@ -1,17 +1,17 @@
 {
-  "tag_name": "v0.1.296",
-  "version": "0.1.296",
-  "name": "AuraStream v0.1.296",
+  "tag_name": "v0.1.297",
+  "version": "0.1.297",
+  "name": "AuraStream v0.1.297",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.296 fixes swallowed CancellationException inside VoiceSubtitleEngine chunk worker retries, adds addOnCanceledListener to AppCheckInit token refreshes, and excludes aura_cloud_cc_backup.xml and aura_builtin_cc_cache.xml from Android cloud backup and device transfer.",
+  "notes": "AuraStream v0.1.297 aligns GitHub signing and Firebase secrets cleanly across CI and release workflows, registers the permanent release SHA-1/SHA-256 in Firebase, removes deprecated secret references, and fixes the CcAccuracyAndSyncTest concurrency race.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.296_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.296/AuraStream_v0.1.296_personal_release.apk",
+      "name": "AuraStream_v0.1.297_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.297/AuraStream_v0.1.297_personal_release.apk",
       "size": 23811556
     },
     {
-      "name": "AuraStream_v0.1.296_public_ads_release.apk",
+      "name": "AuraStream_v0.1.297_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
       "size": 23811580
     }

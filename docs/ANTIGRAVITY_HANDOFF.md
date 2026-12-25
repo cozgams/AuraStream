@@ -6,19 +6,18 @@ Use this document as the single starting point when transferring the AuraStream 
 
 ## 1. Current Verified State
 
-- **Version:** `v0.1.296` (`versionCode = 396`, defined in `app/build.gradle.kts`)
+- **Version:** `v0.1.297` (`versionCode = 397`, defined in `app/build.gradle.kts`)
 - **Packages (strictly two editions):**
   - Personal (Ad-Free): `com.aurastream.app`
   - Public (Ads Enabled — Adsterra/Monetag): `com.aurastream.publicapp`
 - **Build & SDK Baseline:** Kotlin + Jetpack Compose (Material 3) + Media3 ExoPlayer, `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36`
-- **Verification Status (v0.1.296):**
+- **Verification Status (v0.1.297):**
   - Unit tests: `401/401` Personal + `401/401` Public passing (0 failures, 0 errors, 0 skipped)
   - Firestore emulator rules tests: `7/7` passing (`firestore.test.js`, port `8085`)
   - Deployed Firestore rules: synced via `fax.DeployRules`
-  - Release bundle on disk: `AAA/AuraStream_v0.1.296_release.zip` (45,157,616 bytes, `unzip -t` OK)
-  - Signing cert SHA-256: `8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1` (APK Signature Scheme v2 verified, `0` `DebugAppCheckProvider` DEX hits)
+  - Signing cert SHA-256: `8de316d077b49a84927aa29fdef563ade7064bcef4fb55d099f20644d236689f` (APK Signature Scheme v2 verified via GitHub Actions `release.yml`, `0` `DebugAppCheckProvider` DEX hits)
 - **GitHub Repository:** `https://github.com/cozgams/AuraStream` (PUBLIC — strict zero-secret policy)
-- **Latest Release Tag:** `https://github.com/cozgams/AuraStream/releases/tag/v0.1.296`
+- **Latest Release Tag:** `https://github.com/cozgams/AuraStream/releases/tag/v0.1.297`
 
 ## 2. Mandatory Project Rules (from `GEMINI.md`)
 

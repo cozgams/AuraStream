@@ -14,10 +14,10 @@ This App Created by AAA. All rights reserved.
 
 | Secret Name | Category | Used In | Format & Notes |
 | --- | --- | --- | --- |
-| `AURASTREAM_KEYSTORE_BASE64` | Signing | `release.yml` | Base64-encoded permanent Android release keystore (single line or wrapped; workflow strips whitespace). |
-| `AURASTREAM_KEYSTORE_PASS` | Signing | `release.yml` | Password for the keystore file above. |
-| `AURASTREAM_KEY_ALIAS` | Signing | `release.yml` | Alias of the release signing key inside the keystore. |
-| `AURASTREAM_KEY_PASS` | Signing | `release.yml` | Key password for the alias (falls back to `AURASTREAM_KEYSTORE_PASS` if empty). |
+| `AURASTREAM_KEYSTORE_BASE64` | Signing | `release.yml`, `ci.yml` | Base64-encoded permanent Android release keystore (single line or wrapped; workflow strips whitespace). |
+| `AURASTREAM_KEYSTORE_PASS` | Signing | `release.yml`, `ci.yml` | Password for the keystore file above. |
+| `AURASTREAM_KEY_ALIAS` | Signing | `release.yml`, `ci.yml` | Alias of the release signing key inside the keystore. |
+| `AURASTREAM_KEY_PASS` | Signing | `release.yml`, `ci.yml` | Key password for the alias (falls back to `AURASTREAM_KEYSTORE_PASS` if empty). |
 | `GOOGLE_SERVICES_JSON` | Firebase | `release.yml`, `ci.yml` | Raw JSON contents of `app/google-services.json` (NOT base64). Must include both Android package names. |
 | `R2_UPLOAD_TOKEN` | Release Storage | `release.yml` | Bearer token for `https://aurastream-release-ingest.aaateam2.workers.dev` (`POST /upload/apk`, `POST /upload/release-json`). |
 | `CLOUDFLARE_ACCOUNT_ID` | Website (External) | External only | Reserved for website automation; intentionally NOT wired into `release.yml`. |
@@ -48,7 +48,11 @@ Never wire or fall back to these legacy secret names in any workflow:
 - Public Ads Edition (Adsterra):
   - Package name: `com.aurastream.publicapp`
   - Firebase App ID: `1:123380103176:android:fdbcbbd53d8e60810cb9bd`
-- Project `debug.keystore` (`androiddebugkey`) public certificate fingerprints:
+- Permanent custom release keystore (active in `AURASTREAM_KEYSTORE_BASE64`, stored outside the repo with `0600` permissions):
+  - SHA-1: `4F:F9:C3:E8:8E:B9:04:3A:AD:52:8D:DE:D9:C5:15:E6:D0:9F:5B:79`
+  - SHA-1 (hex): `4ff9c3e88eb9043aad528dded9c515e6d09f5b79`
+  - SHA-256: `8D:E3:16:D0:77:B4:9A:84:92:7A:A2:9F:DE:F5:63:AD:E7:06:4B:CE:F4:FB:55:D0:99:F2:06:44:D2:36:68:9F`
+- Legacy project `debug.keystore` (`androiddebugkey`) public certificate fingerprints (also registered in Firebase):
   - SHA-1: `DB:D4:D8:DC:C5:94:0A:95:71:1D:D1:F6:DB:FD:B0:C3:E1:7D:25:3D`
   - SHA-1 (hex): `dbd4d8dcc5940a95711dd1f6dbfdb0c3e17d253d`
   - SHA-256: `8B:70:CA:41:0A:14:AE:4F:39:42:AC:59:F0:10:BE:7D:80:C8:B2:51:5D:24:E9:48:77:D9:E1:E7:71:CA:A0:A1`

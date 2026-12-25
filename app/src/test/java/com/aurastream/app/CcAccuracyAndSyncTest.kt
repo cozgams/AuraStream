@@ -3910,10 +3910,20 @@ class CcAccuracyAndSyncTest {
             val transcriberCalls = AtomicInteger(0)
             val fgObservedUpdates = AtomicInteger(0)
             var fgSawNonEmptyCues = false
-            VoiceSubtitleEngine.testAudioChunksOverride = { listOf(chunk0, chunk1) }
+            val bgEnteredGeneration = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val fgAttached = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val allowFinish = java.util.concurrent.CountDownLatch(1)
+            VoiceSubtitleEngine.testAudioChunksOverride = {
+                bgEnteredGeneration.complete(Unit)
+                listOf(chunk0, chunk1)
+            }
             VoiceSubtitleEngine.testChunkTranscriberOverride = { chunk ->
                 transcriberCalls.incrementAndGet()
-                Thread.sleep(if (chunk.index == 0) 40L else 120L)
+                if (chunk.index == 0) {
+                    Thread.sleep(40L)
+                } else {
+                    allowFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
                 "Mandarin" to listOf(
                     SubtitleCue(chunk.offsetMs + 200L, chunk.offsetMs + 1_800L, "Line ${chunk.index}")
                 )
@@ -3929,7 +3939,7 @@ class CcAccuracyAndSyncTest {
                     isForegroundPriority = false
                 )
             }
-            delay(25L)
+            bgEnteredGeneration.await()
             val jobFg = async {
                 VoiceSubtitleEngine.generateEpisodeSubtitles(
                     context = ctx,
@@ -3940,13 +3950,15 @@ class CcAccuracyAndSyncTest {
                     isForegroundPriority = true
                 ) { track ->
                     fgObservedUpdates.incrementAndGet()
+                    fgAttached.complete(Unit)
                     if (track.cues.isNotEmpty()) {
                         fgSawNonEmptyCues = true
                     }
                 }
             }
-            delay(20L)
+            fgAttached.await()
             assertTrue("Foreground generation count should be active while running", VoiceSubtitleEngine.isForegroundCcActive())
+            allowFinish.countDown()
             val bgTrack = jobBg.await()
             val fgTrack = jobFg.await()
             assertFalse("Foreground count must cleanly decrement to zero after completion", VoiceSubtitleEngine.isForegroundCcActive())

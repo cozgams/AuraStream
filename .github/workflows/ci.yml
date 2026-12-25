@@ -55,10 +55,21 @@ jobs:
           gradle-version: "9.3.1"
 
       - name: Prepare signing keystore
+        env:
+          AURASTREAM_KEYSTORE_BASE64: ${{ secrets.AURASTREAM_KEYSTORE_BASE64 }}
+          AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
+          AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
+          AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          if [ -f "debug.keystore.base64" ]; then
+          if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ] && [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ]; then
+            CI_KS="${RUNNER_TEMP}/ci.keystore"
+            printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$CI_KS"
+            chmod 600 "$CI_KS"
+            echo "AURASTREAM_KEYSTORE=$CI_KS" >> "$GITHUB_ENV"
+            echo "Configured permanent keystore for CI from AURASTREAM_KEYSTORE_BASE64 (alias=${AURASTREAM_KEY_ALIAS})."
+          elif [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           elif [ ! -f "debug.keystore" ]; then
             keytool -genkeypair -noprompt \
@@ -123,9 +134,17 @@ jobs:
           PY
 
       - name: Run Unit Tests and Assemble Personal Debug APK
+        env:
+          AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
+          AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
+          AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
       - name: Run Unit Tests and Assemble Public Debug APK
+        env:
+          AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
+          AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
+          AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PaurastreamEdition=public --no-daemon
 
       - name: Clean up temporary credentials
@@ -133,7 +152,7 @@ jobs:
         env:
           INJECTED_GS: ${{ steps.firebase_cfg.outputs.injected }}
         run: |
-          rm -f debug.keystore
+          rm -f debug.keystore "${RUNNER_TEMP}/ci.keystore"
           if [ "${INJECTED_GS:-false}" = "true" ]; then
             rm -f app/google-services.json
           fi
