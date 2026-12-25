@@ -201,6 +201,71 @@ def split_segment_by_words(
     return out
 
 
+def align_translated_segment(seg) -> List[Tuple[int, int, str, Optional[float]]]:
+    """Align Whisper task='translate' segments without mid-word splits.
+
+    Whisper's DTW alignment sometimes pins the first word or subword of a sentence
+    at the end of the preceding silence window while keeping the spoken cluster and
+    segment end timestamp accurate. We keep translated sentences intact, split only
+    at genuine punctuated sentence boundaries, and pull any leading outlier start
+    timestamp forward to the main spoken cluster (never pulling end_s backward).
+    """
+    nsp = getattr(seg, "no_speech_prob", None)
+    words = [w for w in (getattr(seg, "words", None) or []) if getattr(w, "word", "")]
+    if not words:
+        return [(int(seg.start * 1000), int(seg.end * 1000), str(seg.text or ""), nsp)]
+
+    sent_punct = (".", "?", "!")
+    groups = []
+    cur = []
+    for w in words:
+        if cur:
+            prev_w = cur[-1]
+            gap = float(w.start) - float(prev_w.end)
+            prev_txt = str(prev_w.word or "").rstrip()
+            w_raw = str(w.word or "")
+            if (
+                gap >= 1.1
+                and len(cur) >= 3
+                and bool(prev_txt)
+                and prev_txt.endswith(sent_punct)
+                and bool(w_raw)
+                and w_raw[0].isspace()
+            ):
+                groups.append(cur)
+                cur = []
+        cur.append(w)
+    if cur:
+        groups.append(cur)
+
+    out: List[Tuple[int, int, str, Optional[float]]] = []
+    for grp in groups:
+        txt = "".join(str(w.word or "") for w in grp).strip()
+        if not txt:
+            continue
+        anchor_idx = 0
+        for i in range(1, len(grp)):
+            gap = float(grp[i].start) - float(grp[i - 1].end)
+            w_raw = str(grp[i].word or "")
+            if gap >= 1.1 and (i <= 3 or (bool(w_raw) and not w_raw[0].isspace())):
+                anchor_idx = i
+
+        end_s = float(grp[-1].end) + 0.15
+        if anchor_idx > 0:
+            start_s = max(float(grp[0].start), float(grp[anchor_idx].start) - min(0.35 * anchor_idx, 0.85))
+        else:
+            start_s = float(grp[0].start)
+
+        max_dur_s = max(3.5, min(7.0, len(txt) * 0.13))
+        if end_s - start_s > max_dur_s:
+            start_s = max(start_s, end_s - max_dur_s)
+
+        start_ms = max(0, int(start_s * 1000))
+        end_ms = max(start_ms + 250, int(end_s * 1000))
+        out.append((start_ms, end_ms, txt, nsp))
+    return out
+
+
 def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List[Tuple[int, int, str]]:
     cleaned: List[Tuple[int, int, str]] = []
     for start_ms, end_ms, text, no_speech_prob in raw_cues:
@@ -211,7 +276,9 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
             continue
         max_allowed_ms = max(4500, min(7500, len(t) * 160))
         start_clamped = max(0, int(start_ms))
-        end_clamped = min(int(end_ms), start_clamped + max_allowed_ms)
+        end_clamped = int(end_ms)
+        if end_clamped - start_clamped > max_allowed_ms:
+            start_clamped = max(start_clamped, end_clamped - max_allowed_ms)
         if end_clamped <= start_clamped:
             continue
         cleaned.append((start_clamped, end_clamped, t))
@@ -927,7 +994,7 @@ def main() -> None:
                         else:
                             raw_cues = []
                             for s in seg_list:
-                                raw_cues.extend(split_segment_by_words(s, is_cjk=False))
+                                raw_cues.extend(align_translated_segment(s))
 
                     cues = sanitize_cues(raw_cues)
                     if not cues:
