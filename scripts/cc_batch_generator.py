@@ -963,7 +963,7 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         try:
-            subprocess.run(cmd, check=True, timeout=75)
+            subprocess.run(cmd, check=True, timeout=120)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
                 return
             raise RuntimeError("Extracted audio WAV is empty or too short")
@@ -1482,7 +1482,10 @@ def main() -> None:
         whisper_task = "translate"
         nllb_bundle = None
 
-    model = WhisperModel(whisper_model_name, device=device, compute_type=compute_type)
+    whisper_kwargs = {"device": device, "compute_type": compute_type}
+    if device == "cpu":
+        whisper_kwargs["cpu_threads"] = max(1, min(4, os.cpu_count() or 2))
+    model = WhisperModel(whisper_model_name, **whisper_kwargs)
     base = find_working_base()
     print(f"[INIT] upstream={base}")
 

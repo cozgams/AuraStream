@@ -321,7 +321,9 @@ def launch_studio(
     except Exception:
         main_loop_ref = [None]
 
-    def render_console() -> None:
+    refresh_seq = [0]
+
+    def render_console(force_emit: bool = False) -> None:
         with state_lock:
             done = state["done"]
             avg_s = (state["total_sec"] / done) if done > 0 else 0.0
@@ -331,6 +333,9 @@ def launch_studio(
             last_ep_val = state["last_ep"]
             probe_val = state["probe_summary"]
             lines_tail = list(state["lines"][-120:])
+        if force_emit:
+            refresh_seq[0] += 1
+        nonce_tag = f"<!-- r:{refresh_seq[0]} -->"
         live_metrics_html.value = (
             "<div style='background:#0E1525;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;"
             "color:#E2E8F0;font-family:monospace;font-size:12px;'>"
@@ -339,13 +344,13 @@ def launch_studio(
             f"Sub Scan: <b>{html.escape(probe_val)}</b> &nbsp;|&nbsp; "
             f"Last: <b>{html.escape(last_ep_val)}</b> &nbsp;|&nbsp; "
             f"Avg: <b>{avg_s:.1f}s/ep</b> (~<b>{rate:.0f} eps/hr</b>)"
-            "</div>"
+            f"</div>{nonce_tag}"
         )
         escaped = "\n".join(html.escape(ln) for ln in lines_tail)
         log_area.value = (
             "<pre style='background:#050811;color:#CBD5E1;padding:12px;border-radius:10px;"
             "border:1px solid #1E293B;height:280px;overflow-y:auto;font-size:11.5px;line-height:1.45;'>"
-            f"{escaped}</pre>"
+            f"{escaped}</pre>{nonce_tag}"
         )
 
     def render_stats_async() -> None:
@@ -386,6 +391,7 @@ def launch_studio(
 
         cmd = [
             sys.executable,
+            "-u",
             str(script_path),
             "--device",
             "auto" if "CPU" not in gpu_label else "cpu",
@@ -393,6 +399,8 @@ def launch_studio(
             str(mode_dd.value),
             "--priority-mode",
             str(priority_dd.value),
+            "--probe-workers",
+            "2" if "CPU Mode" in gpu_label else "6",
             "--out-dir",
             out_dir_in.value.strip() or default_out_dir,
             "--pack-dir",
@@ -494,7 +502,7 @@ def launch_studio(
     btn_sync.on_click(lambda _: spawn_runner(["--sync-series-only"]))
 
     def on_refresh(_btn) -> None:
-        render_console()
+        render_console(force_emit=True)
         render_stats()
 
     btn_refresh.on_click(on_refresh)
