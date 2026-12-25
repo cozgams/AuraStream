@@ -22,11 +22,13 @@ from pathlib import Path
 from typing import Optional
 
 PUBLIC_R2_BASE = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev"
-USER_AGENT = "AuraStream-ColabStudio/0.1.303"
+USER_AGENT = "AuraStream-ColabStudio/0.1.304"
 
 OK_LINE_RE = re.compile(
     r"\[OK\]\s+(\S+)\s+cues=(\d+)\s+lang=([^\s]+)\s+bytes=(\d+)\s+time=([0-9.]+)s.*done=(\d+)\s+skipped=(\d+)"
 )
+INIT_SKIP_RE = re.compile(r"\[INIT\]\s+existing_r2=(\d+)\s+total_skip=(\d+)")
+DONE_SUMMARY_RE = re.compile(r"\[DONE\]\s+done=(\d+)\s+skipped=(\d+)\s+errors=(\d+)")
 
 
 def _http_get_text(url: str, timeout: int = 12) -> Optional[str]:
@@ -68,8 +70,10 @@ def _fetch_r2_stats() -> dict:
     stats = {
         "series": 0,
         "episodes": 0,
+        "index_episodes": 0,
         "pack_kb": 0.0,
         "updated": "Not synced yet",
+        "drift": False,
     }
     if manifest_raw:
         try:
@@ -82,8 +86,12 @@ def _fetch_r2_stats() -> dict:
     if index_raw:
         try:
             idx = json.loads(index_raw)
+            idx_eps = int(idx.get("totalEpisodes") or len(idx.get("ids") or []))
+            stats["index_episodes"] = idx_eps
             if stats["episodes"] == 0:
-                stats["episodes"] = int(idx.get("totalEpisodes") or len(idx.get("ids") or []))
+                stats["episodes"] = idx_eps
+            elif idx_eps > 0 and idx_eps != stats["episodes"]:
+                stats["drift"] = True
             stats["pack_kb"] = round(int(idx.get("packBytes") or 0) / 1024.0, 1)
             if stats["updated"] == "Not synced yet":
                 stats["updated"] = str(idx.get("updatedAt") or stats["updated"])
@@ -225,6 +233,7 @@ def launch_studio(
         value="<pre style='background:#050811;color:#94A3B8;padding:12px;border-radius:10px;border:1px solid #1E293B;height:280px;overflow-y:auto;font-size:11.5px;line-height:1.45;'>Studio console idle.</pre>"
     )
 
+    state_lock = threading.Lock()
     state = {
         "proc": None,
         "lines": [],
@@ -235,8 +244,19 @@ def launch_studio(
         "status": "IDLE",
     }
 
+    def on_token_change(change) -> None:
+        if str(change.get("new") or "").strip():
+            upload_r2_chk.value = True
+
+    token_in.observe(on_token_change, names="value")
+
     def render_stats() -> None:
         st = _fetch_r2_stats()
+        drift_badge = (
+            f" &nbsp;<span style='color:#FBBF24;'>(index={st['index_episodes']})</span>"
+            if st.get("drift")
+            else ""
+        )
         stats_html.value = f"""
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-family:system-ui,-apple-system,sans-serif;">
           <div style="flex:1;min-width:140px;background:#0F172A;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;">
@@ -245,7 +265,7 @@ def launch_studio(
           </div>
           <div style="flex:1;min-width:140px;background:#0F172A;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;">
             <div style="font-size:11px;color:#94A3B8;">Episodes in R2</div>
-            <div style="font-size:20px;font-weight:700;color:#38BDF8;">{st['episodes']}</div>
+            <div style="font-size:20px;font-weight:700;color:#38BDF8;">{st['episodes']}{drift_badge}</div>
           </div>
           <div style="flex:1;min-width:140px;background:#0F172A;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;">
             <div style="font-size:11px;color:#94A3B8;">Offline ZIP Pack</div>
@@ -262,20 +282,28 @@ def launch_studio(
         </div>
         """
 
+    def render_stats_async() -> None:
+        threading.Thread(target=render_stats, daemon=True).start()
+
     def render_console() -> None:
-        done = state["done"]
-        avg_s = (state["total_sec"] / done) if done > 0 else 0.0
-        rate = (3600.0 / avg_s) if avg_s > 0 else 0.0
+        with state_lock:
+            done = state["done"]
+            avg_s = (state["total_sec"] / done) if done > 0 else 0.0
+            rate = (3600.0 / avg_s) if avg_s > 0 else 0.0
+            status_val = state["status"]
+            skipped_val = state["skipped"]
+            last_ep_val = state["last_ep"]
+            lines_tail = list(state["lines"][-120:])
         live_metrics_html.value = (
             "<div style='background:#0E1525;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;"
             "color:#E2E8F0;font-family:monospace;font-size:12px;'>"
-            f"State: <b>{html.escape(state['status'])}</b> &nbsp;|&nbsp; "
-            f"Done: <b>{done}</b> &nbsp;|&nbsp; Skipped: <b>{state['skipped']}</b> &nbsp;|&nbsp; "
-            f"Last: <b>{html.escape(state['last_ep'])}</b> &nbsp;|&nbsp; "
+            f"State: <b>{html.escape(status_val)}</b> &nbsp;|&nbsp; "
+            f"Done: <b>{done}</b> &nbsp;|&nbsp; Skipped: <b>{skipped_val}</b> &nbsp;|&nbsp; "
+            f"Last: <b>{html.escape(last_ep_val)}</b> &nbsp;|&nbsp; "
             f"Avg: <b>{avg_s:.1f}s/ep</b> (~<b>{rate:.0f} eps/hr</b>)"
             "</div>"
         )
-        escaped = "\n".join(html.escape(ln) for ln in state["lines"][-120:])
+        escaped = "\n".join(html.escape(ln) for ln in lines_tail)
         log_area.value = (
             "<pre style='background:#050811;color:#CBD5E1;padding:12px;border-radius:10px;"
             "border:1px solid #1E293B;height:280px;overflow-y:auto;font-size:11.5px;line-height:1.45;'>"
@@ -283,14 +311,20 @@ def launch_studio(
         )
 
     def spawn_runner(extra_flags: list) -> None:
-        if state["proc"] is not None and state["proc"].poll() is None:
-            state["lines"].append("[STUDIO] A job is already running. Click Stop & Flush first.")
+        with state_lock:
+            if state["proc"] is not None and state["proc"].poll() is None:
+                state["lines"].append("[STUDIO] A job is already running. Click Stop & Flush first.")
+                render_needed = True
+            else:
+                render_needed = False
+        if render_needed:
             render_console()
             return
 
         script_path = Path(repo_dir) / "scripts" / "cc_batch_generator.py"
         if not script_path.is_file():
-            state["lines"].append(f"[STUDIO_ERR] Script not found: {script_path}")
+            with state_lock:
+                state["lines"].append(f"[STUDIO_ERR] Script not found: {script_path}")
             render_console()
             return
 
@@ -300,9 +334,11 @@ def launch_studio(
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
         tok = token_in.value.strip() or _resolve_colab_secret("CC_UPLOAD_TOKEN")
-        if upload_r2_chk.value or "--sync-series-only" in extra_flags:
+        want_upload = bool(upload_r2_chk.value or tok or "--sync-series-only" in extra_flags)
+        if want_upload:
             if not tok:
-                state["lines"].append("[STUDIO_ERR] CC_UPLOAD_TOKEN missing. Add it in Colab Secrets or the Upload Token box.")
+                with state_lock:
+                    state["lines"].append("[STUDIO_ERR] CC_UPLOAD_TOKEN missing. Add it in Colab Secrets or the Upload Token box.")
                 render_console()
                 return
             env["CC_UPLOAD_TOKEN"] = tok
@@ -311,7 +347,7 @@ def launch_studio(
             sys.executable,
             str(script_path),
             "--device",
-            "cuda" if "CPU" not in gpu_label else "cpu",
+            "auto" if "CPU" not in gpu_label else "cpu",
             "--mode",
             str(mode_dd.value),
             "--out-dir",
@@ -329,16 +365,18 @@ def launch_studio(
         ]
         if series_id_in.value.strip():
             cmd.extend(["--series-id", series_id_in.value.strip()])
-        if upload_r2_chk.value:
+        if want_upload and "--sync-series-only" not in extra_flags:
             cmd.append("--upload-r2")
         cmd.extend(extra_flags)
 
-        state["lines"] = ["[STUDIO] Starting AuraStream GPU CC pipeline..."]
-        state["done"] = 0
-        state["skipped"] = 0
-        state["total_sec"] = 0.0
-        state["last_ep"] = "-"
-        state["status"] = "RUNNING"
+        with state_lock:
+            state["lines"] = ["[STUDIO] Starting AuraStream GPU CC pipeline..."]
+            state["done"] = 0
+            state["skipped"] = 0
+            state["total_sec"] = 0.0
+            state["last_ep"] = "-"
+            state["status"] = "RUNNING"
+        btn_stop.disabled = False
         render_console()
 
         proc = subprocess.Popen(
@@ -348,8 +386,10 @@ def launch_studio(
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
-        state["proc"] = proc
+        with state_lock:
+            state["proc"] = proc
 
         def reader() -> None:
             last_ui = 0.0
@@ -357,43 +397,62 @@ def launch_studio(
                 assert proc.stdout is not None
                 for raw_line in proc.stdout:
                     line = raw_line.rstrip("\r\n")
-                    state["lines"].append(line)
-                    m = OK_LINE_RE.search(line)
-                    if m:
-                        state["last_ep"] = f"{m.group(1)} ({m.group(2)} cues, {m.group(5)}s)"
-                        state["done"] = int(m.group(6))
-                        state["skipped"] = int(m.group(7))
-                        state["total_sec"] += float(m.group(5))
+                    with state_lock:
+                        state["lines"].append(line)
+                        if len(state["lines"]) > 400:
+                            state["lines"] = state["lines"][-400:]
+                        m = OK_LINE_RE.search(line)
+                        if m:
+                            state["last_ep"] = f"{m.group(1)} ({m.group(2)} cues, {m.group(5)}s)"
+                            state["done"] = int(m.group(6))
+                            state["skipped"] = int(m.group(7))
+                            state["total_sec"] += float(m.group(5))
+                        else:
+                            ms = INIT_SKIP_RE.search(line)
+                            if ms:
+                                state["skipped"] = int(ms.group(2))
+                            else:
+                                md = DONE_SUMMARY_RE.search(line)
+                                if md:
+                                    state["done"] = int(md.group(1))
+                                    state["skipped"] = int(md.group(2))
                     now = time.time()
                     if now - last_ui >= 1.5 or "[PACK]" in line or "[DONE]" in line or "[ERR]" in line:
                         last_ui = now
                         render_console()
                         if "[PACK]" in line or "[DONE]" in line:
-                            render_stats()
+                            render_stats_async()
             finally:
                 rc = proc.wait()
-                state["status"] = "FINISHED" if rc == 0 else f"EXITED ({rc})"
+                with state_lock:
+                    state["status"] = "FINISHED" if rc == 0 else f"EXITED ({rc})"
+                btn_stop.disabled = False
                 render_console()
-                render_stats()
+                render_stats_async()
 
         threading.Thread(target=reader, daemon=True).start()
 
     btn_start.on_click(lambda _: spawn_runner([]))
     btn_sync.on_click(lambda _: spawn_runner(["--sync-series-only"]))
-    btn_refresh.on_click(lambda _: render_stats())
+    btn_refresh.on_click(lambda _: render_stats_async())
 
     def on_stop(_btn) -> None:
-        proc = state["proc"]
+        with state_lock:
+            proc = state["proc"]
+            already_flushing = state["status"] == "FLUSHING"
+        if already_flushing:
+            return
         if proc is not None and proc.poll() is None:
-            state["lines"].append("[STUDIO] Sending clean interrupt so pending uploads & ZIP pack flush to R2...")
-            state["status"] = "FLUSHING"
+            btn_stop.disabled = True
+            with state_lock:
+                state["lines"].append("[STUDIO] Sending clean interrupt so pending uploads & ZIP pack flush to R2...")
+                state["status"] = "FLUSHING"
             render_console()
             proc.send_signal(signal.SIGINT)
         else:
-            state["lines"].append("[STUDIO] No active job running.")
+            with state_lock:
+                state["lines"].append("[STUDIO] No active job running.")
             render_console()
-
-    btn_stop.on_click(on_stop)
 
     def on_inspect(_btn) -> None:
         doc_id = inspect_id_in.value.strip()

@@ -127,7 +127,25 @@ private fun resolveProfileKnownCards(uiState: AuraUiState): List<VideoCard> {
             isFinished = rem.isFinished
         )
     }
-    return (uiState.knownVideos.values + uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + histCards + offlineCards + reminderCards)
+    val detailCards = uiState.detailCache.values.map { detail ->
+        val resolvedEps = maxOf(detail.episodeCount, detail.episodes.size, 1)
+        VideoCard(
+            id = detail.id,
+            title = detail.title.ifBlank { "Drama #${detail.id}" },
+            cover = detail.cover,
+            description = detail.description,
+            score = detail.score,
+            episodeCount = resolvedEps,
+            totalEpisodes = maxOf(detail.totalEpisodes, resolvedEps),
+            isFinished = detail.isFinished,
+            tags = detail.tags,
+            likeCount = detail.likeCount,
+            collectCount = detail.collectCount,
+            commentCount = detail.commentCount,
+            hot = detail.hotCount
+        )
+    }
+    return (uiState.knownVideos.values + uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + histCards + offlineCards + reminderCards + detailCards)
         .distinctBy { it.id }
 }
 
@@ -2591,7 +2609,8 @@ fun ProfileCollectionDetailScreen(
         uiState.animeDramas,
         uiState.history,
         uiState.offlineEpisodes,
-        uiState.episodeReminders
+        uiState.episodeReminders,
+        uiState.detailCache
     ) {
         if (section == "favorites" || section == "watch_later" || customCollectionId != null) {
             resolveProfileKnownCards(uiState)
@@ -2620,7 +2639,7 @@ fun ProfileCollectionDetailScreen(
             .filter { it > 0 && it !in knownIds }
             .take(12)
             .forEach { vid ->
-                viewModel.ensureVideoDetailLoaded(vid, 1, forceRefreshPlay = false)
+                viewModel.ensureVideoCoverMetadata(vid)
             }
     }
     val totalNewReminderEps = remember(uiState.episodeReminders) {

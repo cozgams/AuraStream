@@ -146,8 +146,10 @@ object OfflineMediaPipeline {
 
     fun recordRateLimitBackoff(durationMs: Long = DEFAULT_RATE_LIMIT_BACKOFF_MS) {
         val targetUntil = System.currentTimeMillis() + durationMs.coerceIn(5_000L, 60_000L)
-        if (targetUntil > rateLimitBackoffUntilMs) {
-            rateLimitBackoffUntilMs = targetUntil
+        synchronized(queueLock) {
+            if (targetUntil > rateLimitBackoffUntilMs) {
+                rateLimitBackoffUntilMs = targetUntil
+            }
         }
         notifySchedulerStateChanged()
     }
@@ -534,7 +536,7 @@ object OfflineMediaPipeline {
 
     private fun pumpCcScheduler() {
         val ctx = lastAppContext
-        val toLaunch = mutableListOf<PendingOfflineCcTask>()
+        val toStart = mutableListOf<Job>()
         var wakeDelayMs: Long? = null
 
         synchronized(queueLock) {
@@ -558,17 +560,17 @@ object OfflineMediaPipeline {
             if (targetWorkers > 0 && pendingCcTasks.isNotEmpty() && inFlightCcJobs.size < targetWorkers) {
                 val sorted = sortPendingTasksLocked()
                 for (task in sorted) {
-                    if (inFlightCcJobs.size + toLaunch.size >= targetWorkers) break
+                    if (inFlightCcJobs.size >= targetWorkers) break
                     if (inFlightCcJobs[task.key]?.isActive == true) {
                         pendingCcTasks.remove(task.key)
                         continue
                     }
                     pendingCcTasks.remove(task.key)
-                    toLaunch.add(task)
+                    createRegisteredCcJobLocked(task, ctx)?.let { toStart.add(it) }
                 }
             }
 
-            if (!paused && pendingCcTasks.isNotEmpty() && toLaunch.isEmpty()) {
+            if (!paused && pendingCcTasks.isNotEmpty() && toStart.isEmpty()) {
                 wakeDelayMs = when {
                     foregroundActive -> FOREGROUND_YIELD_POLL_MS
                     throttling -> (rateLimitBackoffUntilMs - now).coerceIn(1_000L, 26_000L)
@@ -577,9 +579,7 @@ object OfflineMediaPipeline {
             }
         }
 
-        toLaunch.forEach { task ->
-            launchCcWorker(task, ctx)
-        }
+        toStart.forEach { it.start() }
         refreshActiveCcKeysAndNotification(ctx)
 
         schedulerWakeJob?.cancel()
@@ -591,8 +591,8 @@ object OfflineMediaPipeline {
         }
     }
 
-    private fun launchCcWorker(task: PendingOfflineCcTask, context: Context?) {
-        val appCtx = context ?: lastAppContext ?: return
+    private fun createRegisteredCcJobLocked(task: PendingOfflineCcTask, context: Context?): Job? {
+        val appCtx = context ?: lastAppContext ?: return null
         val key = task.key
         lateinit var job: Job
         job = ccScope.launch(start = CoroutineStart.LAZY) {
@@ -716,16 +716,16 @@ object OfflineMediaPipeline {
         val prev = inFlightCcJobs.putIfAbsent(key, job)
         if (prev != null && prev.isActive) {
             job.cancel()
-        } else {
-            if (prev != null) {
-                inFlightCcJobs.remove(key, prev)
-                if (inFlightCcJobs.putIfAbsent(key, job) != null) {
-                    job.cancel()
-                    return
-                }
-            }
-            job.start()
+            return null
         }
+        if (prev != null) {
+            inFlightCcJobs.remove(key, prev)
+            if (inFlightCcJobs.putIfAbsent(key, job) != null) {
+                job.cancel()
+                return null
+            }
+        }
+        return job
     }
 
     fun cancelForKeys(keys: Set<String>) {

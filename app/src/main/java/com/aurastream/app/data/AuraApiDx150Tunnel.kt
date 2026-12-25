@@ -254,7 +254,7 @@ internal suspend fun AuraApiClient.tryDx150Call(
 
         executeCancellable(client.newCall(req)) { resp ->
             if (!resp.isSuccessful) {
-                if (resp.code == 401 || resp.code == 403 || resp.code >= 500) {
+                if (resp.code != 429 && (resp.code >= 500 || resp.code in 400..499)) {
                     dxSessions.remove(base, session)
                 }
                 return@executeCancellable null

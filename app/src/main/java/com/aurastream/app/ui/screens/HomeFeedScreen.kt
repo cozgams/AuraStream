@@ -1603,6 +1603,7 @@ fun HomeFeedScreen(
                         }
                     },
                     onOpenApiKeys = {
+                        viewModel.clearApiKeyVerifyError()
                         activeSheet = ActivePlayerSheet.API_KEYS
                     },
                     onOpenCollections = {
@@ -1683,7 +1684,10 @@ fun HomeFeedScreen(
                     onClearCooldowns = { viewModel.clearGeminiApiKeyCooldowns() },
                     onRemoveInvalidKeys = { viewModel.removeInvalidGeminiApiKeys() },
                     onRenameKey = { id, label -> viewModel.renameGeminiApiKey(id, label) },
-                    onDismiss = { activeSheet = ActivePlayerSheet.NONE }
+                    onDismiss = {
+                        viewModel.clearApiKeyVerifyError()
+                        activeSheet = ActivePlayerSheet.NONE
+                    }
                 )
             }
             ActivePlayerSheet.COLLECTIONS -> {

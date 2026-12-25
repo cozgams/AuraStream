@@ -598,7 +598,8 @@ object CloudSubtitleRepository {
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            Log.d(TAG, "Cloud CC lookup skipped for $docId: ${e.message}")
+            currentCoroutineContext().ensureActive()
+            Log.d(TAG, "Cloud CC lookup failed for $docId: ${e.message}")
             null
         }
     }
@@ -671,7 +672,7 @@ object CloudSubtitleRepository {
         languageHint: String,
         offlineEpisodeDir: File?
     ): EpisodeSubtitleTrack? {
-        val normalizedVtt = rawVtt.trimStart()
+        val normalizedVtt = rawVtt.trimStart('\uFEFF').trimStart()
         if (!normalizedVtt.startsWith("WEBVTT") || !isUtf8ByteSizeWithinLimit(normalizedVtt)) {
             return null
         }

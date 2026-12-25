@@ -62,7 +62,12 @@ class AuraViewModel(
     internal fun monotonicClockMs(): Long =
         ((System.nanoTime() - monotonicOriginNs) / 1_000_000L).coerceAtLeast(0L) + 1L
     internal val prefetchingPlayInfoKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val fetchingPlayKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val fetchingDetailIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
     private val fetchingCoverMetaIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+
+    private fun isOnlineRequestsAllowed(state: AuraUiState = _uiState.value): Boolean =
+        !state.offlineOnlyMode && repository.isNetworkAvailable()
     internal val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     private var lastProgressSyncMs = 0L
     private var lastProgressSyncKey = ""
@@ -1137,6 +1142,7 @@ class AuraViewModel(
                         state.history.size +
                         state.offlineEpisodes.size +
                         state.episodeReminders.size +
+                        state.customCollections.sumOf { it.videoIds.size } +
                         32
                 )
                 pinned.addAll(state.favs)
@@ -1145,6 +1151,7 @@ class AuraViewModel(
                 state.offlineEpisodes.forEach { pinned.add(it.videoId) }
                 state.episodeReminders.forEach { pinned.add(it.videoId) }
                 state.homeCatalog.forEach { pinned.add(it.id) }
+                state.customCollections.forEach { col -> col.videoIds.forEach { pinned.add(it) } }
                 val iter = merged.entries.iterator()
                 while (merged.size > maxKnown && iter.hasNext()) {
                     val entry = iter.next()
@@ -1248,7 +1255,7 @@ class AuraViewModel(
         val enrichedCard = snapshot.knownVideos[card.id] ?: card
         val offlineEpsForDrama = snapshot.offlineEpisodes.filter { it.videoId == enrichedCard.id }
         val playableOfflineEps = playableOfflineEpisodesForVideo(enrichedCard.id)
-        if (!repository.isNetworkAvailable() && listContext.size <= 1 && playableOfflineEps.isNotEmpty()) {
+        if (!isOnlineRequestsAllowed(snapshot) && listContext.size <= 1 && playableOfflineEps.isNotEmpty()) {
             openOfflineFolderFeed(enrichedCard, offlineEpsForDrama, safeEp)
             return
         }
@@ -1275,7 +1282,7 @@ class AuraViewModel(
                 )
             )
         }
-        if (!hasVerifiedOffline && repository.isNetworkAvailable()) {
+        if (!hasVerifiedOffline && isOnlineRequestsAllowed(snapshot)) {
             ensureVideoDetailLoaded(enrichedCard.id, safeEp)
         }
         com.aurastream.app.data.AuraAdsManager.onVideoWatchRequested()
@@ -2418,7 +2425,7 @@ class AuraViewModel(
         if (state.ccEnabled) {
             prefetchSubtitleFromLocalOrCloud(video.id, epNum)
         }
-        if (!state.nextEpisodePreload || !repository.isNetworkAvailable()) return
+        if (!state.nextEpisodePreload || !isOnlineRequestsAllowed(state)) return
         val playKey = "${video.id}:$epNum"
         if (video.cover.isNotBlank() && AesImageDecryptor.getCachedBitmap(video.cover) == null) {
             viewModelScope.launch {
@@ -2514,7 +2521,7 @@ class AuraViewModel(
         val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
 
         // Pure local playback for verified downloaded episodes: zero network requests unless explicitly forced.
-        if ((hasVerifiedOffline && !forceRefreshPlay) || !repository.isNetworkAvailable()) {
+        if ((hasVerifiedOffline && !forceRefreshPlay) || !isOnlineRequestsAllowed(snapshot)) {
             if (hasVerifiedOffline) {
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
             }
@@ -2522,83 +2529,107 @@ class AuraViewModel(
         }
 
         // 1. Playback stream resolution runs independently and emits immediately (never waits on detail or comments)
-        if (forceRefreshPlay || snapshot.playInfoCache[playKey] == null) {
+        if ((forceRefreshPlay || snapshot.playInfoCache[playKey] == null) && fetchingPlayKeys.add(playKey)) {
             if (forceRefreshPlay) {
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
             }
             viewModelScope.launch {
-                var thrownErr: String? = null
-                var playInfo: PlayInfo? = try {
-                    api.fetchPlayInfo(videoId, epNum, forceRefresh = forceRefreshPlay)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    thrownErr = t.message
-                    null
-                }
-                if (playInfo == null && (api.lastNetworkError != null || thrownErr != null) && repository.isNetworkAvailable()) {
-                    delay(600)
-                    playInfo = try {
-                        api.fetchPlayInfo(videoId, epNum, forceRefresh = true)
+                try {
+                    var thrownErr: String? = null
+                    var playInfo: PlayInfo? = try {
+                        api.fetchPlayInfo(videoId, epNum, forceRefresh = forceRefreshPlay)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
-                        thrownErr = t.message ?: thrownErr
+                        thrownErr = t.message
                         null
                     }
-                }
-                _uiState.update { state ->
-                    if (playInfo != null) {
-                        state.copy(
-                            playInfoCache = boundedMapPut(state.playInfoCache, playKey, playInfo, maxEntries),
-                            playErrorByKey = state.playErrorByKey - playKey
-                        )
-                    } else {
-                        val existing = state.playInfoCache[playKey]
-                        if (existing != null && !forceRefreshPlay) {
-                            state
-                        } else {
-                            state.copy(
-                                playErrorByKey = state.playErrorByKey + (
-                                    playKey to (api.lastNetworkError ?: thrownErr ?: "No playable stream returned for Episode $epNum")
-                                )
-                            )
+                    if (playInfo == null && (api.lastNetworkError != null || thrownErr != null) && isOnlineRequestsAllowed()) {
+                        delay(600)
+                        playInfo = try {
+                            api.fetchPlayInfo(videoId, epNum, forceRefresh = true)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            thrownErr = t.message ?: thrownErr
+                            null
                         }
                     }
+                    _uiState.update { state ->
+                        if (playInfo != null) {
+                            state.copy(
+                                playInfoCache = boundedMapPut(state.playInfoCache, playKey, playInfo, maxEntries),
+                                playErrorByKey = state.playErrorByKey - playKey
+                            )
+                        } else {
+                            val existing = state.playInfoCache[playKey]
+                            if (existing != null && !forceRefreshPlay) {
+                                state
+                            } else {
+                                state.copy(
+                                    playErrorByKey = state.playErrorByKey + (
+                                        playKey to (api.lastNetworkError ?: thrownErr ?: "No playable stream returned for Episode $epNum")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    fetchingPlayKeys.remove(playKey)
                 }
             }
         }
 
         // 2. Detail metadata loads concurrently to enrich drama cards, episodes, and cached offline metadata
         // (Stream resolution is handled exclusively by Step 1's fetchPlayInfo so authenticated CDN headers are never bypassed)
-        if (snapshot.detailCache[videoId] == null) {
+        if (snapshot.detailCache[videoId] == null && fetchingDetailIds.add(videoId)) {
             viewModelScope.launch {
-                val detail = api.fetchDetail(videoId) ?: return@launch
-                var offlineMetadataUpdated = false
-                _uiState.update { state ->
-                    offlineMetadataUpdated = false
-                    val nextDetail = boundedMapPut(state.detailCache, videoId, detail, maxEntries)
-                    fun enrichCard(existing: VideoCard): VideoCard {
-                        val resolvedEps = maxOf(existing.episodeCount, detail.episodeCount, detail.episodes.size, 1)
-                        val resolvedTotal = maxOf(existing.totalEpisodes, detail.totalEpisodes, resolvedEps)
-                        return existing.copy(
-                            title = detail.title.ifBlank { existing.title },
-                            cover = detail.cover.ifBlank { existing.cover },
-                            description = detail.description.ifBlank { existing.description },
-                            score = if (detail.score > 0.0) detail.score else existing.score,
-                            episodeCount = resolvedEps,
-                            totalEpisodes = resolvedTotal,
-                            isFinished = existing.isFinished || detail.isFinished,
-                            tags = detail.tags.ifEmpty { existing.tags },
-                            likeCount = maxOf(existing.likeCount, detail.likeCount),
-                            collectCount = maxOf(existing.collectCount, detail.collectCount),
-                            commentCount = maxOf(existing.commentCount, detail.commentCount),
-                            hot = maxOf(existing.hot, detail.hotCount)
-                        )
-                    }
-                    val updatedKnown = state.knownVideos[videoId]?.let { existing ->
-                        state.knownVideos + (videoId to enrichCard(existing))
-                    } ?: state.knownVideos
+                try {
+                    val detail = api.fetchDetail(videoId) ?: return@launch
+                    var offlineMetadataUpdated = false
+                    _uiState.update { state ->
+                        offlineMetadataUpdated = false
+                        val nextDetail = boundedMapPut(state.detailCache, videoId, detail, maxEntries)
+                        fun enrichCard(existing: VideoCard): VideoCard {
+                            val resolvedEps = maxOf(existing.episodeCount, detail.episodeCount, detail.episodes.size, 1)
+                            val resolvedTotal = maxOf(existing.totalEpisodes, detail.totalEpisodes, resolvedEps)
+                            return existing.copy(
+                                title = detail.title.ifBlank { existing.title },
+                                cover = detail.cover.ifBlank { existing.cover },
+                                description = detail.description.ifBlank { existing.description },
+                                score = if (detail.score > 0.0) detail.score else existing.score,
+                                episodeCount = resolvedEps,
+                                totalEpisodes = resolvedTotal,
+                                isFinished = existing.isFinished || detail.isFinished,
+                                tags = detail.tags.ifEmpty { existing.tags },
+                                likeCount = maxOf(existing.likeCount, detail.likeCount),
+                                collectCount = maxOf(existing.collectCount, detail.collectCount),
+                                commentCount = maxOf(existing.commentCount, detail.commentCount),
+                                hot = maxOf(existing.hot, detail.hotCount)
+                            )
+                        }
+                        val updatedKnown = state.knownVideos[videoId]?.let { existing ->
+                            state.knownVideos + (videoId to enrichCard(existing))
+                        } ?: run {
+                            val resolvedEps = maxOf(detail.episodeCount, detail.episodes.size, 1)
+                            state.knownVideos + (
+                                videoId to VideoCard(
+                                    id = videoId,
+                                    title = detail.title.ifBlank { "Drama #$videoId" },
+                                    cover = detail.cover,
+                                    description = detail.description,
+                                    score = detail.score,
+                                    episodeCount = resolvedEps,
+                                    totalEpisodes = maxOf(detail.totalEpisodes, resolvedEps),
+                                    isFinished = detail.isFinished,
+                                    tags = detail.tags,
+                                    likeCount = detail.likeCount,
+                                    collectCount = detail.collectCount,
+                                    commentCount = detail.commentCount,
+                                    hot = detail.hotCount
+                                )
+                            )
+                        }
                     val updatedHome = if (state.homeCatalog.any { it.id == videoId }) {
                         state.homeCatalog.map { if (it.id == videoId) enrichCard(it) else it }
                     } else {
@@ -2673,6 +2704,9 @@ class AuraViewModel(
                         notifyIfNew = true
                     )
                 }
+                } finally {
+                    fetchingDetailIds.remove(videoId)
+                }
             }
         }
 
@@ -2694,7 +2728,7 @@ class AuraViewModel(
      * during offline episode playback while online.
      */
     fun loadDramaSheetsMetadataIfOnline(videoId: Int, epNum: Int) {
-        if (videoId <= 0 || !repository.isNetworkAvailable()) return
+        if (videoId <= 0 || !isOnlineRequestsAllowed()) return
         val snap = _uiState.value
         val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
         if (snap.detailCache[videoId] == null) {
@@ -2719,7 +2753,7 @@ class AuraViewModel(
     fun ensureVideoCoverMetadata(videoId: Int) {
         if (videoId <= 0) return
         if (_uiState.value.detailCache[videoId] != null) return
-        if (!repository.isNetworkAvailable()) return
+        if (!isOnlineRequestsAllowed()) return
         if (!fetchingCoverMetaIds.add(videoId)) return
         val maxEntries = DeviceMemoryProfile.current().maxVideoCacheEntries
         viewModelScope.launch {
@@ -2769,7 +2803,26 @@ class AuraViewModel(
                                 isFinished = existing.isFinished || detail.isFinished
                             )
                             )
-                    } ?: state.knownVideos
+                    } ?: run {
+                        val resolvedEps = maxOf(detail.episodeCount, detail.episodes.size, 1)
+                        state.knownVideos + (
+                            videoId to VideoCard(
+                                id = videoId,
+                                title = detailTitle.ifBlank { "Drama #$videoId" },
+                                cover = detailCover,
+                                description = detail.description,
+                                score = detail.score,
+                                episodeCount = resolvedEps,
+                                totalEpisodes = maxOf(detail.totalEpisodes, resolvedEps),
+                                isFinished = detail.isFinished,
+                                tags = detail.tags,
+                                likeCount = detail.likeCount,
+                                collectCount = detail.collectCount,
+                                commentCount = detail.commentCount,
+                                hot = detail.hotCount
+                            )
+                        )
+                    }
                     state.copy(
                         knownVideos = updatedKnown,
                         detailCache = boundedMapPut(state.detailCache, videoId, detail, maxEntries),
@@ -2801,7 +2854,7 @@ class AuraViewModel(
     }
 
     fun loadRelatedAndSeasons(video: VideoCard, forceRefresh: Boolean = false) {
-        if (!repository.isNetworkAvailable()) return
+        if (!isOnlineRequestsAllowed()) return
         val snap = _uiState.value
         if (!forceRefresh && (snap.relatedByVideo.containsKey(video.id) || snap.loadingRelatedVideoIds.contains(video.id))) {
             return
@@ -2935,7 +2988,7 @@ class AuraViewModel(
 
     fun preloadEpisodeStream(video: VideoCard, epNum: Int) {
         if (epNum < 1) return
-        if (!repository.isNetworkAvailable()) return
+        if (!isOnlineRequestsAllowed()) return
         val playKey = "${video.id}:$epNum"
         val snapshot = _uiState.value
         if (snapshot.ccEnabled) {
@@ -2972,9 +3025,9 @@ class AuraViewModel(
             lastProgressSyncKey = progressKey
             recordWatchProgress(video, epNum, positionSec, durationSec)
         }
-        // Downloaded offline playback must never fire background network preloads or auto-downloads
-        if (isOfflinePlayback || !repository.isNetworkAvailable()) return
+        // Downloaded offline playback and Offline-Only Mode must never fire background network preloads or auto-downloads
         val state = _uiState.value
+        if (isOfflinePlayback || state.offlineOnlyMode || !repository.isNetworkAvailable()) return
         val ratio = positionSec.toFloat() / durationSec.toFloat()
         val remainingSec = (durationSec - positionSec).coerceAtLeast(0)
         val maxEp = state.detailCache[video.id]?.episodeCount?.coerceAtLeast(video.episodeCount) ?: video.episodeCount
@@ -3899,6 +3952,7 @@ class AuraViewModel(
             onLocalDisplayNameUpdated?.invoke(cleanName)
         }
         persistVault()
+        scheduleCloudSettingsSync()
         showToast("Profile updated")
     }
 

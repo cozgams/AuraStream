@@ -1721,8 +1721,11 @@ object EpisodeAudioExtractor {
             tsPtsOriginMs
         } else {
             val basePts = if (segMinMediaPtsMs in 0L..segAudioPtsMs) segMinMediaPtsMs else segAudioPtsMs
-            // If this is a non-zero discontinuity segment, anchor origin back to tsTimelineAnchorMs
-            basePts
+            // If Segment 0 was missing/silent so the first valid audio segment starts at
+            // extinfStartMs > tsTimelineAnchorMs, shift origin back by that delta so later
+            // segments remain aligned to extinfStartMs instead of shifting early to tsTimelineAnchorMs.
+            val missingLeadingMs = (extinfStartMs - tsTimelineAnchorMs).coerceAtLeast(0L)
+            basePts - missingLeadingMs
         }
         val ptsBasedStartMs = tsTimelineAnchorMs + (segAudioPtsMs - origin)
         // Guard against 33-bit wraparound or corrupt server PTS by accepting PTS delta when

@@ -697,10 +697,19 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 !ct.contains("m3u8") &&
                                 !isRejectedTextErrorContentType(ct)
                             ) {
-                                val probeBytes = resp.body?.bytes() ?: ByteArray(0)
-                                val probeHead = String(probeBytes, 0, minOf(probeBytes.size, 16), Charsets.UTF_8).trimStart()
+                                val probeBuf = ByteArray(64)
+                                val probeRead = resp.body?.byteStream()?.use { ins ->
+                                    var total = 0
+                                    while (total < probeBuf.size) {
+                                        val n = ins.read(probeBuf, total, probeBuf.size - total)
+                                        if (n <= 0) break
+                                        total += n
+                                    }
+                                    total
+                                } ?: 0
+                                val probeHead = String(probeBuf, 0, minOf(probeRead, 16), Charsets.UTF_8).trimStart()
                                 val looksLikeHlsOrError = probeHead.startsWith("#EXTM3U") ||
-                                    isRejectedErrorBytesPrefix(probeBytes, probeBytes.size)
+                                    isRejectedErrorBytesPrefix(probeBuf, probeRead)
                                 val contentRange = resp.header("Content-Range").orEmpty()
                                 val totalFromHeader = contentRange.substringAfterLast('/', "").trim().toLongOrNull() ?: -1L
                                 if (!looksLikeHlsOrError && totalFromHeader >= minParallelSize) {

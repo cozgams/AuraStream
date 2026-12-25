@@ -428,7 +428,6 @@ internal fun AuraViewModel.handleStorageFullGuardImpl(
                         )
                     } else {
                         cur.copy(
-                            paused = true,
                             isActivelyDownloading = false,
                             speedBytesPerSec = 0L,
                             waitingReason = null

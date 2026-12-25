@@ -636,6 +636,7 @@ internal fun DramaPlayerPage(
         isActivePage,
         isPagerSettled,
         pageState.isHostForeground,
+        pageState.isAppLocked,
         streamExhausted,
         playerBundle,
         epNum
@@ -660,7 +661,14 @@ internal fun DramaPlayerPage(
             }
         }
         if (exoPlayer != null && activeBundle != null &&
-            shouldPreparePlayerStream(isActivePage, isPagerSettled, pageState.isHostForeground, streamExhausted, activeStreamUrl)
+            shouldPreparePlayerStream(
+                isActivePage = isActivePage,
+                isPagerSettled = isPagerSettled,
+                isHostForeground = pageState.isHostForeground,
+                streamExhausted = streamExhausted,
+                activeStreamUrl = activeStreamUrl,
+                isPlaybackBlocked = pageState.isAppLocked
+            )
         ) {
             val streamUrlNow = activeStreamUrl.orEmpty()
             val nextHeaders = LinkedHashMap<String, String>(8).apply {
@@ -1016,15 +1024,15 @@ internal fun DramaPlayerPage(
         }
     }
 
-    val latestVideoForSave by rememberUpdatedState(video)
-    val latestEpForSave by rememberUpdatedState(epNum)
+    val boundVideo = video
+    val boundEpNum = epNum
     val latestHadManualSeek by rememberUpdatedState(lastManualSeekRealtimeMs > 0L)
-    DisposableEffect(video.id, epNum, isActivePage) {
+    DisposableEffect(boundVideo.id, boundEpNum, isActivePage) {
         onDispose {
             if (isActivePage && timelineState.durationSec > 0 && (timelineState.positionSec > 1 || latestHadManualSeek)) {
                 viewModel.recordWatchProgress(
-                    video = latestVideoForSave,
-                    epNum = latestEpForSave,
+                    video = boundVideo,
+                    epNum = boundEpNum,
                     positionSec = timelineState.positionSec,
                     durationSec = timelineState.durationSec
                 )
@@ -1742,7 +1750,9 @@ internal fun DramaPlayerPage(
                                 dragFraction = (dragFraction - overSlop / 480f).coerceIn(0f, 1f)
                                 val targetVol = kotlin.math.round(dragFraction * maxVol).toInt().coerceIn(0, maxVol)
                                 runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
-                                viewModel.setMuted(targetVol == 0)
+                                if (targetVol > 0 && pageState.isMuted) {
+                                    viewModel.setMuted(false)
+                                }
                                 volumeHudValue = dragFraction
                                 volumeHudTick++
                                 userInteractionTick++
@@ -1762,7 +1772,9 @@ internal fun DramaPlayerPage(
                                         dragFraction = (dragFraction - dy / 480f).coerceIn(0f, 1f)
                                         val targetVol = kotlin.math.round(dragFraction * maxVol).toInt().coerceIn(0, maxVol)
                                         runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
-                                        viewModel.setMuted(targetVol == 0)
+                                        if (targetVol > 0 && pageState.isMuted) {
+                                            viewModel.setMuted(false)
+                                        }
                                         volumeHudValue = dragFraction
                                         volumeHudTick++
                                         userInteractionTick++

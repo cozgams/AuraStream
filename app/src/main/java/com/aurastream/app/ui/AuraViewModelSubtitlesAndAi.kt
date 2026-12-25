@@ -390,7 +390,15 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
     if (activeJob != null && activeJob.isActive) {
         activeJob.cancel()
     }
-    if (forceRegenerate && !effectiveRetryMissingOnly) {
+    if (effectiveRetryMissingOnly && existingState != null) {
+        val retryLoading = existingState.copy(
+            isGenerating = true,
+            errorMessage = null
+        )
+        _uiState.update { st ->
+            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, retryLoading, 24))
+        }
+    } else if (forceRegenerate && !effectiveRetryMissingOnly) {
         autoRecoveredPartialSubtitleKeys.remove(key)
         BuiltInSubtitleDetector.clearVerdictForForceRegenerate(appCtx, videoId, epNum)
         val immediateLoading = EpisodeSubtitleTrack(

@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -139,14 +140,22 @@ object AuraApiClient {
     }
 
     internal fun getOrCreateDxHandshakeLock(base: String): Mutex {
-        val lock = dxHandshakeLocks.computeIfAbsent(base) { Mutex() }
-        if (dxHandshakeLocks.size > 32) {
-            pruneDxHandshakeLocks(keepKey = base, maxEntries = 32)
+        return synchronized(dxHandshakeLocks) {
+            val lock = dxHandshakeLocks.computeIfAbsent(base) { Mutex() }
+            if (dxHandshakeLocks.size > 32) {
+                pruneDxHandshakeLocksLocked(keepKey = base, maxEntries = 32)
+            }
+            lock
         }
-        return lock
     }
 
     internal fun pruneDxHandshakeLocks(keepKey: String? = null, maxEntries: Int = 32) {
+        synchronized(dxHandshakeLocks) {
+            pruneDxHandshakeLocksLocked(keepKey = keepKey, maxEntries = maxEntries)
+        }
+    }
+
+    private fun pruneDxHandshakeLocksLocked(keepKey: String? = null, maxEntries: Int = 32) {
         if (dxHandshakeLocks.size <= maxEntries) return
         val iterator = dxHandshakeLocks.entries.iterator()
         while (dxHandshakeLocks.size > maxEntries && iterator.hasNext()) {
@@ -596,7 +605,6 @@ object AuraApiClient {
             timeoutClients.clear()
             memoryCache.clear()
             dxSessions.clear()
-            pruneDxHandshakeLocks(maxEntries = 0)
             hostCooldownUntilMs.clear()
             edgeEnvelopeDisabledHosts.clear()
         }
@@ -725,7 +733,12 @@ object AuraApiClient {
                         .header("User-Agent", USER_AGENT)
                         .header("Accept", "*/*")
                         .build()
-                    client.newCall(req).execute().use { resp ->
+                    val call = client.newCall(req)
+                    val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) call.cancel()
+                    }
+                    try {
+                        call.execute().use { resp ->
                         if (resp.isSuccessful) {
                             val respBody = resp.body
                             val contentLen = respBody?.contentLength() ?: -1L
@@ -758,6 +771,9 @@ object AuraApiClient {
                                 }
                             }
                         }
+                        }
+                    } finally {
+                        cancelHandle?.dispose()
                     }
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce

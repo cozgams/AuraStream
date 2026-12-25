@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -55,10 +56,12 @@ internal object CloudflareAiClient {
         quotaCooldownUntilMs = 0L
     }
 
+    private val CODE_4006_REGEX = Regex("""\b4006\b""")
+
     internal fun isQuotaExhaustedError(statusCode: Int, responseBody: String): Boolean {
         val lower = responseBody.lowercase(Locale.US)
         return statusCode == 429 ||
-            "4006" in lower ||
+            CODE_4006_REGEX.containsMatchIn(lower) ||
             "daily free allocation" in lower ||
             "neurons" in lower ||
             "quotaexhausted" in lower ||
@@ -171,6 +174,7 @@ internal object CloudflareAiClient {
             } catch (qe: CloudflareQuotaExhaustedException) {
                 throw qe
             } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
                 lastError = e
                 Log.w(TAG, "Attempt $attempt/$MAX_ATTEMPTS failed: ${e::class.java.simpleName}: ${e.message}")
                 if (attempt >= MAX_ATTEMPTS) throw e

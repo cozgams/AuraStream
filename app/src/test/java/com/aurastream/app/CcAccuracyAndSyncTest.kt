@@ -5110,11 +5110,83 @@ class CcAccuracyAndSyncTest {
                     )
                 )
                 assertFalse(com.aurastream.app.data.CloudflareAiClient.isQuotaExhaustedError(500, "internal error"))
+                assertFalse(com.aurastream.app.data.CloudflareAiClient.isQuotaExhaustedError(500, "trace id req_400612"))
             } finally {
                 com.aurastream.app.data.CloudflareAiClient.clearCooldownForTesting()
                 VoiceSubtitleEngine.resetForTesting()
                 GeminiApiKeyPool.resetForTesting(ctx)
             }
+        }
+    }
+
+    @Test
+    fun v01304_hlsMissingSeg0Chunk1ShiftLibraryClearAndAppLockGuard() {
+        runBlocking {
+            // 1. Missing HLS Segment 0 (first valid audio starts at extinfStartMs=4000ms) must NOT shift early to 0ms
+            val seg1 = com.aurastream.app.data.EpisodeAudioExtractor.resolveHlsSegmentStartMsFromPts(
+                extinfStartMs = 4_000L,
+                segAudioPtsMs = 4_000L,
+                segMinMediaPtsMs = 4_000L,
+                tsPtsOriginMs = -1L,
+                tsTimelineAnchorMs = 0L
+            )
+            assertEquals(4_000L, seg1.first)
+            val seg2 = com.aurastream.app.data.EpisodeAudioExtractor.resolveHlsSegmentStartMsFromPts(
+                extinfStartMs = 8_000L,
+                segAudioPtsMs = 8_000L,
+                segMinMediaPtsMs = 8_000L,
+                tsPtsOriginMs = seg1.second,
+                tsTimelineAnchorMs = 0L
+            )
+            assertEquals(8_000L, seg2.first)
+
+            // 2. Newer empty local library clear (libraryUpdatedAtMs > cloud) must not resurrect deleted data
+            val cloud = com.aurastream.app.data.DecodedUserLibrary(
+                likes = setOf(12),
+                favs = setOf(2833),
+                watchLater = emptySet(),
+                follows = emptySet(),
+                history = listOf(com.aurastream.app.data.WatchProgress(id = 12, ep = 1, t = 20, dur = 60, at = 1_000L, title = "D", cover = "")),
+                reminders = emptyList(),
+                collections = emptyList(),
+                libraryUpdatedAtMs = 5_000L
+            )
+            val clearedLocal = com.aurastream.app.data.DecodedUserLibrary(
+                likes = emptySet(),
+                favs = emptySet(),
+                watchLater = emptySet(),
+                follows = emptySet(),
+                history = emptyList(),
+                reminders = emptyList(),
+                collections = emptyList(),
+                libraryUpdatedAtMs = 10_000L
+            )
+            val (merged, _) = com.aurastream.app.data.CloudUserSyncRepository.mergeLibrarySnapshots(clearedLocal, cloud)
+            assertTrue(merged.likes.isEmpty())
+            assertTrue(merged.favs.isEmpty())
+            assertTrue(merged.history.isEmpty())
+
+            // 3. Player codec preparation must stay blocked when App Lock or Forced Ad is active
+            assertFalse(
+                com.aurastream.app.ui.screens.shouldPreparePlayerStream(
+                    isActivePage = true,
+                    isPagerSettled = true,
+                    isHostForeground = true,
+                    streamExhausted = false,
+                    activeStreamUrl = "https://cdn.example.com/v.m3u8",
+                    isPlaybackBlocked = true
+                )
+            )
+            assertTrue(
+                com.aurastream.app.ui.screens.shouldPreparePlayerStream(
+                    isActivePage = true,
+                    isPagerSettled = true,
+                    isHostForeground = true,
+                    streamExhausted = false,
+                    activeStreamUrl = "https://cdn.example.com/v.m3u8",
+                    isPlaybackBlocked = false
+                )
+            )
         }
     }
 }

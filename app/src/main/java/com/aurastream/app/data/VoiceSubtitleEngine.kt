@@ -248,6 +248,10 @@ object VoiceSubtitleEngine {
     private val EMPTY_BRACKETS_REGEX = Regex("""\(\s*\)|\[\s*]""")
     private val STRAY_BEFORE_TERMINAL_REGEX = Regex("""[,;:]+\s*([.!?])""")
     private val STRAY_EDGE_PUNCT_REGEX = Regex("""(?:\s+([,.;:!?])|([(\[])\s+|\s+([)\]]))""")
+    private val HTTP_403_REGEX = Regex("""\b403\b""")
+    private val VTT_STYLE_OR_REGION_REGEX = Regex("""^(?:STYLE|REGION)(?:\s|$)""")
+    private val VTT_NOTE_BLOCK_REGEX = Regex("""^NOTE(?:\s|$)""")
+    private val legacyMigrationLock = Any()
 
     private val subtitleSchema = Schema.obj(
         properties = mapOf(
@@ -563,14 +567,15 @@ object VoiceSubtitleEngine {
      * Android's cache cleaner never wipes generated subtitles.
      * Leaves offline downloaded episode bundles untouched.
      */
-    fun migrateLegacyOnlineCacheIfNeeded(context: Context): Int {
-        if (migrationCheckedForSession) return 0
+    fun migrateLegacyOnlineCacheIfNeeded(context: Context): Int = synchronized(legacyMigrationLock) {
+        if (migrationCheckedForSession) return@synchronized 0
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(CC_CACHE_MIGRATION_PREFS, Context.MODE_PRIVATE)
         val storedVersion = prefs.getInt(KEY_CC_CACHE_SCHEMA_VERSION, 1)
         val durableDir = durableSubtitleDir(appCtx)
         val legacyDir = legacyCacheSubtitleDir(appCtx)
         var removedCount = 0
+        var copiedCount = 0
 
         fun isCurrentSchemaVtt(file: File): Boolean = runCatching {
             file.bufferedReader(Charsets.UTF_8).use { reader ->
@@ -594,6 +599,7 @@ object VoiceSubtitleEngine {
                         val target = File(durableDir, file.name)
                         if (!target.exists() || target.length() <= 12L) {
                             file.copyTo(target, overwrite = true)
+                            copiedCount++
                         }
                         file.delete()
                     }
@@ -612,21 +618,23 @@ object VoiceSubtitleEngine {
                 }
             }
         }
-        if (removedCount > 0) {
-            synchronized(memoryCacheLock) {
-                val iter = memoryCache.entries.iterator()
-                while (iter.hasNext()) {
-                    if (!iter.next().value.isFromOfflineBundle) iter.remove()
+        if (removedCount > 0 || copiedCount > 0) {
+            if (removedCount > 0) {
+                synchronized(memoryCacheLock) {
+                    val iter = memoryCache.entries.iterator()
+                    while (iter.hasNext()) {
+                        if (!iter.next().value.isFromOfflineBundle) iter.remove()
+                    }
                 }
+                partialCheckpoints.clear()
             }
-            partialCheckpoints.clear()
             localDiskIndexReady = false
         }
         if (storedVersion < CURRENT_CC_CACHE_SCHEMA_VERSION) {
             prefs.edit().putInt(KEY_CC_CACHE_SCHEMA_VERSION, CURRENT_CC_CACHE_SCHEMA_VERSION).apply()
         }
         migrationCheckedForSession = true
-        return removedCount
+        removedCount
     }
 
     fun offlineSubtitleFile(offlineEpisodeDir: File): File =
@@ -828,27 +836,32 @@ object VoiceSubtitleEngine {
         if (!forceRegenerate && checkpointToReuse == null) {
             val cached = loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
             if (cached != null && cached.cues.isNotEmpty()) {
-                if (offlineEpisodeDir != null) {
+                val returnedTrack = if (offlineEpisodeDir != null) {
                     val copied = copyCachedSubtitleToOfflineDir(context, videoId, epNum, offlineEpisodeDir)
-                    if (!copied) {
-                        saveSubtitlesToFile(
-                            offlineSubtitleFile(offlineEpisodeDir),
-                            cached.detectedLanguage,
-                            cached.cues
-                        )
+                    val savedOffline = copied || saveSubtitlesToFile(
+                        offlineSubtitleFile(offlineEpisodeDir),
+                        cached.detectedLanguage,
+                        cached.cues
+                    )
+                    if (savedOffline && !cached.isFromOfflineBundle) {
+                        cached.copy(isFromOfflineBundle = true).also { putMemoryCache(key, it) }
+                    } else {
+                        cached
                     }
+                } else {
+                    cached
                 }
                 if (testChunkTranscriberOverride == null) {
                     CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                         context = context,
                         videoId = videoId,
                         epNum = epNum,
-                        detectedLanguage = cached.detectedLanguage,
-                        cues = cached.cues
+                        detectedLanguage = returnedTrack.detectedLanguage,
+                        cues = returnedTrack.cues
                     )
                 }
-                onProgress?.invoke(cached)
-                return@withContext cached
+                onProgress?.invoke(returnedTrack)
+                return@withContext returnedTrack
             }
             // Personal Edition only: check shared Cloud CC cache (~150ms) BEFORE running
             // the slower (~6.5s) remote video frame OCR probe so verified shared captions win
@@ -1416,7 +1429,7 @@ object VoiceSubtitleEngine {
             }
             val (missingIndicesSnapshot, finalCompletedCount, extractionIncompleteNow) = synchronized(stateLock) {
                 val undispatchedOrIncomplete = dispatchedChunkIndices.filterTo(linkedSetOf()) { it !in completedChunkIndices }
-                val missingAll = (failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete).toSet()
+                val missingAll = ((failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete) - completedChunkIndices).toSet()
                 Triple(missingAll, completedChunkIndices.size, extractionIncomplete)
             }
             val finalFailedCount = missingIndicesSnapshot.size
@@ -1949,13 +1962,36 @@ object VoiceSubtitleEngine {
                 resetLiveEmitCounters()
                 runSelectedEngines()
             } else {
-                if (!isPublicEdition && !preferApiKeysFirst && GeminiApiKeyPool.hasUsableKeys()) {
-                    Log.w(TAG, "Local WAV/ADTS repair unavailable for ${activeChunk.mimeType}; falling back to backup API Key Pool")
-                    try {
-                        runApiKeyPoolEngine()
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
+                if (!isPublicEdition && !preferApiKeysFirst) {
+                    if (!CloudflareAiClient.isCoolingDown() || CloudflareAiClient.testEndpointOverride != null) {
+                        try {
+                            runCloudflareAiEngine()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            if (GeminiApiKeyPool.hasUsableKeys()) {
+                                Log.w(TAG, "Local WAV/ADTS repair & Cloudflare unavailable for ${activeChunk.mimeType}; falling back to backup API Key Pool")
+                                try {
+                                    runApiKeyPoolEngine()
+                                } catch (ce2: CancellationException) {
+                                    throw ce2
+                                } catch (_: Throwable) {
+                                    throw mediaErr
+                                }
+                            } else {
+                                throw mediaErr
+                            }
+                        }
+                    } else if (GeminiApiKeyPool.hasUsableKeys()) {
+                        Log.w(TAG, "Local WAV/ADTS repair unavailable for ${activeChunk.mimeType}; falling back to backup API Key Pool")
+                        try {
+                            runApiKeyPoolEngine()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            throw mediaErr
+                        }
+                    } else {
                         throw mediaErr
                     }
                 } else {
@@ -2153,7 +2189,7 @@ object VoiceSubtitleEngine {
             "permission_denied" in combined ||
             "unauthenticated" in combined ||
             HTTP_401_REGEX.containsMatchIn(combined) ||
-            "403" in combined
+            HTTP_403_REGEX.containsMatchIn(combined)
     }
 
     /**
@@ -2188,6 +2224,9 @@ object VoiceSubtitleEngine {
             return true
         }
         val message = e.message.orEmpty().lowercase(Locale.US)
+        if (e is org.json.JSONException || "empty subtitle response" in message) {
+            return true
+        }
         if ("app check" in message || "api key not valid" in message || "api_key_invalid" in message) {
             return false
         }
@@ -2335,14 +2374,18 @@ object VoiceSubtitleEngine {
         }
 
         val maxTimeMs = scaled.maxOf { (s, e, _) -> if (e > s) e else s }
+        val minStartMs = scaled.minOf { (s, _, _) -> s }
         val absMatches = scaled.count { (s, _, _) ->
             s in (chunkOffsetMs - 1_500L)..(chunkOffsetMs + chunkDurationMs + 2_500L)
         }
         // Only treat timestamps as episode-absolute when at least one cue clearly exceeds
-        // chunkDurationMs; otherwise valid relative cues in the second half of Chunk 1 (e.g.
-        // 15s..20s when offset=12s, duration=20s) would be wrongly shifted 12s early!
+        // chunkDurationMs AND cues don't start near 0ms of a chunk whose offset < duration
+        // (e.g. Chunk 1 with offset=10.5s, duration=21.5s).
         val clearlyBeyondClip = maxTimeMs > chunkDurationMs + 2_000L
+        val consistentWithOffsetFloor = chunkOffsetMs >= chunkDurationMs + 2_000L || minStartMs >= chunkOffsetMs - 1_500L
         val looksAlreadyAbsolute = chunkOffsetMs >= 5_000L &&
+            clearlyBeyondClip &&
+            consistentWithOffsetFloor &&
             clearlyBeyondClip &&
             (
                 (scaled.size < 3 && absMatches == scaled.size) ||
@@ -2980,7 +3023,7 @@ object VoiceSubtitleEngine {
         var i = 0
         while (i < lines.size) {
             val line = lines[i].trim()
-            if (line == "STYLE" || line == "REGION") {
+            if (VTT_STYLE_OR_REGION_REGEX.containsMatchIn(line)) {
                 i++
                 while (i < lines.size && lines[i].isNotBlank()) {
                     i++
@@ -2993,7 +3036,7 @@ object VoiceSubtitleEngine {
                 continue
             }
             // Skip multi-line WebVTT NOTE metadata blocks while preserving stacked NOTE Language lines.
-            if (line == "NOTE" || line.startsWith("NOTE ")) {
+            if (VTT_NOTE_BLOCK_REGEX.containsMatchIn(line)) {
                 i++
                 while (i < lines.size && lines[i].isNotBlank()) {
                     val noteLine = lines[i].trim()
@@ -3183,7 +3226,11 @@ object VoiceSubtitleEngine {
                         skipped++
                         continue
                     }
-                    val text = String(out.toByteArray(), Charsets.UTF_8)
+                    val text = decodeSubtitleBytes(out.toByteArray(), MAX_ZIP_ENTRY_BYTES)
+                    if (text == null) {
+                        skipped++
+                        continue
+                    }
                     val (lang, cues) = parseImportedSubtitleText(text)
                     if (cues.isEmpty()) {
                         skipped++
@@ -3191,9 +3238,14 @@ object VoiceSubtitleEngine {
                     }
                     val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(lang.ifBlank { "Imported" })
                     val onlineFile = onlineSubtitleFile(appCtx, videoId, epNum)
+                    val key = cacheKey(videoId, epNum)
+                    cancelInFlightGeneration(videoId, epNum, "Bulk ZIP import")
+                    partialCheckpoints.remove(key)
+                    BuiltInSubtitleDetector.clearVerdictForForceRegenerate(appCtx, videoId, epNum)
+                    BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = false)
                     if (saveSubtitlesToFile(onlineFile, safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)) {
                         putMemoryCache(
-                            cacheKey(videoId, epNum),
+                            key,
                             EpisodeSubtitleTrack(
                                 videoId = videoId,
                                 epNum = epNum,
@@ -3298,7 +3350,6 @@ object VoiceSubtitleEngine {
                         hasDash to cleanedBody
                     }
                 }
-                .take(2)
             return when (filteredTurns.size) {
                 0 -> ""
                 1 -> balanceSubtitleLines(filteredTurns.first().second, maxLineChars = MAX_LINE_CHARS)

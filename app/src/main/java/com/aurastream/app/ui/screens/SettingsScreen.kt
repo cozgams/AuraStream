@@ -566,7 +566,10 @@ fun SettingsScreen(
                             },
                             iconTint = Color(0xFF0EA5E9),
                             testTag = "settings_api_keys_row",
-                            onClick = { showApiKeySheet = true }
+                            onClick = {
+                                viewModel.clearApiKeyVerifyError()
+                                showApiKeySheet = true
+                            }
                         )
                         SettingsDivider()
                         SettingsToggleRow(
@@ -1269,7 +1272,10 @@ fun SettingsScreen(
             onClearCooldowns = { viewModel.clearGeminiApiKeyCooldowns() },
             onRemoveInvalidKeys = { viewModel.removeInvalidGeminiApiKeys() },
             onRenameKey = { id, label -> viewModel.renameGeminiApiKey(id, label) },
-            onDismiss = { showApiKeySheet = false }
+            onDismiss = {
+                viewModel.clearApiKeyVerifyError()
+                showApiKeySheet = false
+            }
         )
     }
 

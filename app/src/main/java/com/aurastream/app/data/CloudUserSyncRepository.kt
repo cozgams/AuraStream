@@ -790,18 +790,18 @@ class CloudUserSyncRepository(
         ): CloudUserLibrary {
             val safeHistory = decoded.history.distinctBy { it.id }.take(40)
             var historyStr = runCatching { libraryJson.encodeToString(safeHistory) }.getOrDefault("[]")
-            if (historyStr.length > MAX_HISTORY_JSON_CHARS) {
+            if (historyStr.toByteArray(Charsets.UTF_8).size > MAX_HISTORY_JSON_CHARS) {
                 var trimmed = safeHistory
-                while (trimmed.isNotEmpty() && historyStr.length > MAX_HISTORY_JSON_CHARS) {
+                while (trimmed.isNotEmpty() && historyStr.toByteArray(Charsets.UTF_8).size > MAX_HISTORY_JSON_CHARS) {
                     trimmed = trimmed.dropLast(1)
                     historyStr = runCatching { libraryJson.encodeToString(trimmed) }.getOrDefault("[]")
                 }
             }
             val safeReminders = decoded.reminders.distinctBy { it.videoId }.take(120)
             var remindersStr = runCatching { libraryJson.encodeToString(safeReminders) }.getOrDefault("[]")
-            if (remindersStr.length > MAX_REMINDERS_JSON_CHARS) {
+            if (remindersStr.toByteArray(Charsets.UTF_8).size > MAX_REMINDERS_JSON_CHARS) {
                 var trimmed = safeReminders
-                while (trimmed.isNotEmpty() && remindersStr.length > MAX_REMINDERS_JSON_CHARS) {
+                while (trimmed.isNotEmpty() && remindersStr.toByteArray(Charsets.UTF_8).size > MAX_REMINDERS_JSON_CHARS) {
                     trimmed = trimmed.dropLast(1)
                     remindersStr = runCatching { libraryJson.encodeToString(trimmed) }.getOrDefault("[]")
                 }
@@ -816,9 +816,9 @@ class CloudUserSyncRepository(
                     )
                 }
             var collectionsStr = runCatching { libraryJson.encodeToString(safeCollections) }.getOrDefault("[]")
-            if (collectionsStr.length > MAX_COLLECTIONS_JSON_CHARS) {
+            if (collectionsStr.toByteArray(Charsets.UTF_8).size > MAX_COLLECTIONS_JSON_CHARS) {
                 var trimmed = safeCollections
-                while (trimmed.isNotEmpty() && collectionsStr.length > MAX_COLLECTIONS_JSON_CHARS) {
+                while (trimmed.isNotEmpty() && collectionsStr.toByteArray(Charsets.UTF_8).size > MAX_COLLECTIONS_JSON_CHARS) {
                     trimmed = trimmed.dropLast(1)
                     collectionsStr = runCatching { libraryJson.encodeToString(trimmed) }.getOrDefault("[]")
                 }
@@ -871,15 +871,19 @@ class CloudUserSyncRepository(
         }
 
         internal fun sanitizeLibrary(uid: String, raw: CloudUserLibrary): CloudUserLibrary {
+            fun safeJsonArrayUtf8(rawJson: String, maxBytes: Int): String {
+                val trimmed = rawJson.ifBlank { "[]" }
+                return if (trimmed.toByteArray(Charsets.UTF_8).size <= maxBytes) trimmed else "[]"
+            }
             return raw.copy(
                 userId = uid,
                 likes = raw.likes.filter { it > 0L }.distinct().take(1000),
                 favs = raw.favs.filter { it > 0L }.distinct().take(1000),
                 watchLater = raw.watchLater.filter { it > 0L }.distinct().take(1000),
                 follows = raw.follows.filter { it > 0L }.distinct().take(500),
-                historyJson = raw.historyJson.ifBlank { "[]" }.take(MAX_HISTORY_JSON_CHARS),
-                remindersJson = raw.remindersJson.ifBlank { "[]" }.take(MAX_REMINDERS_JSON_CHARS),
-                collectionsJson = raw.collectionsJson.ifBlank { "[]" }.take(MAX_COLLECTIONS_JSON_CHARS),
+                historyJson = safeJsonArrayUtf8(raw.historyJson, MAX_HISTORY_JSON_CHARS),
+                remindersJson = safeJsonArrayUtf8(raw.remindersJson, MAX_REMINDERS_JSON_CHARS),
+                collectionsJson = safeJsonArrayUtf8(raw.collectionsJson, MAX_COLLECTIONS_JSON_CHARS),
                 libraryUpdatedAtMs = raw.libraryUpdatedAtMs.coerceAtLeast(0L)
             )
         }
@@ -926,24 +930,27 @@ class CloudUserSyncRepository(
                 local.history.isEmpty() &&
                 local.reminders.isEmpty() &&
                 local.collections.isEmpty()
-            if (localIsEmpty) {
+            if (localIsEmpty && (local.libraryUpdatedAtMs == 0L || cloud.libraryUpdatedAtMs >= local.libraryUpdatedAtMs)) {
                 return cloud to false
             }
 
             val cloudIsAuthoritative = cloud.libraryUpdatedAtMs >= local.libraryUpdatedAtMs
             val isLegacyLocalMigration = local.libraryUpdatedAtMs == 0L && cloud.libraryUpdatedAtMs > 0L
 
-            // Merge watch progress by keeping the most recent entry per drama ID.
-            val mergedHistoryMap = LinkedHashMap<Int, WatchProgress>()
-            (local.history + cloud.history).forEach { entry ->
-                val existing = mergedHistoryMap[entry.id]
-                if (existing == null || entry.at > existing.at || (entry.at == existing.at && entry.ep > existing.ep)) {
-                    mergedHistoryMap[entry.id] = entry
+            val mergedHistory = when {
+                isLegacyLocalMigration || (local.libraryUpdatedAtMs == 0L && cloud.libraryUpdatedAtMs == 0L) -> {
+                    val mergedHistoryMap = LinkedHashMap<Int, WatchProgress>()
+                    (local.history + cloud.history).forEach { entry ->
+                        val existing = mergedHistoryMap[entry.id]
+                        if (existing == null || entry.at > existing.at || (entry.at == existing.at && entry.ep > existing.ep)) {
+                            mergedHistoryMap[entry.id] = entry
+                        }
+                    }
+                    mergedHistoryMap.values.sortedByDescending { it.at }.take(40)
                 }
+                cloudIsAuthoritative -> cloud.history.distinctBy { it.id }.take(40)
+                else -> local.history.distinctBy { it.id }.take(40)
             }
-            val mergedHistory = mergedHistoryMap.values
-                .sortedByDescending { it.at }
-                .take(40)
 
             // When both sides carry real libraryUpdatedAtMs timestamps, strictly newer side is authoritative
             // for sets/collections/reminders so intentional deletions or removals on either device are never

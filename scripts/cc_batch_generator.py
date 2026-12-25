@@ -19,6 +19,7 @@ This App Created by AAA. All rights reserved.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import datetime
 import hashlib
@@ -45,7 +46,7 @@ UPSTREAM_BASES = [
 DEFAULT_R2_ADMIN_BASE = "https://aurastream-cc-store.aaateam2.workers.dev"
 DEFAULT_R2_PUBLIC_BASE = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev"
 PACK_FILENAME = "aurastream-cc-pack-all.zip"
-USER_AGENT = "AuraStream-BatchCC/0.1.301"
+USER_AGENT = "AuraStream-BatchCC/0.1.304"
 
 MAX_VTT_BYTES = 120_000
 MAX_CUE_COUNT = 2_000
@@ -294,7 +295,7 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
             start_ms = prev_end
         if end_ms <= start_ms:
             continue
-        norm = re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+        norm = re.sub(r"[^\w]+", " ", t.lower(), flags=re.UNICODE).strip()
         if norm and norm == last_norm:
             repeat_run += 1
             if repeat_run >= 3:
@@ -346,7 +347,7 @@ def find_working_base() -> str:
 
 def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict]:
     by_id: Dict[int, dict] = {}
-    for page in range(1, 80):
+    for page in range(1, 200):
         try:
             payload = http_json(f"{base}/api/videos?page={page}&size=100", timeout=20)
         except Exception as exc:
@@ -357,7 +358,10 @@ def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict
         if not items:
             break
         for item in items:
-            vid = int(item.get("id") or 0)
+            try:
+                vid = int(item.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
             if vid <= 0:
                 continue
             hot = int(item.get("hot") or 0)
@@ -372,7 +376,8 @@ def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict
                     "episode_count": ep_count,
                     "title": str(item.get("title") or ""),
                 }
-        if len(items) < 100 and not data.get("has_more"):
+        total = int(data.get("total") or 0)
+        if not data.get("has_more") and total > 0 and len(by_id) >= total:
             break
 
     dramas = sorted(by_id.values(), key=lambda d: d["hot"], reverse=True)
@@ -613,17 +618,40 @@ def scan_local_existing_ids(out_dir: Path) -> Set[str]:
 def upload_vtt_batch(admin_base: str, token: str, items: List[dict]) -> dict:
     if not items:
         return {"ok": True, "uploaded": 0, "skipped": 0}
-    body = json.dumps({"items": items}).encode("utf-8")
-    return http_json(
-        f"{admin_base}/admin/cc-batch",
-        method="POST",
-        body=body,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=utf-8",
-        },
-        timeout=60,
-    )
+    total_uploaded = 0
+    total_skipped = 0
+    # Process strictly in <= BATCH_UPLOAD_SIZE slices and remove each slice once uploaded so
+    # transient blips never poison pending_uploads above Worker MAX_BATCH_ITEMS (200).
+    idx = 0
+    while idx < len(items):
+        chunk = items[idx : idx + BATCH_UPLOAD_SIZE]
+        body = json.dumps({"items": chunk}).encode("utf-8")
+        last_exc: Optional[Exception] = None
+        resp_obj: Optional[dict] = None
+        for attempt in range(3):
+            try:
+                resp_obj = http_json(
+                    f"{admin_base}/admin/cc-batch",
+                    method="POST",
+                    body=body,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json; charset=utf-8",
+                    },
+                    timeout=60,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(1.5 * (attempt + 1))
+        if resp_obj is None:
+            del items[:idx]
+            raise last_exc if last_exc is not None else RuntimeError("Batch upload failed")
+        total_uploaded += int(resp_obj.get("uploaded") or 0)
+        total_skipped += int(resp_obj.get("skipped") or 0)
+        idx += len(chunk)
+    items.clear()
+    return {"ok": True, "uploaded": total_uploaded, "skipped": total_skipped}
 
 
 def sync_remote_vtts_to_local(
@@ -631,33 +659,45 @@ def sync_remote_vtts_to_local(
     admin_base: str,
     public_base: str,
     token: str,
-) -> int:
+) -> Tuple[int, int]:
     synced = 0
+    failed = 0
     try:
         remote_ids = fetch_existing_r2_ids(admin_base, token)
     except Exception as exc:
         print(f"[WARN] Could not list R2 IDs for pack sync: {exc}")
-        return 0
+        return 0, 1
     local_ids = scan_local_existing_ids(out_dir)
     missing_ids = sorted(remote_ids - local_ids)
-    for doc_id in missing_ids:
+
+    def _download_one(doc_id: str) -> bool:
         parts = doc_id.split("_", 1)
         if len(parts) != 2:
-            continue
+            return False
         vid, ep = parts
         url = f"{public_base.rstrip('/')}/cc/{doc_id}.vtt"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read()
-            if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
-                (out_dir / f"{vid}_ep{ep}_en.vtt").write_bytes(raw)
-                synced += 1
-        except Exception:
-            continue
-    if synced > 0:
-        print(f"[PACK] Synced {synced} existing R2 VTTs into {out_dir}")
-    return synced
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read()
+        if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
+            (out_dir / f"{vid}_ep{ep}_en.vtt").write_bytes(raw)
+            return True
+        return False
+
+    if missing_ids:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = {pool.submit(_download_one, doc_id): doc_id for doc_id in missing_ids}
+            for fut in as_completed(futs):
+                try:
+                    if fut.result():
+                        synced += 1
+                    else:
+                        failed += 1
+                except Exception:
+                    failed += 1
+    if synced > 0 or failed > 0:
+        print(f"[PACK] Synced {synced} existing R2 VTTs into {out_dir} (failed={failed})")
+    return synced, failed
 
 
 def build_and_upload_pack(
@@ -670,8 +710,9 @@ def build_and_upload_pack(
     uploaded_series_hashes: Optional[Dict[int, str]] = None,
 ) -> None:
     pack_dir.mkdir(parents=True, exist_ok=True)
+    sync_failed = 0
     if upload_r2 and token:
-        sync_remote_vtts_to_local(out_dir, admin_base, public_base, token)
+        _, sync_failed = sync_remote_vtts_to_local(out_dir, admin_base, public_base, token)
     zip_path = pack_dir / PACK_FILENAME
     index_path = pack_dir / "index.json"
     manifest_path = pack_dir / "manifest.json"
@@ -679,24 +720,30 @@ def build_and_upload_pack(
     series_dir.mkdir(parents=True, exist_ok=True)
     ids: List[str] = []
     series_episodes: Dict[int, Dict[int, str]] = {}
+    seen_doc_files: Dict[Tuple[int, int], Path] = {}
 
-    vtt_files = sorted(out_dir.glob("*.vtt"))
+    for vtt_file in sorted(out_dir.glob("*.vtt")):
+        m = LOCAL_VTT_RE.match(vtt_file.name)
+        if not m:
+            continue
+        size = vtt_file.stat().st_size
+        if size <= 16 or size > MAX_VTT_BYTES:
+            continue
+        vid = int(m.group(1))
+        ep_num = int(m.group(2))
+        vtt_text = vtt_file.read_text(encoding="utf-8", errors="replace")
+        if not vtt_text.lstrip().startswith("WEBVTT"):
+            continue
+        key_tuple = (vid, ep_num)
+        # Deduplicate {vid}_{ep}.vtt vs {vid}_ep{ep}_en.vtt keeping canonical _ep{ep}_en.vtt when present
+        if key_tuple not in seen_doc_files or "_ep" in vtt_file.name.lower():
+            seen_doc_files[key_tuple] = vtt_file
+        ids.append(f"{vid}_{ep_num}")
+        series_episodes.setdefault(vid, {})[ep_num] = vtt_text
+
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for vtt_file in vtt_files:
-            m = LOCAL_VTT_RE.match(vtt_file.name)
-            if not m:
-                continue
-            size = vtt_file.stat().st_size
-            if size <= 16 or size > MAX_VTT_BYTES:
-                continue
-            vid = int(m.group(1))
-            ep_num = int(m.group(2))
-            vtt_text = vtt_file.read_text(encoding="utf-8", errors="replace")
-            if not vtt_text.lstrip().startswith("WEBVTT"):
-                continue
+        for (_, _), vtt_file in sorted(seen_doc_files.items()):
             zf.write(vtt_file, arcname=vtt_file.name)
-            ids.append(f"{vid}_{ep_num}")
-            series_episodes.setdefault(vid, {})[ep_num] = vtt_text
 
     ids = sorted(set(ids))
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -710,26 +757,11 @@ def build_and_upload_pack(
     index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
     index_path.write_bytes(index_bytes)
 
-    manifest_series = {
-        str(vid): sorted(eps.keys())
-        for vid, eps in sorted(series_episodes.items())
-        if eps
-    }
-    manifest_obj = {
-        "v": 2,
-        "updatedAt": now_iso,
-        "totalSeries": len(manifest_series),
-        "totalEpisodes": len(ids),
-        "series": manifest_series,
-    }
-    manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
-    manifest_path.write_bytes(manifest_bytes)
-    print(
-        f"[PACK] Built {zip_path} ({len(manifest_series)} series, {len(ids)} episodes, "
-        f"{index_obj['packBytes']} bytes zip, {len(manifest_bytes)} bytes manifest)"
-    )
-
+    failed_series_uploads: Set[int] = set()
     if upload_r2 and token:
+        if sync_failed > 0:
+            print(f"[WARN] Aborting global R2 manifest/index/ZIP overwrite because {sync_failed} R2 VTT sync(s) failed.")
+            return
         series_uploaded = 0
         for vid, eps in sorted(series_episodes.items()):
             payload_obj = {
@@ -761,23 +793,53 @@ def build_and_upload_pack(
                     uploaded_series_hashes[vid] = digest
                 series_uploaded += 1
             except Exception as exc:
+                failed_series_uploads.add(vid)
                 print(f"[WARN] cc-series/{vid} upload failed: {exc}")
         if series_uploaded > 0:
             print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
 
-        zip_bytes = zip_path.read_bytes()
-        req = urllib.request.Request(
-            f"{admin_base}/admin/cc-pack/{PACK_FILENAME}",
-            data=zip_bytes,
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/zip",
-                "User-Agent": USER_AGENT,
-            },
-        )
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
+    # Exclude series whose cc/series/{vid}.json upload failed from manifest.json so mobile never fetches 404
+    manifest_series = {
+        str(vid): sorted(eps.keys())
+        for vid, eps in sorted(series_episodes.items())
+        if eps and vid not in failed_series_uploads
+    }
+    manifest_ep_total = sum(len(v) for v in manifest_series.values())
+    manifest_obj = {
+        "v": 2,
+        "updatedAt": now_iso,
+        "totalSeries": len(manifest_series),
+        "totalEpisodes": manifest_ep_total,
+        "series": manifest_series,
+    }
+    manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
+    print(
+        f"[PACK] Built {zip_path} ({len(manifest_series)} series, {manifest_ep_total} manifest eps, "
+        f"{index_obj['packBytes']} bytes zip, {len(manifest_bytes)} bytes manifest)"
+    )
+
+    if upload_r2 and token:
+        zip_size = zip_path.stat().st_size if zip_path.exists() else 0
+        if 22 <= zip_size <= 95 * 1024 * 1024:
+            try:
+                zip_bytes = zip_path.read_bytes()
+                req = urllib.request.Request(
+                    f"{admin_base}/admin/cc-pack/{PACK_FILENAME}",
+                    data=zip_bytes,
+                    method="POST",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/zip",
+                        "User-Agent": USER_AGENT,
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
+            except Exception as exc:
+                print(f"[WARN] ZIP upload skipped/failed (continuing to index/manifest): {exc}")
+        elif zip_size > 95 * 1024 * 1024:
+            print(f"[WARN] ZIP size ({zip_size} bytes) exceeds 95 MB Worker cap; skipping monolithic ZIP upload")
 
         idx_res = http_json(
             f"{admin_base}/admin/cc-index",
@@ -824,7 +886,9 @@ def translate_lines_nllb(nllb_bundle, lines: List[str], src_lang_code: str, devi
     import torch
 
     tok, model = nllb_bundle
-    nllb_src = NLLB_LANG_CODES.get(src_lang_code.lower(), "zho_Hans")
+    nllb_src = NLLB_LANG_CODES.get(src_lang_code.lower())
+    if not nllb_src:
+        return list(lines)
     tok.src_lang = nllb_src
     eng_id = tok.convert_tokens_to_ids("eng_Latn")
     out: List[str] = []
@@ -1003,29 +1067,34 @@ def main() -> None:
     base = find_working_base()
     print(f"[INIT] upstream={base}")
 
-    dramas = crawl_catalog(base, max_dramas=args.max_dramas, min_hot=args.min_hot)
     if args.series_id.strip():
-        wanted: List[int] = []
+        dramas = []
         for raw_id in args.series_id.split(","):
             raw_id = raw_id.strip()
             if raw_id.isdigit() and int(raw_id) > 0:
-                wanted.append(int(raw_id))
-        by_vid = {d["id"]: d for d in dramas}
-        targeted = []
-        for vid in wanted:
-            if vid in by_vid:
-                targeted.append(by_vid[vid])
-            else:
+                vid = int(raw_id)
                 try:
                     det = http_json(f"{base}/api/videos/{vid}", timeout=15)
                     dobj = det.get("data") or det
                     ep_cnt = int(dobj.get("episode_count") or len(dobj.get("episodes") or []) or 1)
-                    targeted.append({"id": vid, "hot": 0, "episode_count": ep_cnt, "title": str(dobj.get("title") or "")})
+                    ep_nums = sorted({
+                        int(ep.get("ep") or ep.get("episode_num") or ep.get("num") or (idx + 1))
+                        for idx, ep in enumerate(dobj.get("episodes") or [])
+                        if isinstance(ep, dict)
+                    })
+                    dramas.append({
+                        "id": vid,
+                        "hot": int(dobj.get("hot") or 0),
+                        "episode_count": ep_cnt,
+                        "ep_nums": ep_nums,
+                        "title": str(dobj.get("title") or ""),
+                    })
                 except Exception as exc:
                     print(f"[WARN] Could not load drama {vid}: {exc}")
-        dramas = targeted
-    elif args.start_rank > 0:
-        dramas = dramas[args.start_rank :]
+    else:
+        dramas = crawl_catalog(base, max_dramas=args.max_dramas, min_hot=args.min_hot)
+        if args.start_rank > 0:
+            dramas = dramas[args.start_rank :]
     print(f"[INIT] dramas_queued={len(dramas)}")
 
     known_ids: Set[str] = set()
@@ -1049,8 +1118,10 @@ def main() -> None:
         for d_idx, drama in enumerate(dramas, start=1):
             vid = drama["id"]
             ep_count = drama["episode_count"]
-            ep_limit = min(ep_count, args.max_eps_per_drama) if args.max_eps_per_drama > 0 else ep_count
-            for ep_num in range(1, ep_limit + 1):
+            ep_list = drama.get("ep_nums") or list(range(1, ep_count + 1))
+            if args.max_eps_per_drama > 0:
+                ep_list = ep_list[: args.max_eps_per_drama]
+            for ep_num in ep_list:
                 if args.max_episodes > 0 and done_count >= args.max_episodes:
                     raise StopIteration
                 doc_id = f"{vid}_{ep_num}"

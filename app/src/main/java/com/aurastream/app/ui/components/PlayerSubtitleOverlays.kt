@@ -269,8 +269,7 @@ fun InteractiveSubtitleOverlay(
                                 .pointerInput(Unit) {
                                     val touchSlop = viewConfiguration.touchSlop * 0.55f
                                     awaitEachGesture {
-                                        val firstDown = awaitFirstDown(requireUnconsumed = true)
-                                        firstDown.consume()
+                                        awaitFirstDown(requireUnconsumed = true)
                                         hudHideJob?.cancel()
                                         latestOnGestureActiveChanged(true)
 

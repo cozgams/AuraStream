@@ -880,6 +880,7 @@ object AuraAdsManager {
                 if (needsNewTaskFlag) {
                     customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                (liveActivity as? com.aurastream.app.MainActivity)?.syncPipParams(false)
                 customTabsIntent.launchUrl(launchContext, uri)
                 true
             }.getOrDefault(false)

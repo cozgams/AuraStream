@@ -385,8 +385,10 @@ object GeminiApiKeyPool {
     fun initialize(context: Context) {
         val appCtx = context.applicationContext
         appContextRef = appCtx
-        if (initialized.compareAndSet(false, true)) {
-            loadFromDiskLocked(appCtx, currentAccountKey)
+        synchronized(stateLock) {
+            if (initialized.compareAndSet(false, true)) {
+                loadFromDiskLocked(appCtx, currentAccountKey)
+            }
         }
     }
 
@@ -1469,6 +1471,7 @@ object GeminiApiKeyPool {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             RestCallResult(
                 httpCode = 0,
                 responseText = "",
@@ -1531,6 +1534,7 @@ object GeminiApiKeyPool {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             RestCallResult(
                 httpCode = 0,
                 responseText = "",
@@ -1567,6 +1571,7 @@ object GeminiApiKeyPool {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
         }
     }
@@ -1843,6 +1848,17 @@ object GeminiApiKeyPool {
                     )
                 }
 
+                if (result.httpCode in 200..299 && result.responseText.isBlank()) {
+                    lastFailureMessage = "${record.label}: AI returned an empty or blocked subtitle stream."
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
+                            lastError = "Empty or filtered response on ${spec.modelName}",
+                            failureCount = it.failureCount + 1
+                        )
+                    }
+                    continue
+                }
                 if (isModelNotFound(result.httpCode, result.errorBody)) {
                     setModelCooldown(record.id, spec.modelName, System.currentTimeMillis() + DAILY_QUOTA_COOLDOWN_MS)
                     continue
@@ -1948,6 +1964,17 @@ object GeminiApiKeyPool {
                         finishReason = result.finishReason
                     )
                 }
+                if (result.httpCode in 200..299 && result.responseText.isBlank()) {
+                    lastFailureMessage = "${record.label}: AI returned an empty or blocked subtitle stream."
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
+                            lastError = "Empty or filtered response on ${spec.modelName}",
+                            failureCount = it.failureCount + 1
+                        )
+                    }
+                    continue
+                }
                 if (isModelNotFound(result.httpCode, result.errorBody)) {
                     setModelCooldown(record.id, spec.modelName, System.currentTimeMillis() + DAILY_QUOTA_COOLDOWN_MS)
                     continue
@@ -2018,12 +2045,12 @@ object GeminiApiKeyPool {
                         val obj = JSONObject(turboRes.responseText)
                         val arr = obj.optJSONArray("cues")
                         val cleaned = JSONArray()
-                        var hadRawCues = false
+                        var rawNonEmptyCueCount = 0
                         if (arr != null) {
                             for (i in 0 until arr.length()) {
                                 val c = arr.optJSONObject(i) ?: continue
                                 val rawText = c.optString("text", "").trim()
-                                if (rawText.isNotEmpty()) hadRawCues = true
+                                if (rawText.isNotEmpty()) rawNonEmptyCueCount++
                                 val cleanText = VoiceSubtitleEngine.stripOrDropForeignScript(rawText)
                                 if (cleanText.isNotEmpty()) {
                                     cleaned.put(
@@ -2036,8 +2063,8 @@ object GeminiApiKeyPool {
                                 }
                             }
                         }
-                        if (hadRawCues && cleaned.length() == 0) {
-                            // Unlabeled non-English speech: fall through to LLM translation instead of dropping cues.
+                        if (rawNonEmptyCueCount > 0 && cleaned.length() < rawNonEmptyCueCount) {
+                            // Partial or unlabeled non-English speech: escalate whole cue set to LLM translation.
                             null
                         } else {
                             JSONObject().apply {

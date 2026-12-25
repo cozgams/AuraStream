@@ -1748,7 +1748,7 @@ fun TagDetailScreen(
     InfiniteScrollTrigger(
         listState = listState,
         bufferItems = 3,
-        enabled = hasMoreTag,
+        enabled = hasMoreTag && !isLoading && !uiState.isRefreshingSubScreen,
         isLoading = uiState.isLoadingMoreTag,
         itemCount = rows.size,
         onLoadMore = {

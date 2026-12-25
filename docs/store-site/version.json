@@ -1,17 +1,17 @@
 {
-  "tag_name": "v0.1.303",
-  "version": "0.1.303",
-  "name": "AuraStream v0.1.303",
+  "tag_name": "v0.1.304",
+  "version": "0.1.304",
+  "name": "AuraStream v0.1.304",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.303 hardens Cloudflare Workers AI quota cooldown and immediate failover to Firebase AI and API Key Pool, reduces Worker neuron consumption with cleaner idiomatic drama translation prompts, and improves Colab Whisper translation phrasing.",
+  "notes": "AuraStream v0.1.304 resolves Chunk 1 & HLS missing-segment-0 timestamp shifts, hardens OkHttp cancellation & API key health isolation, fixes watch-progress & ExoPlayer App-Lock/PiP races, enforces Offline-Only Mode uniformly, fixes custom collection cards & storage-full queue unpausing, hardens Firestore UTF-8 sync, and upgrades Colab Studio & Cloudflare Workers.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.303_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.303/AuraStream_v0.1.303_personal_release.apk",
+      "name": "AuraStream_v0.1.304_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.304/AuraStream_v0.1.304_personal_release.apk",
       "size": 0
     },
     {
-      "name": "AuraStream_v0.1.303_public_ads_release.apk",
+      "name": "AuraStream_v0.1.304_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
       "size": 0
     }

@@ -7,7 +7,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -669,7 +671,7 @@ object BackgroundDownloadRunner {
                     }
                     syncNotification(force = true)
                     delay(2_000L * nextRetry)
-                } else {
+                } else if (currentCoroutineContext().isActive && !queuePaused && runnerEpoch.get() == workerEpoch && isTakingOver.get()) {
                     val friendlyReason = com.aurastream.app.ui.AuraViewModel.formatFriendlyDownloadError(e.message)
                     synchronized(stateLock) {
                         if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)

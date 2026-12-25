@@ -455,8 +455,9 @@ internal fun shouldPreparePlayerStream(
     isPagerSettled: Boolean,
     isHostForeground: Boolean,
     streamExhausted: Boolean,
-    activeStreamUrl: String?
-): Boolean = isActivePage && isPagerSettled && isHostForeground && !streamExhausted && !activeStreamUrl.isNullOrBlank()
+    activeStreamUrl: String?,
+    isPlaybackBlocked: Boolean = false
+): Boolean = isActivePage && isPagerSettled && isHostForeground && !isPlaybackBlocked && !streamExhausted && !activeStreamUrl.isNullOrBlank()
 
 /**
  * Returns true only when playback is intentionally active, foreground (or active PiP), and unlocked.
