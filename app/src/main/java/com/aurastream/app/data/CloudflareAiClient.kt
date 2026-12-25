@@ -1,5 +1,6 @@
 package com.aurastream.app.data
 
+import android.util.Log
 import com.aurastream.app.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -12,6 +13,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * Personal-Edition-only Cloudflare Workers AI client for free closed-caption generation
@@ -25,6 +27,7 @@ internal object CloudflareAiClient {
     const val CLOUDFLARE_AI_TRANSCRIBE_URL =
         "https://aurastream-cf-ai.aaateam2.workers.dev/v1/transcribe-cc"
 
+    private const val TAG = "CloudflareAiClient"
     private const val MAX_ATTEMPTS = 2
     private const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
@@ -32,7 +35,14 @@ internal object CloudflareAiClient {
     internal var testEndpointOverride: (suspend (ExtractedAudioChunk, String, String) -> String)? = null
 
     private val httpClient: OkHttpClient by lazy {
-        AuraApiClient.buildHttpClient(timeoutSec = 45L)
+        AuraApiClient.buildHttpClient(timeoutSec = 60L)
+            .newBuilder()
+            .pingInterval(0L, TimeUnit.SECONDS)
+            .connectTimeout(15L, TimeUnit.SECONDS)
+            .writeTimeout(30L, TimeUnit.SECONDS)
+            .readTimeout(60L, TimeUnit.SECONDS)
+            .callTimeout(70L, TimeUnit.SECONDS)
+            .build()
     }
 
     /**
@@ -109,6 +119,7 @@ internal object CloudflareAiClient {
                 throw ce
             } catch (e: Throwable) {
                 lastError = e
+                Log.w(TAG, "Attempt $attempt/$MAX_ATTEMPTS failed: ${e::class.java.simpleName}: ${e.message}")
                 if (attempt >= MAX_ATTEMPTS) throw e
             } finally {
                 cancelHandle?.dispose()

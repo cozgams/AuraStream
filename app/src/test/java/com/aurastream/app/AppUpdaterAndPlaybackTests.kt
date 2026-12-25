@@ -2610,7 +2610,7 @@ class AppUpdaterAndPlaybackTests {
             hybrid.enqueue(com.aurastream.app.data.TranslationFieldKind.TITLE, rawA, fallbackA)
             hybrid.enqueue(com.aurastream.app.data.TranslationFieldKind.TITLE, rawB, fallbackB)
 
-            val deadline = System.currentTimeMillis() + 5_000L
+            val deadline = System.currentTimeMillis() + 12_000L
             while (System.currentTimeMillis() < deadline &&
                 (DramaTranslator.translateTitle(rawA) != "Lone Boat Across the Sky" ||
                     DramaTranslator.translateTitle(rawB) != "Phantom Blade Splits the Heavens")

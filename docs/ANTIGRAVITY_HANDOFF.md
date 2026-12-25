@@ -6,18 +6,18 @@ Use this document as the single starting point when transferring the AuraStream 
 
 ## 1. Current Verified State
 
-- **Version:** `v0.1.299` (`versionCode = 399`, defined in `app/build.gradle.kts`)
+- **Version:** `v0.1.300` (`versionCode = 400`, defined in `app/build.gradle.kts`)
 - **Packages (strictly two editions):**
   - Personal (Ad-Free): `com.aurastream.app`
   - Public (Ads Enabled — Adsterra/Monetag): `com.aurastream.publicapp`
 - **Build & SDK Baseline:** Kotlin + Jetpack Compose (Material 3) + Media3 ExoPlayer, `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36`
-- **Verification Status (v0.1.299):**
-  - Unit tests: `401/401` Personal + `401/401` Public passing (0 failures, 0 errors, 0 skipped)
+- **Verification Status (v0.1.300):**
+  - Unit tests: `402/402` Personal + `402/402` Public passing (0 failures, 0 errors, 0 skipped)
   - Firestore emulator rules tests: `7/7` passing (`firestore.test.js`, port `8085`)
   - Deployed Firestore rules: synced via `fax.DeployRules`
   - Signing cert SHA-256: `8de316d077b49a84927aa29fdef563ade7064bcef4fb55d099f20644d236689f` (APK Signature Scheme v2 verified via GitHub Actions `release.yml`, `0` `DebugAppCheckProvider` DEX hits)
 - **GitHub Repository:** `https://github.com/cozgams/AuraStream` (PUBLIC — strict zero-secret policy)
-- **Latest Release Tag:** `https://github.com/cozgams/AuraStream/releases/tag/v0.1.299`
+- **Latest Release Tag:** `https://github.com/cozgams/AuraStream/releases/tag/v0.1.300`
 
 ## 2. Mandatory Project Rules (from `GEMINI.md`)
 

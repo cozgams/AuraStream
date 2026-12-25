@@ -1,4 +1,4 @@
-# AuraStream — v0.1.299
+# AuraStream — v0.1.300
 
 This App Created by AAA. All rights reserved.
 
@@ -26,7 +26,7 @@ AuraStream is a native Android vertical short-drama, AI anime reel, and original
 - [`docs/external-whisper-cc-setup.md`](docs/external-whisper-cc-setup.md) — Open-source `faster-whisper` batch CC generator & Cloud CC uploader
 - [`docs/github-secrets.md`](docs/github-secrets.md) — Exact 9 active GitHub Actions secrets & Firebase SHA-1 reference
 - [`docs/release-automation.md`](docs/release-automation.md) — GitHub Release & Cloudflare R2 distribution workflow
-- [`AAA/GITHUB_PUSH_CHECKLIST.md`](AAA/GITHUB_PUSH_CHECKLIST.md) — Latest verified `v0.1.299` push & release checklist
+- [`AAA/GITHUB_PUSH_CHECKLIST.md`](AAA/GITHUB_PUSH_CHECKLIST.md) — Latest verified `v0.1.300` push & release checklist
 
 ## Build & Test
 

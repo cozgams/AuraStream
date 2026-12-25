@@ -2411,12 +2411,17 @@ class EngineReliabilityAndUiHardeningTest {
             com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(context)
             com.aurastream.app.data.GeminiApiKeyPool.addKeys(context, "TEST_KEY_BACKUP_MAIN_000001", "PrimaryKey")
 
-            // Case 1: Personal Edition -> Firebase is Main; when Firebase hits 429 quota, API Key Pool takes over as Backup
+            // Case 1: Personal Edition -> Firebase is Main; when Firebase + Cloudflare AI fail, API Key Pool takes over as Backup
             com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
             var fbCallsPersonal = 0
+            var cfCallsPersonal = 0
             com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
                 fbCallsPersonal++
                 throw IllegalStateException("429 RESOURCE_EXHAUSTED quota")
+            }
+            com.aurastream.app.data.CloudflareAiClient.testEndpointOverride = { _, _, _ ->
+                cfCallsPersonal++
+                throw java.io.IOException("429 Cloudflare Workers AI Neurons exhausted")
             }
             com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
                 com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
@@ -2433,16 +2438,22 @@ class EngineReliabilityAndUiHardeningTest {
                 forceRegenerate = true
             )
             assertEquals("Personal Edition must attempt Firebase AI Logic first", 1, fbCallsPersonal)
+            assertEquals("Personal Edition must try Cloudflare Workers AI before backup API key pool", 1, cfCallsPersonal)
             assertEquals(1, personalTrack.cues.size)
             assertEquals("Backup key saved the captions.", personalTrack.cues[0].text)
             assertTrue("Source label should reflect backup API key", personalTrack.sourceLabel.contains("PrimaryKey"))
 
-            // Case 2: Public Edition -> API Key Pool is Main (Firebase is NOT called when key pool succeeds)
+            // Case 2: Public Edition -> API Key Pool is Main (Firebase & Cloudflare AI are NOT called)
             com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = true
             var fbCallsPublic = 0
+            var cfCallsPublic = 0
             com.aurastream.app.data.VoiceSubtitleEngine.testFirebaseStreamOverride = {
                 fbCallsPublic++
                 """{"detectedLanguage":"Japanese","cues":[{"startMs":400,"endMs":2600,"text":"Firebase backup line."}]}"""
+            }
+            com.aurastream.app.data.CloudflareAiClient.testEndpointOverride = { _, _, _ ->
+                cfCallsPublic++
+                """{"detectedLanguage":"Japanese","cues":[{"startMs":400,"endMs":2600,"text":"Cloudflare line."}]}"""
             }
             com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
                 com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(
@@ -2459,6 +2470,7 @@ class EngineReliabilityAndUiHardeningTest {
                 forceRegenerate = true
             )
             assertEquals("Public Edition must NOT call Firebase when API Key Pool succeeds", 0, fbCallsPublic)
+            assertEquals("Public Edition must NEVER call Cloudflare AI", 0, cfCallsPublic)
             assertEquals(1, publicTrack.cues.size)
             assertEquals("Public main API key caption.", publicTrack.cues[0].text)
 
@@ -2479,6 +2491,7 @@ class EngineReliabilityAndUiHardeningTest {
                 forceRegenerate = true
             )
             assertEquals("Public Edition must NEVER call Firebase even when all API keys fail", 0, fbCallsPublic)
+            assertEquals("Public Edition must NEVER call Cloudflare AI even when all API keys fail", 0, cfCallsPublic)
             assertTrue("Exhausted Public track should have no cues", publicExhaustedTrack.cues.isEmpty())
             assertTrue(
                 "Exhausted Public track should surface helpful API key error",
