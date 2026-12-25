@@ -1,17 +1,17 @@
 {
-  "tag_name": "v0.1.301",
-  "version": "0.1.301",
-  "name": "AuraStream v0.1.301",
+  "tag_name": "v0.1.302",
+  "version": "0.1.302",
+  "name": "AuraStream v0.1.302",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.301 moves Personal Edition Cloud CC to Cloudflare R2 CDN first with legacy Firestore fallback, adds bulk offline ZIP subtitle pack import, ships the open-source Colab T4 GPU CC batch generator (fixing large-v3 translation), and hardens HybridDramaTranslator CI test isolation.",
+  "notes": "AuraStream v0.1.302 introduces the Series/Season-indexed Cloudflare R2 CC database (manifest.json + per-series JSON bundles), upgrades stale device-AI captions automatically without overwriting manual user imports, shows CC availability on episode tiles, fixes default subtitle overlap with player titles, and serializes Cloudflare Workers AI chunk bursts.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.301_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.301/AuraStream_v0.1.301_personal_release.apk",
+      "name": "AuraStream_v0.1.302_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.302/AuraStream_v0.1.302_personal_release.apk",
       "size": 23811916
     },
     {
-      "name": "AuraStream_v0.1.301_public_ads_release.apk",
+      "name": "AuraStream_v0.1.302_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
       "size": 23812052
     }

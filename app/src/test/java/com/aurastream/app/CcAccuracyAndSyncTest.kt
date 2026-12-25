@@ -4943,6 +4943,9 @@ class CcAccuracyAndSyncTest {
         try {
             VoiceSubtitleEngine.resetForTesting()
             VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+            com.aurastream.app.data.CloudSubtitleRepository.testR2UploaderOverride = { _, _ -> false }
 
             val baos = java.io.ByteArrayOutputStream()
             java.util.zip.ZipOutputStream(baos).use { zos ->
@@ -4976,10 +4979,111 @@ class CcAccuracyAndSyncTest {
             assertNotNull(t2)
             assertEquals(listOf("First packed line."), t1!!.cues.map { it.text })
             assertEquals(listOf("Second packed line."), t2!!.cues.map { it.text })
+            assertTrue(VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(ctx, 10583, 1))
             org.junit.Assert.assertNull(VoiceSubtitleEngine.loadCachedSubtitles(ctx, 1, 1))
         } finally {
             VoiceSubtitleEngine.resetForTesting()
             VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+        }
+    }
+
+    @Test
+    fun v01302_seriesManifestHydrationSmartUpgradeAndManualPreservation() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        kotlinx.coroutines.runBlocking {
+            try {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                GeminiApiKeyPool.resetForTesting(ctx)
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+                com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+
+                var manifestCalls = 0
+                var seriesCalls = 0
+                var singleCalls = 0
+                val manifestJson = """{"v":2,"totalSeries":1,"totalEpisodes":2,"series":{"2833":[1,2]}}"""
+                val ep1Vtt = "WEBVTT\nNOTE EngineVersion: 3\nNOTE Language: Mandarin\n\n1\n00:00:20.040 --> 00:00:22.000\nCurated Series Ep 1.\n"
+                val ep2Vtt = "WEBVTT\nNOTE EngineVersion: 3\nNOTE Language: Mandarin\n\n1\n00:00:06.350 --> 00:00:08.000\nCurated Series Ep 2.\n"
+                val seriesJson = org.json.JSONObject().apply {
+                    put("v", 2)
+                    put("videoId", 2833)
+                    put("episodes", org.json.JSONObject().apply {
+                        put("1", ep1Vtt)
+                        put("2", ep2Vtt)
+                    })
+                }.toString()
+
+                com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = {
+                    manifestCalls++
+                    manifestJson
+                }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2SeriesDownloaderOverride = { vid ->
+                    seriesCalls++
+                    if (vid == 2833) seriesJson else null
+                }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2DownloaderOverride = { _ ->
+                    singleCalls++
+                    null
+                }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2UploaderOverride = { _, _ -> false }
+
+                // 1. Personal Edition loads manifest, knows series episodes, skips 404 on unlisted ep 99
+                GeminiApiKeyPool.testEditionOverride = false
+                assertTrue(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx))
+                assertEquals(1, manifestCalls)
+                assertEquals(setOf(1, 2), com.aurastream.app.data.CloudSubtitleRepository.knownManifestEpisodesForSeries(2833))
+                assertEquals(true, com.aurastream.app.data.CloudSubtitleRepository.isEpisodeListedInManifest(2833, 1))
+                assertEquals(false, com.aurastream.app.data.CloudSubtitleRepository.isEpisodeListedInManifest(2833, 99))
+
+                org.junit.Assert.assertNull(
+                    com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, 2833, 99)
+                )
+                assertEquals("Must not hit series or single R2 endpoints for unlisted episode", 0, seriesCalls + singleCalls)
+
+                // 2. Seed local device-AI CC on EP 1 and manual import on EP 2
+                VoiceSubtitleEngine.saveSubtitlesToFile(
+                    file = VoiceSubtitleEngine.onlineSubtitleFile(ctx, 2833, 1),
+                    detectedLanguage = "Mandarin",
+                    cues = listOf(SubtitleCue(1000L, 2500L, "Old stale device line.")),
+                    sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+                )
+                VoiceSubtitleEngine.cacheImportedSubtitles(
+                    context = ctx,
+                    videoId = 2833,
+                    epNum = 2,
+                    detectedLanguage = "Imported",
+                    cues = listOf(SubtitleCue(500L, 2000L, "User manual custom sub."))
+                )
+                assertTrue(com.aurastream.app.data.CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(ctx, 2833, 1))
+                assertFalse(com.aurastream.app.data.CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(ctx, 2833, 2))
+
+                // 3. One series bundle download upgrades device EP 1 -> cloud_curated while preserving manual EP 2
+                val upgradedEp1 = com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, 2833, 1)
+                assertNotNull(upgradedEp1)
+                assertEquals(1, seriesCalls)
+                assertEquals(listOf("Curated Series Ep 1."), upgradedEp1!!.cues.map { it.text })
+                assertFalse(com.aurastream.app.data.CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(ctx, 2833, 1))
+
+                val preservedEp2 = VoiceSubtitleEngine.loadCachedSubtitles(ctx, 2833, 2)
+                assertNotNull(preservedEp2)
+                assertEquals(listOf("User manual custom sub."), preservedEp2!!.cues.map { it.text })
+
+                // 4. Public Edition receives zero manifest, series, or R2 access
+                GeminiApiKeyPool.testEditionOverride = true
+                assertFalse(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx, forceRefresh = true))
+                assertEquals(emptySet<Int>(), com.aurastream.app.data.CloudSubtitleRepository.knownManifestEpisodesForSeries(2833))
+                assertEquals(0, com.aurastream.app.data.CloudSubtitleRepository.prefetchSeriesIfPersonal(ctx, 2833))
+                org.junit.Assert.assertNull(com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, 2833, 1))
+                assertEquals(1, manifestCalls)
+                assertEquals(1, seriesCalls)
+            } finally {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                GeminiApiKeyPool.resetForTesting(ctx)
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+                com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+            }
         }
     }
 }

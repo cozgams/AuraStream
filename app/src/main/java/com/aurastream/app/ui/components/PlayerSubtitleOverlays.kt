@@ -239,8 +239,14 @@ fun InteractiveSubtitleOverlay(
         }
 
         if (!captionText.isNullOrBlank()) {
+            val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
+            val isAtDefaultY = abs(displayY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.02f
             val resolvedX = if (isStatusOnly && !cleanViewMode) 0.44f else displayX
-            val resolvedY = if (isStatusOnly && !cleanViewMode && displayY > 0.62f) 0.60f else displayY
+            val resolvedY = when {
+                isStatusOnly && !cleanViewMode && displayY > 0.62f -> 0.60f
+                !isStatusOnly && isPortraitWithMetadata && isAtDefaultY -> displayY.coerceAtMost(0.68f)
+                else -> displayY
+            }
             val currentAlignment = BiasAlignment(
                 horizontalBias = (resolvedX * 2f - 1f).coerceIn(-1f, 1f),
                 verticalBias = (resolvedY * 2f - 1f).coerceIn(-1f, 1f)

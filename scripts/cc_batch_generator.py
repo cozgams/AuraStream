@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -666,13 +667,18 @@ def build_and_upload_pack(
     admin_base: str,
     public_base: str,
     token: str,
+    uploaded_series_hashes: Optional[Dict[int, str]] = None,
 ) -> None:
     pack_dir.mkdir(parents=True, exist_ok=True)
     if upload_r2 and token:
         sync_remote_vtts_to_local(out_dir, admin_base, public_base, token)
     zip_path = pack_dir / PACK_FILENAME
     index_path = pack_dir / "index.json"
+    manifest_path = pack_dir / "manifest.json"
+    series_dir = pack_dir / "series"
+    series_dir.mkdir(parents=True, exist_ok=True)
     ids: List[str] = []
+    series_episodes: Dict[int, Dict[int, str]] = {}
 
     vtt_files = sorted(out_dir.glob("*.vtt"))
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -683,12 +689,19 @@ def build_and_upload_pack(
             size = vtt_file.stat().st_size
             if size <= 16 or size > MAX_VTT_BYTES:
                 continue
+            vid = int(m.group(1))
+            ep_num = int(m.group(2))
+            vtt_text = vtt_file.read_text(encoding="utf-8", errors="replace")
+            if not vtt_text.lstrip().startswith("WEBVTT"):
+                continue
             zf.write(vtt_file, arcname=vtt_file.name)
-            ids.append(f"{m.group(1)}_{m.group(2)}")
+            ids.append(f"{vid}_{ep_num}")
+            series_episodes.setdefault(vid, {})[ep_num] = vtt_text
 
     ids = sorted(set(ids))
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     index_obj = {
-        "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updatedAt": now_iso,
         "totalEpisodes": len(ids),
         "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
         "packBytes": zip_path.stat().st_size if zip_path.exists() else 0,
@@ -696,9 +709,62 @@ def build_and_upload_pack(
     }
     index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
     index_path.write_bytes(index_bytes)
-    print(f"[PACK] Built {zip_path} ({len(ids)} episodes, {index_obj['packBytes']} bytes)")
+
+    manifest_series = {
+        str(vid): sorted(eps.keys())
+        for vid, eps in sorted(series_episodes.items())
+        if eps
+    }
+    manifest_obj = {
+        "v": 2,
+        "updatedAt": now_iso,
+        "totalSeries": len(manifest_series),
+        "totalEpisodes": len(ids),
+        "series": manifest_series,
+    }
+    manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
+    print(
+        f"[PACK] Built {zip_path} ({len(manifest_series)} series, {len(ids)} episodes, "
+        f"{index_obj['packBytes']} bytes zip, {len(manifest_bytes)} bytes manifest)"
+    )
 
     if upload_r2 and token:
+        series_uploaded = 0
+        for vid, eps in sorted(series_episodes.items()):
+            payload_obj = {
+                "v": 2,
+                "videoId": vid,
+                "updatedAt": now_iso,
+                "engineVersion": 3,
+                "episodeCount": len(eps),
+                "episodes": {str(k): eps[k] for k in sorted(eps.keys())},
+            }
+            payload_bytes = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            sig_src = "|".join(f"{k}:{hashlib.sha256(eps[k].encode('utf-8')).hexdigest()}" for k in sorted(eps.keys()))
+            digest = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()
+            if uploaded_series_hashes is not None and uploaded_series_hashes.get(vid) == digest:
+                continue
+            (series_dir / f"{vid}.json").write_bytes(payload_bytes)
+            try:
+                http_json(
+                    f"{admin_base}/admin/cc-series/{vid}",
+                    method="POST",
+                    body=payload_bytes,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json; charset=utf-8",
+                    },
+                    timeout=60,
+                )
+                if uploaded_series_hashes is not None:
+                    uploaded_series_hashes[vid] = digest
+                series_uploaded += 1
+            except Exception as exc:
+                print(f"[WARN] cc-series/{vid} upload failed: {exc}")
+        if series_uploaded > 0:
+            print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
+
         zip_bytes = zip_path.read_bytes()
         req = urllib.request.Request(
             f"{admin_base}/admin/cc-pack/{PACK_FILENAME}",
@@ -724,6 +790,18 @@ def build_and_upload_pack(
             timeout=60,
         )
         print("[PACK] Uploaded index.json:", idx_res)
+
+        man_res = http_json(
+            f"{admin_base}/admin/cc-manifest",
+            method="POST",
+            body=manifest_bytes,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            timeout=60,
+        )
+        print("[PACK] Uploaded manifest.json:", man_res)
 
 
 def load_nllb_translator(device: str, model_name: str = "facebook/nllb-200-distilled-1.3B"):
@@ -857,23 +935,38 @@ def main() -> None:
     parser.add_argument("--max-dramas", type=int, default=0, help="0 = all dramas")
     parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
     parser.add_argument("--max-eps-per-drama", type=int, default=0, help="0 = all episodes per drama")
+    parser.add_argument("--series-id", default="", help="Optional comma-separated drama IDs to process first/only")
     parser.add_argument("--start-rank", type=int, default=0, help="Skip top N dramas in hot order")
     parser.add_argument("--min-hot", type=int, default=0)
     parser.add_argument("--pack-every", type=int, default=25)
     parser.add_argument("--upload-r2", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--sync-series-only", action="store_true", help="Sync existing R2 VTTs into per-series JSON bundles, manifest.json, and ZIP without running GPU inference")
     parser.add_argument("--r2-admin-base", default=DEFAULT_R2_ADMIN_BASE)
     parser.add_argument("--r2-public-base", default=DEFAULT_R2_PUBLIC_BASE)
     args = parser.parse_args()
 
     token = os.environ.get("CC_UPLOAD_TOKEN", "").strip()
-    if args.upload_r2 and not token:
-        raise SystemExit("CC_UPLOAD_TOKEN environment variable is required when using --upload-r2.")
+    if (args.upload_r2 or args.sync_series_only) and not token:
+        raise SystemExit("CC_UPLOAD_TOKEN environment variable is required when using --upload-r2 or --sync-series-only.")
 
     out_dir = Path(args.out_dir)
     pack_dir = Path(args.pack_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pack_dir.mkdir(parents=True, exist_ok=True)
+
+    uploaded_series_hashes: Dict[int, str] = {}
+    if args.sync_series_only:
+        build_and_upload_pack(
+            out_dir,
+            pack_dir,
+            True,
+            args.r2_admin_base,
+            args.r2_public_base,
+            token,
+            uploaded_series_hashes=uploaded_series_hashes,
+        )
+        return
 
     device = detect_device(args.device)
     if args.compute_type == "auto":
@@ -911,7 +1004,27 @@ def main() -> None:
     print(f"[INIT] upstream={base}")
 
     dramas = crawl_catalog(base, max_dramas=args.max_dramas, min_hot=args.min_hot)
-    if args.start_rank > 0:
+    if args.series_id.strip():
+        wanted: List[int] = []
+        for raw_id in args.series_id.split(","):
+            raw_id = raw_id.strip()
+            if raw_id.isdigit() and int(raw_id) > 0:
+                wanted.append(int(raw_id))
+        by_vid = {d["id"]: d for d in dramas}
+        targeted = []
+        for vid in wanted:
+            if vid in by_vid:
+                targeted.append(by_vid[vid])
+            else:
+                try:
+                    det = http_json(f"{base}/api/videos/{vid}", timeout=15)
+                    dobj = det.get("data") or det
+                    ep_cnt = int(dobj.get("episode_count") or len(dobj.get("episodes") or []) or 1)
+                    targeted.append({"id": vid, "hot": 0, "episode_count": ep_cnt, "title": str(dobj.get("title") or "")})
+                except Exception as exc:
+                    print(f"[WARN] Could not load drama {vid}: {exc}")
+        dramas = targeted
+    elif args.start_rank > 0:
         dramas = dramas[args.start_rank :]
     print(f"[INIT] dramas_queued={len(dramas)}")
 
@@ -1032,7 +1145,8 @@ def main() -> None:
                             print(f"[R2_BATCH] {res}")
                             pending_uploads.clear()
                         build_and_upload_pack(
-                            out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token
+                            out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
+                            uploaded_series_hashes=uploaded_series_hashes,
                         )
                 except Exception as exc:
                     error_count += 1
@@ -1050,7 +1164,8 @@ def main() -> None:
         if done_count > 0 or list(out_dir.glob("*.vtt")):
             try:
                 build_and_upload_pack(
-                    out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token
+                    out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
+                    uploaded_series_hashes=uploaded_series_hashes,
                 )
             except Exception as exc:
                 print(f"[ERR] pack build/upload failed: {exc}")

@@ -423,7 +423,32 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                             markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
                         }
                     }
-                    if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                    var effectiveTrack = cachedTrack
+                    if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                        CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum) &&
+                        !_uiState.value.offlineOnlyMode &&
+                        repository.isNetworkAvailable()
+                    ) {
+                        _uiState.update { st ->
+                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
+                        }
+                        val upgraded = CloudSubtitleRepository.tryDownloadIfPersonal(
+                            context = appCtx,
+                            videoId = videoId,
+                            epNum = epNum,
+                            offlineEpisodeDir = offlineDir
+                        )
+                        if (upgraded != null && upgraded.cues.isNotEmpty()) {
+                            effectiveTrack = upgraded
+                            VoiceSubtitleEngine.putMemoryCache(key, upgraded)
+                            if (offlineDir != null && upgraded.isFromOfflineBundle) {
+                                markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+                            }
+                        }
+                    }
+                    if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                        effectiveTrack === cachedTrack
+                    ) {
                         CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                             context = appCtx,
                             videoId = videoId,
@@ -433,7 +458,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                         )
                     }
                     _uiState.update { st ->
-                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, effectiveTrack, 24))
                     }
                     scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
                     return@launch
@@ -631,6 +656,31 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
                 offlineEpisodeDir = offlineDir
             )
             if (localTrack != null && localTrack.cues.isNotEmpty()) {
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, localTrack, 24))
+                }
+                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                    CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum) &&
+                    !_uiState.value.offlineOnlyMode &&
+                    repository.isNetworkAvailable()
+                ) {
+                    val upgraded = CloudSubtitleRepository.tryDownloadIfPersonal(
+                        context = appCtx,
+                        videoId = videoId,
+                        epNum = epNum,
+                        offlineEpisodeDir = offlineDir
+                    )
+                    if (upgraded != null && upgraded.cues.isNotEmpty()) {
+                        VoiceSubtitleEngine.putMemoryCache(key, upgraded)
+                        if (offlineDir != null && upgraded.isFromOfflineBundle) {
+                            markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+                        }
+                        _uiState.update { st ->
+                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, upgraded, 24))
+                        }
+                        return@launch
+                    }
+                }
                 if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
                     CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                         context = appCtx,
@@ -639,9 +689,6 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
                         detectedLanguage = localTrack.detectedLanguage,
                         cues = localTrack.cues
                     )
-                }
-                _uiState.update { st ->
-                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, localTrack, 24))
                 }
             } else if (CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
                 !_uiState.value.offlineOnlyMode &&
@@ -894,6 +941,19 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
     }
     batchOfflineCcJob?.cancel()
     batchOfflineCcJob = viewModelScope.launch(Dispatchers.IO) {
+        if (!_uiState.value.offlineOnlyMode &&
+            repository.isNetworkAvailable() &&
+            CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
+            VoiceSubtitleEngine.testChunkTranscriberOverride == null
+        ) {
+            runSuspendCatching { CloudSubtitleRepository.ensureManifestLoaded(appCtx) }
+            runSuspendCatching {
+                CloudSubtitleRepository.prefetchSeriesIfPersonal(appCtx, videoId) { vid, ep ->
+                    missingEps.firstOrNull { it.videoId == vid && it.epNum == ep }
+                        ?.let { resolveOfflineEpisodeDir(vid, ep, it.videoUrl) }
+                }
+            }
+        }
         var copiedFromCache = 0
         val needGeneration = mutableListOf<Pair<OfflineEpisode, File>>()
         for (ep in missingEps) {

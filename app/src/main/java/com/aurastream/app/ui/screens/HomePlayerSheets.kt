@@ -182,6 +182,7 @@ internal fun EpisodesBottomSheet(
     relatedVideos: List<VideoCard> = emptyList(),
     isLoadingRelated: Boolean = false,
     activeDownloadEpisodeSet: Set<Int> = emptySet(),
+    ccReadyEpSet: Set<Int> = emptySet(),
     isReminded: Boolean = false,
     onToggleReminder: () -> Unit = {},
     onSelectEpisode: (Int) -> Unit,
@@ -662,6 +663,7 @@ internal fun EpisodesBottomSheet(
                     items(episodesInChunk, key = { it }) { ep ->
                         val isCurrent = ep == currentEp
                         val isDownloaded = downloadedEpSet.contains(ep)
+                        val hasReadyCc = ccReadyEpSet.contains(ep)
                         val durSec = epDurationByNum[ep] ?: 0
                         val watchedFrac = watchedProgressByEp[ep] ?: 0f
                         val isCompleted = watchedFrac >= 0.90f
@@ -712,6 +714,19 @@ internal fun EpisodesBottomSheet(
                                         color = if (isCurrent) auraColors.onAccent.copy(alpha = 0.85f) else auraColors.textMuted
                                     )
                                 }
+                            }
+                            if (hasReadyCc) {
+                                Text(
+                                    text = "CC",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 7.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isCurrent) auraColors.onAccent.copy(alpha = 0.9f) else auraColors.accent,
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        .testTag("ep_cell_cc_$ep")
+                                )
                             }
                             if (isDownloaded) {
                                 Box(

@@ -188,6 +188,9 @@ class AuraViewModel(
             val isPublicNow = GeminiApiKeyPool.currentIsPublicEdition()
             val poolSnapNow = GeminiApiKeyPool.stateFlow.value
             if (!isSyntheticKey) {
+                if (!isPublicNow && CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
+                    CloudSubtitleRepository.ensureManifestLoadedAsync(appCtx)
+                }
                 if (isPublicNow && !poolSnapNow.hasMandatoryLiveKeyForPublic) {
                     _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
                 } else if (!isPublicNow && !alreadySeen && poolSnapNow.keys.isEmpty()) {
@@ -2830,6 +2833,32 @@ class AuraViewModel(
                         relatedByVideo = boundedMapPut(state.relatedByVideo, video.id, merged, maxEntries),
                         loadingRelatedVideoIds = state.loadingRelatedVideoIds - video.id
                     )
+                }
+                val appCtx = repository.appContext
+                if (appCtx != null && CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
+                    !_uiState.value.offlineOnlyMode && repository.isNetworkAvailable()
+                ) {
+                    val siblingCandidates = if (!baseTitle.isNullOrBlank()) {
+                        merged.filter { candidate ->
+                            candidate.title.lowercase(Locale.ROOT).contains(baseTitle) ||
+                                extractSeasonBaseTitle(candidate.title)?.lowercase(Locale.ROOT) == baseTitle
+                        }.take(3)
+                    } else {
+                        emptyList()
+                    }
+                    if (siblingCandidates.isNotEmpty()) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            runSuspendCatching { CloudSubtitleRepository.ensureManifestLoaded(appCtx) }
+                            for (season in siblingCandidates) {
+                                currentCoroutineContext().ensureActive()
+                                if (CloudSubtitleRepository.hasSeriesInManifest(season.id)) {
+                                    runSuspendCatching {
+                                        CloudSubtitleRepository.prefetchSeriesIfPersonal(appCtx, season.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (t: Throwable) {
                 _uiState.update { state ->

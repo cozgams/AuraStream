@@ -6,6 +6,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -33,6 +35,8 @@ internal object CloudflareAiClient {
 
     @Volatile
     internal var testEndpointOverride: (suspend (ExtractedAudioChunk, String, String) -> String)? = null
+
+    private val workerConcurrencyGate = Semaphore(permits = 1)
 
     private val httpClient: OkHttpClient by lazy {
         AuraApiClient.buildHttpClient(timeoutSec = 60L)
@@ -81,7 +85,16 @@ internal object CloudflareAiClient {
             urlBuilder.addQueryParameter("contextHint", cleanCtx)
         }
         val url = urlBuilder.build()
+        return workerConcurrencyGate.withPermit {
+            executeTranscribeRequest(url = url, bytes = chunk.bytes, mime = mime)
+        }
+    }
 
+    private suspend fun executeTranscribeRequest(
+        url: okhttp3.HttpUrl,
+        bytes: ByteArray,
+        mime: String
+    ): String {
         var lastError: Throwable? = null
         for (attempt in 1..MAX_ATTEMPTS) {
             currentCoroutineContext()[Job]?.let { job ->
@@ -92,7 +105,7 @@ internal object CloudflareAiClient {
                 .header("X-AuraStream-Edition", "personal")
                 .header("X-AuraStream-Version", BuildConfig.VERSION_NAME)
                 .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
-                .post(chunk.bytes.toRequestBody(mime.toMediaType()))
+                .post(bytes.toRequestBody(mime.toMediaType()))
                 .build()
 
             val call = httpClient.newCall(req)

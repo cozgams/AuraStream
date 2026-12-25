@@ -82,8 +82,11 @@ internal class TruncatedSubtitleChunkException(
 object VoiceSubtitleEngine {
 
     private const val TAG = "VoiceSubtitleEngine"
-    private const val ONLINE_SUBTITLE_CACHE_DIR = "aura_subtitles"
+    internal const val ONLINE_SUBTITLE_CACHE_DIR = "aura_subtitles"
     internal const val OFFLINE_SUBTITLE_FILENAME = "subtitles_en.vtt"
+    internal const val SOURCE_NOTE_MANUAL = "manual"
+    internal const val SOURCE_NOTE_CLOUD_CURATED = "cloud_curated"
+    internal const val SOURCE_NOTE_DEVICE = "device"
     private const val CC_CACHE_MIGRATION_PREFS = "aura_cc_cache_meta"
     private const val KEY_CC_CACHE_SCHEMA_VERSION = "cc_cache_schema_version"
     internal const val CURRENT_CC_CACHE_SCHEMA_VERSION = 3
@@ -715,17 +718,39 @@ object VoiceSubtitleEngine {
         return if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial) mem else null
     }
 
+    internal fun readLocalSubtitleSourceNote(context: Context, videoId: Int, epNum: Int): String {
+        val file = onlineSubtitleFileReadOnly(context, videoId, epNum)
+        if (!file.exists() || !file.isFile) return ""
+        return runCatching {
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                repeat(8) {
+                    val line = reader.readLine() ?: return@runCatching ""
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() && it > 0) return@runCatching ""
+                    if (trimmed.startsWith("NOTE Source:", ignoreCase = true)) {
+                        return@runCatching trimmed.substringAfter(':').trim().lowercase(Locale.ROOT)
+                    }
+                }
+                ""
+            }
+        }.getOrDefault("")
+    }
+
+    internal fun isManuallyImportedLocalSubtitle(context: Context, videoId: Int, epNum: Int): Boolean =
+        readLocalSubtitleSourceNote(context, videoId, epNum) == SOURCE_NOTE_MANUAL
+
     fun saveSubtitlesToFile(
         file: File,
         detectedLanguage: String,
-        cues: List<SubtitleCue>
+        cues: List<SubtitleCue>,
+        sourceNote: String = ""
     ): Boolean {
         if (cues.isEmpty()) return false
         val parent = file.parentFile ?: return false
         val tmp = File(parent, "${file.name}.${System.nanoTime()}.tmp")
         return try {
             if (!parent.exists()) parent.mkdirs()
-            val vtt = formatWebVtt(detectedLanguage, cues)
+            val vtt = formatWebVtt(detectedLanguage, cues, sourceNote = sourceNote)
             tmp.writeText(vtt, Charsets.UTF_8)
             val saved = if (tmp.renameTo(file)) {
                 true
@@ -2855,10 +2880,17 @@ object VoiceSubtitleEngine {
         return null
     }
 
-    internal fun formatWebVtt(detectedLanguage: String, cues: List<SubtitleCue>): String {
-        val sb = StringBuilder(cues.size * 64 + 80)
+    internal fun formatWebVtt(
+        detectedLanguage: String,
+        cues: List<SubtitleCue>,
+        sourceNote: String = ""
+    ): String {
+        val sb = StringBuilder(cues.size * 64 + 96)
         sb.append("WEBVTT\n")
         sb.append("NOTE EngineVersion: ").append(CURRENT_CC_CACHE_SCHEMA_VERSION).append('\n')
+        if (sourceNote.isNotBlank()) {
+            sb.append("NOTE Source: ").append(sourceNote.replace("\n", " ").trim()).append('\n')
+        }
         if (detectedLanguage.isNotBlank()) {
             sb.append("NOTE Language: ").append(detectedLanguage.replace("\n", " ").trim()).append('\n')
         }
@@ -3051,9 +3083,9 @@ object VoiceSubtitleEngine {
 
         val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(detectedLanguage.ifBlank { "Imported" })
         val onlineFile = onlineSubtitleFile(context, videoId, epNum)
-        val savedOnline = saveSubtitlesToFile(onlineFile, safeLang, cues)
+        val savedOnline = saveSubtitlesToFile(onlineFile, safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)
         val savedOffline = if (offlineEpisodeDir != null) {
-            saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), safeLang, cues)
+            saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)
         } else {
             false
         }
@@ -3157,7 +3189,7 @@ object VoiceSubtitleEngine {
                     }
                     val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(lang.ifBlank { "Imported" })
                     val onlineFile = onlineSubtitleFile(appCtx, videoId, epNum)
-                    if (saveSubtitlesToFile(onlineFile, safeLang, cues)) {
+                    if (saveSubtitlesToFile(onlineFile, safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)) {
                         putMemoryCache(
                             cacheKey(videoId, epNum),
                             EpisodeSubtitleTrack(

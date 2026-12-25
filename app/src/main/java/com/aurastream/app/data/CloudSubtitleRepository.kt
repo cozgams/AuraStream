@@ -14,6 +14,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.IgnoreExtraProperties
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,9 +30,11 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 @Keep
@@ -65,12 +68,21 @@ object CloudSubtitleRepository {
     private const val TAG = "CloudSubtitleRepo"
     internal const val COLLECTION_SHARED_SUBTITLES = "shared_subtitles"
     internal const val R2_CC_PUBLIC_BASE_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc"
+    internal const val R2_CC_SERIES_BASE_URL = "$R2_CC_PUBLIC_BASE_URL/series"
+    internal const val R2_CC_MANIFEST_URL = "$R2_CC_PUBLIC_BASE_URL/manifest.json"
     internal const val R2_CC_UPLOAD_BASE_URL = "https://aurastream-cc-store.aaateam2.workers.dev/v1/cc"
     internal const val MAX_VTT_BYTES = 120_000
     internal const val MAX_CUE_COUNT = 2_000
     private const val DOWNLOAD_TIMEOUT_MS = 4_000L
     private const val UPLOAD_TIMEOUT_MS = 10_000L
     private const val BACKUP_PREFS_NAME = "aura_cloud_cc_backup"
+    private const val MANIFEST_PREFS_NAME = "aura_r2_cc_manifest"
+    private const val MANIFEST_FILE_NAME = "aura_r2_cc_manifest.json"
+    private const val KEY_MANIFEST_FETCHED_AT = "manifest_fetched_at_ms"
+    private const val MANIFEST_TTL_MS = 6L * 60L * 60L * 1_000L
+    private const val MANIFEST_FAIL_RETRY_MS = 120_000L
+    private const val MAX_SERIES_BUNDLE_BYTES = 2 * 1024 * 1024
+    private const val MAX_MANIFEST_BYTES = 5 * 1024 * 1024
     private const val MAX_LEDGER_ENTRIES = 2_500
     private const val AUTO_BACKUP_MAX_PER_SWEEP = 40
     private const val AUTO_BACKUP_SPACING_MS = 600L
@@ -84,6 +96,12 @@ object CloudSubtitleRepository {
 
     @Volatile
     internal var testR2UploaderOverride: (suspend (docId: String, vtt: String) -> Boolean)? = null
+
+    @Volatile
+    internal var testR2ManifestDownloaderOverride: (suspend () -> String?)? = null
+
+    @Volatile
+    internal var testR2SeriesDownloaderOverride: (suspend (videoId: Int) -> String?)? = null
 
     private val r2HttpClient: OkHttpClient by lazy {
         AuraApiClient.buildHttpClient(timeoutSec = 6L)
@@ -99,9 +117,22 @@ object CloudSubtitleRepository {
             GeminiApiKeyPool.testHttpExecutorOverride != null ||
             CloudflareAiClient.testEndpointOverride != null
 
+    private fun isRunningUnderUnitTest(): Boolean =
+        android.os.Build.FINGERPRINT.equals("robolectric", ignoreCase = true) ||
+            isUnitTestMockTransportActive()
+
     private val uploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uploadedHashByKey = ConcurrentHashMap<String, String>()
     private val activeBackupSweepJob = AtomicReference<Job?>(null)
+    private val seriesCatalog = ConcurrentHashMap<Int, Set<Int>>()
+    private val manifestLoaded = AtomicBoolean(false)
+    @Volatile
+    private var manifestFetchedAtMs: Long = 0L
+    @Volatile
+    private var manifestLastAttemptMs: Long = 0L
+    private val inFlightManifestJob = AtomicReference<CompletableDeferred<Boolean>?>(null)
+    private val fetchedSeriesInSession = ConcurrentHashMap.newKeySet<Int>()
+    private val inFlightSeriesJobs = ConcurrentHashMap<Int, CompletableDeferred<Int>>()
     @Volatile
     private var ledgerLoadedFromDisk = false
     private val ledgerLock = Any()
@@ -206,11 +237,266 @@ object CloudSubtitleRepository {
         activeBackupSweepJob.getAndSet(null)?.cancel()
     }
 
+    fun isEpisodeListedInManifest(videoId: Int, epNum: Int): Boolean? {
+        if (!isCloudCcEnabledForCurrentEdition() || !manifestLoaded.get()) return null
+        return seriesCatalog[videoId]?.contains(epNum) == true
+    }
+
+    fun hasSeriesInManifest(videoId: Int): Boolean =
+        isCloudCcEnabledForCurrentEdition() && manifestLoaded.get() && !seriesCatalog[videoId].isNullOrEmpty()
+
+    fun knownManifestEpisodesForSeries(videoId: Int): Set<Int> {
+        if (!isCloudCcEnabledForCurrentEdition() || !manifestLoaded.get()) return emptySet()
+        return seriesCatalog[videoId].orEmpty()
+    }
+
+    internal fun shouldUpgradeLocalToCuratedR2(context: Context, videoId: Int, epNum: Int): Boolean {
+        if (!isCloudCcEnabledForCurrentEdition() || videoId <= 0 || epNum <= 0) return false
+        if (isEpisodeListedInManifest(videoId, epNum) != true) return false
+        val note = VoiceSubtitleEngine.readLocalSubtitleSourceNote(context, videoId, epNum)
+        return note != VoiceSubtitleEngine.SOURCE_NOTE_MANUAL &&
+            note != VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+    }
+
+    fun ensureManifestLoadedAsync(context: Context) {
+        if (!isCloudCcEnabledForCurrentEdition()) return
+        if (testR2ManifestDownloaderOverride == null && isRunningUnderUnitTest()) return
+        val nowMs = System.currentTimeMillis()
+        if (manifestLoaded.get() && nowMs - manifestFetchedAtMs < MANIFEST_TTL_MS) return
+        val appCtx = context.applicationContext
+        uploadScope.launch {
+            runCatching { ensureManifestLoaded(appCtx) }
+        }
+    }
+
+    suspend fun ensureManifestLoaded(
+        context: Context,
+        forceRefresh: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isCloudCcEnabledForCurrentEdition()) return@withContext false
+        val appCtx = context.applicationContext
+        val nowMs = System.currentTimeMillis()
+        if (!forceRefresh && testR2ManifestDownloaderOverride == null &&
+            manifestLoaded.get() && nowMs - manifestFetchedAtMs < MANIFEST_TTL_MS
+        ) {
+            return@withContext true
+        }
+        val candidate = CompletableDeferred<Boolean>()
+        val existing = inFlightManifestJob.compareAndExchange(null, candidate)
+        if (existing != null) {
+            return@withContext try {
+                existing.await()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                manifestLoaded.get()
+            }
+        }
+        var result = false
+        try {
+            val prefs = appCtx.getSharedPreferences(MANIFEST_PREFS_NAME, Context.MODE_PRIVATE)
+            val manifestFile = File(appCtx.filesDir, MANIFEST_FILE_NAME)
+            val diskFetchedAt = prefs.getLong(KEY_MANIFEST_FETCHED_AT, 0L)
+            if (!forceRefresh && testR2ManifestDownloaderOverride == null &&
+                manifestFile.exists() && manifestFile.isFile &&
+                diskFetchedAt > 0L && nowMs - diskFetchedAt in 0L until MANIFEST_TTL_MS
+            ) {
+                val diskJson = runCatching { manifestFile.readText(Charsets.UTF_8) }.getOrNull()
+                if (!diskJson.isNullOrBlank() && applyManifestJson(diskJson)) {
+                    manifestFetchedAtMs = diskFetchedAt
+                    manifestLoaded.set(true)
+                    result = true
+                    return@withContext true
+                }
+            }
+
+            if (!forceRefresh && testR2ManifestDownloaderOverride == null &&
+                manifestLastAttemptMs > 0L && nowMs - manifestLastAttemptMs < MANIFEST_FAIL_RETRY_MS
+            ) {
+                result = manifestLoaded.get()
+                return@withContext result
+            }
+            manifestLastAttemptMs = nowMs
+
+            val rawJson = fetchManifestJson()
+            if (!rawJson.isNullOrBlank() && applyManifestJson(rawJson)) {
+                val fetchedNow = System.currentTimeMillis()
+                manifestFetchedAtMs = fetchedNow
+                manifestLoaded.set(true)
+                runCatching {
+                    manifestFile.writeText(rawJson, Charsets.UTF_8)
+                    prefs.edit { putLong(KEY_MANIFEST_FETCHED_AT, fetchedNow) }
+                }
+                result = true
+            } else {
+                result = manifestLoaded.get()
+            }
+            result
+        } finally {
+            inFlightManifestJob.compareAndSet(candidate, null)
+            candidate.complete(result)
+        }
+    }
+
+    private fun applyManifestJson(rawJson: String): Boolean {
+        return runCatching {
+            if (rawJson.length > MAX_MANIFEST_BYTES) return false
+            val root = JSONObject(rawJson)
+            val seriesObj = root.optJSONObject("series") ?: return false
+            val parsed = HashMap<Int, Set<Int>>(seriesObj.length())
+            val keys = seriesObj.keys()
+            while (keys.hasNext()) {
+                val vidKey = keys.next()
+                val vid = vidKey.toIntOrNull()?.takeIf { it > 0 } ?: continue
+                val arr = seriesObj.optJSONArray(vidKey) ?: continue
+                val eps = LinkedHashSet<Int>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val ep = arr.optInt(i, 0)
+                    if (ep in 1..5000) eps.add(ep)
+                }
+                if (eps.isNotEmpty()) {
+                    parsed[vid] = eps
+                }
+            }
+            seriesCatalog.clear()
+            seriesCatalog.putAll(parsed)
+            true
+        }.getOrDefault(false)
+    }
+
+    private suspend fun fetchManifestJson(): String? {
+        testR2ManifestDownloaderOverride?.let { override ->
+            return override()
+        }
+        if (isRunningUnderUnitTest()) return null
+        return fetchR2TextUrl(R2_CC_MANIFEST_URL, MAX_MANIFEST_BYTES)
+    }
+
+    private suspend fun fetchSeriesBundleJson(videoId: Int): String? {
+        testR2SeriesDownloaderOverride?.let { override ->
+            return override(videoId)
+        }
+        if (isRunningUnderUnitTest()) return null
+        return fetchR2TextUrl("$R2_CC_SERIES_BASE_URL/$videoId.json", MAX_SERIES_BUNDLE_BYTES)
+    }
+
+    private suspend fun fetchR2TextUrl(url: String, maxChars: Int): String? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+            .get()
+            .build()
+        val call = r2HttpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank() || body.length > maxChars) null else body
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    /**
+     * Fetches `cc/series/{videoId}.json` once per session for Personal Edition, hydrating every
+     * available episode of that drama into durable local cache in a single CDN request while
+     * never overwriting manually imported user subtitles.
+     */
+    suspend fun prefetchSeriesIfPersonal(
+        context: Context,
+        videoId: Int,
+        offlineEpisodeDirResolver: ((Int, Int) -> File?)? = null
+    ): Int = withContext(Dispatchers.IO) {
+        if (!isCloudCcEnabledForCurrentEdition() || videoId <= 0) return@withContext 0
+        if (fetchedSeriesInSession.contains(videoId)) return@withContext 0
+        if (manifestLoaded.get() && seriesCatalog[videoId].isNullOrEmpty() && testR2SeriesDownloaderOverride == null) {
+            return@withContext 0
+        }
+
+        val appCtx = context.applicationContext
+        val candidate = CompletableDeferred<Int>()
+        val existing = inFlightSeriesJobs.putIfAbsent(videoId, candidate)
+        if (existing != null) {
+            return@withContext try {
+                existing.await()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                0
+            }
+        }
+        var hydratedCount = 0
+        try {
+            val rawJson = try {
+                fetchSeriesBundleJson(videoId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.d(TAG, "R2 series bundle fetch skipped for $videoId: ${e.message}")
+                null
+            }
+            if (!rawJson.isNullOrBlank()) {
+                val root = runCatching { JSONObject(rawJson) }.getOrNull()
+                val episodesObj = root?.optJSONObject("episodes")
+                if (episodesObj != null) {
+                    val discoveredEps = LinkedHashSet<Int>(episodesObj.length())
+                    val keys = episodesObj.keys()
+                    while (keys.hasNext()) {
+                        currentCoroutineContext().ensureActive()
+                        val epKey = keys.next()
+                        val epNum = epKey.toIntOrNull()?.takeIf { it in 1..5000 } ?: continue
+                        val docId = sharedSubtitleDocId(videoId, epNum) ?: continue
+                        val rawVtt = episodesObj.optString(epKey, "").trimStart()
+                        if (!rawVtt.startsWith("WEBVTT") || !isUtf8ByteSizeWithinLimit(rawVtt)) continue
+                        discoveredEps.add(epNum)
+
+                        if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(appCtx, videoId, epNum)) {
+                            continue
+                        }
+                        val offlineDir = offlineEpisodeDirResolver?.invoke(videoId, epNum)
+                        val track = persistDownloadedVtt(
+                            context = appCtx,
+                            docId = docId,
+                            videoId = videoId,
+                            epNum = epNum,
+                            rawVtt = rawVtt,
+                            languageHint = "",
+                            offlineEpisodeDir = offlineDir
+                        )
+                        if (track != null) {
+                            VoiceSubtitleEngine.putMemoryCache(
+                                VoiceSubtitleEngine.cacheKey(videoId, epNum),
+                                track
+                            )
+                            hydratedCount++
+                        }
+                    }
+                    if (discoveredEps.isNotEmpty()) {
+                        val prev = seriesCatalog[videoId].orEmpty()
+                        seriesCatalog[videoId] = prev + discoveredEps
+                    }
+                }
+            }
+            fetchedSeriesInSession.add(videoId)
+            hydratedCount
+        } finally {
+            inFlightSeriesJobs.remove(videoId, candidate)
+            candidate.complete(hydratedCount)
+        }
+    }
+
     /**
      * Attempts to download a shared English WebVTT subtitle track for Personal Edition only.
-     * Checks Cloudflare R2 CDN first (zero Firebase reads, works for Guest and Signed-In Personal
-     * users), then falls back to legacy Firestore `/shared_subtitles` when signed in.
-     * Returns null immediately on Public Edition, when offline, or when missing.
+     * Uses the compact R2 catalog manifest to skip known misses cleanly, fetches the per-series
+     * R2 JSON bundle in one shot when available, falls back to direct R2 `.vtt` and legacy
+     * Firestore `/shared_subtitles`, and returns null immediately on Public Edition or offline.
      */
     suspend fun tryDownloadIfPersonal(
         context: Context,
@@ -221,8 +507,34 @@ object CloudSubtitleRepository {
         if (!isCloudCcEnabledForCurrentEdition()) return@withContext null
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return@withContext null
 
-        // Path 1: Cloudflare R2 public CDN (Personal Edition only)
-        if (testR2DownloaderOverride != null || !isUnitTestMockTransportActive()) {
+        if (manifestLoaded.get() && seriesCatalog[videoId]?.contains(epNum) != true) {
+            return@withContext null
+        }
+
+        // Path 1A: One-shot Per-Series R2 JSON bundle (hydrates all episodes of the drama)
+        if ((testR2SeriesDownloaderOverride != null ||
+                (testR2DownloaderOverride == null && (!manifestLoaded.get() || hasSeriesInManifest(videoId)))) &&
+            !fetchedSeriesInSession.contains(videoId)
+        ) {
+            val hydrated = try {
+                prefetchSeriesIfPersonal(context, videoId) { vid, ep ->
+                    if (vid == videoId && ep == epNum) offlineEpisodeDir else null
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                0
+            }
+            if (hydrated > 0) {
+                val loaded = VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
+                if (loaded != null && loaded.cues.isNotEmpty()) {
+                    return@withContext loaded.copy(sourceLabel = "Cloud CC")
+                }
+            }
+        }
+
+        // Path 1B: Direct single-episode R2 CDN .vtt
+        if (testR2DownloaderOverride != null || !isRunningUnderUnitTest()) {
             val r2Vtt = try {
                 fetchFromR2(docId)
             } catch (ce: CancellationException) {
@@ -323,7 +635,7 @@ object CloudSubtitleRepository {
         testR2UploaderOverride?.let { override ->
             return override(docId, vtt)
         }
-        if (isUnitTestMockTransportActive()) return false
+        if (isRunningUnderUnitTest()) return false
         val req = Request.Builder()
             .url("$R2_CC_UPLOAD_BASE_URL/$docId")
             .header("X-AuraStream-Edition", "personal")
@@ -368,12 +680,18 @@ object CloudSubtitleRepository {
 
         val lang = sanitizeSharedLanguage(languageHint.ifBlank { rawLang })
         val onlineFile = VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum)
-        VoiceSubtitleEngine.saveSubtitlesToFile(onlineFile, lang, cues)
+        VoiceSubtitleEngine.saveSubtitlesToFile(
+            file = onlineFile,
+            detectedLanguage = lang,
+            cues = cues,
+            sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+        )
         val savedOffline = if (offlineEpisodeDir != null) {
             VoiceSubtitleEngine.saveSubtitlesToFile(
-                VoiceSubtitleEngine.offlineSubtitleFile(offlineEpisodeDir),
-                lang,
-                cues
+                file = VoiceSubtitleEngine.offlineSubtitleFile(offlineEpisodeDir),
+                detectedLanguage = lang,
+                cues = cues,
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
             )
         } else {
             false
@@ -529,7 +847,7 @@ object CloudSubtitleRepository {
         if (shouldSkipBackupForLedgerValue(uploadedHashByKey[docId], payloadHash)) return false
 
         // Primary: Cloudflare R2 Cloud CC store (zero Firebase write quota, Personal Edition only)
-        if (testR2UploaderOverride != null || !isUnitTestMockTransportActive()) {
+        if (testR2UploaderOverride != null || !isRunningUnderUnitTest()) {
             val r2Ok = uploadToR2(docId, vtt)
             if (r2Ok) {
                 recordLedgerEntry(context, docId, payloadHash)
@@ -601,10 +919,26 @@ object CloudSubtitleRepository {
     private const val UPLOAD_OUTCOME_OK = 1
     private const val UPLOAD_OUTCOME_REMOTE_OWNED = 2
 
+    internal fun clearManifestCacheForTesting(context: Context) {
+        val appCtx = context.applicationContext
+        runCatching { File(appCtx.filesDir, MANIFEST_FILE_NAME).delete() }
+        runCatching { appCtx.getSharedPreferences(MANIFEST_PREFS_NAME, Context.MODE_PRIVATE).edit(commit = true) { clear() } }
+    }
+
     internal fun clearSessionDedupForTesting() {
         testR2DownloaderOverride = null
         testR2UploaderOverride = null
+        testR2ManifestDownloaderOverride = null
+        testR2SeriesDownloaderOverride = null
         uploadedHashByKey.clear()
+        seriesCatalog.clear()
+        manifestLoaded.set(false)
+        manifestFetchedAtMs = 0L
+        manifestLastAttemptMs = 0L
+        inFlightManifestJob.getAndSet(null)?.cancel()
+        fetchedSeriesInSession.clear()
+        inFlightSeriesJobs.values.forEach { it.cancel() }
+        inFlightSeriesJobs.clear()
         ledgerLoadedFromDisk = false
         cancelPendingBackups()
     }

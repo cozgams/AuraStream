@@ -1451,6 +1451,30 @@ fun HomeFeedScreen(
                         .map { it.epNum }
                         .toSet()
                 }
+                val currentCcReadyEpSet = remember(
+                    currentVideo.id,
+                    currentTotalEps,
+                    uiState.subtitleTracks,
+                    uiState.offlineEpisodes
+                ) {
+                    val out = LinkedHashSet<Int>()
+                    out.addAll(com.aurastream.app.data.CloudSubtitleRepository.knownManifestEpisodesForSeries(currentVideo.id))
+                    uiState.offlineEpisodes.forEach { epItem ->
+                        if (epItem.videoId == currentVideo.id && epItem.hasOfflineSubtitles) {
+                            out.add(epItem.epNum)
+                        }
+                    }
+                    for (ep in 1..currentTotalEps.coerceAtMost(500)) {
+                        val key = com.aurastream.app.data.VoiceSubtitleEngine.cacheKey(currentVideo.id, ep)
+                        val mem = uiState.subtitleTracks[key]
+                        if ((mem != null && mem.cues.isNotEmpty() && !mem.isPartial) ||
+                            com.aurastream.app.data.VoiceSubtitleEngine.hasLocalSubtitleFast(context, currentVideo.id, ep)
+                        ) {
+                            out.add(ep)
+                        }
+                    }
+                    out
+                }
                 val isCurrentReminded = remember(uiState.episodeReminders, currentVideo.id) {
                     uiState.episodeReminders.any { it.videoId == currentVideo.id }
                 }
@@ -1464,6 +1488,7 @@ fun HomeFeedScreen(
                     relatedVideos = uiState.relatedByVideo[currentVideo.id].orEmpty(),
                     isLoadingRelated = uiState.loadingRelatedVideoIds.contains(currentVideo.id),
                     activeDownloadEpisodeSet = currentActiveDownloadEpSet,
+                    ccReadyEpSet = currentCcReadyEpSet,
                     isReminded = isCurrentReminded,
                     onToggleReminder = {
                         viewModel.toggleEpisodeReminder(currentVideo, uiState.detailCache[currentVideo.id])
