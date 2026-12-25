@@ -939,6 +939,8 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         "error",
         "-user_agent",
         USER_AGENT,
+        "-rw_timeout",
+        "15000000",
     ]
     if headers:
         header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
@@ -958,7 +960,18 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         "wav",
         wav_path,
     ])
-    subprocess.run(cmd, check=True, timeout=120)
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            subprocess.run(cmd, check=True, timeout=75)
+            if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
+                return
+            raise RuntimeError("Extracted audio WAV is empty or too short")
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(1.5)
+    raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
 
 
 def load_wav_float32(wav_path: str):
