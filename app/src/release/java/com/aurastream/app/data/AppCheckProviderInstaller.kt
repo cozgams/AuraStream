@@ -3,6 +3,7 @@ package com.aurastream.app.data
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.aurastream.app.BuildConfig
 import com.aurastream.app.R
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
@@ -10,6 +11,7 @@ import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
 
 private const val TAG = "AppCheckInit"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+private const val RECAPTCHA_PUBLIC_SITE_KEY_RES = "recaptcha_site_key_public"
 
 /**
  * Release-only App Check installer using reCAPTCHA Enterprise.
@@ -23,9 +25,14 @@ internal fun installPlatformAppCheckProvider(
     app: FirebaseApp,
     @Suppress("UNUSED_PARAMETER") intent: Intent?
 ): Boolean {
-    val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
+    val preferredResName = if (BuildConfig.ADS_ENABLED) RECAPTCHA_PUBLIC_SITE_KEY_RES else RECAPTCHA_SITE_KEY_RES
+    val resId = context.resources.getIdentifier(preferredResName, "string", context.packageName)
     val siteKey = runCatching {
-        if (resId != 0) context.getString(resId) else context.getString(R.string.recaptcha_site_key)
+        when {
+            resId != 0 -> context.getString(resId)
+            BuildConfig.ADS_ENABLED -> context.getString(R.string.recaptcha_site_key_public)
+            else -> context.getString(R.string.recaptcha_site_key)
+        }
     }.getOrDefault("").trim()
     if (siteKey.isEmpty()) {
         Log.e(TAG, "recaptcha_site_key resource string is missing or blank.")

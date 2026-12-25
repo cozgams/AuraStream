@@ -239,15 +239,24 @@ fun InteractiveSubtitleOverlay(
         }
 
         if (!captionText.isNullOrBlank()) {
+            val resolvedX = if (isStatusOnly && !cleanViewMode) 0.44f else displayX
+            val resolvedY = if (isStatusOnly && !cleanViewMode && displayY > 0.62f) 0.60f else displayY
             val currentAlignment = BiasAlignment(
-                horizontalBias = (displayX * 2f - 1f).coerceIn(-1f, 1f),
-                verticalBias = (displayY * 2f - 1f).coerceIn(-1f, 1f)
+                horizontalBias = (resolvedX * 2f - 1f).coerceIn(-1f, 1f),
+                verticalBias = (resolvedY * 2f - 1f).coerceIn(-1f, 1f)
             )
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .align(currentAlignment)
+                    .then(
+                        if (isStatusOnly && !cleanViewMode) {
+                            Modifier.padding(end = 68.dp)
+                        } else {
+                            Modifier
+                        }
+                    )
                     .then(
                         if (!isStatusOnly) {
                             Modifier
@@ -565,8 +574,8 @@ fun YouTubeStyleSubtitleOverlay(
                 val cueShape = RoundedCornerShape(percent = 50)
                 Box(
                     modifier = Modifier
-                        .padding(horizontal = 20.dp)
-                        .widthIn(max = 310.dp)
+                        .padding(horizontal = if (cleanViewMode) 20.dp else 10.dp)
+                        .widthIn(max = if (cleanViewMode) 310.dp else 258.dp)
                         .clip(cueShape)
                         .background(Color(0xB807090F))
                         .border(BorderStroke(0.5.dp, Color.White.copy(alpha = 0.14f)), cueShape)
