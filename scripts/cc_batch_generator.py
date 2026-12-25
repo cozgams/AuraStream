@@ -19,10 +19,12 @@ This App Created by AAA. All rights reserved.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime
 import json
 import os
 import re
+import site
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,8 @@ DOC_ID_RE = re.compile(r"^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$")
 LOCAL_VTT_RE = re.compile(r"^([1-9][0-9]{0,11})(?:_ep|_)([1-9][0-9]{0,4})(?:_en)?\.vtt$", re.IGNORECASE)
 TAG_RE = re.compile(r"</?[a-zA-Z][^>]{0,28}>|\{\\[^}]{1,80}\}")
 SPACE_RE = re.compile(r"\s+")
+EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
+CJK_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
 
 WHISPER_HALLUCINATION_PHRASES = {
     "thank you for watching",
@@ -128,6 +132,7 @@ def format_ts(ms: int) -> str:
 
 def clean_text(raw: str) -> str:
     text = TAG_RE.sub("", str(raw or "")).replace("\r", " ").replace("\n", " ")
+    text = EMOJI_RE.sub("", text)
     return SPACE_RE.sub(" ", text).strip()
 
 
@@ -158,11 +163,21 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
 
     out: List[Tuple[int, int, str]] = []
     prev_end = -1
+    last_norm = ""
+    repeat_run = 0
     for start_ms, end_ms, t in cleaned:
         if start_ms < prev_end:
             start_ms = prev_end
         if end_ms <= start_ms:
             continue
+        norm = re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+        if norm and norm == last_norm:
+            repeat_run += 1
+            if repeat_run >= 3:
+                continue
+        else:
+            last_norm = norm
+            repeat_run = 1
         out.append((start_ms, end_ms, t))
         prev_end = end_ms
         if len(out) >= MAX_CUE_COUNT:
@@ -633,6 +648,71 @@ def detect_device(requested: str) -> str:
         return "cpu"
 
 
+def _preload_cuda12_libs() -> None:
+    """Preload pip-installed CUDA 12 cuBLAS/cuDNN libraries on CUDA 13 hosts such as Colab."""
+    candidate_dirs: List[Path] = []
+    roots: List[Path] = []
+    try:
+        roots.extend(Path(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    for sub_root in (
+        Path(sys.prefix) / "lib",
+        Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages",
+    ):
+        roots.append(sub_root)
+
+    for mod_name in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            mod = __import__(mod_name, fromlist=["__path__"])
+            for mp in getattr(mod, "__path__", []):
+                candidate_dirs.append(Path(mp) / "lib")
+        except Exception:
+            pass
+
+    for root in roots:
+        for rel in ("nvidia/cublas/lib", "nvidia/cudnn/lib"):
+            d = root / rel
+            if d.is_dir():
+                candidate_dirs.append(d)
+
+    seen_dirs: Set[str] = set()
+    unique_dirs: List[Path] = []
+    for d in candidate_dirs:
+        key = str(d.resolve()) if d.exists() else str(d)
+        if key not in seen_dirs and d.is_dir():
+            seen_dirs.add(key)
+            unique_dirs.append(d)
+
+    if unique_dirs:
+        existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        parts = [str(d) for d in unique_dirs]
+        if existing_ld:
+            parts.append(existing_ld)
+        os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+
+    lib_order = (
+        "libcublasLt.so.12",
+        "libcublas.so.12",
+        "libcudnn.so.9",
+        "libcudnn_ops.so.9",
+        "libcudnn_cnn.so.9",
+    )
+    loaded: List[str] = []
+    for lib_name in lib_order:
+        for d in unique_dirs:
+            lib_path = d / lib_name
+            if lib_path.is_file():
+                try:
+                    ctypes.CDLL(str(lib_path), mode=ctypes.RTLD_GLOBAL)
+                    loaded.append(lib_name)
+                    break
+                except OSError:
+                    continue
+    if loaded:
+        print(f"[INIT] preloaded_cuda12={','.join(loaded)}")
+
+
 def main() -> None:
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -646,6 +726,7 @@ def main() -> None:
     parser.add_argument("--pack-dir", default="out_packs")
     parser.add_argument("--max-dramas", type=int, default=0, help="0 = all dramas")
     parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
+    parser.add_argument("--max-eps-per-drama", type=int, default=0, help="0 = all episodes per drama")
     parser.add_argument("--start-rank", type=int, default=0, help="Skip top N dramas in hot order")
     parser.add_argument("--min-hot", type=int, default=0)
     parser.add_argument("--pack-every", type=int, default=25)
@@ -669,6 +750,9 @@ def main() -> None:
         compute_type = "float16" if device == "cuda" else "int8"
     else:
         compute_type = args.compute_type
+
+    if device == "cuda":
+        _preload_cuda12_libs()
 
     print(f"[INIT] mode={args.mode} device={device} compute_type={compute_type}")
 
@@ -718,7 +802,8 @@ def main() -> None:
         for d_idx, drama in enumerate(dramas, start=1):
             vid = drama["id"]
             ep_count = drama["episode_count"]
-            for ep_num in range(1, ep_count + 1):
+            ep_limit = min(ep_count, args.max_eps_per_drama) if args.max_eps_per_drama > 0 else ep_count
+            for ep_num in range(1, ep_limit + 1):
                 if args.max_episodes > 0 and done_count >= args.max_episodes:
                     raise StopIteration
                 doc_id = f"{vid}_{ep_num}"
@@ -741,6 +826,7 @@ def main() -> None:
                             audio_pcm,
                             task=whisper_task,
                             vad_filter=True,
+                            vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
                             beam_size=5,
                             condition_on_previous_text=False,
                         )
@@ -787,9 +873,11 @@ def main() -> None:
                     known_ids.add(doc_id)
                     done_count += 1
                     dt = time.time() - ep_t0
+                    cjk_count = sum(len(CJK_RE.findall(t)) for _, _, t in cues)
+                    cjk_note = f" cjk={cjk_count}" if cjk_count > 0 else ""
                     print(
                         f"[OK] {doc_id} cues={len(cues)} lang={lang_name} "
-                        f"bytes={len(vtt_bytes)} time={dt:.2f}s done={done_count} skipped={skipped_count}"
+                        f"bytes={len(vtt_bytes)} time={dt:.2f}s{cjk_note} done={done_count} skipped={skipped_count}"
                     )
 
                     if args.upload_r2:
