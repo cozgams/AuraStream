@@ -1,25 +1,36 @@
-# AuraStream — v0.1.290
+# AuraStream — v0.1.296
 
 This App Created by AAA. All rights reserved.
 
 AuraStream is a native Android vertical short-drama, AI anime reel, and original series streaming platform built with **Kotlin**, **Jetpack Compose (Material 3)**, and **AndroidX Media3 ExoPlayer**.
 
+## Editions
+
+- **Personal Edition (`com.aurastream.app`, Ad-Free):** Full player, AI CC, shared Cloud CC cache with automatic background backup (`/shared_subtitles`), and manual `.vtt`/`.srt` subtitle import.
+- **Public Edition (`com.aurastream.publicapp`, Ads Enabled):** Adsterra/Monetag integration, live API key onboarding, and manual `.vtt`/`.srt` subtitle import (never reads from or writes to `/shared_subtitles`).
+
 ## Highlights
 
-- **Minimalist Vertical Cinema Player & Media3 ExoPlayer Engine**: Smooth vertical paging (`For You`, `Originals`, `Trending`), single-tap play/pause, double-tap +/-10s seek, hold for `2.0x` speed boost, edge brightness/volume drag gestures, pinch-to-zoom screen fit, hairline timeline scrubber, Smart Picture-in-Picture (PiP), and Clean View mode with full player gestures preserved.
-- **Adaptive Parallel AI CC Engine & Pure Local Subtitle Storage**: Short clips (`<= 75s`) run in a single streaming pass while standard episodes extract into tight `12s + 20s` chunks with software-first serialized audio decoding, safe `MediaMuxer` lifecycle handling, physical WAV tail continuation slicing, parallel multi-worker transcription across verified Gemini and Groq keys prioritizing recent series and Resume EP, and purely local persistence (`filesDir/aura_subtitles` plus offline episode bundles).
-- **One-Tap Multi-Key Onboarding & Auto-Detect**: In-app Chrome Custom Tabs provider console helper (`AI Studio` / `Groq Console`) paired with automatic clipboard API key detection (`ON_RESUME` / `ON_START`), encrypted vault storage, and live round-robin cooldown rotation.
-- **Full Firebase Account & Cloud Library Sync**: Google Sign-In via Jetpack Credential Manager syncs app settings, CC Layout Studio preferences, encrypted API keys, and your complete drama library (Favorites, Likes, Watch Later, Followed Creators, Watch History & resume timestamps, Episode Reminders, and Custom Drama Collections) across devices via Firestore (`/users/{uid}`, `/users/{uid}/api_keys`, `/users/{uid}/library/main`), protected by Firebase App Check and automated permanent release signing verification.
-- **Custom Drama Collections**: Organize saved dramas into custom named lists (create, rename, delete, add/remove) from the player's `More` bottom sheet and the Profile Library Hub, synced locally and to your signed-in cloud account.
-- **Smarter Offline Binge Tools & Offline-Only Mode**: One-tap `Next 10` and `Remaining` episode batch selectors, `Offline-Only Mode` toggle that pauses background network and CC sync immediately, interactive parallel CC Pause/Resume control, `Play All Offline` binge launcher, and one-tap global + per-folder `Clean Watched` storage reclamation alongside the full-speed `BackgroundDownloadRunner` and Storage-Full Guard.
-- **Upgraded CC Layout Studio with Full Cloud Sync**: Non-blocking 4-tab dock (`Style`, `Size`, `Cover`, `Move`), 1-tap `Cover Hardsubs` solid matte backdrop, auto-hiding center snap guides, bottom-right one-thumb drag-to-resize handle, muted live video preview scrubber, and Portrait/Landscape coordinate sync.
-- **Live English Translation Engine**: Automatically translates Chinese drama titles, genre tags, studio names, descriptions, comments, and Community article cards into clean English with live reactivity and strictly zero emojis.
-- **AES-128-CBC Cover Decryptor & LRU Memory Cache**: Automatically detects and decrypts AES-128-CBC encrypted cover payloads while passing standard JPEG/PNG/WEBP images straight through, with low-storage protection.
-- **1-Tap RAM Booster & Network Diagnostics**: Reclaims media and bitmap memory buffers in one tap, probes upstream streaming source lines with live latency measurement, configures custom HTTP/SOCKS5 proxies, and exports detailed diagnostic reports.
-- **Dynamic Material 3 Theme Studio**: Supports System, Dark, and Warm Light themes alongside 6 selectable accent colors (*Electric Blue*, *Cyan*, *Emerald*, *Rose*, *Amber*, *Violet*).
+- **Minimalist Vertical Cinema Player & Media3 ExoPlayer Engine**: Smooth vertical paging (`For You`, `Originals`, `Trending`), single-tap play/pause, double-tap +/-10s seek, hold for `2.0x` speed boost, edge brightness/volume drag gestures, pinch-to-zoom screen fit, hairline timeline scrubber, Smart Picture-in-Picture (PiP), and Clean View mode with full gestures preserved.
+- **Cloud CC, Auto-Backup & Manual Subtitle Import**: Shared Cloud CC cache (`/shared_subtitles/{videoId}_{epNum}`) strictly for Personal Edition with a persistent backup ledger (`aura_cloud_cc_backup`), throttled background backup sweep on Google Sign-In, UTF-8 byte-limit checks, 7-day remote-owner TTL tracking, and manual `.vtt`/`.srt` import inside the player `More` sheet on both editions with BOM-aware UTF-8/UTF-16 decoding.
+- **Adaptive Parallel AI CC Engine & Local Storage**: Short clips (`<= 75s`) run in a single streaming pass while standard episodes extract into chunks with software-first decoding, safe `MediaMuxer` lifecycle, parallel multi-worker transcription, clean `CancellationException` handling, and durable local persistence (`filesDir/aura_subtitles` plus offline episode bundles).
+- **Hardened Firebase Auth, App Check & Cloud Sync**: Google Sign-In via Jetpack Credential Manager syncs settings, CC Layout Studio coordinates, encrypted API keys, and drama library (`/users/{uid}`, `/users/{uid}/api_keys/{keyId}`, `/users/{uid}/library/main`) using update-first writes, SHA-256 payload dedup, and hardened Firestore security rules.
+- **Offline Binge Tools & Offline-Only Mode**: Batch episode selection (`Next 10`, `Remaining`), `Offline-Only Mode`, `Play All Offline`, `Clean Watched`, and `BackgroundDownloadRunner` with Android 15+ `onTimeout` handling and Storage-Full Guard.
+- **CC Layout Studio, Live Translation, Cover Decryptor & Theme Studio**: 4-tab layout dock with `Cover Hardsubs` matte backdrop, Chinese-to-English live translation, AES-128-CBC cover decryptor, RAM Booster, network diagnostics, and Material 3 light/dark/system themes with 6 accent colors.
+
+## Documentation Index
+
+- [`docs/ANTIGRAVITY_HANDOFF.md`](docs/ANTIGRAVITY_HANDOFF.md) — Master handoff guide for Antigravity
+- [`docs/architecture.md`](docs/architecture.md) — Codebase map, playback/CC resolution order, and module guide
+- [`docs/firestore-schema.md`](docs/firestore-schema.md) — Firestore database ID, collections, security rules, and emulator testing
+- [`docs/external-whisper-cc-setup.md`](docs/external-whisper-cc-setup.md) — Open-source `faster-whisper` batch CC generator & Cloud CC uploader
+- [`docs/github-secrets.md`](docs/github-secrets.md) — Exact 9 active GitHub Actions secrets & Firebase SHA-1 reference
+- [`docs/release-automation.md`](docs/release-automation.md) — GitHub Release & Cloudflare R2 distribution workflow
+- [`AAA/GITHUB_PUSH_CHECKLIST.md`](AAA/GITHUB_PUSH_CHECKLIST.md) — Latest verified `v0.1.296` push & release checklist
 
 ## Build & Test
 
-- Compile Debug APK: `gradle assembleDebug`
-- Run Personal Unit Tests: `gradle :app:testDebugUnitTest`
-- Run Public Unit Tests: `gradle :app:testDebugUnitTest -PaurastreamEdition=public`
+- Compile Debug APK: `./gradlew assembleDebug`
+- Run Personal Unit Tests: `./gradlew :app:testDebugUnitTest`
+- Run Public Unit Tests: `./gradlew :app:testDebugUnitTest -PaurastreamEdition=public`
+- Release Builds: see [`docs/ANTIGRAVITY_HANDOFF.md`](docs/ANTIGRAVITY_HANDOFF.md)
