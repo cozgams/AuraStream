@@ -1,9 +1,12 @@
 package com.aurastream.app.ui
 
+import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.BuiltInSubtitleDetector
+import com.aurastream.app.data.CloudSubtitleRepository
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.EpisodeSubtitleTrack
@@ -342,6 +345,9 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
     val existingState = _uiState.value.subtitleTracks[key]
     var effectiveRetryMissingOnly = retryMissingOnly
     if (!forceRegenerate) {
+        // Always prioritize real loaded/imported/Cloud CC captions BEFORE any cached
+        // built-in English CC OCR verdict so user imports and regenerated tracks are never
+        // shadowed after an app restart.
         if (existingState != null && existingState.cues.isNotEmpty() && !existingState.isGenerating && !existingState.isPartial) {
             if (offlineDir != null && !existingState.isFromOfflineBundle) {
                 viewModelScope.launch(Dispatchers.IO) {
@@ -353,13 +359,6 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             }
             scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
             return
-        }
-        if (existingState != null && existingState.isPartial && !existingState.isGenerating &&
-            existingState.missingChunkIndices.isNotEmpty()
-        ) {
-            // Automatically resume ONLY the missing chunks using the saved checkpoint rather than
-            // permanently leaving half the episode without captions.
-            effectiveRetryMissingOnly = true
         }
         val memTrack = VoiceSubtitleEngine.loadCachedSubtitlesFromMemory(
             videoId = videoId,
@@ -373,6 +372,16 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
             return
         }
+        if (existingState != null && existingState.isPartial && !existingState.isGenerating &&
+            existingState.missingChunkIndices.isNotEmpty()
+        ) {
+            // Automatically resume ONLY the missing chunks using the saved checkpoint rather than
+            // permanently leaving half the episode without captions.
+            effectiveRetryMissingOnly = true
+        }
+        if (existingState != null && existingState.hasBuiltInEnglishCc && existingState.cues.isEmpty()) {
+            return
+        }
     }
 
     val activeJob = subtitleJobs[key]
@@ -383,6 +392,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
     }
     if (forceRegenerate && !effectiveRetryMissingOnly) {
         autoRecoveredPartialSubtitleKeys.remove(key)
+        BuiltInSubtitleDetector.clearVerdictForForceRegenerate(appCtx, videoId, epNum)
         val immediateLoading = EpisodeSubtitleTrack(
             videoId = videoId,
             epNum = epNum,
@@ -413,10 +423,36 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                             markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
                         }
                     }
+                    if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                        CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
+                            context = appCtx,
+                            videoId = videoId,
+                            epNum = epNum,
+                            detectedLanguage = cachedTrack.detectedLanguage,
+                            cues = cachedTrack.cues
+                        )
+                    }
                     _uiState.update { st ->
                         st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
                     }
                     scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
+                    return@launch
+                }
+                if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, videoId, epNum) == true &&
+                    !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()
+                ) {
+                    val builtInTrack = EpisodeSubtitleTrack(
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = "English (On-video)",
+                        isGenerating = false,
+                        isPartial = false,
+                        sourceLabel = "On-video English CC",
+                        hasBuiltInEnglishCc = true
+                    )
+                    _uiState.update { st ->
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, builtInTrack, 24))
+                    }
                     return@launch
                 }
             }
@@ -492,6 +528,13 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     }
                 }
             }
+            if (finalTrack.hasBuiltInEnglishCc && finalTrack.cues.isEmpty()) {
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, finalTrack, 24))
+                }
+                showToast("English CC detected on video")
+                return@launch
+            }
             if (offlineDir != null &&
                 finalTrack.cues.isNotEmpty() &&
                 VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).let { it.exists() && it.length() > 12L }
@@ -514,7 +557,11 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             _uiState.update { st ->
                 val existing = st.subtitleTracks[key]
                 val merged = if (existing != null && existing.cues.isNotEmpty()) {
-                    existing.copy(isGenerating = false, isPartial = true)
+                    existing.copy(
+                        isGenerating = false,
+                        isPartial = true,
+                        errorMessage = existing.errorMessage?.takeIf { it.isNotBlank() } ?: errTrack.errorMessage
+                    )
                 } else {
                     errTrack
                 }
@@ -584,8 +631,37 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
                 offlineEpisodeDir = offlineDir
             )
             if (localTrack != null && localTrack.cues.isNotEmpty()) {
+                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                    CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
+                        context = appCtx,
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = localTrack.detectedLanguage,
+                        cues = localTrack.cues
+                    )
+                }
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, localTrack, 24))
+                }
+            } else if (CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
+                !_uiState.value.offlineOnlyMode &&
+                repository.isNetworkAvailable() &&
+                VoiceSubtitleEngine.testChunkTranscriberOverride == null
+            ) {
+                val cloudTrack = CloudSubtitleRepository.tryDownloadIfPersonal(
+                    context = appCtx,
+                    videoId = videoId,
+                    epNum = epNum,
+                    offlineEpisodeDir = offlineDir
+                )
+                if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
+                    VoiceSubtitleEngine.putMemoryCache(key, cloudTrack)
+                    if (offlineDir != null && cloudTrack.isFromOfflineBundle) {
+                        markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+                    }
+                    _uiState.update { st ->
+                        st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cloudTrack, 24))
+                    }
                 }
             }
         } catch (ce: CancellationException) {
@@ -650,8 +726,32 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 offlineEpisodeDir = nextOfflineDir
             )
             if (alreadyCached != null && alreadyCached.cues.isNotEmpty()) {
+                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                    CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
+                        context = appCtx,
+                        videoId = targetVideoId,
+                        epNum = targetEpNum,
+                        detectedLanguage = alreadyCached.detectedLanguage,
+                        cues = alreadyCached.cues
+                    )
+                }
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, alreadyCached, 24))
+                }
+                return@launch
+            }
+            if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, targetVideoId, targetEpNum) == true) {
+                val builtInNext = EpisodeSubtitleTrack(
+                    videoId = targetVideoId,
+                    epNum = targetEpNum,
+                    detectedLanguage = "English (On-video)",
+                    isGenerating = false,
+                    isPartial = false,
+                    sourceLabel = "On-video English CC",
+                    hasBuiltInEnglishCc = true
+                )
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, builtInNext, 24))
                 }
                 return@launch
             }
@@ -696,7 +796,11 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 offlineEpisodeDir = nextOfflineDir,
                 forceRegenerate = false
             )
-            if (nextTrack.cues.isNotEmpty()) {
+            if (nextTrack.hasBuiltInEnglishCc && nextTrack.cues.isEmpty()) {
+                _uiState.update { st ->
+                    st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, nextTrack, 24))
+                }
+            } else if (nextTrack.cues.isNotEmpty()) {
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, nextTrack, 24))
                 }
@@ -887,6 +991,114 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
             showToast("Saved offline English CC for $totalSaved ${if (totalSaved == 1) "episode" else "episodes"}")
         } else {
             showToast("Could not generate offline CC right now")
+        }
+    }
+}
+
+internal fun AuraViewModel.onBuiltInEnglishCcDetectedImpl(videoId: Int, epNum: Int) {
+    val appCtx = repository.appContext ?: return
+    if (BuiltInSubtitleDetector.isForceOverridden(videoId, epNum)) return
+    BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = true)
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    val runningJob = subtitleJobs.remove(key)
+    subtitleJobUrls.remove(key)
+    runningJob?.cancel(CancellationException("Built-in English CC detected on video"))
+    VoiceSubtitleEngine.cancelInFlightGeneration(videoId, epNum, "Built-in English CC detected on video")
+    val builtInTrack = EpisodeSubtitleTrack(
+        videoId = videoId,
+        epNum = epNum,
+        detectedLanguage = "English (On-video)",
+        isGenerating = false,
+        isPartial = false,
+        sourceLabel = "On-video English CC",
+        hasBuiltInEnglishCc = true
+    )
+    var transitionedToBuiltIn = false
+    _uiState.update { st ->
+        val existing = st.subtitleTracks[key]
+        when {
+            existing != null && existing.cues.isNotEmpty() && !existing.isGenerating -> st
+            existing != null && existing.hasBuiltInEnglishCc && existing.cues.isEmpty() && !existing.isGenerating -> st
+            else -> {
+                transitionedToBuiltIn = true
+                st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, builtInTrack, 24))
+            }
+        }
+    }
+    if (transitionedToBuiltIn) {
+        showToast("English CC detected on video")
+    }
+}
+
+internal fun AuraViewModel.importSubtitleFileImpl(videoId: Int, epNum: Int, uri: Uri) {
+    val appCtx = repository.appContext ?: return
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    viewModelScope.launch(Dispatchers.IO) {
+        val rawText = runCatching {
+            appCtx.contentResolver.openInputStream(uri)?.use { stream ->
+                val maxBytes = VoiceSubtitleEngine.MAX_IMPORTED_SUBTITLE_CHARS
+                val buf = ByteArray(maxBytes + 1)
+                var total = 0
+                while (total < buf.size) {
+                    val read = stream.read(buf, total, buf.size - total)
+                    if (read <= 0) break
+                    total += read
+                }
+                if (total <= 0 || total > maxBytes) null
+                else VoiceSubtitleEngine.decodeSubtitleBytes(buf.copyOf(total), maxBytes)
+            }
+        }.getOrNull()
+
+        if (rawText.isNullOrBlank()) {
+            withContext(Dispatchers.Main) {
+                showToast("Could not read subtitle file (max 512 KB)")
+            }
+            return@launch
+        }
+        val (lang, cues) = VoiceSubtitleEngine.parseImportedSubtitleText(rawText)
+        if (cues.isEmpty()) {
+            withContext(Dispatchers.Main) {
+                showToast("No valid .vtt or .srt cues found")
+            }
+            return@launch
+        }
+
+        val offlineEp = _uiState.value.offlineEpisodes
+            .firstOrNull { it.videoId == videoId && it.epNum == epNum }
+        val offlineDir = offlineEp?.let { resolveOfflineEpisodeDir(videoId, epNum, it.videoUrl) }
+
+        subtitleJobs.remove(key)?.cancel(CancellationException("Replaced by manual subtitle import"))
+        subtitleJobUrls.remove(key)
+
+        val importedTrack = VoiceSubtitleEngine.cacheImportedSubtitles(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = lang,
+            cues = cues,
+            offlineEpisodeDir = offlineDir
+        )
+        if (importedTrack == null) {
+            withContext(Dispatchers.Main) {
+                showToast("Failed to save imported subtitle")
+            }
+            return@launch
+        }
+
+        if (offlineDir != null && importedTrack.isFromOfflineBundle) {
+            markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+        }
+        _uiState.update { st ->
+            st.copy(
+                ccEnabled = true,
+                subtitleTracks = boundedMapPut(st.subtitleTracks, key, importedTrack, 24)
+            )
+        }
+        saveLocalOnly()
+        withContext(Dispatchers.Main) {
+            val cueWord = if (cues.size == 1) "cue" else "cues"
+            showToast("Imported ${cues.size} $cueWord")
         }
     }
 }

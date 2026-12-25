@@ -1,0 +1,103 @@
+package com.aurastream.app
+
+import com.aurastream.app.data.CloudSubtitleRepository
+import com.aurastream.app.data.VoiceSubtitleEngine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SubtitleImportAndCloudTest {
+
+    @Test
+    fun parseImportedSubtitleText_supportsSrtWithBomHtmlAndAssTags() {
+        val srt = "\uFEFF1\r\n00:00:01,250 --> 00:00:03,500\r\n{\\an8}<i>Hello</i> world!\r\nSecond line\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,200\r\n{\\i1}Ready to watch?{\\i0}\r\n"
+        val (lang, cues) = VoiceSubtitleEngine.parseImportedSubtitleText(srt)
+        assertEquals("Imported", lang)
+        assertEquals(2, cues.size)
+        assertEquals(1250L, cues[0].startMs)
+        assertEquals(3500L, cues[0].endMs)
+        assertTrue(cues[0].text.contains("Hello world!"))
+        assertFalse(cues[0].text.contains("\\an8"))
+        assertEquals(4000L, cues[1].startMs)
+        assertEquals("Ready to watch?", cues[1].text)
+    }
+
+    @Test
+    fun parseImportedSubtitleText_supportsVttWithStyleRegionNoteAndRejectsInvalidOrOversized() {
+        val vtt = buildString {
+            append("WEBVTT\n")
+            append("NOTE Language: English\n\n")
+            append("STYLE\n::cue { color: white; }\n\n")
+            append("REGION\nid:top\nwidth:80%\n\n")
+            append("NOTE\nMulti-line comment block\n\n")
+            append("00:00:00.500 --> 00:00:02.000 line:90%\nWelcome back\n\n")
+        }
+        val (lang, cues) = VoiceSubtitleEngine.parseImportedSubtitleText(vtt)
+        assertEquals("English", lang)
+        assertEquals(1, cues.size)
+        assertEquals(500L, cues[0].startMs)
+        assertEquals("Welcome back", cues[0].text)
+
+        assertTrue(VoiceSubtitleEngine.parseImportedSubtitleText("").second.isEmpty())
+        assertTrue(VoiceSubtitleEngine.parseImportedSubtitleText("just random text").second.isEmpty())
+        val oversized = "a".repeat(VoiceSubtitleEngine.MAX_IMPORTED_SUBTITLE_CHARS + 1)
+        assertTrue(VoiceSubtitleEngine.parseImportedSubtitleText(oversized).second.isEmpty())
+    }
+
+    @Test
+    fun decodeSubtitleBytes_handlesUtf8Utf16BomAndBounds() {
+        val sample = "00:00:01,000 --> 00:00:02,000\nHello"
+        assertEquals(sample, VoiceSubtitleEngine.decodeSubtitleBytes(sample.toByteArray(Charsets.UTF_8)))
+
+        val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + sample.toByteArray(Charsets.UTF_8)
+        assertEquals(sample, VoiceSubtitleEngine.decodeSubtitleBytes(utf8Bom))
+
+        val utf16Le = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + sample.toByteArray(Charsets.UTF_16LE)
+        assertEquals(sample, VoiceSubtitleEngine.decodeSubtitleBytes(utf16Le))
+
+        val utf16Be = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + sample.toByteArray(Charsets.UTF_16BE)
+        assertEquals(sample, VoiceSubtitleEngine.decodeSubtitleBytes(utf16Be))
+
+        assertNull(VoiceSubtitleEngine.decodeSubtitleBytes(ByteArray(0)))
+        assertNull(VoiceSubtitleEngine.decodeSubtitleBytes(ByteArray(16), maxBytes = 8))
+    }
+
+    @Test
+    fun cloudSubtitleRepository_gatesPersonalOnlyAndValidatesDocIdsAndUtf8Size() {
+        assertTrue(CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition(isPublicEdition = false))
+        assertFalse(CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition(isPublicEdition = true))
+
+        assertEquals("12345_1", CloudSubtitleRepository.sharedSubtitleDocId(12345, 1))
+        assertNull(CloudSubtitleRepository.sharedSubtitleDocId(0, 1))
+        assertNull(CloudSubtitleRepository.sharedSubtitleDocId(12345, 0))
+        assertNull(CloudSubtitleRepository.sharedSubtitleDocId(-5, 2))
+
+        // 45,000 em-dashes = 45,000 UTF-16 chars but 135,000 UTF-8 bytes (> 120,000 byte Firestore rule limit)
+        val multiByteOverflow = "\u2014".repeat(45_000)
+        assertFalse(CloudSubtitleRepository.isUtf8ByteSizeWithinLimit(multiByteOverflow))
+        assertTrue(CloudSubtitleRepository.isUtf8ByteSizeWithinLimit("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi"))
+        assertFalse(CloudSubtitleRepository.isUtf8ByteSizeWithinLimit(""))
+
+        assertEquals("Mandarin", CloudSubtitleRepository.sanitizeSharedLanguage("Mandarin\r\n"))
+        assertEquals("English", CloudSubtitleRepository.sanitizeSharedLanguage("  \r\n "))
+    }
+
+    @Test
+    fun cloudSubtitleRepository_backupLedgerSkipsSameHashAndRespectsRemoteOwnedTtl() {
+        val hash = "abc123"
+        val now = 1_000_000_000L
+        assertFalse(CloudSubtitleRepository.shouldSkipBackupForLedgerValue(null, hash, now))
+        assertTrue(CloudSubtitleRepository.shouldSkipBackupForLedgerValue(hash, hash, now))
+        assertFalse(CloudSubtitleRepository.shouldSkipBackupForLedgerValue("different", hash, now))
+
+        val recentRemote = CloudSubtitleRepository.formatRemoteOwnedValue(now - 60_000L)
+        assertTrue(CloudSubtitleRepository.shouldSkipBackupForLedgerValue(recentRemote, hash, now))
+
+        val expiredRemote = CloudSubtitleRepository.formatRemoteOwnedValue(
+            now - CloudSubtitleRepository.REMOTE_OWNED_TTL_MS - 1_000L
+        )
+        assertFalse(CloudSubtitleRepository.shouldSkipBackupForLedgerValue(expiredRemote, hash, now))
+    }
+}

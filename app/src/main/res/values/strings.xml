@@ -6,7 +6,6 @@
     <string name="nav_search">Search</string>
     <string name="nav_categories">Categories</string>
     <string name="nav_profile">Profile</string>
-    <string name="continue_watching">Continue Watching</string>
     <string name="settings_title">Settings</string>
 
     <!-- Common Actions -->
@@ -25,18 +24,11 @@
     <string name="cc_edit_layout_subtitle">Open video player to drag, pinch &amp; fine-tune CC</string>
     <string name="cc_edit_layout_subtitle_more">Drag, resize &amp; nudge CC on full video preview</string>
     <string name="cc_editor_title">CC Layout Studio</string>
-    <string name="cc_editor_subtitle_expanded">Drag or pinch CC on video, or fine-tune below</string>
     <string name="cc_editor_toggle_guides">Toggle Player Guides</string>
     <string name="cc_editor_play_preview">Play Preview</string>
     <string name="cc_editor_pause_preview">Pause Preview</string>
     <string name="cc_editor_reset_layout">Reset CC Layout</string>
-    <string name="cc_editor_collapse_controls">Collapse Controls</string>
-    <string name="cc_editor_expand_controls">Expand Controls</string>
-    <string name="cc_editor_label_style">Style</string>
-    <string name="cc_editor_label_size">Size</string>
     <string name="cc_editor_label_opacity">Bg</string>
-    <string name="cc_editor_label_preset">Preset</string>
-    <string name="cc_editor_label_text">Text</string>
     <string name="cc_editor_orientation_portrait">Portrait</string>
     <string name="cc_editor_orientation_landscape">Landscape</string>
     <string name="cc_editor_preset_bottom">Bottom</string>
@@ -61,13 +53,9 @@
     <string name="cc_editor_cover_hardsubs_hint" formatted="false">100% solid matte box with extra padding to hide burned-in subtitles</string>
     <string name="cc_editor_resize_handle">Drag corner to resize CC</string>
     <string name="cc_editor_sample_live">Live</string>
-    <string name="cc_editor_seek_preview">Scrub preview video</string>
 
     <!-- Playback Options -->
     <string name="playback_options_title">Playback Options</string>
-    <string name="playback_cc_saved">CC layout saved</string>
-    <string name="playback_cc_reset">Captions reset to default</string>
-    <string name="playback_cc_position_reset">Caption position reset</string>
 
     <!-- Dialogs & Sheets -->
     <string name="action_retest">Re-test</string>
@@ -117,9 +105,9 @@
     <string name="placeholder_profile_tagline">Favorite drama genre or note</string>
     <string name="downloads_delete_series_message">Remove all offline episodes of \"%1$s\" from device storage?</string>
     <string name="label_key_label">Key Label</string>
-    <string name="label_apikey_optional_project">Label (optional, e.g. Project 1)</string>
-    <string name="label_apikey_optional_groq">Label (optional, e.g. My Groq Key)</string>
-    <string name="label_apikey_paste_prompt">Paste Gemini (AIza... / AQ....) or Groq (gsk_...)</string>
+    <string name="label_apikey_optional_project">Label (optional)</string>
+    <string name="label_apikey_optional_groq">Label (optional)</string>
+    <string name="label_apikey_paste_prompt">Paste Gemini or Groq key</string>
     <string name="action_verify_save_key">Verify &amp; Save Key</string>
     <string name="action_verifying">Verifying…</string>
     <string name="downloads_generate_missing_cc_count">Generate Missing CC (%1$d)</string>
@@ -139,13 +127,15 @@
     <string name="downloads_offline_only_subtitle">Pause background network &amp; play saved episodes only</string>
     <string name="downloads_play_all_offline">Play All Offline</string>
     <string name="downloads_clean_watched_count">Clean Watched (%1$d)</string>
-    <string name="apikey_mandatory_title">Live AI API Key Required</string>
-    <string name="apikey_mandatory_badge">REQUIRED · LIVE KEY ONLY</string>
-    <string name="apikey_mandatory_subtitle">Public Edition · Verify a real live Gemini or Groq key to unlock</string>
-    <string name="apikey_mandatory_policy">Our system runs a live server check right now and only accepts real active Gemini or Groq API keys. Dead, expired, leaked, revoked, or zero-quota keys are automatically blocked.</string>
+    <string name="apikey_mandatory_title">Live AI Key Required</string>
+    <string name="apikey_mandatory_badge">LIVE KEY ONLY</string>
+    <string name="apikey_mandatory_subtitle">Public Edition · Instant live check to unlock</string>
+    <string name="apikey_mandatory_policy">Active Gemini or Groq keys only. Dead, revoked, or zero-quota keys are blocked automatically.</string>
     <string name="apikey_action_verify_unlock">Verify Live &amp; Unlock</string>
     <string name="apikey_action_paste">Paste</string>
-    <string name="apikey_help_title">How to get a free live key (60s)</string>
-    <string name="apikey_help_steps" formatted="false">1. Tap Get Key below on Google AI Studio or Groq Console.\n2. Sign in and tap Create API Key (100% free tier).\n3. Copy the key, tap Paste below, then tap Verify Live &amp; Unlock.</string>
+    <string name="apikey_help_title">Quick setup (free, 60s)</string>
+    <string name="apikey_help_steps" formatted="false">1. Tap Get Key on AI Studio or Groq.\n2. Sign in and create a free API key.\n3. Copy, tap Paste, then Verify Live.</string>
     <string name="hashtag_label">#%1$s</string>
+    <string name="cc_import_subtitle_action">Import .vtt / .srt</string>
+    <string name="cc_import_subtitle_cd">Import subtitle file</string>
 </resources>

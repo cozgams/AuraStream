@@ -9,7 +9,6 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import androidx.browser.customtabs.CustomTabsCallback
 import androidx.browser.customtabs.CustomTabColorSchemeParams
@@ -1075,14 +1074,9 @@ object AuraAdsManager {
         return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return@runCatching true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val active = cm.activeNetwork ?: return@runCatching false
-                val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            } else {
-                @Suppress("DEPRECATION")
-                cm.activeNetworkInfo?.isConnected == true
-            }
+            val active = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }.getOrDefault(true)
     }
 

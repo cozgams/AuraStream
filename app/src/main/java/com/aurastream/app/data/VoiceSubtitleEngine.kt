@@ -48,7 +48,8 @@ data class EpisodeSubtitleTrack(
     val errorMessage: String? = null,
     val sourceLabel: String = "",
     val isFromOfflineBundle: Boolean = false,
-    val missingChunkIndices: Set<Int> = emptySet()
+    val missingChunkIndices: Set<Int> = emptySet(),
+    val hasBuiltInEnglishCc: Boolean = false
 )
 
 private data class PartialSubtitleCheckpoint(
@@ -95,7 +96,7 @@ object VoiceSubtitleEngine {
     private const val PRIMARY_FULL_EPISODE_TIMEOUT_MS = 55_000L
     private const val FALLBACK_TIMEOUT_MS = 35_000L
     private const val FALLBACK_FULL_EPISODE_TIMEOUT_MS = 65_000L
-    private const val PARALLEL_TRANSCRIPTION_WORKERS = 3
+    private const val DEFAULT_PARALLEL_TRANSCRIPTION_WORKERS = 3
     private const val MAX_CHUNK_TRANSIENT_ATTEMPTS = 3
     private const val LIVE_STREAM_EMIT_INTERVAL_MS = 120L
     private val localCacheIoScope = kotlinx.coroutines.CoroutineScope(
@@ -218,6 +219,7 @@ object VoiceSubtitleEngine {
     )
     private val DETECTED_LANG_JSON_REGEX = Regex(""""detectedLanguage"\s*:\s*"([^"]+)"""")
     private val HTML_TAG_REGEX = Regex("</?[a-zA-Z][^>]{0,28}>")
+    private val ASS_OVERRIDE_TAG_REGEX = Regex("""\{\\[^}]{1,80}\}""")
     private val LEADING_TIMESTAMP_REGEX = Regex(
         """^(?:\[|\()?\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?(?:\]|\))?\s*[-–—:]?\s*"""
     )
@@ -348,6 +350,18 @@ object VoiceSubtitleEngine {
 
     fun isForegroundCcActive(): Boolean = _foregroundActiveCount.get() > 0
 
+    internal fun hasPartialCheckpoint(videoId: Int, epNum: Int): Boolean {
+        val cp = partialCheckpoints[cacheKey(videoId, epNum)] ?: return false
+        return cp.cuesByChunk.isNotEmpty() && cp.missingChunkIndices.isNotEmpty()
+    }
+
+    internal fun resolveTranscriptionWorkerCount(): Int {
+        if (testAudioChunksOverride != null || testChunkTranscriberOverride != null) {
+            return DEFAULT_PARALLEL_TRANSCRIPTION_WORKERS
+        }
+        return GeminiApiKeyPool.computeRecommendedChunkWorkers().coerceIn(1, 4)
+    }
+
     private fun registerProgressListener(
         key: String,
         listener: ((EpisodeSubtitleTrack) -> Unit)?
@@ -380,6 +394,18 @@ object VoiceSubtitleEngine {
         }
     }
 
+    /**
+     * Cancels any active coalesced subtitle generation for `(videoId, epNum)` across both
+     * foreground playback and background offline/pregen callers.
+     */
+    fun cancelInFlightGeneration(videoId: Int, epNum: Int, reason: String) {
+        val key = cacheKey(videoId, epNum)
+        val ce = CancellationException(reason)
+        inFlightJobs.remove(key)?.cancel(ce)
+        inFlightGenerations.remove(key)?.cancel(ce)
+        inFlightLatestTracks.remove(key)
+    }
+
     private fun putPartialCheckpoint(key: String, checkpoint: PartialSubtitleCheckpoint) {
         if (partialCheckpoints.size >= MAX_PARTIAL_CHECKPOINTS && !partialCheckpoints.containsKey(key)) {
             val iter = partialCheckpoints.keys.iterator()
@@ -396,7 +422,7 @@ object VoiceSubtitleEngine {
     internal fun getPartialCheckpointMissingChunks(videoId: Int, epNum: Int): Set<Int> =
         partialCheckpoints[cacheKey(videoId, epNum)]?.missingChunkIndices.orEmpty()
 
-    private fun putMemoryCache(key: String, track: EpisodeSubtitleTrack) {
+    internal fun putMemoryCache(key: String, track: EpisodeSubtitleTrack) {
         synchronized(memoryCacheLock) {
             memoryCache[key] = track
         }
@@ -772,6 +798,7 @@ object VoiceSubtitleEngine {
         val checkpointToReuse = if (retryMissingOnly) partialCheckpoints[key] else null
         if (forceRegenerate && !retryMissingOnly) {
             partialCheckpoints.remove(key)
+            BuiltInSubtitleDetector.clearVerdictForForceRegenerate(context, videoId, epNum)
         }
         if (!forceRegenerate && checkpointToReuse == null) {
             val cached = loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
@@ -786,8 +813,56 @@ object VoiceSubtitleEngine {
                         )
                     }
                 }
+                if (testChunkTranscriberOverride == null) {
+                    CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
+                        context = context,
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = cached.detectedLanguage,
+                        cues = cached.cues
+                    )
+                }
                 onProgress?.invoke(cached)
                 return@withContext cached
+            }
+            // Personal Edition only: check shared Cloud CC cache (~150ms) BEFORE running
+            // the slower (~6.5s) remote video frame OCR probe so verified shared captions win
+            // immediately and never get blocked by a watermark false positive.
+            if (testChunkTranscriberOverride == null && CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
+                val cloudTrack = CloudSubtitleRepository.tryDownloadIfPersonal(
+                    context = context,
+                    videoId = videoId,
+                    epNum = epNum,
+                    offlineEpisodeDir = offlineEpisodeDir
+                )
+                if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
+                    putMemoryCache(key, cloudTrack)
+                    onProgress?.invoke(cloudTrack)
+                    return@withContext cloudTrack
+                }
+            }
+            if (testChunkTranscriberOverride == null || BuiltInSubtitleDetector.testDetectorOverride != null) {
+                val hasBuiltIn = BuiltInSubtitleDetector.detectOrGetCached(
+                    context = context,
+                    videoId = videoId,
+                    epNum = epNum,
+                    mediaUrl = mediaUrl,
+                    headers = headers,
+                    offlineEpisodeDir = offlineEpisodeDir
+                )
+                if (hasBuiltIn == true) {
+                    val builtInTrack = EpisodeSubtitleTrack(
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = "English (On-video)",
+                        isGenerating = false,
+                        isPartial = false,
+                        sourceLabel = "On-video English CC",
+                        hasBuiltInEnglishCc = true
+                    )
+                    onProgress?.invoke(builtInTrack)
+                    return@withContext builtInTrack
+                }
             }
         }
 
@@ -851,7 +926,8 @@ object VoiceSubtitleEngine {
                     onProgress?.invoke(sharedResult)
                     return@withContext sharedResult
                 }
-                // Prior owner was cancelled; check disk cache before trying to acquire ownership
+                // Prior owner was cancelled; prefer real cached captions (local/imported/Cloud CC)
+                // before falling back to a cached built-in English CC verdict.
                 val cachedAfterAbort = loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
                 if (cachedAfterAbort != null && cachedAfterAbort.cues.isNotEmpty()) {
                     if (offlineEpisodeDir != null) {
@@ -859,6 +935,19 @@ object VoiceSubtitleEngine {
                     }
                     onProgress?.invoke(cachedAfterAbort)
                     return@withContext cachedAfterAbort
+                }
+                if (!forceRegenerate && BuiltInSubtitleDetector.getCachedVerdict(context, videoId, epNum) == true) {
+                    val builtInTrack = EpisodeSubtitleTrack(
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = "English (On-video)",
+                        isGenerating = false,
+                        isPartial = false,
+                        sourceLabel = "On-video English CC",
+                        hasBuiltInEnglishCc = true
+                    )
+                    onProgress?.invoke(builtInTrack)
+                    return@withContext builtInTrack
                 }
             }
         }
@@ -1123,9 +1212,10 @@ object VoiceSubtitleEngine {
                         }
                     }
 
-                    // 2) Transcribe remaining ~20s chunks concurrently (2 workers to avoid 429 bursts)
-                    // with up to 3 automatic transient attempts and exponential backoff
-                    val workerSemaphore = Semaphore(PARALLEL_TRANSCRIPTION_WORKERS)
+                    // 2) Transcribe remaining chunks concurrently (dynamically scaled 1..4 workers to match
+                    // ready API keys and avoid 429 bursts on single-key Public Edition pools)
+                    val workerCount = resolveTranscriptionWorkerCount()
+                    val workerSemaphore = Semaphore(workerCount)
                     val workerJobs = mutableListOf<Job>()
                     for (chunk in chunkChannel) {
                         currentCoroutineContext().ensureActive()
@@ -1189,11 +1279,24 @@ object VoiceSubtitleEngine {
                                         publishProgressSnapshot(isGeneratingNow = true)
                                         break
                                     } catch (t: Throwable) {
+                                        if (t is CancellationException && t !is TimeoutCancellationException) {
+                                            throw t
+                                        }
+                                        val isRateLimit = t.message?.let { msg ->
+                                            msg.contains("429") ||
+                                                msg.contains("quota", ignoreCase = true) ||
+                                                msg.contains("rate limit", ignoreCase = true) ||
+                                                msg.contains("resource_exhausted", ignoreCase = true)
+                                        } == true
+                                        if (isRateLimit) {
+                                            OfflineMediaPipeline.recordRateLimitBackoff()
+                                        }
                                         val canRetry = attempt + 1 < MAX_CHUNK_TRANSIENT_ATTEMPTS &&
                                             (t is TimeoutCancellationException || (t is Exception && isTransientAiFailure(t)))
                                         if (canRetry) {
                                             attempt++
-                                            delay(if (attempt == 1) 900L else 2_200L)
+                                            val baseDelayMs = if (attempt == 1) 900L else 2_200L
+                                            delay(if (isRateLimit && testChunkTranscriberOverride == null) baseDelayMs * 2L else baseDelayMs)
                                         } else {
                                             Log.e(TAG, "Chunk ${chunk.index} voice CC generation failed", t)
                                             val clearedStalePartial = synchronized(stateLock) {
@@ -1325,6 +1428,15 @@ object VoiceSubtitleEngine {
                 if (offlineEpisodeDir != null) {
                     saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), detectedLang, finalCues)
                 }
+                if (testChunkTranscriberOverride == null && finalCues.isNotEmpty()) {
+                    CloudSubtitleRepository.tryUploadIfPersonalAsync(
+                        context = context,
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = detectedLang,
+                        cues = finalCues
+                    )
+                }
             } else {
                 val checkpoint = synchronized(stateLock) {
                     PartialSubtitleCheckpoint(
@@ -1362,8 +1474,9 @@ object VoiceSubtitleEngine {
             completedTrack
         } finally {
             unregisterProgressListener(key, onProgress)
-            inFlightLatestTracks.remove(key)
-            inFlightGenerations.remove(key, ownedDeferred)
+            if (inFlightGenerations.remove(key, ownedDeferred)) {
+                inFlightLatestTracks.remove(key)
+            }
             if (!ownedDeferred.isCompleted) {
                 ownedDeferred.cancel()
             }
@@ -1832,15 +1945,9 @@ object VoiceSubtitleEngine {
                 when (initialResponse.backend) {
                     SubtitleEngineBackend.FIREBASE -> runFirebaseEngine(targetChunk = subChunk, promptOverride = contPrompt)
                     SubtitleEngineBackend.API_KEY_POOL -> {
-                        val hasGeminiKey = GeminiApiKeyPool.hasUsableKeys() &&
-                            GeminiApiKeyPool.stateFlow.value.keys.any {
-                                it.enabled && it.provider == AiKeyProvider.GEMINI
-                            }
                         val hasAnyPoolKey = GeminiApiKeyPool.hasUsableKeys()
                         when {
-                            testPromptedWindowOverride != null && hasGeminiKey ->
-                                runApiKeyPoolEngine(targetChunk = subChunk, promptOverride = contPrompt, geminiOnly = true)
-                            testPromptedWindowOverride == null && hasAnyPoolKey ->
+                            hasAnyPoolKey ->
                                 runApiKeyPoolEngine(targetChunk = subChunk, promptOverride = contPrompt, geminiOnly = false)
                             !isPublicEdition ->
                                 runFirebaseEngine(targetChunk = subChunk, promptOverride = contPrompt)
@@ -2804,9 +2911,28 @@ object VoiceSubtitleEngine {
         var i = 0
         while (i < lines.size) {
             val line = lines[i].trim()
+            if (line == "STYLE" || line == "REGION") {
+                i++
+                while (i < lines.size && lines[i].isNotBlank()) {
+                    i++
+                }
+                continue
+            }
             if (line.startsWith("NOTE Language:", ignoreCase = true)) {
                 detectedLanguage = line.substringAfter(':').trim()
                 i++
+                continue
+            }
+            // Skip multi-line WebVTT NOTE metadata blocks while preserving stacked NOTE Language lines.
+            if (line == "NOTE" || line.startsWith("NOTE ")) {
+                i++
+                while (i < lines.size && lines[i].isNotBlank()) {
+                    val noteLine = lines[i].trim()
+                    if (noteLine.startsWith("NOTE Language:", ignoreCase = true)) {
+                        detectedLanguage = noteLine.substringAfter(':').trim()
+                    }
+                    i++
+                }
                 continue
             }
             val match = VTT_TIMING_REGEX.find(line)
@@ -2829,6 +2955,98 @@ object VoiceSubtitleEngine {
         }
         return detectedLanguage to sanitizeAndSortCues(cues)
     }
+
+    /**
+     * Decodes raw `.vtt` / `.srt` file bytes with automatic UTF-8, UTF-8 BOM, UTF-16LE, and
+     * UTF-16BE detection while enforcing [maxBytes].
+     */
+    internal fun decodeSubtitleBytes(
+        bytes: ByteArray,
+        maxBytes: Int = MAX_IMPORTED_SUBTITLE_CHARS
+    ): String? {
+        if (bytes.isEmpty() || bytes.size > maxBytes) return null
+        return when {
+            bytes.size >= 3 &&
+                bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte() -> String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            bytes.size >= 2 &&
+                bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xFE.toByte() -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            bytes.size >= 2 &&
+                bytes[0] == 0xFE.toByte() &&
+                bytes[1] == 0xFF.toByte() -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+            else -> String(bytes, Charsets.UTF_8)
+        }
+    }
+
+    /**
+     * Parses a user-imported `.vtt` (WebVTT) or `.srt` (SubRip) subtitle file safely.
+     * Strips UTF-8 BOM, enforces a 512 KB input cap, supports both dot and comma timestamps,
+     * and returns normalized English/latin cues ready for instant playback and local caching.
+     */
+    internal fun parseImportedSubtitleText(rawText: String): Pair<String, List<SubtitleCue>> {
+        if (rawText.isBlank() || rawText.length > MAX_IMPORTED_SUBTITLE_CHARS) {
+            return "" to emptyList()
+        }
+        val cleaned = rawText.removePrefix("\uFEFF")
+        val (lang, cues) = parseWebVtt(cleaned)
+        return lang.ifBlank { "Imported" } to cues
+    }
+
+    /**
+     * Saves a manually imported subtitle track locally (online cache + optional offline bundle),
+     * cancels any in-flight AI generation for that episode, persists the built-in verdict override,
+     * and optionally shares it to Cloud CC on Personal Edition only.
+     */
+    fun cacheImportedSubtitles(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        detectedLanguage: String,
+        cues: List<SubtitleCue>,
+        offlineEpisodeDir: File? = null
+    ): EpisodeSubtitleTrack? {
+        if (videoId <= 0 || epNum <= 0 || cues.isEmpty()) return null
+        val key = cacheKey(videoId, epNum)
+        cancelInFlightGeneration(videoId, epNum, "Replaced by manual subtitle import")
+        partialCheckpoints.remove(key)
+        BuiltInSubtitleDetector.clearVerdictForForceRegenerate(context, videoId, epNum)
+        BuiltInSubtitleDetector.markVerdict(context, videoId, epNum, hasBuiltInCc = false)
+
+        val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(detectedLanguage.ifBlank { "Imported" })
+        val onlineFile = onlineSubtitleFile(context, videoId, epNum)
+        val savedOnline = saveSubtitlesToFile(onlineFile, safeLang, cues)
+        val savedOffline = if (offlineEpisodeDir != null) {
+            saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), safeLang, cues)
+        } else {
+            false
+        }
+        if (!savedOnline && !savedOffline) return null
+        maybePruneOnlineSubtitleCache(context)
+
+        val track = EpisodeSubtitleTrack(
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = safeLang,
+            cues = cues,
+            isGenerating = false,
+            isPartial = false,
+            sourceLabel = "Imported",
+            isFromOfflineBundle = savedOffline
+        )
+        putMemoryCache(key, track)
+        CloudSubtitleRepository.tryUploadIfPersonalAsync(
+            context = context,
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = safeLang,
+            cues = cues
+        )
+        return track
+    }
+
+    internal const val MAX_IMPORTED_SUBTITLE_CHARS = 512 * 1024
 
     private fun parseVttTimeMatch(match: MatchResult, startGroup: Int): Long {
         val h = match.groupValues[startGroup].toLongOrNull() ?: 0L
@@ -2853,6 +3071,7 @@ object VoiceSubtitleEngine {
             .lines()
             .map { line ->
                 line
+                    .replace(ASS_OVERRIDE_TAG_REGEX, "")
                     .replace(HTML_TAG_REGEX, "")
                     .replace(INLINE_NON_SPEECH_REGEX, " ")
                     .trim()

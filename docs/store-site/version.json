@@ -1,19 +1,19 @@
 {
-  "tag_name": "v0.1.289",
-  "version": "0.1.289",
-  "name": "AuraStream v0.1.289",
+  "tag_name": "v0.1.296",
+  "version": "0.1.296",
+  "name": "AuraStream v0.1.296",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.289 enables Groq Whisper tail continuation on sliced WAV chunks, flushes mixed HLS AAC/fMP4 segments without drops, prevents empty interrupted tracks from flagging partial state, and resolves Android Lint string formatting, indentation, and API-level warnings.",
+  "notes": "AuraStream v0.1.296 fixes swallowed CancellationException inside VoiceSubtitleEngine chunk worker retries, adds addOnCanceledListener to AppCheckInit token refreshes, and excludes aura_cloud_cc_backup.xml and aura_builtin_cc_cache.xml from Android cloud backup and device transfer.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.289_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.289/AuraStream_v0.1.289_personal_release.apk",
-      "size": 9789832
+      "name": "AuraStream_v0.1.296_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.296/AuraStream_v0.1.296_personal_release.apk",
+      "size": 23811556
     },
     {
-      "name": "AuraStream_v0.1.289_public_ads_release.apk",
+      "name": "AuraStream_v0.1.296_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 9789880
+      "size": 23811580
     }
   ]
 }

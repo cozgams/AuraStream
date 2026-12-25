@@ -46,6 +46,7 @@ internal fun resolveHlsRelativeUrl(baseUrl: String, ref: String): String {
     return EpisodePrebufferManager.resolveUrl(baseUrl, clean).ifBlank { clean }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun resolveByteRangeSlicePlan(
     httpCode: Int,
     byteRange: Pair<Long, Long>?,

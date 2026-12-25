@@ -103,6 +103,11 @@ suspend fun forceRefreshAppCheckToken(context: Context, timeoutMs: Long = 5_000L
                         Log.w(TAG, "Force App Check token refresh failed: $lastAppCheckError")
                         if (cont.isActive) cont.resume(false)
                     }
+                    .addOnCanceledListener {
+                        lastAppCheckError = "Cancelled"
+                        Log.w(TAG, "Force App Check token refresh cancelled")
+                        if (cont.isActive) cont.resume(false)
+                    }
             } catch (t: Throwable) {
                 lastAppCheckError = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
                 Log.w(TAG, "Force App Check token refresh threw: $lastAppCheckError")

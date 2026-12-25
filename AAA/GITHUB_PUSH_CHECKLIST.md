@@ -1,30 +1,30 @@
-# AuraStream v0.1.289 GitHub Push & Antigravity Handoff Checklist
+# AuraStream v0.1.296 GitHub Push & Antigravity Handoff Checklist
 
 This App Created by AAA. All rights reserved.
 
-## 1. Current Verified Build Status (v0.1.289 / versionCode 389)
+## 1. Current Verified Build Status (v0.1.296 / versionCode 396)
 
-- `app/build.gradle.kts`: `versionCode = 389`, `versionName = "0.1.289"`
-- `README.md`: `# AuraStream — v0.1.289`
-- `docs/store-site/version.json`: updated to `v0.1.289`
-- `docs/release-notes/v0.1.289.md`: added
-- Unit & Compose UI tests: `390/390` Personal (`com.aurastream.app`) and `390/390` Public (`com.aurastream.publicapp`) passed (0 failures, 0 errors, 0 skipped)
+- `app/build.gradle.kts`: `versionCode = 396`, `versionName = "0.1.296"`
+- `docs/store-site/version.json`: updated to `v0.1.296`
+- `docs/release-notes/v0.1.296.md`: added
+- `docs/external-whisper-cc-setup.md`: added (open-source `faster-whisper` batch CC generator & Cloud CC upload guide)
+- Firestore security rules: deployed via `fax.DeployRules` and verified with `7/7` local emulator tests passing (`firestore.test.js`)
+- Unit & Compose UI tests: `401/401` Personal (`com.aurastream.app`) and `401/401` Public (`com.aurastream.publicapp`) passed (0 failures, 0 errors, 0 skipped)
 - `AAA/` release artifacts verified on disk:
-  - `AuraStream_v0.1.289_personal_release.apk` (`com.aurastream.app`, Ad-Free) — 9,789,832 bytes
-  - `AuraStream_v0.1.289_public_ads_release.apk` (`com.aurastream.publicapp`, Ads Enabled) — 9,789,880 bytes
-  - `AuraStream_v0.1.289_release.zip` — bundled and verified with `unzip -t`
+  - `AuraStream_v0.1.296_personal_release.apk` (`com.aurastream.app`, Ad-Free) — 23,811,556 bytes
+  - `AuraStream_v0.1.296_public_ads_release.apk` (`com.aurastream.publicapp`, Ads Enabled) — 23,811,580 bytes
+  - `AuraStream_v0.1.296_release.zip` — bundled and verified with `unzip -t`
   - `SHA256SUMS.txt` and `README.txt`
 - APK verification passed on both editions:
   - APK Signature Scheme v2: `true`
   - Signing cert SHA-256: `8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1`
   - `DebugAppCheckProvider` DEX hits: `0`
-  - Kotlin release compiler warnings: `0`
 
-## 2. Key Improvements & Fixes Shipped in v0.1.289
+## 2. Key Fixes Shipped in v0.1.296
 
-- **Groq Whisper Continuation Recovery**: Updated `VoiceSubtitleEngine` so physically sliced WAV tail sub-chunks can use any active key pool provider (including Groq-only Public Edition setups), and added `v01289_groqOnlyPoolContinuationOnSlicedWavTail` in `CcAccuracyAndSyncTest.kt`.
-- **Mixed-Format HLS Completeness**: Updated `EpisodeAudioExtractor` to flush prior AAC buffers cleanly before transitioning into fMP4 remux on mixed HLS streams instead of dropping trailing segments.
-- **State Cleanup & Android Lint Fixes**: Fixed `AuraViewModelSubtitlesAndAi` so cancelled zero-cue jobs are not marked partial, fixed `StringFormatInvalid` in `strings.xml`, resolved `SuspiciousIndentation` warnings, and guarded `InlinedApi` constants in `EpisodeAudioExtractor` and `DownloadForegroundService`.
+- **VoiceSubtitleEngine Cancellation Fix**: Rethrew non-timeout `CancellationException` at the top of the chunk worker retry loop so cancelled CC tasks stop cleanly without logging false errors or clearing chunk cues.
+- **App Check Task Cancellation Fix**: Added `addOnCanceledListener` to `AppCheckInit.refreshAppCheckTokenNow` so cancelled token tasks resume immediately.
+- **Auto-Backup Exclusions**: Excluded `aura_cloud_cc_backup.xml` and `aura_builtin_cc_cache.xml` from `backup_rules.xml` and `data_extraction_rules.xml`.
 
 ## 3. Exact 9 Active GitHub Repository Secrets
 
@@ -39,5 +39,5 @@ Do NOT add deprecated secrets (`GOOGLE_SERVICES_JSON_BASE64`, `ANDROID_KEY_BASE6
 
 ## 4. Note on GitHub `AAA/` Folder vs GitHub Releases
 
-- `.gitignore` excludes loose `*.apk` files while keeping `AAA/AuraStream_v0.1.289_release.zip`, `AAA/README.txt`, `AAA/SHA256SUMS.txt`, and `AAA/GITHUB_PUSH_CHECKLIST.md` visible in the `AAA/` folder.
-- Pushing code changes to `main` automatically runs `.github/workflows/release.yml`, which builds, signs, and publishes both `v0.1.289` APKs + `SHA256SUMS.txt` to GitHub Releases (`https://github.com/cozgams/AuraStream/releases/tag/v0.1.289`) and uploads the Public APK + `release.json` to Cloudflare R2.
+- `.gitignore` excludes loose `*.apk` files while keeping `AAA/AuraStream_v0.1.296_release.zip`, `AAA/README.txt`, `AAA/SHA256SUMS.txt`, and `AAA/GITHUB_PUSH_CHECKLIST.md` visible in the `AAA/` folder.
+- Pushing code changes to `main` automatically runs `.github/workflows/release.yml`, which builds, signs, and publishes both `v0.1.296` APKs + `SHA256SUMS.txt` to GitHub Releases (`https://github.com/cozgams/AuraStream/releases/tag/v0.1.296`) and uploads the Public APK + `release.json` to Cloudflare R2.

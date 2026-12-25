@@ -362,6 +362,7 @@ internal fun AuraViewModel.clearSubtitleCacheImpl(context: Context) {
     val appCtx = context.applicationContext
     viewModelScope.launch(Dispatchers.IO) {
         val freedBytes = VoiceSubtitleEngine.clearOnlineCache(appCtx)
+        com.aurastream.app.data.BuiltInSubtitleDetector.clearAllCache(appCtx)
         val freedKb = freedBytes.toFloat() / 1024f
         _uiState.update { st ->
             st.copy(

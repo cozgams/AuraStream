@@ -102,7 +102,7 @@ test("unauthenticated read and write are denied on user profiles and api_keys", 
       .doc("key_01")
       .set(validApiKey(ALICE_UID))
   );
-  await assertFails(unauthDb.collection("shared_subtitles").doc("12345_1_en").get());
+  await assertFails(unauthDb.collection("shared_subtitles").doc("12345_1").get());
 });
 
 test("owner can create, read, partially update, list, and delete own profile and api_keys", async () => {
@@ -180,12 +180,70 @@ test("cross-user reads, writes, queries, and deletes are rejected", async () => 
   );
 });
 
-test("deprecated shared_subtitles path is denied by default-deny rules (local-only subtitles)", async () => {
+function validSharedSubtitle(createdBy, videoId = 12345, epNum = 1, ts = new Date(Date.now() - 10000)) {
+  return {
+    videoId,
+    epNum,
+    detectedLanguage: "Chinese",
+    vtt: "WEBVTT\nNOTE EngineVersion: 2\n\n1\n00:00:00.500 --> 00:00:02.000\nHello world\n\n",
+    cueCount: 1,
+    createdBy,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+test("shared_subtitles allows signed-in get/create, blocks list/unauth/invalid IDs, and restricts update/delete to owner", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const subRef = aliceDb.collection("shared_subtitles").doc("12345_1_en");
-  await assertFails(subRef.get());
-  await assertFails(subRef.set({ videoId: 12345, epNum: 1, vtt: "WEBVTT\n\n" }));
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const subRef = aliceDb.collection("shared_subtitles").doc("12345_1");
+
+  // Unauthenticated denied
+  await assertFails(unauthDb.collection("shared_subtitles").doc("12345_1").get());
+  await assertFails(unauthDb.collection("shared_subtitles").doc("12345_1").set(validSharedSubtitle(ALICE_UID)));
+
+  // Collection listing denied to prevent scraping
   await assertFails(aliceDb.collection("shared_subtitles").get());
+
+  // Invalid docId or mismatched videoId/epNum denied
+  await assertFails(aliceDb.collection("shared_subtitles").doc("12345_1_en").set(validSharedSubtitle(ALICE_UID)));
+  await assertFails(aliceDb.collection("shared_subtitles").doc("0_1").set(validSharedSubtitle(ALICE_UID, 0, 1)));
+  await assertFails(aliceDb.collection("shared_subtitles").doc("12345_2").set(validSharedSubtitle(ALICE_UID, 12345, 1)));
+
+  // Non-WEBVTT or mismatched createdBy denied
+  await assertFails(subRef.set({ ...validSharedSubtitle(ALICE_UID), vtt: "NOT VTT DATA" }));
+  await assertFails(subRef.set({ ...validSharedSubtitle(BOB_UID) }));
+  await assertFails(subRef.set({ ...validSharedSubtitle(ALICE_UID), cueCount: 0 }));
+
+  // Owner creates and reads shared subtitle
+  await assertSucceeds(subRef.set(validSharedSubtitle(ALICE_UID)));
+  const aliceSnap = await assertSucceeds(subRef.get());
+  assert.equal(aliceSnap.data().createdBy, ALICE_UID);
+
+  // Another signed-in user can download shared subtitle (zero AI quota), but cannot overwrite or delete
+  const bobSubRef = bobDb.collection("shared_subtitles").doc("12345_1");
+  const bobSnap = await assertSucceeds(bobSubRef.get());
+  assert.equal(bobSnap.data().cueCount, 1);
+  await assertFails(bobSubRef.update({ cueCount: 2, updatedAt: new Date(Date.now() - 500) }));
+  await assertFails(bobSubRef.delete());
+
+  // Owner can update allowed fields only and delete
+  await assertSucceeds(
+    subRef.update({
+      detectedLanguage: "English",
+      vtt: "WEBVTT\n\n1\n00:00:00.500 --> 00:00:02.500\nUpdated line\n\n",
+      cueCount: 1,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    subRef.update({
+      createdBy: BOB_UID,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertSucceeds(subRef.delete());
 });
 
 test("schema rules block extra fields, @DocumentId leakage, bad enums, future timestamps, and createdAt mutations", async () => {
@@ -387,4 +445,96 @@ test("user library enforces owner-only access, main docId, schema bounds, and im
   // Owner can delete own library doc
   await assertSucceeds(libRef.delete());
 });
+
+test("hardened rules reject missing required fields, immutable key mutations, bad list item types, invalid api_key IDs, and out-of-range autoSkipIntroSec", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+  const keysCol = profileRef.collection("api_keys");
+  const libRef = profileRef.collection("library").doc("main");
+
+  // Missing required field on create rejected across all 3 collections
+  const incompleteProfile = { ...validUserProfile(ALICE_UID) };
+  delete incompleteProfile.routingMode;
+  await assertFails(profileRef.set(incompleteProfile));
+
+  const incompleteKey = { ...validApiKey(ALICE_UID) };
+  delete incompleteKey.keyFingerprint;
+  await assertFails(keysCol.doc("key_missing_fp").set(incompleteKey));
+
+  const incompleteLib = { ...validUserLibrary(ALICE_UID) };
+  delete incompleteLib.historyJson;
+  await assertFails(libRef.set(incompleteLib));
+
+  // autoSkipIntroSec bounds: 90 allowed, 91 and -1 rejected
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), autoSkipIntroSec: 91 })
+  );
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), autoSkipIntroSec: -1 })
+  );
+  await assertSucceeds(
+    profileRef.set({ ...validUserProfile(ALICE_UID), autoSkipIntroSec: 90 })
+  );
+
+  // Immutable uid mutation rejected on update
+  await assertFails(
+    profileRef.update({
+      uid: BOB_UID,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid api_keys doc ID rejected on get, create, and delete; list still allowed
+  const badKeyRef = keysCol.doc("bad id!");
+  await assertFails(badKeyRef.get());
+  await assertFails(badKeyRef.set(validApiKey(ALICE_UID)));
+  await assertFails(badKeyRef.delete());
+  await assertSucceeds(keysCol.get());
+
+  // Valid api_key create, then immutable keyFingerprint / userId mutations rejected on update
+  const goodKeyRef = keysCol.doc("key_good_01");
+  await assertSucceeds(goodKeyRef.set(validApiKey(ALICE_UID)));
+  await assertFails(
+    goodKeyRef.update({
+      keyFingerprint: "different_fp_123456",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    goodKeyRef.update({
+      userId: BOB_UID,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    goodKeyRef.update({
+      label: "Updated Label",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Non-integer and non-positive values in library ID lists rejected
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), likes: ["not-an-int"] })
+  );
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), favs: [-5] })
+  );
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), watchLater: [0] })
+  );
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), follows: [10, "bad"] })
+  );
+  await assertSucceeds(
+    libRef.set({ ...validUserLibrary(ALICE_UID), likes: [], favs: [1], watchLater: [], follows: [] })
+  );
+  await assertFails(
+    libRef.update({
+      userId: BOB_UID,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+});
+
 

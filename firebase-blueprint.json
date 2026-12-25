@@ -127,9 +127,38 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SharedSubtitle": {
+      "title": "SharedSubtitle",
+      "description": "Shared WebVTT English subtitle cache keyed by {videoId}_{epNum}, used exclusively by Personal Edition clients.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "integer", "description": "Positive drama video ID." },
+        "epNum": { "type": "integer", "description": "Positive episode number." },
+        "detectedLanguage": { "type": "string", "description": "Detected source or subtitle language label." },
+        "vtt": { "type": "string", "description": "Sanitized WebVTT subtitle content." },
+        "cueCount": { "type": "integer", "description": "Number of subtitle cues (1..2000)." },
+        "createdBy": { "type": "string", "description": "Firebase Auth UID of uploader." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "videoId",
+        "epNum",
+        "detectedLanguage",
+        "vtt",
+        "cueCount",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/shared_subtitles/{subId}": {
+      "schema": "SharedSubtitle",
+      "description": "Shared English WebVTT subtitle cache (docId = '{videoId}_{epNum}'); Personal Edition downloads and uploads to save AI quota."
+    },
     "/users/{userId}": {
       "schema": "UserSyncProfile",
       "description": "Per-user synced settings document keyed by Firebase Auth UID."

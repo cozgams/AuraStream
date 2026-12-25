@@ -4358,5 +4358,423 @@ class CcAccuracyAndSyncTest {
             GeminiApiKeyPool.resetForTesting(ctx)
         }
     }
+
+    @Test
+    fun v01290_supersededGenerationDoesNotClearNewerInFlightTrack() = runBlocking {
+        kotlinx.coroutines.withTimeout(10_000L) {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            try {
+                val runAStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val runBEmittedLive = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val runBRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val callCount = AtomicInteger(0)
+
+                VoiceSubtitleEngine.testAudioChunksOverride = {
+                    listOf(ExtractedAudioChunk(0, 1, 0L, 12_000L, "audio/wav", ByteArray(1024)))
+                }
+                VoiceSubtitleEngine.testLiveChunkTranscriberOverride = { _, onLivePartial ->
+                    val n = callCount.incrementAndGet()
+                    if (n == 1) {
+                        runAStarted.complete(Unit)
+                        delay(10_000L)
+                        "English" to listOf(SubtitleCue(0L, 1_500L, "Stale run A"))
+                    } else {
+                        onLivePartial?.invoke(
+                            "English",
+                            listOf(SubtitleCue(0L, 2_000L, "Live cue from run B"))
+                        )
+                        runBEmittedLive.complete(Unit)
+                        runBRelease.await()
+                        "English" to listOf(SubtitleCue(0L, 2_000L, "Live cue from run B"))
+                    }
+                }
+
+                val jobA = launch {
+                    runCatching {
+                        VoiceSubtitleEngine.generateEpisodeSubtitles(
+                            context = ctx,
+                            videoId = 912901,
+                            epNum = 1,
+                            mediaUrl = "file:///fake_v01290_supersede.mp4",
+                            forceRegenerate = false
+                        )
+                    }
+                }
+                runAStarted.await()
+
+                val jobB = async {
+                    VoiceSubtitleEngine.generateEpisodeSubtitles(
+                        context = ctx,
+                        videoId = 912901,
+                        epNum = 1,
+                        mediaUrl = "file:///fake_v01290_supersede.mp4",
+                        forceRegenerate = true
+                    )
+                }
+                runBEmittedLive.await()
+                jobA.join()
+
+                // A late observer joining run B must still receive run B's live cue immediately
+                var initialSnapshot: EpisodeSubtitleTrack? = null
+                val jobC = async {
+                    VoiceSubtitleEngine.generateEpisodeSubtitles(
+                        context = ctx,
+                        videoId = 912901,
+                        epNum = 1,
+                        mediaUrl = "file:///fake_v01290_supersede.mp4",
+                        forceRegenerate = false
+                    ) { progress ->
+                        if (initialSnapshot == null) {
+                            initialSnapshot = progress
+                        }
+                    }
+                }
+                delay(150L)
+                runBRelease.complete(Unit)
+                val resultB = jobB.await()
+                val resultC = jobC.await()
+
+                assertNotNull("Late joiner should observe initial progress from active run B", initialSnapshot)
+                assertTrue(
+                    "Superseded run A must not wipe run B's live progress track",
+                    initialSnapshot!!.cues.any { it.text == "Live cue from run B" }
+                )
+                assertEquals("Live cue from run B", resultB.cues.single().text)
+                assertEquals("Live cue from run B", resultC.cues.single().text)
+            } finally {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+            }
+        }
+    }
+
+    @Test
+    fun v01290_perModelGeminiDailyQuotaRotatesSameKeyWithoutCoolingWholeKey() = runBlocking {
+        kotlinx.coroutines.withTimeout(10_000L) {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            GeminiApiKeyPool.resetForTesting(ctx)
+            try {
+                val addRes = GeminiApiKeyPool.addKeys(ctx, "AIzaSyPerModelQuotaTestKey000000000123", "Single Key")
+                val keyId = addRes.addedIds.single()
+                val attempted = mutableListOf<String>()
+                GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                    attempted.add(model)
+                    when (model) {
+                        "gemini-4-hydrogen" -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 429,
+                            responseText = "",
+                            errorBody = "Quota exceeded for quota metric per day (RPD)",
+                            latencyMs = 20L
+                        )
+                        "gemini-3.5-flash-lite" -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 429,
+                            responseText = "",
+                            errorBody = "Quota exceeded for metric per day",
+                            latencyMs = 20L
+                        )
+                        "gemini-3.1-flash-lite" -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 200,
+                            responseText = """{"detectedLanguage":"Korean","cues":[{"startMs":0,"endMs":1500,"text":"Rescued on 3.1 Flash-Lite"}]}""",
+                            latencyMs = 15L
+                        )
+                        else -> GeminiApiKeyPool.RestCallResult(404, "", "not found", 10L)
+                    }
+                }
+                val (jsonOut, usedLabel) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                    audioBytes = byteArrayOf(0x01, 0x02, 0x03, 0x04),
+                    mimeType = "audio/wav",
+                    systemInstruction = "Sys",
+                    promptText = "Prompt"
+                )
+                assertEquals("Single Key", usedLabel)
+                assertTrue(jsonOut.contains("Rescued on 3.1 Flash-Lite"))
+                assertEquals(
+                    listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+                    attempted
+                )
+                assertTrue(GeminiApiKeyPool.isModelCoolingDown(keyId, "gemini-4-hydrogen"))
+                assertTrue(GeminiApiKeyPool.isModelCoolingDown(keyId, "gemini-3.5-flash-lite"))
+                assertFalse(GeminiApiKeyPool.isModelCoolingDown(keyId, "gemini-3.1-flash-lite"))
+                val entry = GeminiApiKeyPool.stateFlow.value.keys.single()
+                assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, entry.status)
+                assertEquals(0L, entry.cooldownUntilMs)
+                assertEquals("gemini-3.1-flash-lite", entry.lastModel)
+            } finally {
+                GeminiApiKeyPool.resetForTesting(ctx)
+            }
+        }
+    }
+
+    @Test
+    fun v01290_groqResetHeaderParsingAndTurboTranslationFallback() = runBlocking {
+        kotlinx.coroutines.withTimeout(10_000L) {
+            // 1. Duration parsing for Groq x-ratelimit-reset-* headers
+            assertEquals(135_500L, com.aurastream.app.data.GroqAudioClient.parseRateLimitResetDurationMs("2m15.5s"))
+            assertEquals(45_000L, com.aurastream.app.data.GroqAudioClient.parseRateLimitResetDurationMs("45s"))
+            assertEquals(5_000L, com.aurastream.app.data.GroqAudioClient.parseRateLimitResetDurationMs("500ms"))
+            assertEquals(15 * 60_000L, com.aurastream.app.data.GroqAudioClient.parseRateLimitResetDurationMs("1h3m"))
+            assertEquals(null, com.aurastream.app.data.GroqAudioClient.parseRateLimitResetDurationMs(""))
+
+            // 2. Merging translated lines back onto original cue timestamps
+            val original = """{"detectedLanguage":"Korean","cues":[{"startMs":100,"endMs":1800,"text":"안녕하세요"},{"startMs":2000,"endMs":3400,"text":"감사합니다"}]}"""
+            val translatedReply = """{"translations":[{"i":0,"text":"Hello"},{"i":1,"text":"Thank you"}]}"""
+            val merged = com.aurastream.app.data.GroqAudioClient.mergeTranslatedLinesIntoCueJson(original, translatedReply)
+            assertNotNull(merged)
+            assertTrue(merged!!.contains("\"startMs\":100"))
+            assertTrue(merged.contains("Thank you"))
+
+            // 3. Runtime fallback: whisper-large-v3 429 -> whisper-large-v3-turbo (Korean) -> llama-3.3-70b-versatile
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            GeminiApiKeyPool.resetForTesting(ctx)
+            try {
+                val addRes = GeminiApiKeyPool.addKeys(ctx, "gsk_GroqTurboFallbackTestKey00000000123", "Groq Key")
+                val keyId = addRes.addedIds.single()
+                val calls = mutableListOf<String>()
+                GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                    calls.add(model)
+                    when (model) {
+                        GeminiApiKeyPool.GROQ_WHISPER_MODEL -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 429,
+                            responseText = "",
+                            errorBody = "Rate limit exceeded",
+                            latencyMs = 15L,
+                            retryAfterMs = 60_000L
+                        )
+                        com.aurastream.app.data.GroqAudioClient.GROQ_WHISPER_TURBO_MODEL -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 200,
+                            responseText = """{"language":"korean","segments":[{"start":0.5,"end":2.5,"text":"안녕하세요"}]}""",
+                            latencyMs = 20L
+                        )
+                        "llama-3.3-70b-versatile" -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 200,
+                            responseText = """{"detectedLanguage":"Korean","cues":[{"startMs":500,"endMs":2500,"text":"Hello from turbo"}]}""",
+                            latencyMs = 18L
+                        )
+                        else -> GeminiApiKeyPool.RestCallResult(404, "", "not found", 10L)
+                    }
+                }
+                val (jsonOut, usedLabel) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                    audioBytes = byteArrayOf(0x01, 0x02, 0x03, 0x04),
+                    mimeType = "audio/wav",
+                    systemInstruction = "Sys",
+                    promptText = "Prompt"
+                )
+                assertEquals("Groq Key", usedLabel)
+                assertTrue(jsonOut.contains("Hello from turbo"))
+                assertEquals(
+                    listOf("whisper-large-v3", "whisper-large-v3-turbo", "llama-3.3-70b-versatile"),
+                    calls
+                )
+                assertTrue(GeminiApiKeyPool.isModelCoolingDown(keyId, "whisper-large-v3"))
+                assertFalse(GeminiApiKeyPool.isModelCoolingDown(keyId, "whisper-large-v3-turbo"))
+                val entry = GeminiApiKeyPool.stateFlow.value.keys.single()
+                assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, entry.status)
+                assertEquals(0L, entry.cooldownUntilMs)
+                assertEquals("whisper-large-v3-turbo", entry.lastModel)
+            } finally {
+                GeminiApiKeyPool.resetForTesting(ctx)
+            }
+        }
+    }
+
+    @Test
+    fun v01290_builtInSubtitleDetectorFiltersWatermarksAndSkipsAiCalls() = runBlocking {
+        kotlinx.coroutines.withTimeout(10_000L) {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            try {
+                // 1. Line filter rejects URLs, domains, watermarks, pure CJK, single words, and edge badges
+                assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("huangguoac.com"))
+                assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("www.example.tv"))
+                assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("@Huangguoofficial"))
+                assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("不愿吗你方才那双眼珠可是"))
+                assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("EP 1"))
+                assertFalse(
+                    com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine(
+                        "Corner logo badge",
+                        cropWidth = 1000,
+                        lineCenterX = 50f
+                    )
+                )
+                assertTrue(
+                    com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine(
+                        "Don't you want to? Your eyes just now",
+                        cropWidth = 1000,
+                        lineCenterX = 500f
+                    )
+                )
+
+                // 2. Cross-frame evaluator rejects repeating static watermarks, accepts changing English lines
+                assertFalse(
+                    com.aurastream.app.data.BuiltInSubtitleDetector.evaluateSampledFrames(
+                        listOf(
+                            listOf("AuraStream HD Player"),
+                            listOf("AuraStream HD Player"),
+                            listOf("AuraStream HD Player")
+                        )
+                    )
+                )
+                assertFalse(
+                    com.aurastream.app.data.BuiltInSubtitleDetector.evaluateSampledFrames(
+                        listOf(listOf("Don't you want to?"), emptyList(), emptyList())
+                    )
+                )
+                assertTrue(
+                    com.aurastream.app.data.BuiltInSubtitleDetector.evaluateSampledFrames(
+                        listOf(
+                            listOf("Don't you want to?"),
+                            emptyList(),
+                            listOf("Your eyes just gave it away.")
+                        )
+                    )
+                )
+
+                // 3. Engine skips audio extraction & AI calls when built-in English CC is detected
+                val aiCalls = AtomicInteger(0)
+                VoiceSubtitleEngine.testAudioChunksOverride = {
+                    aiCalls.incrementAndGet()
+                    listOf(ExtractedAudioChunk(0, 1, 0L, 12_000L, "audio/wav", ByteArray(512)))
+                }
+                VoiceSubtitleEngine.testChunkTranscriberOverride = {
+                    aiCalls.incrementAndGet()
+                    "English" to listOf(SubtitleCue(0L, 2_000L, "Forced AI line"))
+                }
+                com.aurastream.app.data.BuiltInSubtitleDetector.testDetectorOverride = { _, _, _ -> true }
+
+                val skippedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = ctx,
+                    videoId = 912902,
+                    epNum = 1,
+                    mediaUrl = "file:///fake_builtin_cc.mp4",
+                    forceRegenerate = false
+                )
+                assertTrue(skippedTrack.hasBuiltInEnglishCc)
+                assertTrue(skippedTrack.cues.isEmpty())
+                assertEquals(0, aiCalls.get())
+
+                // 4. Manual forceRegenerate overrides cached built-in CC verdict and runs AI
+                val forcedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = ctx,
+                    videoId = 912902,
+                    epNum = 1,
+                    mediaUrl = "file:///fake_builtin_cc.mp4",
+                    forceRegenerate = true
+                )
+                assertFalse(forcedTrack.hasBuiltInEnglishCc)
+                assertEquals("Forced AI line", forcedTrack.cues.single().text)
+                assertTrue(com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(912902, 1))
+                assertTrue(aiCalls.get() > 0)
+            } finally {
+                com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+            }
+        }
+    }
+
+    @Test
+    fun v01291_letterboxBoundsAndShortDramaLineFiltering() {
+        // 1. Full-screen non-black frame returns entire row span
+        val fullFrameLuma = IntArray(96) { 95 }
+        assertEquals(0 to 95, com.aurastream.app.data.BuiltInSubtitleDetector.findActiveVideoVerticalBounds(fullFrameLuma))
+
+        // 2. Letterboxed 16:9-in-9:16 portrait frame (black bars top 0..34 and bottom 66..95)
+        val letterboxLuma = IntArray(96) { row ->
+            if (row in 35..65) 110 else 10
+        }
+        assertEquals(35 to 65, com.aurastream.app.data.BuiltInSubtitleDetector.findActiveVideoVerticalBounds(letterboxLuma))
+
+        // 3. Completely dark frame falls back safely to full bounds
+        val darkLuma = IntArray(96) { 5 }
+        assertEquals(0 to 95, com.aurastream.app.data.BuiltInSubtitleDetector.findActiveVideoVerticalBounds(darkLuma))
+
+        // 4. Single bright artifact row inside black letterbox bar must be ignored
+        val artifactLuma = IntArray(96) { row ->
+            when {
+                row == 12 || row == 84 -> 220
+                row in 35..65 -> 110
+                else -> 8
+            }
+        }
+        assertEquals(35 to 65, com.aurastream.app.data.BuiltInSubtitleDetector.findActiveVideoVerticalBounds(artifactLuma))
+
+        // 5. Short punchy English drama lines pass; episode badges are rejected
+        assertTrue(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("No way!"))
+        assertTrue(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("Let's go."))
+        assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("EP 1/5"))
+        assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("Episode 12"))
+        assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("Part 3"))
+        assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("Season 2"))
+        assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isLikelyEnglishSubtitleLine("Ch 4"))
+
+        // 6. Markdown code-fenced Groq translation JSON parses cleanly
+        val origCueJson = """{"detectedLanguage":"Korean","cues":[{"startMs":200,"endMs":1600,"text":"안녕하세요"}]}"""
+        val fencedReply = "```json\n{\"translations\":[{\"i\":0,\"text\":\"Hello there\"}]}\n```"
+        val mergedFenced = com.aurastream.app.data.GroqAudioClient.mergeTranslatedLinesIntoCueJson(origCueJson, fencedReply)
+        assertNotNull(mergedFenced)
+        assertTrue(mergedFenced!!.contains("Hello there"))
+
+        // 7. Clearing built-in CC cache resets both persisted verdicts and force-regenerate overrides
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(ctx, 912921, 1, hasBuiltInCc = true)
+        com.aurastream.app.data.BuiltInSubtitleDetector.clearVerdictForForceRegenerate(ctx, 912922, 1)
+        assertEquals(true, com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(ctx, 912921, 1))
+        assertTrue(com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(912922, 1))
+        com.aurastream.app.data.BuiltInSubtitleDetector.clearAllCache(ctx)
+        assertEquals(null, com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(ctx, 912921, 1))
+        assertFalse(com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(912922, 1))
+    }
+
+    @Test
+    fun v01291_unlabeledNonEnglishGroqTurboRoutesToLlmTranslation() = runBlocking {
+        kotlinx.coroutines.withTimeout(10_000L) {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            GeminiApiKeyPool.resetForTesting(ctx)
+            try {
+                GeminiApiKeyPool.addKeys(ctx, "gsk_UnlabeledTurboTestKey00000000000123", "Groq Key")
+                val calls = mutableListOf<String>()
+                GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                    calls.add(model)
+                    when (model) {
+                        GeminiApiKeyPool.GROQ_WHISPER_MODEL -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 429,
+                            responseText = "",
+                            errorBody = "Rate limit exceeded",
+                            latencyMs = 10L,
+                            retryAfterMs = 60_000L
+                        )
+                        com.aurastream.app.data.GroqAudioClient.GROQ_WHISPER_TURBO_MODEL -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 200,
+                            responseText = """{"language":"","segments":[{"start":0.2,"end":1.8,"text":"你好世界"}]}""",
+                            latencyMs = 15L
+                        )
+                        "llama-3.3-70b-versatile" -> GeminiApiKeyPool.RestCallResult(
+                            httpCode = 200,
+                            responseText = "```json\n{\"translations\":[{\"i\":0,\"text\":\"Hello world\"}]}\n```",
+                            latencyMs = 15L
+                        )
+                        else -> GeminiApiKeyPool.RestCallResult(404, "", "not found", 10L)
+                    }
+                }
+                val (jsonOut, _) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                    audioBytes = byteArrayOf(0x01, 0x02, 0x03, 0x04),
+                    mimeType = "audio/wav",
+                    systemInstruction = "Sys",
+                    promptText = "Prompt"
+                )
+                assertTrue(jsonOut.contains("Hello world"))
+                assertEquals(
+                    listOf("whisper-large-v3", "whisper-large-v3-turbo", "llama-3.3-70b-versatile"),
+                    calls
+                )
+            } finally {
+                GeminiApiKeyPool.resetForTesting(ctx)
+            }
+        }
+    }
 }
 

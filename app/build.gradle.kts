@@ -67,8 +67,8 @@ android {
         applicationId = targetApplicationId
         minSdk = 24
         targetSdk = 36
-        versionCode = 389
-        versionName = "0.1.289"
+        versionCode = 396
+        versionName = "0.1.296"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -208,6 +208,7 @@ dependencies {
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)
+    implementation(libs.mlkit.text.recognition)
     // Google Mobile Ads SDK (play-services-ads) is completely removed; Public Edition uses Adsterra exclusively.
     // implementation(libs.play.services.ads)
 

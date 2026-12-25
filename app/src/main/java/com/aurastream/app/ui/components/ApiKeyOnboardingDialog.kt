@@ -4,7 +4,7 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -36,6 +36,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -155,21 +156,31 @@ fun ApiKeyOnboardingDialog(
         )
     ) {
         Surface(
-            shape = RoundedCornerShape(24.dp),
+            shape = RoundedCornerShape(26.dp),
             color = auraColors.surface1,
             contentColor = auraColors.textPrimary,
-            border = BorderStroke(1.dp, if (isMandatory) auraColors.accent.copy(alpha = 0.55f) else auraColors.borderSubtle),
-            tonalElevation = 6.dp,
+            border = BorderStroke(1.dp, if (isMandatory) auraColors.accent.copy(alpha = 0.38f) else auraColors.borderSubtle),
+            tonalElevation = 8.dp,
+            shadowElevation = 12.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 520.dp)
-                .heightIn(max = 700.dp)
+                .heightIn(max = 720.dp)
                 .testTag("apikey_onboarding_dialog")
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.32f else 0.48f),
+                                auraColors.surface1
+                            ),
+                            endY = 380f
+                        )
+                    )
                     .verticalScroll(rememberScrollState())
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -183,23 +194,31 @@ fun ApiKeyOnboardingDialog(
                     Row(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(42.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(auraColors.accentSoft),
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            auraColors.accent.copy(alpha = 0.22f),
+                                            auraColors.accentSoft
+                                        )
+                                    )
+                                )
+                                .border(0.8.dp, auraColors.accent.copy(alpha = 0.32f), RoundedCornerShape(14.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = if (isMandatory) Icons.Default.Lock else Icons.Default.Key,
                                 contentDescription = null,
                                 tint = auraColors.accent,
-                                modifier = Modifier.size(21.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             if (isMandatory) {
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
@@ -474,7 +493,15 @@ fun ApiKeyOnboardingDialog(
                         rawKeyInput = it
                         if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
                     },
-                    label = { Text(stringResource(R.string.label_apikey_paste_prompt)) },
+                    label = { Text(stringResource(R.string.label_apikey_paste_prompt), maxLines = 1) },
+                    placeholder = {
+                        Text(
+                            text = "AIza... / AQ.... / gsk_...",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 12.sp,
+                            color = auraColors.textMuted
+                        )
+                    },
                     minLines = 1,
                     maxLines = 3,
                     visualTransformation = if (showRawInput || rawKeyInput.contains('\n')) {
@@ -751,28 +778,33 @@ private fun ProviderGuideCard(
             )
         }
 
-        OutlinedButton(
+        Surface(
             onClick = onOpenSite,
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.55f)),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            color = badgeColor.copy(alpha = 0.12f),
+            border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.35f)),
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .testTag(buttonTag)
         ) {
-            Text(
-                text = buttonLabel,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = badgeColor
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                contentDescription = null,
-                tint = badgeColor,
-                modifier = Modifier.size(13.dp)
-            )
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = buttonLabel,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = badgeColor
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                    contentDescription = null,
+                    tint = badgeColor,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
         }
     }
 }
@@ -808,7 +840,7 @@ internal object ExternalKeySetupTracker {
 
 internal fun launchProviderConsoleCustomTab(context: Context, url: String) {
     ExternalKeySetupTracker.markExternalFlowStarted()
-    val uri = Uri.parse(url)
+    val uri = url.toUri()
     val launchedCustomTab = runCatching {
         val customTabsIntent = CustomTabsIntent.Builder()
             .setShowTitle(true)
@@ -860,75 +892,100 @@ internal fun ClipboardDetectedKeysBanner(
     val providerLabel = if (firstKey.startsWith("gsk_")) "Groq" else "Gemini"
     val maskedPreview = GeminiApiKeyPool.maskApiKey(firstKey)
     val titleText = if (detectedKeys.size == 1) {
-        "Found new $providerLabel key in clipboard ($maskedPreview)"
+        "Detected $providerLabel key in clipboard"
     } else {
-        "Found ${detectedKeys.size} new API keys in clipboard"
+        "Detected ${detectedKeys.size} API keys in clipboard"
+    }
+    val subtitleText = if (detectedKeys.size == 1) {
+        maskedPreview
+    } else {
+        "Ready to verify and import automatically"
     }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = auraColors.accentSoft,
-        border = BorderStroke(0.9.dp, auraColors.accent.copy(alpha = 0.45f)),
+        border = BorderStroke(0.85.dp, auraColors.accent.copy(alpha = 0.4f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag(bannerTag)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.Key,
-                contentDescription = null,
-                tint = auraColors.accent,
-                modifier = Modifier.size(17.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = titleText,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = auraColors.textPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Tap Verify & Add to import automatically",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = auraColors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Surface(
-                onClick = onVerifyAndAdd,
-                shape = RoundedCornerShape(10.dp),
-                color = auraColors.accent,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag(addButtonTag)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(auraColors.accent.copy(alpha = 0.16f)),
                     contentAlignment = Alignment.Center
                 ) {
+                    Icon(
+                        imageVector = Icons.Default.Key,
+                        contentDescription = null,
+                        tint = auraColors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        text = "Verify & Add",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = titleText,
+                        style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
-                        color = auraColors.onAccent
+                        color = auraColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitleText,
+                        fontFamily = if (detectedKeys.size == 1) JetBrainsMono else MaterialTheme.typography.labelSmall.fontFamily,
+                        fontSize = 11.sp,
+                        color = auraColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Dismiss clipboard key",
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
-            IconButton(onClick = onDismiss) {
+            Button(
+                onClick = onVerifyAndAdd,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = auraColors.accent,
+                    contentColor = auraColors.onAccent
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 6.dp)
+                    .heightIn(min = 48.dp)
+                    .testTag(addButtonTag)
+            ) {
                 Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Dismiss clipboard key",
-                    tint = auraColors.textMuted,
-                    modifier = Modifier.size(18.dp)
+                    imageVector = Icons.Default.VerifiedUser,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (detectedKeys.size == 1) "Verify & Add Automatically" else "Verify & Add All (${detectedKeys.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
                 )
             }
         }

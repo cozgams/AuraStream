@@ -5,4 +5,6 @@
     <exclude domain="sharedpref" path="aurastream_accounts_v1.xml" />
     <exclude domain="sharedpref" path="aurastream_ad_pacing_prefs.xml" />
     <exclude domain="sharedpref" path="aurastream_ai_keys_vault.xml" />
+    <exclude domain="sharedpref" path="aura_cloud_cc_backup.xml" />
+    <exclude domain="sharedpref" path="aura_builtin_cc_cache.xml" />
 </full-backup-content>

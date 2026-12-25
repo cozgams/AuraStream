@@ -844,6 +844,7 @@ class AuraViewModel(
         cloudLibraryJob = null
         cloudLibraryUploadJob?.cancel()
         cloudLibraryUploadJob = null
+        com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
         activeFirebaseUid = null
@@ -875,6 +876,7 @@ class AuraViewModel(
         cloudLibraryUploadJob = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
+        com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
         cloudSyncRepo = null
@@ -3816,6 +3818,9 @@ class AuraViewModel(
         retryMissingOnly: Boolean = false
     ) = ensureEpisodeSubtitlesImpl(videoId, epNum, mediaUrl, headers, forceRegenerate, retryMissingOnly)
 
+    fun onBuiltInEnglishCcDetected(videoId: Int, epNum: Int) =
+        onBuiltInEnglishCcDetectedImpl(videoId, epNum)
+
     fun generateOfflineSubtitlesForEpisode(episode: OfflineEpisode) =
         generateOfflineSubtitlesForEpisodeImpl(episode)
 
@@ -3898,6 +3903,9 @@ class AuraViewModel(
     fun clearVideoPrebufferCache(context: Context) = clearVideoPrebufferCacheImpl(context)
 
     fun clearSubtitleCache(context: Context) = clearSubtitleCacheImpl(context)
+
+    fun importSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri) =
+        importSubtitleFileImpl(videoId, epNum, uri)
 
     fun clearCoverImageCache(context: Context) = clearCoverImageCacheImpl(context)
 

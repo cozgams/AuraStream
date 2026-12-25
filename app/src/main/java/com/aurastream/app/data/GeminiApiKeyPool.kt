@@ -27,7 +27,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -235,6 +234,7 @@ object GeminiApiKeyPool {
     private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
     private const val DAILY_QUOTA_COOLDOWN_MS = 15 * 60_000L
     private const val TRANSIENT_ERROR_COOLDOWN_MS = 15_000L
+    private const val VERIFIED_TIMESTAMP_PERSIST_INTERVAL_MS = 5 * 60_000L
     private const val REST_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
     private const val GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
     private const val GROQ_TRANSLATIONS_URL = "https://api.groq.com/openai/v1/audio/translations"
@@ -261,7 +261,9 @@ object GeminiApiKeyPool {
     internal val MODEL_CASCADE = listOf(
         ModelSpec("gemini-4-hydrogen", "LOW"),
         ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
+        ModelSpec("gemini-3.1-flash-lite", "MINIMAL"),
         ModelSpec("gemini-3.8-flash", "LOW"),
+        ModelSpec("gemini-3.6-flash", "LOW"),
         ModelSpec("gemini-flash-latest", null)
     )
 
@@ -269,7 +271,9 @@ object GeminiApiKeyPool {
     private val LIVE_TEST_MODEL_CASCADE = listOf(
         ModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
         ModelSpec("gemini-4-hydrogen", "LOW"),
+        ModelSpec("gemini-3.1-flash-lite", "MINIMAL"),
         ModelSpec("gemini-3.8-flash", "LOW"),
+        ModelSpec("gemini-3.6-flash", "LOW"),
         ModelSpec("gemini-flash-latest", null)
     )
 
@@ -329,6 +333,12 @@ object GeminiApiKeyPool {
     private val roundRobinCursor = AtomicInteger(0)
     private val totalRoutedCounter = AtomicLong(0L)
     private val runtimeHealth = ConcurrentHashMap<String, RuntimeKeyHealth>()
+    private val modelCooldowns = ConcurrentHashMap<String, Long>()
+    private val GEMINI_MODEL_NAMES: List<String> = MODEL_CASCADE.map { it.modelName }
+    private val GROQ_AUDIO_MODEL_NAMES: List<String> = listOf(
+        GROQ_WHISPER_MODEL,
+        GroqAudioClient.GROQ_WHISPER_TURBO_MODEL
+    )
     private var cachedRecords: List<StoredApiKeyRecord> = emptyList()
     private var cachedRoutingMode: ApiKeyRoutingMode = ApiKeyRoutingMode.AUTO
     private var currentAccountKey: String = LocalAccountStore.GUEST_ACCOUNT_KEY
@@ -383,6 +393,7 @@ object GeminiApiKeyPool {
             initialized.set(true)
             currentAccountKey = normalized
             runtimeHealth.clear()
+            modelCooldowns.clear()
             cachedRecords = emptyList()
             cachedRoutingMode = ApiKeyRoutingMode.AUTO
             lastBackendLabel = ""
@@ -411,9 +422,7 @@ object GeminiApiKeyPool {
                 if (!oldScopedRaw.isNullOrBlank()) {
                     vaultPrefs.edit().putString(scopedKey, oldScopedRaw).apply()
                     oldScopedPrefs.edit().clear().apply()
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                        runCatching { context.deleteSharedPreferences(oldScopedName) }
-                    }
+                    runCatching { context.deleteSharedPreferences(oldScopedName) }
                     raw = oldScopedRaw
                 }
             }
@@ -666,6 +675,34 @@ object GeminiApiKeyPool {
     }
 
     /**
+     * Resolves safe chunk-level concurrency for VoiceSubtitleEngine based on the active backend:
+     * - When API Key Pool is primary, scales 1..4 workers to match ready non-cooling keys so a
+     *   single key never bursts 3x simultaneous 429s while 4+ keys transcribe at full speed.
+     * - When Firebase AI Logic is primary, keeps balanced 3-worker concurrency.
+     */
+    internal fun computeRecommendedChunkWorkers(
+        snapshot: ApiKeyPoolSnapshot = _stateFlow.value,
+        isPublicEdition: Boolean = currentIsPublicEdition()
+    ): Int {
+        val usingPoolPrimary = isPublicEdition || shouldUseApiKeysFirst(isPublicEdition)
+        if (!usingPoolPrimary) return 3
+        val now = System.currentTimeMillis()
+        val verifiedOrUntestedReady = snapshot.keys.count { entry ->
+            entry.enabled &&
+                entry.status != ApiKeyHealthStatus.INVALID &&
+                entry.status != ApiKeyHealthStatus.ERROR &&
+                entry.cooldownUntilMs <= now
+        }
+        val effectiveReady = if (verifiedOrUntestedReady > 0) verifiedOrUntestedReady else snapshot.activeHealthyCount
+        return when {
+            effectiveReady >= 4 -> 4
+            effectiveReady == 3 -> 3
+            effectiveReady == 2 -> 2
+            else -> 1
+        }
+    }
+
+    /**
      * Adds one or multiple Gemini (`AIza...` / `AQ....`) or Groq (`gsk_...`) API keys into
      * the per-account encrypted vault, including smart extraction from cURL/JSON/env/URL pastes.
      */
@@ -837,7 +874,10 @@ object GeminiApiKeyPool {
             synchronized(stateLock) {
                 val removeSet = idsToRemove.toSet()
                 cachedRecords = cachedRecords.filterNot { it.id in removeSet }
-                idsToRemove.forEach { runtimeHealth.remove(it) }
+                idsToRemove.forEach {
+                    runtimeHealth.remove(it)
+                    clearKeyModelCooldowns(it)
+                }
                 persistToDiskLocked(context)
                 publishSnapshotLocked()
             }
@@ -949,6 +989,7 @@ object GeminiApiKeyPool {
             if (next.size == cachedRecords.size) return
             cachedRecords = next
             runtimeHealth.remove(keyId)
+            clearKeyModelCooldowns(keyId)
             persistToDiskLocked(context)
             publishSnapshotLocked()
         }
@@ -963,7 +1004,10 @@ object GeminiApiKeyPool {
                 .toSet()
             if (invalidIds.isEmpty()) return 0
             cachedRecords = cachedRecords.filterNot { it.id in invalidIds }
-            invalidIds.forEach { runtimeHealth.remove(it) }
+            invalidIds.forEach {
+                runtimeHealth.remove(it)
+                clearKeyModelCooldowns(it)
+            }
             persistToDiskLocked(context)
             publishSnapshotLocked()
             return invalidIds.size
@@ -1006,6 +1050,7 @@ object GeminiApiKeyPool {
             }
             if (changed) {
                 if (enabled) {
+                    clearKeyModelCooldowns(keyId)
                     val prev = runtimeHealth[keyId]
                     if (prev != null && prev.cooldownUntilMs > 0L) {
                         runtimeHealth[keyId] = prev.copy(cooldownUntilMs = 0L)
@@ -1031,6 +1076,7 @@ object GeminiApiKeyPool {
 
     fun clearAllCooldowns() {
         synchronized(stateLock) {
+            modelCooldowns.clear()
             runtimeHealth.keys.toList().forEach { id ->
                 val cur = runtimeHealth[id] ?: return@forEach
                 if (cur.cooldownUntilMs > 0L ||
@@ -1095,6 +1141,50 @@ object GeminiApiKeyPool {
         }
     }
 
+    private fun modelCooldownKey(keyId: String, modelName: String): String = "$keyId::$modelName"
+
+    internal fun isModelCoolingDown(
+        keyId: String,
+        modelName: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val until = modelCooldowns[modelCooldownKey(keyId, modelName)] ?: return false
+        if (until <= nowMs) {
+            modelCooldowns.remove(modelCooldownKey(keyId, modelName), until)
+            return false
+        }
+        return true
+    }
+
+    internal fun setModelCooldown(keyId: String, modelName: String, untilMs: Long) {
+        if (untilMs <= 0L) return
+        val k = modelCooldownKey(keyId, modelName)
+        modelCooldowns.merge(k, untilMs) { prev, next -> maxOf(prev, next) }
+    }
+
+    internal fun clearModelCooldown(keyId: String, modelName: String) {
+        modelCooldowns.remove(modelCooldownKey(keyId, modelName))
+    }
+
+    private fun clearKeyModelCooldowns(keyId: String) {
+        val prefix = "$keyId::"
+        modelCooldowns.keys.removeIf { it.startsWith(prefix) }
+    }
+
+    private fun minActiveModelCooldownUntil(
+        keyId: String,
+        modelNames: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        var minUntil = Long.MAX_VALUE
+        for (model in modelNames) {
+            val until = modelCooldowns[modelCooldownKey(keyId, model)] ?: return 0L
+            if (until <= nowMs) return 0L
+            if (until < minUntil) minUntil = until
+        }
+        return if (minUntil == Long.MAX_VALUE) 0L else minUntil
+    }
+
     private fun buildCandidateOrder(nowMs: Long): List<StoredApiKeyRecord> {
         val enabledNonInvalid = synchronized(stateLock) {
             cachedRecords.filter { rec ->
@@ -1103,25 +1193,33 @@ object GeminiApiKeyPool {
         }
         if (enabledNonInvalid.isEmpty()) return emptyList()
 
-        val ready = mutableListOf<StoredApiKeyRecord>()
+        val healthyReady = mutableListOf<StoredApiKeyRecord>()
+        val erroredReady = mutableListOf<StoredApiKeyRecord>()
         val cooling = mutableListOf<Pair<StoredApiKeyRecord, Long>>()
         for (rec in enabledNonInvalid) {
-            val until = runtimeHealth[rec.id]?.cooldownUntilMs ?: 0L
+            val h = runtimeHealth[rec.id]
+            val until = h?.cooldownUntilMs ?: 0L
             if (until <= nowMs) {
-                ready.add(rec)
+                if (h?.status == ApiKeyHealthStatus.ERROR) {
+                    erroredReady.add(rec)
+                } else {
+                    healthyReady.add(rec)
+                }
             } else {
                 cooling.add(rec to until)
             }
         }
 
-        val orderedReady = if (ready.size > 1) {
-            val start = (roundRobinCursor.getAndIncrement() and Int.MAX_VALUE) % ready.size
-            ready.drop(start) + ready.take(start)
-        } else {
-            ready
+        fun rotateRoundRobin(list: List<StoredApiKeyRecord>): List<StoredApiKeyRecord> {
+            if (list.size <= 1) return list
+            val start = (roundRobinCursor.getAndIncrement() and Int.MAX_VALUE) % list.size
+            return list.drop(start) + list.take(start)
         }
+
+        val orderedHealthy = rotateRoundRobin(healthyReady)
+        val orderedErrored = rotateRoundRobin(erroredReady)
         val orderedCooling = cooling.sortedBy { it.second }.map { it.first }
-        return orderedReady + orderedCooling
+        return orderedHealthy + orderedErrored + orderedCooling
     }
 
     private fun updateKeyHealth(
@@ -1140,7 +1238,7 @@ object GeminiApiKeyPool {
             if (updated.status == ApiKeyHealthStatus.ACTIVE) {
                 val now = System.currentTimeMillis()
                 cachedRecords = cachedRecords.map { rec ->
-                    if (rec.id == keyId) {
+                    if (rec.id == keyId && (rec.lastVerifiedLiveAtMs == 0L || now - rec.lastVerifiedLiveAtMs >= VERIFIED_TIMESTAMP_PERSIST_INTERVAL_MS)) {
                         recordPersisted = true
                         rec.copy(lastVerifiedLiveAtMs = now)
                     } else {
@@ -1167,11 +1265,27 @@ object GeminiApiKeyPool {
         }
     }
 
-    private fun parseRetryAfterHeaderMs(rawHeader: String?): Long? {
-        val secDouble = rawHeader?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
-        if (secDouble <= 0.0) return null
-        val ms = (secDouble * 1000.0).roundToLong()
-        return ms.coerceIn(5_000L, DAILY_QUOTA_COOLDOWN_MS)
+    internal fun parseRetryAfterHeaderMs(rawHeader: String?, nowMs: Long = System.currentTimeMillis()): Long? {
+        val trimmed = rawHeader?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val secDouble = trimmed.toDoubleOrNull()?.takeIf { it.isFinite() }
+        if (secDouble != null) {
+            if (secDouble <= 0.0) return null
+            val ms = (secDouble * 1000.0).roundToLong()
+            return ms.coerceIn(5_000L, DAILY_QUOTA_COOLDOWN_MS)
+        }
+        val parsedDateMs = runCatching {
+            val fmt = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss z", Locale.US)
+            fmt.parse(trimmed)?.time
+        }.getOrNull() ?: return null
+        val deltaMs = parsedDateMs - nowMs
+        if (deltaMs <= 0L) return null
+        return deltaMs.coerceIn(5_000L, DAILY_QUOTA_COOLDOWN_MS)
+    }
+
+    private fun isDailyQuotaErrorBody(errorBody: String): Boolean {
+        val lower = errorBody.lowercase(Locale.US)
+        return "per day" in lower || "perday" in lower || "daily" in lower || "rpd" in lower
     }
 
     private fun resolveCooldownDurationMs(
@@ -1184,8 +1298,7 @@ object GeminiApiKeyPool {
         }
         return when (status) {
             ApiKeyHealthStatus.RATE_LIMITED -> {
-                val isDaily = errorBody.lowercase(Locale.US).let { "per day" in it || "daily" in it || "rpd" in it }
-                if (isDaily) DAILY_QUOTA_COOLDOWN_MS else RATE_LIMIT_COOLDOWN_MS
+                if (isDailyQuotaErrorBody(errorBody)) DAILY_QUOTA_COOLDOWN_MS else RATE_LIMIT_COOLDOWN_MS
             }
             ApiKeyHealthStatus.INVALID -> 0L
             else -> TRANSIENT_ERROR_COOLDOWN_MS
@@ -1210,6 +1323,8 @@ object GeminiApiKeyPool {
         val isZeroQuotaDead = code == 429 && (
             "limit: 0" in lower ||
                 "limit\": 0" in lower ||
+                "quotavalue\": \"0\"" in lower ||
+                "quota_value\": \"0\"" in lower ||
                 "billing" in lower ||
                 "not enabled" in lower
             )
@@ -1218,7 +1333,7 @@ object GeminiApiKeyPool {
                 ApiKeyHealthStatus.INVALID to "Zero-quota or billing-disabled API key rejected (HTTP 429). Create an active free-tier key."
             }
             code == 429 || "resource_exhausted" in lower || "quota" in lower || "rate limit" in lower -> {
-                val isDaily = "per day" in lower || "daily" in lower || "rpd" in lower
+                val isDaily = isDailyQuotaErrorBody(errorBody)
                 val msg = when {
                     isDaily -> "Daily quota reached (rotating to next key)"
                     retryAfterMs != null -> "Rate limited 429 (cooldown ${retryAfterMs / 1000L}s)"
@@ -1345,7 +1460,10 @@ object GeminiApiKeyPool {
         audioBytes: ByteArray,
         mimeType: String,
         contextHint: String,
-        chunkDurationMs: Long
+        chunkDurationMs: Long,
+        url: String = GROQ_TRANSLATIONS_URL,
+        modelName: String = GROQ_WHISPER_MODEL,
+        stripForeignScript: Boolean = true
     ): RestCallResult {
         val startMs = System.currentTimeMillis()
         val callTimeoutMs = resolveChunkCallTimeoutMs(chunkDurationMs)
@@ -1353,9 +1471,12 @@ object GeminiApiKeyPool {
             withTimeout(callTimeoutMs) {
                 val override = testHttpExecutorOverride
                 val rawResult = if (override != null) {
-                    override(plainKey, GROQ_WHISPER_MODEL, false)
+                    override(plainKey, modelName, false)
                 } else {
-                    executeGroqTranslationsRest(
+                    GroqAudioClient.executeWhisperMultipartRest(
+                        httpClient = httpClient,
+                        url = url,
+                        modelName = modelName,
                         apiKey = plainKey,
                         audioBytes = audioBytes,
                         mimeType = mimeType,
@@ -1366,7 +1487,8 @@ object GeminiApiKeyPool {
                     rawResult.copy(
                         responseText = normalizeGroqVerboseResponseToCueJson(
                             rawBody = rawResult.responseText,
-                            fallbackDurationMs = chunkDurationMs
+                            fallbackDurationMs = chunkDurationMs,
+                            stripForeignScript = stripForeignScript
                         )
                     )
                 } else {
@@ -1395,6 +1517,36 @@ object GeminiApiKeyPool {
         }
     }
 
+    private suspend fun invokeGroqCueTranslationAttempt(
+        plainKey: String,
+        llmModel: String,
+        cueJson: String
+    ): RestCallResult {
+        val startMs = System.currentTimeMillis()
+        return try {
+            withTimeout(CHUNK_CALL_TIMEOUT_MS) {
+                val override = testHttpExecutorOverride
+                if (override != null) {
+                    override(plainKey, llmModel, false)
+                } else {
+                    GroqAudioClient.executeTranslateCueJsonRest(
+                        httpClient = httpClient,
+                        apiKey = plainKey,
+                        llmModel = llmModel,
+                        cueJson = cueJson
+                    )
+                }
+            }
+        } catch (ce: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            RestCallResult(408, "", "Groq translation timed out", System.currentTimeMillis() - startMs, ce)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
+        }
+    }
+
     /**
      * Converts Groq Whisper `verbose_json` (`/audio/translations`) response into canonical
      * `{"detectedLanguage": ..., "cues": [{"startMs": ..., "endMs": ..., "text": ...}]}`.
@@ -1402,7 +1554,8 @@ object GeminiApiKeyPool {
      */
     internal fun normalizeGroqVerboseResponseToCueJson(
         rawBody: String,
-        fallbackDurationMs: Long = 20_000L
+        fallbackDurationMs: Long = 20_000L,
+        stripForeignScript: Boolean = true
     ): String {
         val trimmed = rawBody.trim()
         val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return trimmed
@@ -1420,7 +1573,7 @@ object GeminiApiKeyPool {
             for (i in 0 until segments.length()) {
                 val seg = segments.optJSONObject(i) ?: continue
                 val segTextRaw = seg.optString("text", "").trim()
-                val segText = VoiceSubtitleEngine.stripOrDropForeignScript(segTextRaw)
+                val segText = if (stripForeignScript) VoiceSubtitleEngine.stripOrDropForeignScript(segTextRaw) else segTextRaw
                 if (segText.isEmpty()) continue
                 val noSpeechProb = seg.optDouble("no_speech_prob", -1.0)
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
@@ -1447,7 +1600,7 @@ object GeminiApiKeyPool {
             }
         } else {
             val fullTextRaw = obj.optString("text", "").trim()
-            val fullText = VoiceSubtitleEngine.stripOrDropForeignScript(fullTextRaw)
+            val fullText = if (stripForeignScript) VoiceSubtitleEngine.stripOrDropForeignScript(fullTextRaw) else fullTextRaw
             if (fullText.isNotEmpty()) {
                 val resolvedFallbackEnd = fallbackDurationMs.coerceAtLeast(1_500L)
                 cuesArr.put(
@@ -1523,8 +1676,12 @@ object GeminiApiKeyPool {
 
         var lastFailureMessage = "All API keys failed."
         val fallbackEligibleGeminiKeys = mutableListOf<Triple<StoredApiKeyRecord, String, Int>>()
+        val fallbackEligibleGroqKeys = mutableListOf<Pair<StoredApiKeyRecord, String>>()
 
-        // Pass 1: Rotate across all ready keys (Groq uses whisper-large-v3; Gemini uses primary model first)
+        // Pass 1: Rotate across all ready keys using the first non-cooling model per key.
+        // Daily/RPM quota errors cool ONLY that (key, model) pair so alternate models with
+        // separate quotas (e.g. gemini-3.5-flash-lite / gemini-3.1-flash-lite / whisper-large-v3-turbo)
+        // immediately take over without benching the whole key.
         for (record in candidates) {
             currentCoroutineContext().ensureActive()
             val plainKey = decryptKey(record.encryptedKey)
@@ -1541,14 +1698,24 @@ object GeminiApiKeyPool {
 
             val provider = record.resolvedProvider()
             if (provider == AiKeyProvider.GROQ) {
+                val nowMs = System.currentTimeMillis()
+                if (isModelCoolingDown(record.id, GROQ_WHISPER_MODEL, nowMs)) {
+                    if (!isModelCoolingDown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, nowMs)) {
+                        fallbackEligibleGroqKeys.add(record to plainKey)
+                    }
+                    continue
+                }
                 val res = invokeGroqTranslationAttempt(
                     plainKey = plainKey,
                     audioBytes = audioBytes,
                     mimeType = mimeType,
                     contextHint = contextHint,
-                    chunkDurationMs = chunkDurationMs
+                    chunkDurationMs = chunkDurationMs,
+                    url = GROQ_TRANSLATIONS_URL,
+                    modelName = GROQ_WHISPER_MODEL
                 )
                 if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                    clearModelCooldown(record.id, GROQ_WHISPER_MODEL)
                     val latency = res.latencyMs.coerceAtLeast(1L)
                     totalRoutedCounter.incrementAndGet()
                     updateKeyHealth(record.id, backendLabel = "Groq (${record.label})") {
@@ -1570,27 +1737,56 @@ object GeminiApiKeyPool {
 
                 val (status, friendlyErr) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
                 lastFailureMessage = "${record.label}: $friendlyErr"
-                val cooldownDurationMs = resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
-                val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+                val isClientTimeoutOrNet = res.httpCode == 408 || res.httpCode == 0
+                val failNow = System.currentTimeMillis()
+                val cooldownDurationMs = if (isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
+                }
+                if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
+                    setModelCooldown(record.id, GROQ_WHISPER_MODEL, failNow + cooldownDurationMs)
+                }
+                val wholeKeyCooldown = if (status == ApiKeyHealthStatus.INVALID || isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    minActiveModelCooldownUntil(record.id, GROQ_AUDIO_MODEL_NAMES, failNow)
+                }
+                val hasTurboAvailable = status != ApiKeyHealthStatus.INVALID &&
+                    !isModelCoolingDown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, failNow)
+                if (hasTurboAvailable) {
+                    fallbackEligibleGroqKeys.add(record to plainKey)
+                }
                 updateKeyHealth(record.id) {
                     it.copy(
-                        status = status,
+                        status = if (hasTurboAvailable && status == ApiKeyHealthStatus.RATE_LIMITED) {
+                            if (it.successCount > 0) ApiKeyHealthStatus.ACTIVE else ApiKeyHealthStatus.UNTESTED
+                        } else {
+                            status
+                        },
                         lastLatencyMs = res.latencyMs.takeIf { l -> l > 0L },
                         lastModel = GROQ_WHISPER_MODEL,
-                        lastError = friendlyErr,
-                        cooldownUntilMs = cooldownUntil,
+                        lastError = if (hasTurboAvailable) "$friendlyErr (turbo fallback queued)" else friendlyErr,
+                        cooldownUntilMs = wholeKeyCooldown,
                         failureCount = it.failureCount + 1
                     )
                 }
-                Log.w(TAG, "Groq key ${record.maskedPreview} failed [${res.httpCode}]: $friendlyErr")
+                Log.w(TAG, "Groq key ${record.maskedPreview} ($GROQ_WHISPER_MODEL) failed [${res.httpCode}]: $friendlyErr")
                 continue
             }
 
-            // Gemini path
-            var rotatedEarly = false
+            // Gemini path: choose first non-cooling model on this key
             val audioBase64 = getAudioBase64()
-            for ((idx, spec) in MODEL_CASCADE.withIndex()) {
+            val nowMs = System.currentTimeMillis()
+            val startIdx = MODEL_CASCADE.indexOfFirst { !isModelCoolingDown(record.id, it.modelName, nowMs) }
+                .takeIf { it >= 0 } ?: 0
+            var rotatedEarly = false
+            for (idx in startIdx until MODEL_CASCADE.size) {
                 currentCoroutineContext().ensureActive()
+                val spec = MODEL_CASCADE[idx]
+                if (idx != startIdx && isModelCoolingDown(record.id, spec.modelName, System.currentTimeMillis())) {
+                    continue
+                }
                 val result = invokeGeminiSubtitleModelAttempt(
                     plainKey = plainKey,
                     spec = spec,
@@ -1603,6 +1799,7 @@ object GeminiApiKeyPool {
                 )
 
                 if (result.httpCode in 200..299 && result.responseText.isNotBlank()) {
+                    clearModelCooldown(record.id, spec.modelName)
                     val latency = result.latencyMs.coerceAtLeast(1L)
                     totalRoutedCounter.incrementAndGet()
                     updateKeyHealth(record.id, backendLabel = "Gemini (${record.label})") {
@@ -1623,6 +1820,7 @@ object GeminiApiKeyPool {
                 }
 
                 if (isModelNotFound(result.httpCode, result.errorBody)) {
+                    setModelCooldown(record.id, spec.modelName, System.currentTimeMillis() + DAILY_QUOTA_COOLDOWN_MS)
                     continue
                 }
 
@@ -1630,27 +1828,44 @@ object GeminiApiKeyPool {
                 lastFailureMessage = "${record.label}: $friendlyErr"
 
                 val isClientTimeoutOrNet = result.httpCode == 408 || result.httpCode == 0
+                val failNow = System.currentTimeMillis()
                 val cooldownDurationMs = if (isClientTimeoutOrNet) {
                     0L
                 } else {
                     resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
                 }
-                val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+                if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
+                    setModelCooldown(record.id, spec.modelName, failNow + cooldownDurationMs)
+                }
+                val hasAltModel = status != ApiKeyHealthStatus.INVALID &&
+                    MODEL_CASCADE.any { it.modelName != spec.modelName && !isModelCoolingDown(record.id, it.modelName, failNow) }
+                val wholeKeyCooldown = if (status == ApiKeyHealthStatus.INVALID || isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    minActiveModelCooldownUntil(record.id, GEMINI_MODEL_NAMES, failNow)
+                }
 
                 updateKeyHealth(record.id) {
                     it.copy(
-                        status = status,
+                        status = if (hasAltModel && status == ApiKeyHealthStatus.RATE_LIMITED) {
+                            if (it.successCount > 0) ApiKeyHealthStatus.ACTIVE else ApiKeyHealthStatus.UNTESTED
+                        } else {
+                            status
+                        },
                         lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
-                        lastError = if (result.httpCode == 408) "Request timed out — retrying automatically" else friendlyErr,
-                        cooldownUntilMs = cooldownUntil,
+                        lastError = when {
+                            result.httpCode == 408 -> "Request timed out — retrying automatically"
+                            hasAltModel -> "${spec.modelName}: $friendlyErr (other models still ready)"
+                            else -> friendlyErr
+                        },
+                        cooldownUntilMs = wholeKeyCooldown,
                         failureCount = it.failureCount + 1
                     )
                 }
                 Log.w(TAG, "Key ${record.maskedPreview} (${spec.modelName}) failed [${result.httpCode}]: $friendlyErr")
 
-                val isDailyQuota = result.errorBody.lowercase(Locale.US).let { "per day" in it || "daily" in it || "rpd" in it }
-                if (status != ApiKeyHealthStatus.INVALID && !isDailyQuota && idx + 1 < MODEL_CASCADE.size) {
-                    fallbackEligibleGeminiKeys.add(Triple(record, plainKey, idx + 1))
+                if (hasAltModel) {
+                    fallbackEligibleGeminiKeys.add(Triple(record, plainKey, (idx + 1) % MODEL_CASCADE.size))
                 }
                 rotatedEarly = true
                 break
@@ -1668,12 +1883,17 @@ object GeminiApiKeyPool {
             }
         }
 
-        // Pass 2: Lightweight Gemini fallback models if all Pass-1 attempts hit transient/RPM limits
+        // Pass 2A: Alternate non-cooling Gemini models on eligible keys (including after daily quota
+        // on a different model, since Gemini quotas are enforced independently per model per project).
         val audioBase64 = if (fallbackEligibleGeminiKeys.isNotEmpty()) getAudioBase64() else ""
         for ((record, plainKey, startIdx) in fallbackEligibleGeminiKeys) {
-            for (idx in startIdx until MODEL_CASCADE.size) {
+            for (offset in MODEL_CASCADE.indices) {
+                val idx = (startIdx + offset) % MODEL_CASCADE.size
                 currentCoroutineContext().ensureActive()
                 val spec = MODEL_CASCADE[idx]
+                if (isModelCoolingDown(record.id, spec.modelName, System.currentTimeMillis())) {
+                    continue
+                }
                 val result = invokeGeminiSubtitleModelAttempt(
                     plainKey = plainKey,
                     spec = spec,
@@ -1685,6 +1905,7 @@ object GeminiApiKeyPool {
                     onStreamText = onStreamText
                 )
                 if (result.httpCode in 200..299 && result.responseText.isNotBlank()) {
+                    clearModelCooldown(record.id, spec.modelName)
                     val latency = result.latencyMs.coerceAtLeast(1L)
                     totalRoutedCounter.incrementAndGet()
                     updateKeyHealth(record.id, backendLabel = "Gemini (${record.label})") {
@@ -1704,20 +1925,181 @@ object GeminiApiKeyPool {
                     )
                 }
                 if (isModelNotFound(result.httpCode, result.errorBody)) {
+                    setModelCooldown(record.id, spec.modelName, System.currentTimeMillis() + DAILY_QUOTA_COOLDOWN_MS)
                     continue
                 }
                 val (status, friendlyErr) = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
                 lastFailureMessage = "${record.label}: $friendlyErr"
+                val isClientTimeoutOrNet = result.httpCode == 408 || result.httpCode == 0
+                val failNow = System.currentTimeMillis()
+                val cooldownDurationMs = if (isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
+                }
+                if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
+                    setModelCooldown(record.id, spec.modelName, failNow + cooldownDurationMs)
+                }
+                val wholeKeyCooldown = if (status == ApiKeyHealthStatus.INVALID || isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    minActiveModelCooldownUntil(record.id, GEMINI_MODEL_NAMES, failNow)
+                }
+                val stillHasAltModel = status != ApiKeyHealthStatus.INVALID &&
+                    MODEL_CASCADE.any { !isModelCoolingDown(record.id, it.modelName, failNow) }
+                updateKeyHealth(record.id) {
+                    it.copy(
+                        status = if (stillHasAltModel && status == ApiKeyHealthStatus.RATE_LIMITED) {
+                            if (it.successCount > 0) ApiKeyHealthStatus.ACTIVE else ApiKeyHealthStatus.UNTESTED
+                        } else {
+                            status
+                        },
+                        lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
+                        lastError = if (result.httpCode == 408) "Request timed out — retrying automatically" else friendlyErr,
+                        cooldownUntilMs = wholeKeyCooldown,
+                        failureCount = it.failureCount + 1
+                    )
+                }
                 if (status == ApiKeyHealthStatus.INVALID) {
-                    updateKeyHealth(record.id) {
-                        it.copy(
-                            status = ApiKeyHealthStatus.INVALID,
-                            lastError = friendlyErr,
-                            cooldownUntilMs = 0L
-                        )
-                    }
                     break
                 }
+            }
+        }
+
+        // Pass 2B: Groq separate-quota fallback via `whisper-large-v3-turbo` (`/audio/transcriptions`).
+        // English speech returns directly; non-English speech is translated via Groq Chat Completions
+        // (`llama-3.3-70b-versatile` -> `llama-3.1-8b-instant`) with per-(key, llmModel) cooldowns.
+        for ((record, plainKey) in fallbackEligibleGroqKeys) {
+            currentCoroutineContext().ensureActive()
+            if (isModelCoolingDown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, System.currentTimeMillis())) {
+                continue
+            }
+            val turboRes = invokeGroqTranslationAttempt(
+                plainKey = plainKey,
+                audioBytes = audioBytes,
+                mimeType = mimeType,
+                contextHint = contextHint,
+                chunkDurationMs = chunkDurationMs,
+                url = GroqAudioClient.GROQ_TRANSCRIPTIONS_URL,
+                modelName = GroqAudioClient.GROQ_WHISPER_TURBO_MODEL,
+                stripForeignScript = false
+            )
+            if (turboRes.httpCode in 200..299 && turboRes.responseText.isNotBlank()) {
+                clearModelCooldown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL)
+                val detectedLang = runCatching {
+                    JSONObject(turboRes.responseText).optString("detectedLanguage", "")
+                }.getOrDefault("")
+                val englishAttemptJson = if (detectedLang.isBlank() || GroqAudioClient.isEnglishLanguageName(detectedLang)) {
+                    runCatching {
+                        val obj = JSONObject(turboRes.responseText)
+                        val arr = obj.optJSONArray("cues")
+                        val cleaned = JSONArray()
+                        var hadRawCues = false
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val c = arr.optJSONObject(i) ?: continue
+                                val rawText = c.optString("text", "").trim()
+                                if (rawText.isNotEmpty()) hadRawCues = true
+                                val cleanText = VoiceSubtitleEngine.stripOrDropForeignScript(rawText)
+                                if (cleanText.isNotEmpty()) {
+                                    cleaned.put(
+                                        JSONObject().apply {
+                                            put("startMs", c.optLong("startMs", 0L))
+                                            put("endMs", c.optLong("endMs", 0L))
+                                            put("text", cleanText)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        if (hadRawCues && cleaned.length() == 0) {
+                            // Unlabeled non-English speech: fall through to LLM translation instead of dropping cues.
+                            null
+                        } else {
+                            JSONObject().apply {
+                                put("detectedLanguage", obj.optString("detectedLanguage", "English"))
+                                put("cues", cleaned)
+                            }.toString()
+                        }
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                val finalCueJson = if (englishAttemptJson != null) {
+                    englishAttemptJson
+                } else {
+                    var translated: String? = null
+                    for (llmModel in GroqAudioClient.GROQ_TRANSLATION_LLM_CASCADE) {
+                        currentCoroutineContext().ensureActive()
+                        if (isModelCoolingDown(record.id, llmModel, System.currentTimeMillis())) continue
+                        val transRes = invokeGroqCueTranslationAttempt(
+                            plainKey = plainKey,
+                            llmModel = llmModel,
+                            cueJson = turboRes.responseText
+                        )
+                        if (transRes.httpCode in 200..299 && transRes.responseText.isNotBlank()) {
+                            clearModelCooldown(record.id, llmModel)
+                            translated = transRes.responseText
+                            break
+                        }
+                        val (tStatus, tErr) = classifyHttpFailure(transRes.httpCode, transRes.errorBody, transRes.retryAfterMs)
+                        val tCooldownMs = if (transRes.httpCode == 408 || transRes.httpCode == 0) 0L else resolveCooldownDurationMs(tStatus, transRes.errorBody, transRes.retryAfterMs)
+                        if (tStatus != ApiKeyHealthStatus.INVALID && tCooldownMs > 0L) {
+                            setModelCooldown(record.id, llmModel, System.currentTimeMillis() + tCooldownMs)
+                        }
+                        lastFailureMessage = "${record.label} ($llmModel): $tErr"
+                        if (tStatus == ApiKeyHealthStatus.INVALID) break
+                    }
+                    translated
+                }
+                if (!finalCueJson.isNullOrBlank()) {
+                    val latency = turboRes.latencyMs.coerceAtLeast(1L)
+                    totalRoutedCounter.incrementAndGet()
+                    updateKeyHealth(record.id, backendLabel = "Groq Turbo (${record.label})") {
+                        it.copy(
+                            status = ApiKeyHealthStatus.ACTIVE,
+                            lastLatencyMs = latency,
+                            lastModel = GroqAudioClient.GROQ_WHISPER_TURBO_MODEL,
+                            lastError = null,
+                            cooldownUntilMs = 0L,
+                            successCount = it.successCount + 1
+                        )
+                    }
+                    return@withContext KeyPoolTranscriptionResult(
+                        responseText = finalCueJson,
+                        keyLabel = record.label,
+                        finishReason = turboRes.finishReason
+                    )
+                }
+                continue
+            }
+
+            val (status, friendlyErr) = classifyHttpFailure(turboRes.httpCode, turboRes.errorBody, turboRes.retryAfterMs)
+            lastFailureMessage = "${record.label}: $friendlyErr"
+            val failNow = System.currentTimeMillis()
+            val isClientTimeoutOrNet = turboRes.httpCode == 408 || turboRes.httpCode == 0
+            val cooldownDurationMs = if (isClientTimeoutOrNet) {
+                0L
+            } else {
+                resolveCooldownDurationMs(status, turboRes.errorBody, turboRes.retryAfterMs)
+            }
+            if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
+                setModelCooldown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, failNow + cooldownDurationMs)
+            }
+            val wholeKeyCooldown = if (status == ApiKeyHealthStatus.INVALID || isClientTimeoutOrNet) {
+                0L
+            } else {
+                minActiveModelCooldownUntil(record.id, GROQ_AUDIO_MODEL_NAMES, failNow)
+            }
+            updateKeyHealth(record.id) {
+                it.copy(
+                    status = status,
+                    lastLatencyMs = turboRes.latencyMs.takeIf { l -> l > 0L },
+                    lastModel = GroqAudioClient.GROQ_WHISPER_TURBO_MODEL,
+                    lastError = friendlyErr,
+                    cooldownUntilMs = wholeKeyCooldown,
+                    failureCount = it.failureCount + 1
+                )
             }
         }
 
@@ -1954,7 +2336,11 @@ object GeminiApiKeyPool {
                         responseText = "",
                         errorBody = redactSecrets(bodyStr),
                         latencyMs = latency,
-                        retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                        retryAfterMs = GroqAudioClient.resolveRetryAfterMs(
+                            resp.header("Retry-After"),
+                            resp.header("x-ratelimit-reset-requests"),
+                            resp.header("x-ratelimit-reset-tokens")
+                        )
                     )
                 }
                 val hasWhisper = runCatching {
@@ -1963,7 +2349,9 @@ object GeminiApiKeyPool {
                     if (dataArr != null) {
                         for (i in 0 until dataArr.length()) {
                             val id = dataArr.optJSONObject(i)?.optString("id").orEmpty()
-                            if (id.equals(GROQ_WHISPER_MODEL, ignoreCase = true)) {
+                            if (id.equals(GROQ_WHISPER_MODEL, ignoreCase = true) ||
+                                id.equals(GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, ignoreCase = true)
+                            ) {
                                 found = true
                                 break
                             }
@@ -1975,7 +2363,7 @@ object GeminiApiKeyPool {
                     return RestCallResult(
                         httpCode = 403,
                         responseText = "",
-                        errorBody = "Groq key does not have access to $GROQ_WHISPER_MODEL",
+                        errorBody = "Groq key does not have access to $GROQ_WHISPER_MODEL or ${GroqAudioClient.GROQ_WHISPER_TURBO_MODEL}",
                         latencyMs = latency
                     )
                 }
@@ -1995,65 +2383,15 @@ object GeminiApiKeyPool {
         audioBytes: ByteArray,
         mimeType: String,
         contextHint: String
-    ): RestCallResult {
-        val startMs = System.currentTimeMillis()
-        val lowerMime = mimeType.lowercase(Locale.US)
-        val (fileExt, uploadMime) = when {
-            "mp4" in lowerMime -> "m4a" to "audio/mp4"
-            "aac" in lowerMime -> "aac" to "audio/aac"
-            "mpeg" in lowerMime || "mp3" in lowerMime -> "mp3" to "audio/mpeg"
-            "wav" in lowerMime -> "wav" to "audio/wav"
-            "ogg" in lowerMime -> "ogg" to "audio/ogg"
-            "webm" in lowerMime -> "webm" to "audio/webm"
-            else -> "m4a" to "audio/mp4"
-        }
-        val audioBody = audioBytes.toRequestBody(uploadMime.toMediaType())
-
-        val multipartBuilder = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("file", "audio.$fileExt", audioBody)
-            .addFormDataPart("model", GROQ_WHISPER_MODEL)
-            .addFormDataPart("response_format", "verbose_json")
-            .addFormDataPart("temperature", "0")
-        val cleanHint = contextHint.trim().take(160)
-        if (cleanHint.isNotEmpty()) {
-            multipartBuilder.addFormDataPart("prompt", cleanHint)
-        }
-        val multipart = multipartBuilder.build()
-
-        val req = Request.Builder()
-            .url(GROQ_TRANSLATIONS_URL)
-            .header("Authorization", "Bearer $apiKey")
-            .post(multipart)
-            .build()
-
-        val call = httpClient.newCall(req)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
-        try {
-            call.execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                if (!resp.isSuccessful) {
-                    return RestCallResult(
-                        httpCode = resp.code,
-                        responseText = "",
-                        errorBody = redactSecrets(bodyStr),
-                        latencyMs = latency,
-                        retryAfterMs = parseRetryAfterHeaderMs(resp.header("Retry-After"))
-                    )
-                }
-                return RestCallResult(
-                    httpCode = resp.code,
-                    responseText = bodyStr,
-                    latencyMs = latency
-                )
-            }
-        } finally {
-            cancelHandle?.dispose()
-        }
-    }
+    ): RestCallResult = GroqAudioClient.executeWhisperMultipartRest(
+        httpClient = httpClient,
+        url = GROQ_TRANSLATIONS_URL,
+        modelName = GROQ_WHISPER_MODEL,
+        apiKey = apiKey,
+        audioBytes = audioBytes,
+        mimeType = mimeType,
+        contextHint = contextHint
+    )
 
     private suspend fun executeLivePingRest(apiKey: String, spec: ModelSpec): RestCallResult {
         val startMs = System.currentTimeMillis()
@@ -2314,6 +2652,7 @@ object GeminiApiKeyPool {
             roundRobinCursor.set(0)
             totalRoutedCounter.set(0L)
             runtimeHealth.clear()
+            modelCooldowns.clear()
             cachedRecords = emptyList()
             cachedRoutingMode = ApiKeyRoutingMode.AUTO
             lastBackendLabel = ""

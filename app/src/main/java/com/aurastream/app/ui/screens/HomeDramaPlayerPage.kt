@@ -1435,6 +1435,83 @@ internal fun DramaPlayerPage(
             }
         }
 
+        // Zero-quota on-device burned-in English CC detector for live streams (HLS/MP4).
+        // Samples only the lower-center subtitle band from the active TextureView while playing
+        // and immediately cancels/skips AI CC if changing multi-word English subtitles are detected.
+        LaunchedEffect(firstFrameRendered, isActivePage, isPagerSettled, video.id, epNum, activeTextureViewRef, pageState.ccEnabled) {
+            val tv = activeTextureViewRef
+            if (firstFrameRendered && isActivePage && isPagerSettled && pageState.ccEnabled && tv != null && !isInPreviewOrRobolectric) {
+                if (com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(video.id, epNum)) return@LaunchedEffect
+                if (com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) != null) return@LaunchedEffect
+                val existingTrack = pageState.subtitleTrack
+                if (existingTrack != null && existingTrack.cues.isNotEmpty() && !existingTrack.isGenerating) return@LaunchedEffect
+
+                val collected = mutableListOf<List<String>>()
+                var samplesTaken = 0
+                var lastSampledPosMs = -2_000L
+                val sampleIntervalsMs = longArrayOf(450L, 1200L, 1600L, 2000L, 2400L, 2800L, 3400L)
+                var intervalIdx = 0
+                var idleChecks = 0
+                while (samplesTaken < sampleIntervalsMs.size && idleChecks < 20) {
+                    val waitMs = if (idleChecks == 0 && samplesTaken < sampleIntervalsMs.size) {
+                        sampleIntervalsMs[intervalIdx.coerceAtMost(sampleIntervalsMs.lastIndex)]
+                    } else {
+                        900L
+                    }
+                    delay(waitMs)
+                    val player = exoPlayer
+                    if (player == null || !player.isPlaying) {
+                        idleChecks++
+                        continue
+                    }
+                    val curPosMs = player.currentPosition
+                    if (samplesTaken > 0 && kotlin.math.abs(curPosMs - lastSampledPosMs) < 900L) {
+                        idleChecks++
+                        continue
+                    }
+                    if (!tv.isAvailable || tv.width < 64 || tv.height < 64) {
+                        idleChecks++
+                        continue
+                    }
+                    idleChecks = 0
+                    lastSampledPosMs = curPosMs
+                    intervalIdx++
+                    val fullFrame = runCatching {
+                        val targetW = tv.width.coerceAtMost(720)
+                        val targetH = ((tv.height.toFloat() / tv.width.toFloat()) * targetW).toInt().coerceAtLeast(64)
+                        tv.getBitmap(targetW, targetH)
+                    }.getOrNull() ?: continue
+                    samplesTaken++
+                    val lines = try {
+                        val crop = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            com.aurastream.app.data.BuiltInSubtitleDetector.cropSubtitleBand(fullFrame)
+                        }
+                        if (crop != null) {
+                            try {
+                                com.aurastream.app.data.BuiltInSubtitleDetector.recognizeSubtitleLinesFromCrop(crop)
+                            } finally {
+                                if (crop !== fullFrame) crop.recycle()
+                            }
+                        } else {
+                            emptyList()
+                        }
+                    } finally {
+                        fullFrame.recycle()
+                    }
+                    collected.add(lines)
+                    if (com.aurastream.app.data.BuiltInSubtitleDetector.evaluateSampledFrames(collected)) {
+                        viewModel.onBuiltInEnglishCcDetected(video.id, epNum)
+                        return@LaunchedEffect
+                    }
+                }
+                if (samplesTaken >= 6 &&
+                    com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) == null
+                ) {
+                    com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(context, video.id, epNum, hasBuiltInCc = false)
+                }
+            }
+        }
+
         // Direct GPU Matrix-scaled TextureView inside a full-screen FrameLayout guarantees
         // YouTube Shorts vertical framing on every Android version without AspectRatioFrameLayout glitches.
         if (!isInPreviewOrRobolectric && exoPlayer != null && surfaceActivated) {

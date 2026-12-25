@@ -2351,8 +2351,17 @@ class EngineReliabilityAndUiHardeningTest {
             assertEquals(3, attemptedKeys.size)
 
             val snapAfterRoute = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value
-            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.RATE_LIMITED, snapAfterRoute.keys[0].status)
-            assertTrue("Rate-limited key must have active cooldown", snapAfterRoute.keys[0].cooldownUntilMs > System.currentTimeMillis())
+            val k0Id = snapAfterRoute.keys[0].id
+            assertTrue(
+                "Rate-limited primary model must have per-model cooldown",
+                com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(k0Id, "gemini-4-hydrogen")
+            )
+            assertFalse(
+                "Alternate Gemini models on the same key must remain ready",
+                com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(k0Id, "gemini-3.5-flash-lite")
+            )
+            assertEquals(0L, snapAfterRoute.keys[0].cooldownUntilMs)
+            assertTrue(snapAfterRoute.keys[0].lastError.orEmpty().contains("429") || snapAfterRoute.keys[0].lastError.orEmpty().contains("Rate limited"))
             assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, snapAfterRoute.keys[1].status)
             assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, snapAfterRoute.keys[2].status)
             assertEquals(1, snapAfterRoute.keys[2].successCount)

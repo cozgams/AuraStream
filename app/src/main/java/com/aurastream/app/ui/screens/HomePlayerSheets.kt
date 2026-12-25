@@ -14,6 +14,8 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.res.stringResource
 import com.aurastream.app.R
 import com.aurastream.app.data.runSuspendCatching
@@ -1471,6 +1473,7 @@ internal fun MoreControlsSheet(
     }
 
     val sectionBg = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.65f) else Color(0xFFF6F7FA)
+    val sectionBorder = auraColors.borderSubtle.copy(alpha = if (auraColors.isDark) 0.55f else 0.72f)
     val trackBg = if (auraColors.isDark) auraColors.surface1.copy(alpha = 0.85f) else Color(0xFFE9EDF5)
     val subtleDivider = auraColors.borderSubtle.copy(alpha = 0.45f)
 
@@ -1566,11 +1569,12 @@ internal fun MoreControlsSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .background(sectionBg)
+                    .border(0.75.dp, sectionBorder, RoundedCornerShape(16.dp))
                     .clickable(onClick = onOpenCollections)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
                     .testTag("more_save_to_collection_row"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -1580,12 +1584,20 @@ internal fun MoreControlsSheet(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.CollectionsBookmark,
-                        contentDescription = null,
-                        tint = auraColors.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(auraColors.accentSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CollectionsBookmark,
+                            contentDescription = null,
+                            tint = auraColors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                     Text(
                         text = "Save to Collection",
                         style = MaterialTheme.typography.labelLarge,
@@ -1623,8 +1635,9 @@ internal fun MoreControlsSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .background(sectionBg)
+                    .border(0.75.dp, sectionBorder, RoundedCornerShape(20.dp))
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1641,13 +1654,19 @@ internal fun MoreControlsSheet(
                             fontWeight = FontWeight.SemiBold,
                             color = auraColors.textPrimary
                         )
-                        Text(
-                            text = "${uiState.playbackSpeed}x",
-                            fontFamily = JetBrainsMono,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = auraColors.accent
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = auraColors.accentSoft
+                        ) {
+                            Text(
+                                text = "${uiState.playbackSpeed}x",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier
@@ -1750,8 +1769,9 @@ internal fun MoreControlsSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .background(sectionBg)
+                    .border(0.75.dp, sectionBorder, RoundedCornerShape(20.dp))
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -1911,12 +1931,20 @@ internal fun MoreControlsSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Tune,
-                                    contentDescription = androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.cc_edit_layout),
-                                    tint = auraColors.accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(auraColors.accent.copy(alpha = 0.14f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Tune,
+                                        contentDescription = androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.cc_edit_layout),
+                                        tint = auraColors.accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = androidx.compose.ui.res.stringResource(com.aurastream.app.R.string.cc_edit_layout),
@@ -2004,12 +2032,60 @@ internal fun MoreControlsSheet(
                             Text(
                                 text = when {
                                     isBusy -> "Syncing..."
+                                    subtitleTrack?.hasBuiltInEnglishCc == true &&
+                                        subtitleTrack.cues.isEmpty() -> "Generate AI CC"
                                     subtitleTrack?.isPartial == true &&
                                         subtitleTrack.missingChunkIndices.isNotEmpty() -> "Retry Missing"
                                     subtitleTrack?.isPartial == true ||
                                         !subtitleTrack?.errorMessage.isNullOrBlank() -> "Retry CC"
                                     else -> "Regenerate"
                                 },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    // Manual .vtt / .srt Subtitle Import (available in both Personal and Public Editions)
+                    val subtitleImportLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri != null) {
+                            viewModel.importSubtitleFile(video.id, epNum, uri)
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            subtitleImportLauncher.launch(
+                                arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")
+                            )
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = auraColors.surface2,
+                        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("more_cc_import_subtitle")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.UploadFile,
+                                contentDescription = stringResource(R.string.cc_import_subtitle_cd),
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.cc_import_subtitle_action),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = auraColors.textPrimary,
@@ -2044,12 +2120,20 @@ internal fun MoreControlsSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = null,
-                                tint = if (keyNeedsAttention) auraColors.warning else auraColors.accent,
-                                modifier = Modifier.size(17.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background((if (keyNeedsAttention) auraColors.warning else auraColors.accent).copy(alpha = 0.13f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    tint = if (keyNeedsAttention) auraColors.warning else auraColors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                             Text(
                                 text = when {
                                     needsPublicLiveKey -> "Add Live Gemini / Groq Key"
@@ -2067,17 +2151,28 @@ internal fun MoreControlsSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text(
-                                text = when {
-                                    needsPublicLiveKey -> "Required"
-                                    apiKeyPool.keys.isEmpty() -> if (apiKeyPool.isPublicEdition) "Setup" else "Optional"
-                                    else -> "${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
-                                },
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (keyNeedsAttention) auraColors.warning else auraColors.textMuted
-                            )
+                            val pillColor = when {
+                                keyNeedsAttention -> auraColors.warning
+                                apiKeyPool.activeHealthyCount > 0 -> auraColors.success
+                                else -> auraColors.textMuted
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = pillColor.copy(alpha = 0.13f)
+                            ) {
+                                Text(
+                                    text = when {
+                                        needsPublicLiveKey -> "Required"
+                                        apiKeyPool.keys.isEmpty() -> if (apiKeyPool.isPublicEdition) "Setup" else "Optional"
+                                        else -> "${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
+                                    },
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = pillColor,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                 contentDescription = null,
@@ -2109,25 +2204,34 @@ internal fun MoreControlsSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .background(sectionBg)
+                    .border(0.75.dp, sectionBorder, RoundedCornerShape(16.dp))
                     .clickable { showAdvancedOptions = !showAdvancedOptions }
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
                     .testTag("more_advanced_options_toggle"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Tune,
-                        contentDescription = null,
-                        tint = auraColors.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(auraColors.surface1.copy(alpha = if (auraColors.isDark) 0.7f else 1f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = auraColors.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                     Text(
                         text = "Advanced Settings",
                         style = MaterialTheme.typography.labelLarge,
@@ -2163,6 +2267,7 @@ internal fun MoreControlsSheet(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(sectionBg)
+                        .border(0.75.dp, sectionBorder, RoundedCornerShape(16.dp))
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -2376,23 +2481,28 @@ private fun MoreSegmentedOption(
     val auraColors = LocalAuraColors.current
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(9.dp),
+        shape = RoundedCornerShape(10.dp),
         color = if (selected) {
             if (auraColors.isDark) auraColors.accent else Color.White
         } else {
             Color.Transparent
         },
-        shadowElevation = if (selected && !auraColors.isDark) 1.5.dp else 0.dp,
+        border = if (selected && !auraColors.isDark) {
+            BorderStroke(0.6.dp, auraColors.borderSubtle.copy(alpha = 0.7f))
+        } else {
+            null
+        },
+        shadowElevation = if (selected && !auraColors.isDark) 2.dp else 0.dp,
         modifier = modifier.heightIn(min = 48.dp)
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+            modifier = Modifier.padding(horizontal = 3.dp, vertical = 8.dp)
         ) {
             Text(
                 text = label,
                 fontFamily = if (monospace) JetBrainsMono else MaterialTheme.typography.labelMedium.fontFamily,
-                fontSize = 11.5.sp,
+                fontSize = if (monospace && label.length >= 5) 10.5.sp else 11.5.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = when {
                     selected && auraColors.isDark -> auraColors.onAccent

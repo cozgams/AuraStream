@@ -15,12 +15,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -238,11 +240,18 @@ fun ApiKeyManagerSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(auraColors.surface2.copy(alpha = 0.7f))
-                    .border(0.8.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.42f else 0.65f),
+                                auraColors.surface2.copy(alpha = 0.72f)
+                            )
+                        )
+                    )
+                    .border(0.8.dp, auraColors.accent.copy(alpha = 0.22f), RoundedCornerShape(18.dp))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -251,47 +260,69 @@ fun ApiKeyManagerSheet(
                 ) {
                     Text(
                         text = if (snapshot.isPublicEdition) "Public AI Engine" else "Routing Priority",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.ExtraBold,
                         color = auraColors.textPrimary
                     )
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         if (authMode == AuthMode.GOOGLE) {
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = auraColors.success.copy(alpha = 0.14f),
-                                border = BorderStroke(0.7.dp, auraColors.success.copy(alpha = 0.45f))
+                                border = BorderStroke(0.7.dp, auraColors.success.copy(alpha = 0.4f))
                             ) {
-                                Text(
-                                    text = "Cloud Synced",
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = auraColors.success,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudDone,
+                                        contentDescription = null,
+                                        tint = auraColors.success,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Text(
+                                        text = "Cloud Synced",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.success
+                                    )
+                                }
                             }
                         }
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = auraColors.accentSoft,
-                            border = BorderStroke(0.7.dp, auraColors.accent.copy(alpha = 0.45f))
+                            color = auraColors.accent.copy(alpha = 0.14f),
+                            border = BorderStroke(0.7.dp, auraColors.accent.copy(alpha = 0.4f))
                         ) {
-                            Text(
-                                text = when {
-                                    snapshot.isPublicEdition -> "Live Keys Only"
-                                    snapshot.effectiveApiKeysPrimary() -> "API Keys Main"
-                                    else -> "Firebase Main"
-                                },
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = auraColors.accent,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        snapshot.isPublicEdition -> "Live Keys Only"
+                                        snapshot.effectiveApiKeysPrimary() -> "API Keys Main"
+                                        else -> "Firebase Main"
+                                    },
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = auraColors.accent
+                                )
+                            }
                         }
                     }
                 }
@@ -374,34 +405,74 @@ fun ApiKeyManagerSheet(
                 }
 
                 val recommendedParallelWorkers = GeminiApiKeyPool.computeRecommendedParallelCcWorkers(snapshot)
+                val speedColor = if (recommendedParallelWorkers > 1) auraColors.success else auraColors.accent
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(auraColors.surface1.copy(alpha = 0.72f))
-                        .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(auraColors.surface1.copy(alpha = 0.85f))
+                        .border(0.7.dp, auraColors.borderSubtle, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
                         .testTag("apikey_parallel_speed_row"),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Parallel Offline CC Speed",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = auraColors.textSecondary,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = if (recommendedParallelWorkers > 1) {
-                            "${recommendedParallelWorkers}x concurrent workers"
-                        } else {
-                            "1x standard (add 2+ keys for faster sync)"
-                        },
-                        fontFamily = JetBrainsMono,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (recommendedParallelWorkers > 1) auraColors.success else auraColors.accent
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(speedColor.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = speedColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = "Parallel CC Speed",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = auraColors.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = if (recommendedParallelWorkers > 1) {
+                                "$recommendedParallelWorkers concurrent workers active"
+                            } else {
+                                "Add 2+ live keys for faster sync"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = auraColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = speedColor.copy(alpha = 0.14f),
+                        border = BorderStroke(0.7.dp, speedColor.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            text = if (recommendedParallelWorkers > 1) {
+                                "${recommendedParallelWorkers}x Fast"
+                            } else {
+                                "1x Std"
+                            },
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = speedColor,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
 
                 // Test All, Clear Cooldowns & Remove Invalid Action Bar
@@ -544,43 +615,71 @@ fun ApiKeyManagerSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedButton(
+                    Surface(
                         onClick = {
                             launchProviderConsoleCustomTab(context, AiKeyProvider.GEMINI.consoleUrl)
                         },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.45f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(11.dp),
+                        color = auraColors.accentSoft,
+                        border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.35f)),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
                             .testTag("apikey_get_gemini_btn")
                     ) {
-                        Text(
-                            text = "Get Gemini Key",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.accent
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = "Get Gemini",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent,
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
-                    OutlinedButton(
+                    Surface(
                         onClick = {
                             launchProviderConsoleCustomTab(context, AiKeyProvider.GROQ.consoleUrl)
                         },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(0.75.dp, ProviderColors.Groq.copy(alpha = 0.5f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(11.dp),
+                        color = ProviderColors.Groq.copy(alpha = 0.12f),
+                        border = BorderStroke(0.75.dp, ProviderColors.Groq.copy(alpha = 0.35f)),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
                             .testTag("apikey_get_groq_btn")
                     ) {
-                        Text(
-                            text = "Get Groq Key",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = ProviderColors.Groq
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = "Get Groq",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ProviderColors.Groq,
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                tint = ProviderColors.Groq,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
                 }
 
@@ -621,7 +720,15 @@ fun ApiKeyManagerSheet(
                         rawKeysInput = it
                         if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
                     },
-                    label = { Text(stringResource(R.string.label_apikey_paste_prompt)) },
+                    label = { Text(stringResource(R.string.label_apikey_paste_prompt), maxLines = 1) },
+                    placeholder = {
+                        Text(
+                            text = "AIza... / AQ.... / gsk_...",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 12.sp,
+                            color = auraColors.textMuted
+                        )
+                    },
                     minLines = 1,
                     maxLines = 4,
                     visualTransformation = if (showRawInput || rawKeysInput.contains('\n')) {
@@ -763,19 +870,27 @@ fun ApiKeyManagerSheet(
             ) {
                 Text(
                     text = "Saved API Keys (${snapshot.keys.size}/30)",
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = auraColors.textPrimary
                 )
                 if (snapshot.lastActiveBackendLabel.isNotBlank()) {
-                    Text(
-                        text = "Last used: ${snapshot.lastActiveBackendLabel}",
-                        fontFamily = JetBrainsMono,
-                        fontSize = 10.sp,
-                        color = auraColors.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = auraColors.surface2,
+                        border = BorderStroke(0.6.dp, auraColors.borderSubtle)
+                    ) {
+                        Text(
+                            text = snapshot.lastActiveBackendLabel,
+                            fontFamily = JetBrainsMono,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
 
@@ -894,23 +1009,25 @@ private fun PoolStatChip(
     val auraColors = LocalAuraColors.current
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(auraColors.surface1.copy(alpha = 0.85f))
-            .border(0.6.dp, auraColors.borderSubtle, RoundedCornerShape(10.dp))
-            .padding(vertical = 7.dp, horizontal = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .clip(RoundedCornerShape(12.dp))
+            .background(auraColors.surface1.copy(alpha = 0.92f))
+            .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(12.dp))
+            .padding(vertical = 9.dp, horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Text(
             text = value,
             fontFamily = JetBrainsMono,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.ExtraBold,
             color = accentColor
         )
         Text(
             text = label,
             fontSize = 10.sp,
-            color = auraColors.textMuted,
+            fontWeight = FontWeight.Medium,
+            color = auraColors.textSecondary,
             maxLines = 1
         )
     }
@@ -946,18 +1063,14 @@ private fun ApiKeyEntryCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(auraColors.surface2.copy(alpha = if (entry.enabled) 0.72f else 0.35f))
             .border(
-                width = 0.8.dp,
-                color = if (entry.status == ApiKeyHealthStatus.ACTIVE && entry.enabled) {
-                    auraColors.success.copy(alpha = 0.4f)
-                } else {
-                    auraColors.borderSubtle
-                },
-                shape = RoundedCornerShape(14.dp)
+                width = 0.75.dp,
+                color = auraColors.borderSubtle,
+                shape = RoundedCornerShape(16.dp)
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag("apikey_row_${entry.id}"),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {

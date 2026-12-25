@@ -118,6 +118,7 @@ fun InteractiveSubtitleOverlay(
 
     val captionText: String? = when {
         activeCue != null -> activeCue.text
+        subtitleTrack.hasBuiltInEnglishCc && subtitleTrack.cues.isEmpty() -> null
         subtitleTrack.isGenerating && subtitleTrack.cues.isEmpty() -> {
             val langPart = subtitleTrack.detectedLanguage.takeIf { it.isNotBlank() }
             val progressSuffix = if (subtitleTrack.totalChunks > 0 && subtitleTrack.completedChunks > 0) {

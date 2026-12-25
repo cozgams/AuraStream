@@ -616,6 +616,12 @@ object OfflineMediaPipeline {
                     return@launch
                 }
 
+                // Fast path 3: Already verified to have burned-in English CC -> skip network & App Check entirely
+                if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, task.videoId, task.epNum) == true) {
+                    _failedCcErrors.update { it - key }
+                    return@launch
+                }
+
                 if (!task.allowAiGeneration || _isPausedByUser.value) return@launch
 
                 val repo = AuraRepository(appCtx, accountKey = task.accountKey)
@@ -635,7 +641,7 @@ object OfflineMediaPipeline {
                 // Full parallel generation directly from the local downloaded video file with
                 // bounded retry for transient network / reCAPTCHA / server hiccups.
                 var lastErr: String? = null
-                var retryPartialOnly = false
+                var retryPartialOnly = VoiceSubtitleEngine.hasPartialCheckpoint(task.videoId, task.epNum)
                 for (attempt in 1..MAX_PARALLEL_CC_ATTEMPTS) {
                     val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
                         context = appCtx,
@@ -647,6 +653,11 @@ object OfflineMediaPipeline {
                         retryMissingOnly = retryPartialOnly,
                         isForegroundPriority = false
                     )
+                    if (generatedTrack.hasBuiltInEnglishCc && generatedTrack.cues.isEmpty()) {
+                        _failedCcErrors.update { it - key }
+                        lastErr = null
+                        break
+                    }
                     if (generatedTrack.cues.isNotEmpty() &&
                         !generatedTrack.isPartial &&
                         offlineFile.isFile &&

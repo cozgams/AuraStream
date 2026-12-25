@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -166,6 +167,11 @@ class CloudUserSyncRepository(
         auth = FirebaseAuth.getInstance()
     )
 
+    // Session-scoped dedup hashes (uid to SHA-256 digest of last confirmed payload).
+    // Cuts redundant Firestore writes when identical state is re-scheduled.
+    private val lastUploadedSettingsHash = AtomicReference<Pair<String, String>?>(null)
+    private val lastUploadedLibraryHash = AtomicReference<Pair<String, String>?>(null)
+
     private fun handleFirestoreError(
         error: Throwable,
         operationType: OperationType,
@@ -214,12 +220,23 @@ class CloudUserSyncRepository(
                 .snapshots(MetadataChanges.EXCLUDE)
                 .map { snapshot ->
                     if (!snapshot.exists()) {
+                        val cached = lastUploadedSettingsHash.get()
+                        if (cached != null && cached.first == verifiedUid) {
+                            lastUploadedSettingsHash.compareAndSet(cached, null)
+                        }
                         Result.success(null)
                     } else {
                         val data = snapshot.toObject(
                             CloudUserSettings::class.java,
                             DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                         )
+                        if (data != null) {
+                            val remoteHash = computeSettingsPayloadHash(sanitizeSettings(verifiedUid, data))
+                            val cached = lastUploadedSettingsHash.get()
+                            if (cached != null && cached.first == verifiedUid && cached.second != remoteHash) {
+                                lastUploadedSettingsHash.compareAndSet(cached, null)
+                            }
+                        }
                         Result.success(data)
                     }
                 }
@@ -286,28 +303,36 @@ class CloudUserSyncRepository(
             try {
                 requireActiveUid(uid)
                 val sanitized = sanitizeSettings(uid, settings)
+                val payloadHash = computeSettingsPayloadHash(sanitized)
+                val cached = lastUploadedSettingsHash.get()
+                if (cached != null && cached.first == uid && cached.second == payloadHash) {
+                    return@withContext Result.success(Unit)
+                }
                 val docRef = db.collection(COLLECTION_USERS).document(uid)
                 val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
-                    val existing = docRef.get().await()
-                    if (!existing.exists()) {
-                        docRef.set(toCreateSettingsMap(sanitized)).await()
-                    } else {
-                        try {
-                            docRef.update(toUpdateSettingsMap(sanitized)).await()
-                        } catch (ffe: FirebaseFirestoreException) {
-                            if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-                                docRef.set(toCreateSettingsMap(sanitized)).await()
-                            } else {
-                                throw ffe
-                            }
+                    // Update first (0 reads, 1 write); fall back to create only if missing.
+                    try {
+                        docRef.update(toUpdateSettingsMap(sanitized)).await()
+                    } catch (ffe: FirebaseFirestoreException) {
+                        if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                            docRef.set(toCreateSettingsMap(sanitized)).await()
+                        } else {
+                            throw ffe
                         }
                     }
                     true
                 } ?: throw IllegalStateException("Cloud settings sync timed out")
-                if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud settings sync incomplete"))
+                if (completed) {
+                    lastUploadedSettingsHash.set(uid to payloadHash)
+                    Result.success(Unit)
+                } else {
+                    lastUploadedSettingsHash.set(null)
+                    Result.failure(IllegalStateException("Cloud settings sync incomplete"))
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                lastUploadedSettingsHash.set(null)
                 handleFirestoreError(e, OperationType.WRITE, path)
                 Result.failure(e)
             }
@@ -331,12 +356,23 @@ class CloudUserSyncRepository(
                 .snapshots(MetadataChanges.EXCLUDE)
                 .map { snap ->
                     if (!snap.exists()) {
+                        val cached = lastUploadedLibraryHash.get()
+                        if (cached != null && cached.first == verifiedUid) {
+                            lastUploadedLibraryHash.compareAndSet(cached, null)
+                        }
                         Result.success(null)
                     } else {
                         val parsed = snap.toObject(
                             CloudUserLibrary::class.java,
                             DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                         )
+                        if (parsed != null) {
+                            val remoteHash = computeLibraryPayloadHash(sanitizeLibrary(verifiedUid, parsed))
+                            val cached = lastUploadedLibraryHash.get()
+                            if (cached != null && cached.first == verifiedUid && cached.second != remoteHash) {
+                                lastUploadedLibraryHash.compareAndSet(cached, null)
+                            }
+                        }
                         Result.success(parsed)
                     }
                 }
@@ -357,31 +393,39 @@ class CloudUserSyncRepository(
             try {
                 requireActiveUid(uid)
                 val sanitized = sanitizeLibrary(uid, library)
+                val payloadHash = computeLibraryPayloadHash(sanitized)
+                val cached = lastUploadedLibraryHash.get()
+                if (cached != null && cached.first == uid && cached.second == payloadHash) {
+                    return@withContext Result.success(Unit)
+                }
                 val docRef = db.collection(COLLECTION_USERS)
                     .document(uid)
                     .collection(SUBCOLLECTION_LIBRARY)
                     .document(DOC_LIBRARY_MAIN)
                 val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
-                    val existing = docRef.get().await()
-                    if (!existing.exists()) {
-                        docRef.set(toCreateLibraryMap(sanitized)).await()
-                    } else {
-                        try {
-                            docRef.update(toUpdateLibraryMap(sanitized)).await()
-                        } catch (ffe: FirebaseFirestoreException) {
-                            if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-                                docRef.set(toCreateLibraryMap(sanitized)).await()
-                            } else {
-                                throw ffe
-                            }
+                    // Update first (0 reads, 1 write); fall back to create only if missing.
+                    try {
+                        docRef.update(toUpdateLibraryMap(sanitized)).await()
+                    } catch (ffe: FirebaseFirestoreException) {
+                        if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                            docRef.set(toCreateLibraryMap(sanitized)).await()
+                        } else {
+                            throw ffe
                         }
                     }
                     true
                 } ?: throw IllegalStateException("Cloud library sync timed out")
-                if (completed) Result.success(Unit) else Result.failure(IllegalStateException("Cloud library sync incomplete"))
+                if (completed) {
+                    lastUploadedLibraryHash.set(uid to payloadHash)
+                    Result.success(Unit)
+                } else {
+                    lastUploadedLibraryHash.set(null)
+                    Result.failure(IllegalStateException("Cloud library sync incomplete"))
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                lastUploadedLibraryHash.set(null)
                 handleFirestoreError(e, OperationType.WRITE, path)
                 Result.failure(e)
             }
@@ -393,11 +437,14 @@ class CloudUserSyncRepository(
             val path = "$COLLECTION_USERS/$uid/$SUBCOLLECTION_API_KEYS/$safeId"
             try {
                 requireActiveUid(uid)
-                val encrypted = encryptCloudKey(uid, key.plainKey)
+                val cleanPlainKey = key.plainKey.trim()
+                require(cleanPlainKey.isNotEmpty()) { "API key value cannot be blank." }
+                val encrypted = encryptCloudKey(uid, cleanPlainKey)
                 val provider = if (key.providerName.equals("GROQ", ignoreCase = true)) "GROQ" else "GEMINI"
                 val label = key.label.trim().take(40).ifBlank { "Key" }
-                val masked = key.maskedPreview.trim().take(64).ifBlank { GeminiApiKeyPool.maskApiKey(key.plainKey) }
-                val fp = key.keyFingerprint.trim().take(64)
+                val masked = key.maskedPreview.trim().take(64).ifBlank { GeminiApiKeyPool.maskApiKey(cleanPlainKey) }
+                // Ensure keyFingerprint is always non-empty (required by firestore.rules).
+                val fp = key.keyFingerprint.trim().take(64).ifBlank { sha256Hex(cleanPlainKey) }
                 val addedMs = key.addedAtMs.coerceAtLeast(0L)
 
                 val docRef = db.collection(COLLECTION_USERS)
@@ -428,18 +475,14 @@ class CloudUserSyncRepository(
                 )
 
                 val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
-                    val existing = docRef.get().await()
-                    if (!existing.exists()) {
-                        docRef.set(createMap).await()
-                    } else {
-                        try {
-                            docRef.update(updateMap).await()
-                        } catch (ffe: FirebaseFirestoreException) {
-                            if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-                                docRef.set(createMap).await()
-                            } else {
-                                throw ffe
-                            }
+                    // Update first (0 reads, 1 write); fall back to create only if missing.
+                    try {
+                        docRef.update(updateMap).await()
+                    } catch (ffe: FirebaseFirestoreException) {
+                        if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                            docRef.set(createMap).await()
+                        } else {
+                            throw ffe
                         }
                     }
                     true
@@ -489,6 +532,68 @@ class CloudUserSyncRepository(
             val cleaned = DOC_ID_REGEX.replace(rawId.trim(), "_").take(128)
             return cleaned.ifBlank { "key_${System.currentTimeMillis()}" }
         }
+
+        internal fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(StandardCharsets.UTF_8))
+            val chars = CharArray(digest.size * 2)
+            val hex = "0123456789abcdef"
+            for (i in digest.indices) {
+                val b = digest[i].toInt() and 0xFF
+                chars[i * 2] = hex[b ushr 4]
+                chars[i * 2 + 1] = hex[b and 0x0F]
+            }
+            return String(chars)
+        }
+
+        internal fun computeSettingsPayloadHash(s: CloudUserSettings): String = sha256Hex(
+            buildString {
+                append(s.uid).append('|')
+                append(s.email).append('|')
+                append(s.displayName).append('|')
+                append(s.routingMode).append('|')
+                append(s.ccEnabled).append('|')
+                append(s.ccTextSize).append('|')
+                append(s.ccStyle).append('|')
+                append(s.ccPosX).append('|')
+                append(s.ccPosY).append('|')
+                append(s.ccTextScale).append('|')
+                append(s.ccBgOpacity).append('|')
+                append(s.ccPosXLandscape).append('|')
+                append(s.ccPosYLandscape).append('|')
+                append(s.playbackSpeed).append('|')
+                append(s.streamQualityMode).append('|')
+                append(s.downloadQuality).append('|')
+                append(s.themePreference).append('|')
+                append(s.accentColor).append('|')
+                append(s.autoSkipIntroSec).append('|')
+                append(s.fullEpisodePreCache).append('|')
+                append(s.nextEpisodePreload).append('|')
+                append(s.stopAfterOneEp).append('|')
+                append(s.loopSingleEpisode).append('|')
+                append(s.muteOnStartup).append('|')
+                append(s.pictureInPictureEnabled).append('|')
+                append(s.wifiOnlyDownload).append('|')
+                append(s.autoDownloadNext).append('|')
+                append(s.autoDeleteWatched).append('|')
+                append(s.videoScaleMode).append('|')
+                append(s.onboardingCompleted)
+            }
+        )
+
+        internal fun computeLibraryPayloadHash(lib: CloudUserLibrary): String = sha256Hex(
+            buildString {
+                append(lib.userId).append('|')
+                append(lib.likes.joinToString(",")).append('|')
+                append(lib.favs.joinToString(",")).append('|')
+                append(lib.watchLater.joinToString(",")).append('|')
+                append(lib.follows.joinToString(",")).append('|')
+                append(lib.historyJson).append('|')
+                append(lib.remindersJson).append('|')
+                append(lib.collectionsJson).append('|')
+                append(lib.libraryUpdatedAtMs)
+            }
+        )
 
         private fun deriveUidKey(uid: String): SecretKeySpec {
             val material = "AuraStreamCloudVaultV1:${uid.trim()}:gen-lang-client-0344533483"

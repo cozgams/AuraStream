@@ -8,6 +8,7 @@ import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
 import com.aurastream.app.data.CcStyle
 import com.aurastream.app.data.CcTextSize
+import com.aurastream.app.data.CloudSubtitleRepository
 import com.aurastream.app.data.CloudUserLibrary
 import com.aurastream.app.data.CloudUserSettings
 import com.aurastream.app.data.CloudUserSyncRepository
@@ -25,7 +26,23 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal fun AuraViewModel.handleCloudSyncFailureImpl(err: Throwable) {
+    val authOrPermFailure = generateSequence(err) { it.cause }.any { cause ->
+        when (cause) {
+            is FirebaseFirestoreException ->
+                cause.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                    cause.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+            is SecurityException -> true
+            else -> false
+        }
+    }
+    if (authOrPermFailure) {
+        _uiState.update { it.copy(isCloudSyncActive = false) }
+    }
+}
 
 internal fun AuraViewModel.markOnboardingSeenLocallyImpl(appCtx: Context) {
     onboardingCompletedLocal = true
@@ -93,6 +110,7 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
     cloudSettingsUploadJob = viewModelScope.launch {
         delay(450L)
         repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+            .onFailure { handleCloudSyncFailureImpl(it) }
     }
 }
 
@@ -127,6 +145,7 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
         delay(delayMs.coerceAtLeast(250L))
         val encoded = CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
         repo.saveUserLibrary(uid, encoded)
+            .onFailure { handleCloudSyncFailureImpl(it) }
     }
 }
 
@@ -289,6 +308,8 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
             if (!isActive || activeFirebaseUid != uid || authMode != AuthMode.GOOGLE) return@withContext
             cloudSyncRepo = repo
             _uiState.update { it.copy(isCloudSyncActive = true) }
+            // Personal Edition only: quietly back up any local CC tracks generated offline or before sign-in.
+            CloudSubtitleRepository.scheduleAutoBackupAllLocalIfPersonal(appCtx)
 
             val cloudReportedOnboardingDone = AtomicBoolean(false)
             cloudSettingsJob?.cancel()
@@ -303,6 +324,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                         if (!seededInitial) {
                             seededInitial = true
                             repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+                                .onFailure { handleCloudSyncFailureImpl(it) }
                         }
                     } else {
                         seededInitial = true
@@ -310,12 +332,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                         applyCloudUserSettings(appCtx, cloud)
                     }
                 }.onFailure { err ->
-                    val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
-                    if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                        code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED
-                    ) {
-                        _uiState.update { it.copy(isCloudSyncActive = false) }
-                    }
+                    handleCloudSyncFailureImpl(err)
                 }
             }
         }
@@ -372,16 +389,11 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                         }
                         localExport.filterNot { it.keyFingerprint in cloudFingerprints }.forEach { localKey ->
                             repo.upsertSyncedApiKey(uid, localKey)
+                                .onFailure { handleCloudSyncFailureImpl(it) }
                         }
                     }
                 }.onFailure { err ->
-                    val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
-                    if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                        code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ||
-                        err is SecurityException
-                    ) {
-                        _uiState.update { it.copy(isCloudSyncActive = false) }
-                    }
+                    handleCloudSyncFailureImpl(err)
                 }
             }
         }
@@ -409,7 +421,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                                     repo.saveUserLibrary(
                                         uid,
                                         CloudUserSyncRepository.encodeLibrarySnapshot(uid, stamped)
-                                    )
+                                    ).onFailure { handleCloudSyncFailureImpl(it) }
                                 }
                             }
                         } else {
@@ -417,12 +429,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                             applyCloudUserLibraryImpl(cloudLib)
                         }
                     }.onFailure { err ->
-                        val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
-                        if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED
-                        ) {
-                            _uiState.update { it.copy(isCloudSyncActive = false) }
-                        }
+                        handleCloudSyncFailureImpl(err)
                     }
                 }
             }
@@ -439,6 +446,7 @@ internal fun AuraViewModel.syncAllLocalKeysToCloudIfSignedInImpl() {
         }
         exported.forEach { item ->
             repo.upsertSyncedApiKey(uid, item)
+                .onFailure { handleCloudSyncFailureImpl(it) }
         }
     }
 }

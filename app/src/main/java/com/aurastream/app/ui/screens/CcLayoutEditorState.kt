@@ -223,6 +223,7 @@ internal fun nudgeCcPosition(x: Float, y: Float, dx: Float, dy: Float): Pair<Flo
     return VoiceSubtitleEngine.clampCcPosition(x + dx, y + dy)
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun resolveEditorResizeMode(mode: VideoScaleMode): Int {
     return when (mode) {
         VideoScaleMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT

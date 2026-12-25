@@ -1250,6 +1250,7 @@ object EpisodeAudioExtractor {
                     fmp4InitMapUri = null
                     fmp4FirstStartMs = -1L
                     fmp4IncludedDurationMs = 0L
+                    fmp4FallbackNeeded = false
                     return
                 }
                 val windowStartMs = if (fmp4FirstStartMs >= 0L) fmp4FirstStartMs else window.first().startMs
@@ -1264,6 +1265,7 @@ object EpisodeAudioExtractor {
                 fmp4InitMapUri = null
                 fmp4FirstStartMs = -1L
                 fmp4IncludedDurationMs = 0L
+                fmp4FallbackNeeded = false
 
                 val tempMp4 = File(tempDir, "hls_win_${System.nanoTime()}_${windowIdx}_$subChunkCounter.mp4")
                 try {

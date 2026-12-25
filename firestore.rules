@@ -1,6 +1,11 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Default deny catch-all at top; explicit matches below grant least-privilege access.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // ===============================================================
     // Helper Functions
     // ===============================================================
@@ -24,6 +29,15 @@ service cloud.firestore {
       return val is string && val.size() <= maxLen;
     }
 
+    function isPositiveIntList(val, maxLen) {
+      return val is list &&
+        val.size() <= maxLen &&
+        (val.size() == 0 || (
+          val[0] is int && val[0] > 0 &&
+          val[val.size() - 1] is int && val[val.size() - 1] > 0
+        ));
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -35,6 +49,20 @@ service cloud.firestore {
     // ===============================================================
     // Validators
     // ===============================================================
+    function hasRequiredUserSyncProfileFields() {
+      return incoming().keys().hasAll([
+        'uid', 'email', 'displayName', 'routingMode',
+        'ccEnabled', 'ccTextSize', 'ccPosX', 'ccPosY',
+        'playbackSpeed', 'streamQualityMode', 'downloadQuality',
+        'themePreference', 'accentColor', 'autoSkipIntroSec',
+        'fullEpisodePreCache', 'nextEpisodePreload',
+        'stopAfterOneEp', 'loopSingleEpisode', 'muteOnStartup',
+        'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
+        'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
+        'createdAt', 'updatedAt'
+      ]);
+    }
+
     function isValidUserSyncProfile(userId) {
       return incoming().keys().hasOnly([
         'uid', 'email', 'displayName', 'routingMode',
@@ -66,7 +94,7 @@ service cloud.firestore {
       isBoundedString(incoming().downloadQuality, 32) &&
       isBoundedString(incoming().themePreference, 24) &&
       isBoundedString(incoming().accentColor, 24) &&
-      incoming().autoSkipIntroSec is int && incoming().autoSkipIntroSec >= 0 && incoming().autoSkipIntroSec <= 180 &&
+      incoming().autoSkipIntroSec is int && incoming().autoSkipIntroSec >= 0 && incoming().autoSkipIntroSec <= 90 &&
       incoming().fullEpisodePreCache is bool &&
       incoming().nextEpisodePreload is bool &&
       incoming().stopAfterOneEp is bool &&
@@ -80,6 +108,14 @@ service cloud.firestore {
       incoming().onboardingCompleted is bool &&
       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+    }
+
+    function hasRequiredSyncedApiKeyFields() {
+      return incoming().keys().hasAll([
+        'userId', 'label', 'provider', 'encryptedPayload',
+        'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
+        'createdAt', 'updatedAt'
+      ]);
     }
 
     function isValidSyncedApiKey(userId) {
@@ -100,6 +136,14 @@ service cloud.firestore {
       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
     }
 
+    function hasRequiredUserLibraryFields() {
+      return incoming().keys().hasAll([
+        'userId', 'likes', 'favs', 'watchLater', 'follows',
+        'historyJson', 'remindersJson', 'collectionsJson',
+        'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
+      ]);
+    }
+
     function isValidUserLibrary(userId) {
       return incoming().keys().hasOnly([
         'userId', 'likes', 'favs', 'watchLater', 'follows',
@@ -107,10 +151,10 @@ service cloud.firestore {
         'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
       ]) &&
       incoming().userId == userId &&
-      incoming().likes is list && incoming().likes.size() <= 1000 &&
-      incoming().favs is list && incoming().favs.size() <= 1000 &&
-      incoming().watchLater is list && incoming().watchLater.size() <= 1000 &&
-      incoming().follows is list && incoming().follows.size() <= 500 &&
+      isPositiveIntList(incoming().likes, 1000) &&
+      isPositiveIntList(incoming().favs, 1000) &&
+      isPositiveIntList(incoming().watchLater, 1000) &&
+      isPositiveIntList(incoming().follows, 500) &&
       isBoundedString(incoming().historyJson, 120000) &&
       isBoundedString(incoming().remindersJson, 40000) &&
       isBoundedString(incoming().collectionsJson, 40000) &&
@@ -119,48 +163,123 @@ service cloud.firestore {
       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
     }
 
+    function isValidSharedSubtitleId(subId) {
+      return subId is string && subId.matches('^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$');
+    }
+
+    function hasRequiredSharedSubtitleFields() {
+      return incoming().keys().hasAll([
+        'videoId', 'epNum', 'detectedLanguage', 'vtt',
+        'cueCount', 'createdBy', 'createdAt', 'updatedAt'
+      ]);
+    }
+
+    function isValidSharedSubtitle(subId) {
+      return incoming().keys().hasOnly([
+        'videoId', 'epNum', 'detectedLanguage', 'vtt',
+        'cueCount', 'createdBy', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidSharedSubtitleId(subId) &&
+      incoming().videoId is int && incoming().videoId > 0 &&
+      incoming().epNum is int && incoming().epNum > 0 &&
+      string(incoming().videoId) + '_' + string(incoming().epNum) == subId &&
+      isBoundedString(incoming().detectedLanguage, 64) &&
+      isNonEmptyString(incoming().vtt, 120000) &&
+      incoming().vtt.matches('^WEBVTT[\\s\\S]*') &&
+      incoming().cueCount is int && incoming().cueCount >= 1 && incoming().cueCount <= 2000 &&
+      isNonEmptyString(incoming().createdBy, 128) &&
+      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+    }
+
     // ===============================================================
     // Rules
     // ===============================================================
+    match /shared_subtitles/{subId} {
+      allow get: if isSignedIn() && isValidSharedSubtitleId(subId);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidSharedSubtitleId(subId) &&
+        hasRequiredSharedSubtitleFields() &&
+        isValidSharedSubtitle(subId) &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isSignedIn() &&
+        isValidSharedSubtitleId(subId) &&
+        isValidSharedSubtitle(subId) &&
+        existing().createdBy == request.auth.uid &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().videoId == existing().videoId &&
+        incoming().epNum == existing().epNum &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'detectedLanguage', 'vtt', 'cueCount', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() &&
+        isValidSharedSubtitleId(subId) &&
+        existing().createdBy == request.auth.uid;
+    }
+
     match /users/{userId} {
       allow read: if isOwner(userId);
-      allow create: if isOwner(userId) && isValidUserSyncProfile(userId);
+      allow create: if isOwner(userId) &&
+        hasRequiredUserSyncProfileFields() &&
+        isValidUserSyncProfile(userId);
       allow update: if isOwner(userId) &&
         isValidUserSyncProfile(userId) &&
         incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt;
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'displayName', 'routingMode',
+          'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
+          'ccBgOpacity', 'ccPosXLandscape', 'ccPosYLandscape',
+          'playbackSpeed', 'streamQualityMode', 'downloadQuality',
+          'themePreference', 'accentColor', 'autoSkipIntroSec',
+          'fullEpisodePreCache', 'nextEpisodePreload',
+          'stopAfterOneEp', 'loopSingleEpisode', 'muteOnStartup',
+          'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
+          'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
+          'updatedAt'
+        ]);
       allow delete: if isOwner(userId);
 
       match /api_keys/{keyId} {
-        allow read: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(keyId);
+        allow list: if isOwner(userId);
         allow create: if isOwner(userId) &&
           isValidId(keyId) &&
+          hasRequiredSyncedApiKeyFields() &&
           isValidSyncedApiKey(userId);
         allow update: if isOwner(userId) &&
           isValidId(keyId) &&
           isValidSyncedApiKey(userId) &&
           incoming().userId == existing().userId &&
           incoming().keyFingerprint == existing().keyFingerprint &&
-          incoming().createdAt == existing().createdAt;
-        allow delete: if isOwner(userId);
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label', 'provider', 'encryptedPayload',
+            'maskedPreview', 'enabled', 'addedAtMs', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(keyId);
       }
 
       match /library/{docId} {
         allow read: if isOwner(userId) && docId == 'main';
         allow create: if isOwner(userId) &&
           docId == 'main' &&
+          hasRequiredUserLibraryFields() &&
           isValidUserLibrary(userId);
         allow update: if isOwner(userId) &&
           docId == 'main' &&
           isValidUserLibrary(userId) &&
           incoming().userId == existing().userId &&
-          incoming().createdAt == existing().createdAt;
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'likes', 'favs', 'watchLater', 'follows',
+            'historyJson', 'remindersJson', 'collectionsJson',
+            'libraryUpdatedAtMs', 'updatedAt'
+          ]);
         allow delete: if isOwner(userId) && docId == 'main';
       }
-    }
-
-    match /{document=**} {
-      allow read, write: if false;
     }
   }
 }
