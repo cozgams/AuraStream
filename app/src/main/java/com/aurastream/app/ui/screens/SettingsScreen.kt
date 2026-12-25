@@ -541,12 +541,14 @@ fun SettingsScreen(
                                 "Live key required · Replace revoked or invalid key"
                             apiKeyPool.isPublicEdition ->
                                 "Public Live Keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Zero Firebase"
+                            apiKeyPool.effectiveCloudflarePrimary() ->
+                                "Cloudflare AI Main · Firebase AI & ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} Keys Backup"
                             apiKeyPool.keys.isEmpty() ->
-                                "Personal Backup Pool · Gemini / Groq fallback if Firebase hits quota"
+                                "Personal AI · Firebase AI + Cloudflare AI + Optional Gemini / Groq"
                             apiKeyPool.effectiveApiKeysPrimary() ->
-                                "Main Pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Firebase Backup"
+                                "Main Pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Cloudflare & Firebase Backup"
                             else ->
-                                "Backup Pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Firebase Main"
+                                "Built-in Firebase + Cloudflare AI · Backup: ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
                         }
                         SettingsNavigationRow(
                             icon = Icons.Default.Key,

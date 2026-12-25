@@ -168,11 +168,13 @@ fun ApiKeyManagerSheet(
             "Public Edition uses verified Gemini or Groq Whisper keys only (no built-in Firebase quota)."
         snapshot.isPublicEdition ->
             "Main: Verified Gemini / Groq Key Pool (Round-Robin)  |  Live Keys Required"
+        snapshot.effectiveCloudflarePrimary() ->
+            "Main: Cloudflare AI (Free Workers AI)  |  Backup: Firebase AI & API Key Pool"
         snapshot.keys.isEmpty() ->
-            "Main: Built-in Firebase AI (no login required)  |  Optional backup keys below"
+            "Main: Firebase AI + Cloudflare AI (no login required)  |  Optional backup keys below"
         snapshot.effectiveApiKeysPrimary() ->
-            "Main: Gemini / Groq API Key Pool  |  Backup: Firebase AI Logic"
-        else -> "Main: Built-in Firebase AI  |  Backup: API Key Pool (${snapshot.enabledCount} saved)"
+            "Main: Gemini / Groq API Key Pool  |  Backup: Cloudflare AI & Firebase AI"
+        else -> "Main: Firebase AI + Cloudflare AI  |  Backup: API Key Pool (${snapshot.enabledCount} saved)"
     }
 
     ModalBottomSheet(
@@ -314,8 +316,9 @@ fun ApiKeyManagerSheet(
                                 Text(
                                     text = when {
                                         snapshot.isPublicEdition -> "Live Keys Only"
+                                        snapshot.effectiveCloudflarePrimary() -> "Cloudflare AI"
                                         snapshot.effectiveApiKeysPrimary() -> "API Keys Main"
-                                        else -> "Firebase Main"
+                                        else -> "Firebase + CF AI"
                                     },
                                     fontFamily = JetBrainsMono,
                                     fontSize = 9.5.sp,
@@ -334,11 +337,13 @@ fun ApiKeyManagerSheet(
                     lineHeight = 17.sp
                 )
 
-                // 3-way Routing Mode Selector (Personal Edition only; Public Edition is keys-only)
+                // Multi-way Routing Mode Selector (Personal Edition only; Public Edition is keys-only)
                 if (!snapshot.isPublicEdition) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        maxItemsInEachRow = 2
                     ) {
                         ApiKeyRoutingMode.entries.forEach { mode ->
                             val selected = snapshot.routingMode == mode
@@ -357,11 +362,11 @@ fun ApiKeyManagerSheet(
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                    modifier = Modifier.padding(horizontal = 6.dp)
                                 ) {
                                     Text(
                                         text = mode.label,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         color = if (selected) auraColors.accent else auraColors.textSecondary,
                                         maxLines = 1,

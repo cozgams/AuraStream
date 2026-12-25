@@ -79,7 +79,7 @@ service cloud.firestore {
       incoming().uid == userId &&
       isBoundedString(incoming().email, 200) &&
       isBoundedString(incoming().displayName, 80) &&
-      incoming().routingMode in ['AUTO', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
+      incoming().routingMode in ['AUTO', 'CLOUDFLARE_FIRST', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
       incoming().ccEnabled is bool &&
       incoming().ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
       (!('ccStyle' in incoming()) || incoming().ccStyle in ['STUDIO', 'CINEMA', 'HIGH_CONTRAST']) &&

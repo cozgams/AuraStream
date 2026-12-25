@@ -1809,57 +1809,82 @@ object VoiceSubtitleEngine {
             )
         }
 
+        suspend fun runCloudflareAiEngine(
+            targetChunk: ExtractedAudioChunk = activeChunk,
+            langHintOverride: String = knownLanguageHint,
+            contextHintOverride: String = openingContext
+        ): EngineCallResponse {
+            resetLiveEmitCounters()
+            val rawJson = CloudflareAiClient.transcribeAudioChunk(
+                chunk = targetChunk,
+                langHint = langHintOverride,
+                contextHint = contextHintOverride
+            )
+            clearAppCheckInitError()
+            GeminiApiKeyPool.recordCloudflareBackendUsed()
+            return EngineCallResponse(rawJson = rawJson, backend = SubtitleEngineBackend.CLOUDFLARE_AI)
+        }
+
         val isPublicEdition = GeminiApiKeyPool.currentIsPublicEdition()
         val preferApiKeysFirst = GeminiApiKeyPool.shouldUseApiKeysFirst(isPublicEdition)
+        val preferCloudflareFirst = GeminiApiKeyPool.shouldUseCloudflareFirst(isPublicEdition)
 
         suspend fun runSelectedEngines(): EngineCallResponse {
-            return if (isPublicEdition) {
-                // Public Edition runs strictly on the user's own live Gemini or Groq API keys (zero Firebase AI resource use).
+            if (isPublicEdition) {
+                // Public Edition runs strictly on the user's own live Gemini or Groq API keys (zero Firebase/Cloudflare AI).
                 if (!GeminiApiKeyPool.hasUsableKeys()) {
                     throw ApiKeyPoolExhaustedException(
                         "Public Edition requires a live verified Gemini or Groq API key. Add one in API Keys Setup."
                     )
                 }
-                runApiKeyPoolEngine()
-            } else if (preferApiKeysFirst) {
-                // Personal Edition with API Keys Main: API Key Pool first -> Firebase AI Logic backup
-                try {
-                    runApiKeyPoolEngine()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (poolErr: Throwable) {
-                    Log.w(TAG, "API Key Pool exhausted/failed; falling back to Firebase AI Logic: ${GeminiApiKeyPool.redactSecrets(poolErr.message)}")
-                    try {
-                        runFirebaseEngine()
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        throw poolErr
-                    }
+                return runApiKeyPoolEngine()
+            }
+
+            // Personal Edition: cascade cleanly across Firebase AI, Cloudflare Workers AI, and Gemini/Groq backup keys.
+            val hasBackupKeys = GeminiApiKeyPool.hasUsableKeys()
+            val cascade: List<SubtitleEngineBackend> = when {
+                preferCloudflareFirst -> buildList {
+                    add(SubtitleEngineBackend.CLOUDFLARE_AI)
+                    add(SubtitleEngineBackend.FIREBASE)
+                    if (hasBackupKeys) add(SubtitleEngineBackend.API_KEY_POOL)
                 }
-            } else {
-                // Personal Edition default: Firebase AI Logic first -> API Key Pool backup
-                try {
-                    runFirebaseEngine()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (fbErr: Throwable) {
-                    val needsWavRepairFirst = isMalformedMediaInputError(fbErr) &&
-                        !activeChunk.mimeType.equals("audio/wav", ignoreCase = true)
-                    if (!needsWavRepairFirst && GeminiApiKeyPool.hasUsableKeys()) {
-                        Log.w(TAG, "Firebase AI Logic failed; failing over to backup API Key Pool: ${GeminiApiKeyPool.redactSecrets(fbErr.message)}")
-                        try {
-                            runApiKeyPoolEngine()
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (_: Throwable) {
-                            throw fbErr
-                        }
-                    } else {
-                        throw fbErr
-                    }
+                preferApiKeysFirst -> listOf(
+                    SubtitleEngineBackend.API_KEY_POOL,
+                    SubtitleEngineBackend.CLOUDFLARE_AI,
+                    SubtitleEngineBackend.FIREBASE
+                )
+                else -> buildList {
+                    add(SubtitleEngineBackend.FIREBASE)
+                    add(SubtitleEngineBackend.CLOUDFLARE_AI)
+                    if (hasBackupKeys) add(SubtitleEngineBackend.API_KEY_POOL)
                 }
             }
+
+            var firstError: Throwable? = null
+            for (backend in cascade) {
+                try {
+                    return when (backend) {
+                        SubtitleEngineBackend.FIREBASE -> runFirebaseEngine()
+                        SubtitleEngineBackend.CLOUDFLARE_AI -> runCloudflareAiEngine()
+                        SubtitleEngineBackend.API_KEY_POOL -> runApiKeyPoolEngine()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    if (firstError == null) firstError = err
+                    val needsWavRepairFirst = backend == SubtitleEngineBackend.FIREBASE &&
+                        isMalformedMediaInputError(err) &&
+                        !activeChunk.mimeType.equals("audio/wav", ignoreCase = true)
+                    if (needsWavRepairFirst) {
+                        throw err
+                    }
+                    Log.w(
+                        TAG,
+                        "Personal CC backend $backend failed; trying next fallback: ${GeminiApiKeyPool.redactSecrets(err.message)}"
+                    )
+                }
+            }
+            throw (firstError ?: IllegalStateException("All Personal AI CC backends failed."))
         }
 
         val initialResponse = try {
@@ -1944,13 +1969,22 @@ object VoiceSubtitleEngine {
             val resp = runSuspendCatching {
                 when (initialResponse.backend) {
                     SubtitleEngineBackend.FIREBASE -> runFirebaseEngine(targetChunk = subChunk, promptOverride = contPrompt)
+                    SubtitleEngineBackend.CLOUDFLARE_AI -> runCloudflareAiEngine(
+                        targetChunk = subChunk,
+                        langHintOverride = mergedLang.ifBlank { knownLanguageHint },
+                        contextHintOverride = snippet.ifBlank { openingContext }
+                    )
                     SubtitleEngineBackend.API_KEY_POOL -> {
                         val hasAnyPoolKey = GeminiApiKeyPool.hasUsableKeys()
                         when {
                             hasAnyPoolKey ->
                                 runApiKeyPoolEngine(targetChunk = subChunk, promptOverride = contPrompt, geminiOnly = false)
                             !isPublicEdition ->
-                                runFirebaseEngine(targetChunk = subChunk, promptOverride = contPrompt)
+                                runCloudflareAiEngine(
+                                    targetChunk = subChunk,
+                                    langHintOverride = mergedLang.ifBlank { knownLanguageHint },
+                                    contextHintOverride = snippet.ifBlank { openingContext }
+                                )
                             else -> null
                         }
                     }
@@ -2054,6 +2088,7 @@ object VoiceSubtitleEngine {
 
     private enum class SubtitleEngineBackend {
         FIREBASE,
+        CLOUDFLARE_AI,
         API_KEY_POOL
     }
 
@@ -3480,6 +3515,7 @@ object VoiceSubtitleEngine {
         testAudioChunksOverride = null
         testAppCheckRefreshOverride = null
         testWavTranscodeOverride = null
+        CloudflareAiClient.testEndpointOverride = null
         EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = null
     }
 }

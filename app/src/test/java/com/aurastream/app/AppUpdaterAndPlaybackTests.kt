@@ -2612,7 +2612,8 @@ class AppUpdaterAndPlaybackTests {
 
             val deadline = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < deadline &&
-                DramaTranslator.translateTitle(rawA) != "Lone Boat Across the Sky"
+                (DramaTranslator.translateTitle(rawA) != "Lone Boat Across the Sky" ||
+                    DramaTranslator.translateTitle(rawB) != "Phantom Blade Splits the Heavens")
             ) {
                 delay(50L)
             }

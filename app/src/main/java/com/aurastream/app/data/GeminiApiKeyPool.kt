@@ -68,11 +68,13 @@ enum class AiKeyProvider(
 }
 
 /**
- * Controls routing precedence between Firebase AI Logic and the user's API Key Pool on Personal Edition.
- * Public Edition strictly uses the API Key Pool only (never Firebase AI Logic).
+ * Controls routing precedence across Personal Edition built-in engines (Firebase AI Logic,
+ * Cloudflare Workers AI) and the user's API Key Pool (Gemini / Groq).
+ * Public Edition strictly uses the API Key Pool only (never Firebase AI Logic or Cloudflare AI).
  */
 enum class ApiKeyRoutingMode(val label: String) {
     AUTO("Auto (Edition)"),
+    CLOUDFLARE_FIRST("Cloudflare AI"),
     API_KEYS_FIRST("API Keys Main"),
     FIREBASE_FIRST("Firebase Main")
 }
@@ -176,7 +178,7 @@ data class ApiKeyPoolSnapshot(
         }
 
     /**
-     * Public Edition ALWAYS routes exclusively through the user's API Key Pool (zero Firebase AI).
+     * Public Edition ALWAYS routes exclusively through the user's API Key Pool (zero Firebase/Cloudflare AI).
      */
     fun effectiveApiKeysPrimary(): Boolean {
         if (isPublicEdition) return true
@@ -184,10 +186,17 @@ data class ApiKeyPoolSnapshot(
         if (!hasCandidate) return false
         return when (routingMode) {
             ApiKeyRoutingMode.AUTO -> false
+            ApiKeyRoutingMode.CLOUDFLARE_FIRST -> false
             ApiKeyRoutingMode.API_KEYS_FIRST -> true
             ApiKeyRoutingMode.FIREBASE_FIRST -> false
         }
     }
+
+    /**
+     * Returns true strictly on Personal Edition when Cloudflare Workers AI is selected as primary.
+     */
+    fun effectiveCloudflarePrimary(): Boolean =
+        !isPublicEdition && routingMode == ApiKeyRoutingMode.CLOUDFLARE_FIRST
 }
 
 data class AddKeysResult(
@@ -1105,9 +1114,17 @@ object GeminiApiKeyPool {
             if (!hasCandidate) return false
             return when (cachedRoutingMode) {
                 ApiKeyRoutingMode.AUTO -> false
+                ApiKeyRoutingMode.CLOUDFLARE_FIRST -> false
                 ApiKeyRoutingMode.API_KEYS_FIRST -> true
                 ApiKeyRoutingMode.FIREBASE_FIRST -> false
             }
+        }
+    }
+
+    fun shouldUseCloudflareFirst(isPublicEdition: Boolean = currentIsPublicEdition()): Boolean {
+        if (isPublicEdition) return false
+        synchronized(stateLock) {
+            return cachedRoutingMode == ApiKeyRoutingMode.CLOUDFLARE_FIRST
         }
     }
 
@@ -1137,6 +1154,13 @@ object GeminiApiKeyPool {
     internal fun recordFirebaseBackendUsed() {
         synchronized(stateLock) {
             lastBackendLabel = "Firebase AI Logic"
+            publishSnapshotLocked()
+        }
+    }
+
+    internal fun recordCloudflareBackendUsed() {
+        synchronized(stateLock) {
+            lastBackendLabel = "Cloudflare AI"
             publishSnapshotLocked()
         }
     }

@@ -631,7 +631,7 @@ class CloudUserSyncRepository(
         }
 
         internal fun sanitizeSettings(uid: String, raw: CloudUserSettings): CloudUserSettings {
-            val validRouting = if (raw.routingMode in setOf("AUTO", "API_KEYS_FIRST", "FIREBASE_FIRST")) {
+            val validRouting = if (raw.routingMode in setOf("AUTO", "CLOUDFLARE_FIRST", "API_KEYS_FIRST", "FIREBASE_FIRST")) {
                 raw.routingMode
             } else {
                 ApiKeyRoutingMode.AUTO.name

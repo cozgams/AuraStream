@@ -1,0 +1,132 @@
+package com.aurastream.app.data
+
+import com.aurastream.app.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.Locale
+
+/**
+ * Personal-Edition-only Cloudflare Workers AI client for free closed-caption generation
+ * backed by Whisper (`@cf/openai/whisper-large-v3-turbo`) + LLM English subtitle translation.
+ * Public Edition strictly blocks Cloudflare AI and never calls this endpoint.
+ *
+ * This App Created by AAA. All rights reserved.
+ */
+internal object CloudflareAiClient {
+
+    const val CLOUDFLARE_AI_TRANSCRIBE_URL =
+        "https://aurastream-cf-ai.aaateam2.workers.dev/v1/transcribe-cc"
+
+    private const val MAX_ATTEMPTS = 2
+    private const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+
+    @Volatile
+    internal var testEndpointOverride: (suspend (ExtractedAudioChunk, String, String) -> String)? = null
+
+    private val httpClient: OkHttpClient by lazy {
+        AuraApiClient.buildHttpClient(timeoutSec = 45L)
+    }
+
+    /**
+     * Transcribes and translates [chunk] into English subtitle JSON (`{"detectedLanguage":...,"cues":[...]}`)
+     * using Cloudflare Workers AI. Strictly gated to Personal Edition (`!isPublicEdition`).
+     */
+    suspend fun transcribeAudioChunk(
+        chunk: ExtractedAudioChunk,
+        langHint: String = "",
+        contextHint: String = ""
+    ): String {
+        if (GeminiApiKeyPool.currentIsPublicEdition()) {
+            throw ApiKeyPoolExhaustedException(
+                "Cloudflare AI CC is disabled on Public Edition."
+            )
+        }
+        testEndpointOverride?.let { override ->
+            return override(chunk, langHint, contextHint)
+        }
+        if (chunk.bytes.size < 32) {
+            throw IllegalArgumentException("Audio chunk is too small for Cloudflare AI transcription.")
+        }
+        if (chunk.bytes.size > MAX_UPLOAD_BYTES) {
+            throw IllegalArgumentException("Audio chunk exceeds Cloudflare AI 10 MB limit.")
+        }
+
+        val mime = normalizeAudioMime(chunk.mimeType)
+        val urlBuilder = CLOUDFLARE_AI_TRANSCRIBE_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("durationMs", chunk.durationMs.coerceAtLeast(0L).toString())
+        val cleanLang = langHint.trim().take(48)
+        if (cleanLang.isNotEmpty()) {
+            urlBuilder.addQueryParameter("langHint", cleanLang)
+        }
+        val cleanCtx = contextHint.trim().take(160)
+        if (cleanCtx.isNotEmpty()) {
+            urlBuilder.addQueryParameter("contextHint", cleanCtx)
+        }
+        val url = urlBuilder.build()
+
+        var lastError: Throwable? = null
+        for (attempt in 1..MAX_ATTEMPTS) {
+            currentCoroutineContext()[Job]?.let { job ->
+                if (!job.isActive) throw CancellationException("Cloudflare AI request cancelled")
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("X-AuraStream-Edition", "personal")
+                .header("X-AuraStream-Version", BuildConfig.VERSION_NAME)
+                .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+                .post(chunk.bytes.toRequestBody(mime.toMediaType()))
+                .build()
+
+            val call = httpClient.newCall(req)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty().trim()
+                    if (resp.isSuccessful && bodyStr.isNotEmpty()) {
+                        return bodyStr
+                    }
+                    val code = resp.code
+                    val retryable = code == 429 || code >= 500
+                    lastError = IOException(
+                        "Cloudflare AI HTTP $code: ${bodyStr.take(180).ifBlank { resp.message }}"
+                    )
+                    if (!retryable || attempt >= MAX_ATTEMPTS) {
+                        throw lastError!!
+                    }
+                }
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (e: Throwable) {
+                lastError = e
+                if (attempt >= MAX_ATTEMPTS) throw e
+            } finally {
+                cancelHandle?.dispose()
+            }
+            delay(450L * attempt)
+        }
+        throw (lastError ?: IOException("Cloudflare AI transcription failed"))
+    }
+
+    private fun normalizeAudioMime(rawMime: String): String {
+        val lower = rawMime.trim().lowercase(Locale.US)
+        return when {
+            "wav" in lower -> "audio/wav"
+            "aac" in lower -> "audio/aac"
+            "mpeg" in lower || "mp3" in lower -> "audio/mpeg"
+            "ogg" in lower -> "audio/ogg"
+            "webm" in lower -> "audio/webm"
+            else -> "audio/mp4"
+        }
+    }
+}

@@ -4788,5 +4788,74 @@ class CcAccuracyAndSyncTest {
             }
         }
     }
+
+    @Test
+    fun v01299_cloudflareAiPersonalRoutingAndPublicIsolation() = runBlocking {
+        kotlinx.coroutines.withTimeout(15_000L) {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            GeminiApiKeyPool.resetForTesting(ctx)
+            try {
+                GeminiApiKeyPool.testEditionOverride = false
+                val chunk = ExtractedAudioChunk(0, 1, 0L, 6_000L, "audio/wav", ByteArray(128) { 1 })
+                VoiceSubtitleEngine.testAudioChunksOverride = { listOf(chunk) }
+
+                // 1. AUTO mode automatically fails over from Firebase App Check error -> Cloudflare AI on Personal Edition
+                var fbCalls = 0
+                var cfCalls = 0
+                VoiceSubtitleEngine.testFirebaseStreamOverride = {
+                    fbCalls++
+                    throw IllegalStateException("App Check failed (Too many attempts.)")
+                }
+                com.aurastream.app.data.CloudflareAiClient.testEndpointOverride = { _, _, _ ->
+                    cfCalls++
+                    """{"detectedLanguage":"Mandarin","cues":[{"startMs":200,"endMs":1800,"text":"Cloudflare rescued CC."}]}"""
+                }
+                val failoverTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = ctx,
+                    videoId = 912991,
+                    epNum = 1,
+                    mediaUrl = "file:///fake_cf_failover.mp4",
+                    forceRegenerate = true
+                )
+                assertEquals(1, fbCalls)
+                assertEquals(1, cfCalls)
+                assertEquals(listOf("Cloudflare rescued CC."), failoverTrack.cues.map { it.text })
+                assertEquals("Cloudflare AI", GeminiApiKeyPool.stateFlow.value.lastActiveBackendLabel)
+
+                // 2. CLOUDFLARE_FIRST calls Cloudflare AI directly before Firebase AI
+                fbCalls = 0
+                cfCalls = 0
+                GeminiApiKeyPool.setRoutingMode(ctx, com.aurastream.app.data.ApiKeyRoutingMode.CLOUDFLARE_FIRST)
+                assertTrue(GeminiApiKeyPool.shouldUseCloudflareFirst(isPublicEdition = false))
+                val cfPrimaryTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                    context = ctx,
+                    videoId = 912992,
+                    epNum = 1,
+                    mediaUrl = "file:///fake_cf_primary.mp4",
+                    forceRegenerate = true
+                )
+                assertEquals(0, fbCalls)
+                assertEquals(1, cfCalls)
+                assertEquals(listOf("Cloudflare rescued CC."), cfPrimaryTrack.cues.map { it.text })
+
+                // 3. Public Edition NEVER uses Cloudflare AI even when CLOUDFLARE_FIRST was previously stored
+                GeminiApiKeyPool.testEditionOverride = true
+                assertFalse(GeminiApiKeyPool.shouldUseCloudflareFirst(isPublicEdition = true))
+                var publicCfBlocked = false
+                try {
+                    com.aurastream.app.data.CloudflareAiClient.transcribeAudioChunk(chunk)
+                } catch (_: com.aurastream.app.data.ApiKeyPoolExhaustedException) {
+                    publicCfBlocked = true
+                }
+                assertTrue("Public Edition must strictly block Cloudflare AI", publicCfBlocked)
+            } finally {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                GeminiApiKeyPool.resetForTesting(ctx)
+            }
+        }
+    }
 }
 
