@@ -137,7 +137,7 @@ def clean_text(raw: str) -> str:
 
 
 def is_likely_hallucination(text: str, no_speech_prob: Optional[float] = None) -> bool:
-    if no_speech_prob is not None and no_speech_prob >= 0.72:
+    if no_speech_prob is not None and no_speech_prob >= 0.88:
         return True
     cleaned = clean_text(text)
     if not cleaned:
@@ -150,6 +150,57 @@ def is_likely_hallucination(text: str, no_speech_prob: Optional[float] = None) -
     return normalized in WHISPER_HALLUCINATION_PHRASES or "like subscribe share" in normalized
 
 
+def split_segment_by_words(
+    seg,
+    is_cjk: bool = False,
+    max_gap_s: float = 0.85,
+    max_dur_s: float = 5.5,
+    max_chars: int = 84,
+) -> List[Tuple[int, int, str, Optional[float]]]:
+    """Split a Whisper segment into crisp cues using word-level timestamps."""
+    nsp = getattr(seg, "no_speech_prob", None)
+    words = [w for w in (getattr(seg, "words", None) or []) if getattr(w, "word", "")]
+    if not words:
+        return [(int(seg.start * 1000), int(seg.end * 1000), str(seg.text or ""), nsp)]
+
+    char_limit = 36 if is_cjk else max_chars
+    break_punct = (".", "?", "!", ",", ";", "。", "？", "！", "，", "；")
+    out: List[Tuple[int, int, str, Optional[float]]] = []
+    grp = []
+
+    def flush() -> None:
+        if not grp:
+            return
+        txt = "".join(w.word for w in grp).strip()
+        if txt:
+            start_ms = max(0, int(grp[0].start * 1000))
+            end_ms = max(start_ms + 200, int(grp[-1].end * 1000) + 150)
+            out.append((start_ms, end_ms, txt, nsp))
+        grp.clear()
+
+    for w in words:
+        if grp:
+            prev_w = grp[-1]
+            cur_text = "".join(x.word for x in grp).strip()
+            gap = float(w.start) - float(prev_w.end)
+            dur = float(w.end) - float(grp[0].start)
+            prev_txt = str(prev_w.word or "").rstrip()
+            after_punct = bool(prev_txt) and prev_txt.endswith(break_punct)
+            soft_punct_break = after_punct and (
+                len(cur_text) >= int(char_limit * 0.65) or gap >= 0.35 or dur >= max_dur_s * 0.70
+            )
+            if (
+                gap >= max_gap_s
+                or dur >= max_dur_s
+                or len(cur_text) >= char_limit
+                or soft_punct_break
+            ):
+                flush()
+        grp.append(w)
+    flush()
+    return out
+
+
 def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List[Tuple[int, int, str]]:
     cleaned: List[Tuple[int, int, str]] = []
     for start_ms, end_ms, text, no_speech_prob in raw_cues:
@@ -158,7 +209,12 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
         t = clean_text(text)
         if not t or end_ms <= start_ms:
             continue
-        cleaned.append((max(0, int(start_ms)), int(end_ms), t))
+        max_allowed_ms = max(4500, min(7500, len(t) * 160))
+        start_clamped = max(0, int(start_ms))
+        end_clamped = min(int(end_ms), start_clamped + max_allowed_ms)
+        if end_clamped <= start_clamped:
+            continue
+        cleaned.append((start_clamped, end_clamped, t))
     cleaned.sort(key=lambda c: (c[0], c[1]))
 
     out: List[Tuple[int, int, str]] = []
@@ -603,15 +659,17 @@ def build_and_upload_pack(
         print("[PACK] Uploaded index.json:", idx_res)
 
 
-def load_nllb_translator(device: str):
+def load_nllb_translator(device: str, model_name: str = "facebook/nllb-200-distilled-1.3B"):
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-    model_name = "facebook/nllb-200-distilled-600M"
     tok = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
+    load_kwargs = {}
     if device == "cuda" and torch.cuda.is_available():
-        model = model.to("cuda").half()
+        load_kwargs["torch_dtype"] = torch.float16
+    model = AutoModelForSeq2SeqLM.from_pretrained(model_name, **load_kwargs)
+    if device == "cuda" and torch.cuda.is_available():
+        model = model.to("cuda")
     return tok, model
 
 
@@ -719,7 +777,12 @@ def main() -> None:
     except Exception:
         pass
     parser = argparse.ArgumentParser(description="AuraStream open-source GPU CC batch generator")
-    parser.add_argument("--mode", choices=["large-v3-translate", "turbo-nllb", "medium-translate"], default="large-v3-translate")
+    parser.add_argument(
+        "--mode",
+        choices=["large-v3-translate", "large-v3-nllb", "turbo-nllb", "medium-translate"],
+        default="large-v3-translate",
+    )
+    parser.add_argument("--nllb-model", default="facebook/nllb-200-distilled-1.3B")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--compute-type", default="auto")
     parser.add_argument("--out-dir", default="out_vtt")
@@ -761,7 +824,11 @@ def main() -> None:
     if args.mode == "turbo-nllb":
         whisper_model_name = "large-v3-turbo"
         whisper_task = "transcribe"
-        nllb_bundle = load_nllb_translator(device)
+        nllb_bundle = load_nllb_translator(device, model_name=args.nllb_model)
+    elif args.mode == "large-v3-nllb":
+        whisper_model_name = "large-v3"
+        whisper_task = "transcribe"
+        nllb_bundle = load_nllb_translator(device, model_name=args.nllb_model)
     elif args.mode == "medium-translate":
         whisper_model_name = "medium"
         whisper_task = "translate"
@@ -825,8 +892,17 @@ def main() -> None:
                         segments_iter, info = model.transcribe(
                             audio_pcm,
                             task=whisper_task,
+                            word_timestamps=True,
                             vad_filter=True,
-                            vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+                            vad_parameters={
+                                "threshold": 0.30,
+                                "min_speech_duration_ms": 180,
+                                "min_silence_duration_ms": 300,
+                                "speech_pad_ms": 180,
+                            },
+                            no_speech_threshold=0.85,
+                            log_prob_threshold=-1.2,
+                            compression_ratio_threshold=2.6,
                             beam_size=5,
                             condition_on_previous_text=False,
                         )
@@ -835,27 +911,23 @@ def main() -> None:
                         lang_name = LANG_MAP.get(lang_code, lang_code[:24].capitalize() or "Unknown")
 
                         if whisper_task == "transcribe" and nllb_bundle is not None and lang_code != "en":
-                            kept = [
-                                s for s in seg_list
-                                if not is_likely_hallucination(s.text, getattr(s, "no_speech_prob", None))
-                            ]
+                            is_cjk = lang_code in ("zh", "yue", "ja")
+                            phrase_cues: List[Tuple[int, int, str, Optional[float]]] = []
+                            for s in seg_list:
+                                for st_ms, en_ms, txt, nsp in split_segment_by_words(s, is_cjk=is_cjk):
+                                    if not is_likely_hallucination(txt, nsp):
+                                        phrase_cues.append((st_ms, en_ms, txt, nsp))
                             translated = translate_lines_nllb(
-                                nllb_bundle, [s.text for s in kept], lang_code, device
+                                nllb_bundle, [c[2] for c in phrase_cues], lang_code, device
                             )
                             raw_cues = [
-                                (int(s.start * 1000), int(s.end * 1000), tr_txt, None)
-                                for s, tr_txt in zip(kept, translated)
+                                (st_ms, en_ms, tr_txt, None)
+                                for (st_ms, en_ms, _, _), tr_txt in zip(phrase_cues, translated)
                             ]
                         else:
-                            raw_cues = [
-                                (
-                                    int(s.start * 1000),
-                                    int(s.end * 1000),
-                                    s.text,
-                                    getattr(s, "no_speech_prob", None),
-                                )
-                                for s in seg_list
-                            ]
+                            raw_cues = []
+                            for s in seg_list:
+                                raw_cues.extend(split_segment_by_words(s, is_cjk=False))
 
                     cues = sanitize_cues(raw_cues)
                     if not cues:
