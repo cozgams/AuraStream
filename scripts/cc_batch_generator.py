@@ -1615,6 +1615,8 @@ def main() -> None:
             ep_list = drama.get("ep_nums") or list(range(1, ep_count + 1))
             if args.max_eps_per_drama > 0:
                 ep_list = ep_list[: args.max_eps_per_drama]
+            drama_unavail = 0
+            drama_succeeded = 0
             for ep_num in ep_list:
                 if args.max_episodes > 0 and done_count >= args.max_episodes:
                     raise StopIteration
@@ -1627,6 +1629,8 @@ def main() -> None:
                     if not claimed:
                         if claim_reason == "exists":
                             known_ids.add(doc_id)
+                        elif claim_reason == "busy":
+                            print(f"[CLAIM_SKIP] {doc_id} busy on another worker")
                         skipped_count += 1
                         continue
 
@@ -1634,6 +1638,10 @@ def main() -> None:
                 stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
                 if not stream_url:
                     error_count += 1
+                    drama_unavail += 1
+                    if drama_succeeded == 0 and drama_unavail >= 2 and len(ep_list) > 2:
+                        print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
+                        break
                     continue
 
                 try:
@@ -1701,6 +1709,8 @@ def main() -> None:
                     known_ids.add(doc_id)
                     done_count += 1
                     done_since_pack += 1
+                    drama_succeeded += 1
+                    drama_unavail = 0
                     dt = time.time() - ep_t0
                     cjk_count = sum(len(CJK_RE.findall(t)) for _, _, t in cues)
                     cjk_note = f" cjk={cjk_count}" if cjk_count > 0 else ""

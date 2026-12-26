@@ -418,7 +418,7 @@ def launch_studio(
             "--priority-mode",
             str(priority_dd.value),
             "--probe-workers",
-            "2" if "CPU Mode" in gpu_label else "6",
+            "2" if "CPU Mode" in gpu_label else "3",
             "--out-dir",
             out_dir_in.value.strip() or default_out_dir,
             "--pack-dir",
