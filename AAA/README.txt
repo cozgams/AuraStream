@@ -1,23 +1,22 @@
-AuraStream v0.1.296 (versionCode 396)
+AuraStream Android Release Package - v0.1.305 (versionCode 405)
 This App Created by AAA. All rights reserved.
 
-Included Signed Release APKs (strictly two APKs):
-1. AuraStream_v0.1.296_personal_release.apk
-   Package: com.aurastream.app (Personal Edition, Ad-Free)
-   Size: 23,811,556 bytes
-2. AuraStream_v0.1.296_public_ads_release.apk
-   Package: com.aurastream.publicapp (Public Edition, Ads Enabled)
-   Size: 23,811,580 bytes
+Release Artifacts:
+1. AuraStream_v0.1.305_personal_release.apk
+   - Application ID: com.aurastream.app
+   - Size: 22378321 bytes
+   - SHA-256: bb4be8750bf1a59fc590c0d0d7bcc44303d5b5beb9a32f4d5a6b7fb0b769161f
+   - Download: https://github.com/cozgams/AuraStream/releases/download/v0.1.305/AuraStream_v0.1.305_personal_release.apk
 
-Included Verification File:
-- SHA256SUMS.txt
+2. AuraStream_v0.1.305_public_ads_release.apk
+   - Application ID: com.aurastream.publicapp
+   - Size: 22378433 bytes
+   - SHA-256: fdbfc2215c9c847f0c39cbb33dfd4b56f2c64ac65a4fa444fe52d616a4a81ba3
+   - Download (GitHub): https://github.com/cozgams/AuraStream/releases/download/v0.1.305/AuraStream_v0.1.305_public_ads_release.apk
+   - Download (R2): https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
-Signing Certificate SHA-256:
-8b70ca410a14ae4f3942ac59f010be7d80c8b2515d24e94877d9e1e771caa0a1
+Release Signing Certificate SHA-256:
+8de316d077b49a84927aa29fdef563ade7064bcef4fb55d099f20644d236689f
 
-Release Notes (v0.1.296):
-- Fixed Swallowed CancellationException in VoiceSubtitleEngine: Non-timeout CancellationException is now rethrown immediately in the chunk worker retry loop so swiping away, cancelling CC, or importing a subtitle file stops cleanly without logging false errors or clearing chunk cues.
-- Fixed App Check Cancelled Task Stall: Added addOnCanceledListener to AppCheckInit.refreshAppCheckTokenNow so cancelled token tasks resume immediately instead of stalling until the outer timeout.
-- Clean Fresh-Device Backup Rules: Excluded aura_cloud_cc_backup.xml and aura_builtin_cc_cache.xml in backup_rules.xml and data_extraction_rules.xml so restores never copy stale CC cache or backup ledger flags without local .vtt files.
-- Included from v0.1.295: Shared Cloud CC cache (/shared_subtitles) with persistent auto-backup ledger strictly for Personal Edition, and manual .vtt/.srt subtitle import in the player More sheet for both editions.
-- Verification: APK Signature Scheme v2 verified on both APKs with zero DebugAppCheckProvider DEX hits, and 401/401 Personal + 401/401 Public unit tests passing.
+Verify Checksums:
+sha256sum -c SHA256SUMS.txt
