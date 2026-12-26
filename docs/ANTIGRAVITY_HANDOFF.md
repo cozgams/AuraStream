@@ -6,18 +6,18 @@ Use this document as the single starting point when transferring the AuraStream 
 
 ## 1. Current Verified State
 
-- **Version:** `v0.1.304` (`versionCode = 404`, defined in `app/build.gradle.kts`)
+- **Version:** `v0.1.305` (`versionCode = 405`, defined in `app/build.gradle.kts`)
 - **Packages (strictly two editions):**
   - Personal (Ad-Free): `com.aurastream.app`
   - Public (Ads Enabled — Adsterra/Monetag): `com.aurastream.publicapp`
 - **Build & SDK Baseline:** Kotlin + Jetpack Compose (Material 3) + Media3 ExoPlayer, `minSdk = 24`, `targetSdk = 36`, `compileSdk = 36`
-- **Verification Status (v0.1.304):**
-  - Unit tests: `405/405` Personal + `405/405` Public passing (0 failures, 0 errors, 0 skipped)
+- **Verification Status (v0.1.305):**
+  - Unit tests: `408/408` Personal + `408/408` Public passing (0 failures, 0 errors, 0 skipped)
   - Firestore emulator rules tests: `7/7` passing (`firestore.test.js`, port `8085`)
   - Deployed Firestore rules: synced via `fax.DeployRules`
   - Signing cert SHA-256: `8de316d077b49a84927aa29fdef563ade7064bcef4fb55d099f20644d236689f` (APK Signature Scheme v2 verified via GitHub Actions `release.yml`, `0` `DebugAppCheckProvider` DEX hits)
 - **GitHub Repository:** `https://github.com/cozgams/AuraStream` (PUBLIC — strict zero-secret policy)
-- **Latest Release Tag:** `https://github.com/cozgams/AuraStream/releases/tag/v0.1.304`
+- **Latest Release Tag:** `https://github.com/cozgams/AuraStream/releases/tag/v0.1.305`
 
 ## 2. Mandatory Project Rules (from `GEMINI.md`)
 
@@ -48,9 +48,8 @@ Use this document as the single starting point when transferring the AuraStream 
 │   │   ├── data/                    # Repositories, Cloud CC, AI CC engine, downloader, updater, ads
 │   │   └── ui/                      # AuraViewModel + Compose M3 screens/sheets
 │   ├── src/main/res/                # Strings, XML backup/network rules, icons, firebase config
-│   └── src/test/java/               # JVM & Robolectric unit tests (15 test files, 401 tests)
+│   └── src/test/java/               # JVM & Robolectric unit tests (15 test files, 408 tests)
 ├── AAA/
-│   ├── AuraStream_v0.1.296_release.zip
 │   ├── GITHUB_PUSH_CHECKLIST.md
 │   ├── README.txt
 │   └── SHA256SUMS.txt

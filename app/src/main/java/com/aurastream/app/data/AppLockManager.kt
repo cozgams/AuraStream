@@ -273,11 +273,13 @@ class AppLockManager internal constructor(
         val clean = candidate.trim()
         val candidateHash = hashPinPbkdf2(clean, salt)
         val matchedPrimary = MessageDigest.isEqual(candidateHash, expectedHash)
-        val matchedLegacySha256 = !matchedPrimary &&
+        val matchedLegacySha1 = !matchedPrimary &&
+            MessageDigest.isEqual(hashPinPbkdf2Sha1(clean, salt), expectedHash)
+        val matchedLegacySha256 = !matchedPrimary && !matchedLegacySha1 &&
             MessageDigest.isEqual(hashPinLegacySha256(clean, salt), expectedHash)
-        return if (matchedPrimary || matchedLegacySha256) {
+        return if (matchedPrimary || matchedLegacySha1 || matchedLegacySha256) {
             prefs.edit {
-                if (matchedLegacySha256) {
+                if (matchedLegacySha1 || matchedLegacySha256) {
                     putString(KEY_PIN_HASH, candidateHash.toHex())
                 }
                 putInt(KEY_FAILED_ATTEMPTS, 0)
@@ -538,6 +540,17 @@ class AppLockManager internal constructor(
                 SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
             }
             factory.generateSecret(spec).encoded
+        } catch (_: Exception) {
+            hashPinLegacySha256(pin, salt)
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    internal fun hashPinPbkdf2Sha1(pin: String, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, PBKDF2_ITERATIONS, 256)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
         } catch (_: Exception) {
             hashPinLegacySha256(pin, salt)
         } finally {

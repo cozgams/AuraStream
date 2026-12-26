@@ -5189,5 +5189,88 @@ class CcAccuracyAndSyncTest {
             )
         }
     }
+
+    @Test
+    fun v01305_updaterEditionIsolationPinSha1MigrationTranslatorCachePriorityAndOfflineHlsSkip() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // 1. AppUpdater.selectBestApkAsset must NEVER select an opposite-edition APK even as sole asset
+        val personalOnlyAssets = kotlinx.serialization.json.JsonArray(
+            listOf(
+                kotlinx.serialization.json.buildJsonObject {
+                    put("name", kotlinx.serialization.json.JsonPrimitive("AuraStream_v0.1.305_personal_release.apk"))
+                    put("browser_download_url", kotlinx.serialization.json.JsonPrimitive("https://github.com/cozgams/AuraStream/releases/download/v0.1.305/AuraStream_v0.1.305_personal_release.apk"))
+                    put("size", kotlinx.serialization.json.JsonPrimitive(23_000_000L))
+                }
+            )
+        )
+        org.junit.Assert.assertNull(
+            com.aurastream.app.data.AppUpdater.selectBestApkAsset(
+                assets = personalOnlyAssets,
+                supportedAbis = arrayOf("arm64-v8a"),
+                isPublicEdition = true
+            )
+        )
+        assertNotNull(
+            com.aurastream.app.data.AppUpdater.selectBestApkAsset(
+                assets = personalOnlyAssets,
+                supportedAbis = arrayOf("arm64-v8a"),
+                isPublicEdition = false
+            )
+        )
+
+        val publicOnlyAssets = kotlinx.serialization.json.JsonArray(
+            listOf(
+                kotlinx.serialization.json.buildJsonObject {
+                    put("name", kotlinx.serialization.json.JsonPrimitive("AuraStream_v0.1.305_public_ads_release.apk"))
+                    put("browser_download_url", kotlinx.serialization.json.JsonPrimitive("https://github.com/cozgams/AuraStream/releases/download/v0.1.305/AuraStream_v0.1.305_public_ads_release.apk"))
+                    put("size", kotlinx.serialization.json.JsonPrimitive(23_000_000L))
+                }
+            )
+        )
+        org.junit.Assert.assertNull(
+            com.aurastream.app.data.AppUpdater.selectBestApkAsset(
+                assets = publicOnlyAssets,
+                supportedAbis = arrayOf("arm64-v8a"),
+                isPublicEdition = false
+            )
+        )
+
+        // 2. AppLockManager.verifyPin verifies and upgrades Android 7 PBKDF2WithHmacSHA1 stored hashes
+        val lock = com.aurastream.app.data.AppLockManager(ctx)
+        val salt = ByteArray(16) { idx -> (idx + 1).toByte() }
+        val sha1HashHex = lock.hashPinPbkdf2Sha1("2580", salt).joinToString("") { "%02x".format(java.util.Locale.US, it) }
+        val saltHex = salt.joinToString("") { "%02x".format(java.util.Locale.US, it) }
+        ctx.getSharedPreferences("aurastream_security_lock_v1", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString("pin_salt", saltHex)
+            .putString("pin_hash", sha1HashHex)
+            .putInt("failed_attempts", 0)
+            .putLong("lockout_until_ms", 0L)
+            .commit()
+        assertEquals(
+            com.aurastream.app.data.PinVerifyResult.Success,
+            lock.verifyPin("2580", nowMs = 500_000L)
+        )
+
+        // 3. BuiltInSubtitleDetector returns null immediately for offline file:// .m3u8 playlists
+        kotlinx.coroutines.runBlocking<Unit> {
+            com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+            val tmpDir = java.io.File(ctx.cacheDir, "v01305_offline_hls_dir").apply { mkdirs() }
+            try {
+                val m3u8 = java.io.File(tmpDir, "index.m3u8").apply { writeText("#EXTM3U\n") }
+                val res = com.aurastream.app.data.BuiltInSubtitleDetector.detectOrGetCached(
+                    context = ctx,
+                    videoId = 91305,
+                    epNum = 1,
+                    mediaUrl = m3u8.toURI().toString(),
+                    offlineEpisodeDir = tmpDir
+                )
+                org.junit.Assert.assertNull(res)
+            } finally {
+                tmpDir.deleteRecursively()
+            }
+        }
+    }
 }
 

@@ -837,7 +837,18 @@ object HybridDramaTranslator {
                 val tier = obj.optInt("t", TIER_LOCAL)
                 val at = obj.optLong("a", 0L)
                 if (text.isNotEmpty() && !DramaTranslator.containsCjk(text)) {
-                    cache[k] = CachedTranslation(text, tier, at)
+                    val diskEntry = CachedTranslation(text, tier, at)
+                    cache.compute(k) { _, existing ->
+                        if (existing == null) {
+                            diskEntry
+                        } else if (existing.tier > diskEntry.tier ||
+                            (existing.tier == diskEntry.tier && existing.updatedAt >= diskEntry.updatedAt)
+                        ) {
+                            existing
+                        } else {
+                            diskEntry
+                        }
+                    }
                 }
             }
         }.onFailure { e ->

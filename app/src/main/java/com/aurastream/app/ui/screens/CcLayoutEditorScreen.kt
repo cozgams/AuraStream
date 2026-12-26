@@ -526,11 +526,11 @@ fun CcLayoutEditorScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .align(currentAlignment)
-                    .pointerInput(Unit) {
+                    .pointerInput(config) {
                         val touchSlop = viewConfiguration.touchSlop * 0.4f
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = true)
-                            firstDown.consume()
+                            if (isResizingCc) return@awaitEachGesture
 
                             val orientation = latestActiveOrientation
                             val defX = latestDefaultPosX
@@ -572,6 +572,9 @@ fun CcLayoutEditorScreen(
                             try {
                                 do {
                                     val event = awaitPointerEvent()
+                                    if (isResizingCc || event.changes.any { it.isConsumed }) {
+                                        if (!gestureEngaged) break
+                                    }
                                     val pressedCount = event.changes.count { it.pressed }
                                     if (pressedCount == 0) break
 
@@ -733,7 +736,7 @@ fun CcLayoutEditorScreen(
                             .align(Alignment.BottomEnd)
                             .offset(x = 18.dp, y = 18.dp)
                             .size(48.dp)
-                            .pointerInput(Unit) {
+                            .pointerInput(config) {
                                 var startScale = 1f
                                 var accumulatedDeltaPx = 0f
                                 var wasAtDefault = false

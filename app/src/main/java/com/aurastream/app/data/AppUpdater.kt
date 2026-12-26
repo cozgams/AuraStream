@@ -236,6 +236,11 @@ object AppUpdater {
             }
             val isNamedPublic = lower.contains("public")
             val isNamedPersonal = lower.contains("personal")
+            if ((isPublicEdition && isNamedPersonal && !isNamedPublic) ||
+                (!isPublicEdition && isNamedPublic && !isNamedPersonal)
+            ) {
+                continue
+            }
             val editionAdjustment = if (isPublicEdition) {
                 when {
                     isNamedPublic -> 40

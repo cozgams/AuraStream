@@ -56,7 +56,7 @@ Whenever ANY code, UI, feature, or bug-fix change is completed for the AuraStrea
 - Keep the video player overlay strictly clean, minimal, and professional (TikTok / YouTube Shorts / DramaBox style).
 - NEVER add cluttered inline setting pills (`1 EP`, speed `1.25x`, `Fill/Fit`, `CC`, quality `Auto/1080p`, `Next Ep`), redundant top episode/refresh/clean-view capsules, or multi-button center transport clusters (`Prev`, `-10s`, `+10s`, `Next`) onto the video canvas.
 - Keep the player canvas strictly limited to: single clean top row (typographic feed tabs or back + title on context feed, with the subtle Clean View & Lock icon alongside the Mute icon on the top-right), single centered Play icon when paused, clean borderless right-side action icons (Fav, Comment, Save, More), clean bottom-left creator/title + single Episodes bar, and an ultra-slim hairline scrubber that reveals timecodes only while paused or scrubbing.
-- Keep all secondary playback controls (Speed, Quality, Aspect Fill/Fit, 1-EP Mode, merged Clean View & Lock, Skip Intro, Sleep Timer, CDN Mirror) inside the `More` bottom sheet, and do not include non-existent CC/Subtitle or Audio Sync controls.
+- Keep all secondary playback controls (Speed, Quality, Aspect Fill/Fit, 1-EP Mode, merged Clean View & Lock, Skip Intro, Sleep Timer, CC/Subtitle Options, CDN Mirror) inside the `More` bottom sheet rather than crowding the canvas.
 
 ## 7. MANDATORY Smart Picture-in-Picture (PiP) Minimize Policy
 - Keep `android:supportsPictureInPicture="true"` enabled on `MainActivity` so pressing Home or switching apps automatically transitions active drama playback and active 30s/10s Adsterra & Monetag ad breaks into a floating Picture-in-Picture window.

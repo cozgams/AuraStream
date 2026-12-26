@@ -1,5 +1,4 @@
 # AuraStream R8 / ProGuard keep & anti-reverse-engineering rules
--dontoptimize
 
 # Strip verbose/debug/info Log statements from release bytecode
 -assumenosideeffects class android.util.Log {
@@ -74,7 +73,6 @@
 -keep class com.google.android.play.core.integrity.** { *; }
 -keep class io.ktor.** { *; }
 -keep class * implements io.ktor.client.HttpClientEngineContainer { *; }
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep,includedescriptorclasses class kotlinx.serialization.** { *; }
 -dontwarn com.google.firebase.**
 -dontwarn com.google.android.recaptcha.**

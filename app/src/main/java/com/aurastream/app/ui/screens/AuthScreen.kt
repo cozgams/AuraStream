@@ -201,7 +201,7 @@ fun AuthScreen(
     }
 
     fun triggerPhonePasskeySignIn() {
-        if (isEmailLoading || pendingPasskeyEmail != null) return
+        if (isEmailLoading || isGoogleLoading || pendingPasskeyEmail != null) return
         val targetAccount = savedAccounts.firstOrNull {
             it.email.equals(email.trim(), ignoreCase = true)
         } ?: savedAccounts.firstOrNull()
@@ -259,7 +259,7 @@ fun AuthScreen(
     }
 
     fun submitEmailAuth() {
-        if (isEmailLoading) return
+        if (isEmailLoading || isGoogleLoading) return
         focusManager.clearFocus()
         errorMessage = null
         infoMessage = null
@@ -871,7 +871,7 @@ fun AuthScreen(
                         // Primary Email Submit CTA
                         Button(
                             onClick = { submitEmailAuth() },
-                            enabled = !isEmailLoading,
+                            enabled = !isEmailLoading && !isGoogleLoading,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = GoogleBrandColors.ActionBlue,
@@ -953,7 +953,7 @@ fun AuthScreen(
                             } ?: savedAccounts.first()
                             OutlinedButton(
                                 onClick = { triggerPhonePasskeySignIn() },
-                                enabled = !isEmailLoading,
+                                enabled = !isEmailLoading && !isGoogleLoading,
                                 shape = RoundedCornerShape(14.dp),
                                 border = BorderStroke(1.dp, GoogleBrandColors.ActionBlue.copy(alpha = 0.4f)),
                                 colors = ButtonDefaults.outlinedButtonColors(

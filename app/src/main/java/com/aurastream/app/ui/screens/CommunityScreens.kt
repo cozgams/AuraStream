@@ -137,13 +137,22 @@ fun CommunityPostsScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             if (uiState.communityPosts.isEmpty()) {
-                EmptyStateBox(
-                    icon = Icons.Default.ChatBubbleOutline,
-                    title = "No Community Threads",
-                    subtitle = "Viewer reviews and discussions are unavailable right now.",
-                    ctaLabel = "Retry",
-                    onCtaClick = { viewModel.refreshCommunityPosts() }
-                )
+                if (uiState.isRefreshingSubScreen) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = auraColors.accent)
+                    }
+                } else {
+                    EmptyStateBox(
+                        icon = Icons.Default.ChatBubbleOutline,
+                        title = "No Community Threads",
+                        subtitle = "Viewer reviews and discussions are unavailable right now.",
+                        ctaLabel = "Retry",
+                        onCtaClick = { viewModel.refreshCommunityPosts() }
+                    )
+                }
             } else {
                 val uniquePosts = remember(uiState.communityPosts) { uiState.communityPosts.distinctBy { it.id } }
                 LazyColumn(

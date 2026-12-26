@@ -68,6 +68,12 @@ fun SearchScreen(
     viewModel: AuraViewModel
 ) {
     val auraColors = LocalAuraColors.current
+    val translationVersion by com.aurastream.app.data.HybridDramaTranslator.translationVersion.collectAsState()
+    LaunchedEffect(uiState.searchPostResults) {
+        if (uiState.searchPostResults.isNotEmpty()) {
+            viewModel.ensureCommunityPostsTranslated(uiState.searchPostResults)
+        }
+    }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var searchTab by remember { mutableStateOf("dramas") }
@@ -1025,11 +1031,11 @@ fun SearchScreen(
                                                     )
                                                 }
                                             }
-                                            val safePostTitle = remember(post.id, post.title) {
+                                            val safePostTitle = remember(post.id, post.title, post.rawTitle, translationVersion) {
                                                 formatCommunityCardTitle(post)
                                             }
-                                            val safePostDesc = remember(post.desc) {
-                                                formatCommunityCardDesc(post.desc)
+                                            val safePostDesc = remember(post.desc, post.rawDesc, translationVersion) {
+                                                formatCommunityCardDesc(post.desc, post.rawDesc)
                                             }
                                             Spacer(modifier = Modifier.height(2.dp))
                                             Text(
@@ -1199,7 +1205,7 @@ fun RankingsScreen(
         }
 
         PullToRefreshBox(
-            isRefreshing = uiState.isRefreshingCatalog,
+            isRefreshing = uiState.isRefreshingCatalog || uiState.isLoadingRankings,
             onRefresh = {
                 viewModel.setRankingType(uiState.rankingType)
                 viewModel.refreshDiscoveryCatalog()
@@ -1207,7 +1213,7 @@ fun RankingsScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             if (uiState.rankingItems.isEmpty()) {
-                if (uiState.isLoadingFeed || uiState.isRefreshingCatalog) {
+                if (uiState.isLoadingRankings || uiState.isLoadingFeed || uiState.isRefreshingCatalog) {
                     ShimmerRankSkeletonList(
                         count = 6,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)

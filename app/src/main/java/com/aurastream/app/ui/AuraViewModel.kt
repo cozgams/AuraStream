@@ -66,7 +66,7 @@ class AuraViewModel(
     private val fetchingDetailIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
     private val fetchingCoverMetaIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
-    private fun isOnlineRequestsAllowed(state: AuraUiState = _uiState.value): Boolean =
+    internal fun isOnlineRequestsAllowed(state: AuraUiState = _uiState.value): Boolean =
         !state.offlineOnlyMode && repository.isNetworkAvailable()
     internal val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     private var lastProgressSyncMs = 0L
@@ -1801,6 +1801,14 @@ class AuraViewModel(
     }
 
     fun refreshTrendingSearches(silent: Boolean = false) {
+        if (!isOnlineRequestsAllowed()) {
+            if (!silent) {
+                showToast(
+                    if (_uiState.value.offlineOnlyMode) "Offline-Only Mode is active" else "Connect to internet to refresh searches"
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             try {
                 val hotJob = async { api.fetchHotSearches() }
@@ -2524,6 +2532,15 @@ class AuraViewModel(
         if ((hasVerifiedOffline && !forceRefreshPlay) || !isOnlineRequestsAllowed(snapshot)) {
             if (hasVerifiedOffline) {
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
+            } else if (snapshot.playInfoCache[playKey] == null) {
+                val offlineMsg = if (snapshot.offlineOnlyMode) {
+                    "Offline-Only Mode — episode not downloaded"
+                } else {
+                    "Offline — episode not downloaded"
+                }
+                _uiState.update {
+                    it.copy(playErrorByKey = it.playErrorByKey + (playKey to offlineMsg))
+                }
             }
             return
         }
@@ -3263,7 +3280,32 @@ class AuraViewModel(
     }
 
     fun resumeParallelCcAndBackfill() {
+        val snap = _uiState.value
+        val appCtx = repository.appContext
+        if (appCtx != null && snap.offlineEpisodes.isEmpty()) {
+            showToast("No downloaded episodes to sync CC")
+            return
+        }
         com.aurastream.app.data.OfflineMediaPipeline.setPausedByUser(false)
+        when {
+            snap.offlineOnlyMode -> {
+                showToast("Offline-Only Mode is active · Turn it off to sync missing CC")
+            }
+            !repository.isNetworkAvailable() -> {
+                showToast("Connect to internet to sync missing offline CC")
+            }
+            snap.wifiOnlyDownload && !repository.isOnWifi() -> {
+                showToast("Wi-Fi only downloads enabled · Connect to Wi-Fi to sync CC")
+            }
+            com.aurastream.app.data.GeminiApiKeyPool.currentIsPublicEdition() &&
+                com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                !com.aurastream.app.data.GeminiApiKeyPool.hasVerifiedLiveKeys() -> {
+                showToast("Public Edition needs a live verified Gemini or Groq API key")
+            }
+            else -> {
+                showToast("Syncing missing offline English CC...")
+            }
+        }
         backfillOfflineMediaIfNeeded()
     }
 

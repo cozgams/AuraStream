@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -100,6 +101,7 @@ fun SaveToCollectionSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
                 .testTag("save_to_collection_sheet"),
@@ -264,7 +266,7 @@ fun SaveToCollectionSheet(
             ) {
                 OutlinedTextField(
                     value = newName,
-                    onValueChange = { if (it.length <= 40) newName = it },
+                    onValueChange = { newName = it.take(40) },
                     placeholder = { Text("New collection name...") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -330,7 +332,7 @@ fun CreateOrRenameCollectionDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { if (it.length <= 40) name = it },
+                    onValueChange = { name = it.take(40) },
                     placeholder = { Text("e.g. Weekend Binge") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),

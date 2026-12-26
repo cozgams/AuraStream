@@ -146,6 +146,7 @@ data class AuraUiState(
     val streamQualityMode: StreamQualityMode = StreamQualityMode.AUTO,
     val videoScaleMode: VideoScaleMode = VideoScaleMode.SHORTS,
     val isRefreshingCatalog: Boolean = false,
+    val isLoadingRankings: Boolean = false,
     val isLoadingShortDramas: Boolean = false,
     val isLoadingAnimeDramas: Boolean = false,
     val wifiOnlyDownload: Boolean = false,

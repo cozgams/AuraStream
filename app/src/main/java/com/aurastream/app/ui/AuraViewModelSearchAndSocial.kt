@@ -1019,20 +1019,45 @@ internal fun AuraViewModel.resolveFollowedCreatorsImpl(state: AuraUiState = _uiS
 }
 
 internal fun AuraViewModel.setRankingTypeImpl(type: String) {
-    val switching = _uiState.value.rankingType != type
+    val snap = _uiState.value
+    val switching = snap.rankingType != type
     if (switching) {
         AuraAdsManager.onBrowseActionTriggered()
     }
     rankingJob?.cancel()
-    _uiState.update { it.copy(rankingType = type) }
-    rankingJob = viewModelScope.launch {
-        val items = api.fetchRankings(type)
+    if (!isOnlineRequestsAllowed(snap)) {
         _uiState.update { cur ->
-            if (cur.rankingType != type) return@update cur
-            if (items.isNotEmpty() || switching) {
-                cur.copy(rankingItems = items)
-            } else {
-                cur
+            cur.copy(
+                rankingType = type,
+                isLoadingRankings = false,
+                rankingItems = if (switching) emptyList() else cur.rankingItems
+            )
+        }
+        return
+    }
+    _uiState.update { cur ->
+        cur.copy(
+            rankingType = type,
+            isLoadingRankings = true,
+            rankingItems = if (switching) emptyList() else cur.rankingItems
+        )
+    }
+    rankingJob = viewModelScope.launch {
+        try {
+            val items = api.fetchRankings(type)
+            _uiState.update { cur ->
+                if (cur.rankingType != type) return@update cur
+                if (items.isNotEmpty() || switching) {
+                    cur.copy(rankingItems = items, isLoadingRankings = false)
+                } else {
+                    cur.copy(isLoadingRankings = false)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            _uiState.update { cur ->
+                if (cur.rankingType == type) cur.copy(isLoadingRankings = false) else cur
             }
         }
     }

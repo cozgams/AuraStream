@@ -319,8 +319,8 @@ object AuraSecurityGuard {
                 info.signatures?.mapNotNull { it?.toByteArray() }.orEmpty()
             }
             if (certBytesList.isEmpty()) {
-                // Robolectric / JVM unit test environment has no APK signer attached
-                true
+                // Allow empty cert list only in Robolectric / JVM unit test environments
+                Build.FINGERPRINT.equals("robolectric", ignoreCase = true) || Build.FINGERPRINT.isNullOrBlank()
             } else {
                 val allowedFingerprints = buildSet {
                     add(AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
@@ -334,7 +334,7 @@ object AuraSecurityGuard {
                     sha256Hex(bytes).lowercase(Locale.US) in allowedFingerprints
                 }
             }
-        }.getOrDefault(true)
+        }.getOrDefault(Build.FINGERPRINT.equals("robolectric", ignoreCase = true))
     }
 
     internal fun isDebuggerAttached(context: Context): Boolean {
@@ -377,7 +377,7 @@ object AuraSecurityGuard {
             val mapsFile = File("/proc/self/maps")
             if (!mapsFile.exists() || !mapsFile.canRead()) return@runCatching false
             mapsFile.useLines { lines ->
-                lines.take(512).any { line ->
+                lines.any { line ->
                     val lower = line.lowercase(Locale.US)
                     lower.contains("frida-agent") ||
                         lower.contains("frida-gadget") ||

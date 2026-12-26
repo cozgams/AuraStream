@@ -64,7 +64,7 @@ class DownloadForegroundService : Service() {
                 _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
                 releaseLocks()
                 val pausePlan = synchronized(stateLock) {
-                    val stop = !isServiceRunning && lastActiveCount == 0
+                    val stop = !isServiceRunning && lastActiveCount == 0 && parallelCcActiveCount == 0
                     val needPromotePending = pendingForegroundStart && !isServiceRunning
                     val fallbackNotif = lastNotification
                     if (stop) {
@@ -321,7 +321,9 @@ class DownloadForegroundService : Service() {
                 )
                 val intentGeneration = intent?.getLongExtra(EXTRA_SYNC_GENERATION, -1L) ?: -1L
                 val effectivePlan = synchronized(stateLock) {
-                    val isStaleSyncIntent = intentGeneration >= 0L && intentGeneration < syncGeneration && lastActiveCount > 0
+                    val isStaleSyncIntent = intentGeneration >= 0L &&
+                        intentGeneration < syncGeneration &&
+                        (lastActiveCount > 0 || parallelCcActiveCount > 0)
                     val cachedNotif = lastNotification
                     val notif = if (isStaleSyncIntent && cachedNotif != null) cachedNotif else fallbackNotification
                     val locks = if (isStaleSyncIntent && lastHoldLocksState != null) {
@@ -407,7 +409,7 @@ class DownloadForegroundService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(NOTIFICATION_ID)
         }
-        stopSelf(startId)
+        stopSelf()
     }
 
     private fun promoteForegroundCompat(notification: Notification): Boolean {
@@ -1148,13 +1150,17 @@ class DownloadForegroundService : Service() {
                                 isServiceRunning = false
                                 lastForegroundStartFailureMs = monotonicNowMs()
                             }
+                            if (isPaused || isFailed) {
+                                val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                                mgr?.notify(NOTIFICATION_ID, notification)
+                            }
                         } else {
                             synchronized(stateLock) {
                                 lastForegroundStartFailureMs = 0L
                             }
+                            val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            mgr?.notify(NOTIFICATION_ID, notification)
                         }
-                        val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                        mgr?.notify(NOTIFICATION_ID, notification)
                     }
                 }
             }

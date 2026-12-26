@@ -405,17 +405,17 @@ object BuiltInSubtitleDetector {
         if (cleanUrl.isEmpty()) return@withContext null
 
         val lowerUrl = cleanUrl.lowercase(Locale.US)
-        val isLocalFile = lowerUrl.startsWith("file://") ||
-            lowerUrl.startsWith("/") ||
-            (offlineEpisodeDir != null && File(offlineEpisodeDir, "video.mp4").let { it.isFile && it.length() > 16_384L })
+        val offlineMp4File = offlineEpisodeDir?.let { File(it, "video.mp4") }
+            ?.takeIf { it.isFile && it.length() > 16_384L }
         val isHls = ".m3u8" in lowerUrl
-        // Skip blocking MediaMetadataRetriever on HLS playlists (sampled live from TextureView instead).
-        if (!isLocalFile && isHls) return@withContext null
+        // Skip blocking MediaMetadataRetriever on HLS playlists (both remote & local .m3u8 manifests).
+        if (isHls && offlineMp4File == null) return@withContext null
 
         val localPath = when {
-            lowerUrl.startsWith("file://") -> cleanUrl.removePrefix("file://")
+            lowerUrl.startsWith("file://") -> AuraRepository.resolveLocalFile(cleanUrl)?.absolutePath
+                ?: cleanUrl.substring(7)
             lowerUrl.startsWith("/") -> cleanUrl
-            offlineEpisodeDir != null -> File(offlineEpisodeDir, "video.mp4").takeIf { it.isFile && it.length() > 16_384L }?.absolutePath
+            offlineMp4File != null -> offlineMp4File.absolutePath
             else -> null
         }
 

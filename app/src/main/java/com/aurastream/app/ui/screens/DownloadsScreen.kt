@@ -1996,7 +1996,8 @@ fun DownloadsStudioScreen(
 
                     val missingCcEps = folderEps.filter { !it.hasOfflineSubtitles }
                     val isBatchGeneratingCc = missingCcEps.any { ep ->
-                        uiState.subtitleTracks["${ep.videoId}:${ep.epNum}"]?.isGenerating == true
+                        val epKey = "${ep.videoId}:${ep.epNum}"
+                        uiState.subtitleTracks[epKey]?.isGenerating == true || activeParallelCcKeys.contains(epKey)
                     }
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -2136,8 +2137,9 @@ fun DownloadsStudioScreen(
                                         color = auraColors.textMuted
                                     )
                                 }
-                                val epCcTrack = uiState.subtitleTracks["${ep.videoId}:${ep.epNum}"]
-                                val isGeneratingEpCc = epCcTrack?.isGenerating == true
+                                val epKey = "${ep.videoId}:${ep.epNum}"
+                                val epCcTrack = uiState.subtitleTracks[epKey]
+                                val isGeneratingEpCc = epCcTrack?.isGenerating == true || activeParallelCcKeys.contains(epKey)
                                 if (!ep.hasOfflineSubtitles) {
                                     if (isGeneratingEpCc) {
                                         Box(

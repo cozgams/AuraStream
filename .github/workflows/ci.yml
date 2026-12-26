@@ -63,12 +63,23 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ] && [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ]; then
+          if [ -n "${AURASTREAM_KEYSTORE_BASE64:-}" ]; then
             CI_KS="${RUNNER_TEMP}/ci.keystore"
             printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$CI_KS"
             chmod 600 "$CI_KS"
-            echo "AURASTREAM_KEYSTORE=$CI_KS" >> "$GITHUB_ENV"
-            echo "Configured permanent keystore for CI from AURASTREAM_KEYSTORE_BASE64 (alias=${AURASTREAM_KEY_ALIAS})."
+            if [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ] && \
+               keytool -list -keystore "$CI_KS" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS" > /dev/null 2>&1; then
+              echo "AURASTREAM_KEYSTORE=$CI_KS" >> "$GITHUB_ENV"
+              echo "Configured permanent keystore for CI from AURASTREAM_KEYSTORE_BASE64 (alias=${AURASTREAM_KEY_ALIAS})."
+            elif keytool -list -keystore "$CI_KS" -storepass android -alias androiddebugkey > /dev/null 2>&1; then
+              mv "$CI_KS" debug.keystore
+              chmod 600 debug.keystore
+              echo "Configured permanent project debug.keystore for CI from AURASTREAM_KEYSTORE_BASE64."
+            else
+              rm -f "$CI_KS"
+              echo "ERROR: AURASTREAM_KEYSTORE_BASE64 could not be unlocked." >&2
+              exit 1
+            fi
           elif [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           elif [ ! -f "debug.keystore" ]; then

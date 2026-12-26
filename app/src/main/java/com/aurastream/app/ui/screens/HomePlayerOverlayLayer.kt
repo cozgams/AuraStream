@@ -492,13 +492,17 @@ internal fun ActivePlayerOverlayLayer(
                     color = overlaySubFg,
                     textAlign = TextAlign.Center
                 )
-                if (fallbackOfflineEp != null || hasAnyOfflineEpisodes || offlineEpisodeMissing || (!isOfflineNow && !isPlayingOfflineFile)) {
+                val showSwitchMirror = !isOfflineNow &&
+                    !isPlayingOfflineFile &&
+                    !offlineEpisodeMissing &&
+                    !com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi
+                if (fallbackOfflineEp != null || hasAnyOfflineEpisodes || offlineEpisodeMissing || showSwitchMirror) {
                     Spacer(modifier = Modifier.height(12.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (!isOfflineNow && !isPlayingOfflineFile && !offlineEpisodeMissing) {
+                        if (showSwitchMirror) {
                             Box(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)

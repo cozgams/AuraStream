@@ -2,9 +2,6 @@ name: Build and Release Android APK
 
 on:
   push:
-    branches:
-      - main
-      - master
     tags:
       - "v*"
   workflow_dispatch:
@@ -19,7 +16,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: android-release-${{ github.ref }}
+  group: android-release-prod
   cancel-in-progress: false
 
 jobs:
@@ -45,9 +42,17 @@ jobs:
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             VER="${TAG#v}"
+            if [ "$VER" != "$APP_VER" ]; then
+              echo "ERROR: Tag version ($VER) does not match app/build.gradle.kts versionName ($APP_VER)" >&2
+              exit 1
+            fi
           elif [ -n "${INPUT_TAG:-}" ]; then
             TAG="v${INPUT_TAG#v}"
             VER="${TAG#v}"
+            if [ "$VER" != "$APP_VER" ]; then
+              echo "ERROR: Input tag version ($VER) does not match app/build.gradle.kts versionName ($APP_VER)" >&2
+              exit 1
+            fi
           else
             VER="$APP_VER"
             TAG="v${VER}"
@@ -309,12 +314,7 @@ jobs:
           mkdir -p artifacts
           SIGN_ARGS=()
           if [ "${SIGN_MODE:-default}" = "custom" ]; then
-            SIGN_ARGS=(
-              "-Pandroid.injected.signing.store.file=${CUSTOM_KS}"
-              "-Pandroid.injected.signing.store.password=${AURASTREAM_KEYSTORE_PASS}"
-              "-Pandroid.injected.signing.key.alias=${AURASTREAM_KEY_ALIAS}"
-              "-Pandroid.injected.signing.key.password=${AURASTREAM_KEY_PASS:-$AURASTREAM_KEYSTORE_PASS}"
-            )
+            export AURASTREAM_KEYSTORE="${CUSTOM_KS}"
           fi
           if [ -n "${CUSTOM_CERT_SHA256:-}" ]; then
             SIGN_ARGS+=("-PaurastreamReleaseCertSha256=${CUSTOM_CERT_SHA256}")
@@ -340,12 +340,7 @@ jobs:
           set -euo pipefail
           SIGN_ARGS=()
           if [ "${SIGN_MODE:-default}" = "custom" ]; then
-            SIGN_ARGS=(
-              "-Pandroid.injected.signing.store.file=${CUSTOM_KS}"
-              "-Pandroid.injected.signing.store.password=${AURASTREAM_KEYSTORE_PASS}"
-              "-Pandroid.injected.signing.key.alias=${AURASTREAM_KEY_ALIAS}"
-              "-Pandroid.injected.signing.key.password=${AURASTREAM_KEY_PASS:-$AURASTREAM_KEYSTORE_PASS}"
-            )
+            export AURASTREAM_KEYSTORE="${CUSTOM_KS}"
           fi
           if [ -n "${CUSTOM_CERT_SHA256:-}" ]; then
             SIGN_ARGS+=("-PaurastreamReleaseCertSha256=${CUSTOM_CERT_SHA256}")

@@ -825,7 +825,7 @@ fun AuraStreamApp(
                         is SubScreen.CommunityPosts -> "sub:community"
                         is SubScreen.PostDetail -> "sub:post:${s.post.id}"
                         is SubScreen.Settings -> "sub:settings"
-                        is SubScreen.CcLayoutEditor -> "sub:cc_editor"
+                        is SubScreen.CcLayoutEditor -> "sub:cc_editor:${s.previewVideoId}:${s.previewEpNum}"
                         is SubScreen.Downloads -> "sub:downloads"
                         is SubScreen.ProfileCollection -> "sub:profile:${s.section}"
                         is SubScreen.CreatorProfile -> "sub:creator:${s.author.id}:${s.author.name}"
