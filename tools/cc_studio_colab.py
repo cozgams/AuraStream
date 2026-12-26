@@ -215,6 +215,24 @@ def launch_studio(
         style={"description_width": "100px"},
         layout=widgets.Layout(width="205px"),
     )
+    worker_index_in = widgets.IntText(
+        value=0,
+        description="Worker #:",
+        style={"description_width": "120px"},
+        layout=widgets.Layout(width="205px"),
+    )
+    worker_count_in = widgets.IntText(
+        value=1,
+        description="Workers:",
+        style={"description_width": "100px"},
+        layout=widgets.Layout(width="205px"),
+    )
+    pack_interval_in = widgets.IntText(
+        value=600,
+        description="Pack Secs:",
+        style={"description_width": "100px"},
+        layout=widgets.Layout(width="205px"),
+    )
     upload_r2_chk = widgets.Checkbox(
         value=has_secret,
         description="Auto-upload VTTs, Series JSON, Manifest & ZIP to Cloudflare R2",
@@ -413,6 +431,12 @@ def launch_studio(
             str(max(0, int(max_eps_drama_in.value or 0))),
             "--start-rank",
             str(max(0, int(start_rank_in.value or 0))),
+            "--worker-index",
+            str(max(0, int(worker_index_in.value or 0))),
+            "--worker-count",
+            str(max(1, int(worker_count_in.value or 1))),
+            "--pack-interval-sec",
+            str(max(0, int(pack_interval_in.value or 600))),
         ]
         if series_id_in.value.strip():
             cmd.extend(["--series-id", series_id_in.value.strip()])
@@ -554,6 +578,10 @@ def launch_studio(
             widgets.HBox([pack_dir_in], layout=widgets.Layout(gap="12px", flex_flow="row wrap")),
             widgets.HBox(
                 [max_episodes_in, max_eps_drama_in, start_rank_in, pack_every_in],
+                layout=widgets.Layout(gap="8px", flex_flow="row wrap"),
+            ),
+            widgets.HBox(
+                [worker_index_in, worker_count_in, pack_interval_in],
                 layout=widgets.Layout(gap="8px", flex_flow="row wrap"),
             ),
             widgets.HBox([token_in, upload_r2_chk], layout=widgets.Layout(gap="14px", align_items="center", flex_flow="row wrap")),

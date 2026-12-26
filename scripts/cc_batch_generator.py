@@ -299,9 +299,10 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
         if end_ms <= start_ms:
             continue
         norm = re.sub(r"[^\w]+", " ", t.lower(), flags=re.UNICODE).strip()
+        max_repeat = 2 if (norm and len(norm) <= 6) else 3
         if norm and norm == last_norm:
             repeat_run += 1
-            if repeat_run >= 3:
+            if repeat_run >= max_repeat:
                 continue
         else:
             last_norm = norm
@@ -754,10 +755,27 @@ def save_probe_cache(
     upload_r2: bool,
     admin_base: str,
     token: str,
+    public_base: str = DEFAULT_R2_PUBLIC_BASE,
 ) -> None:
     cache_path = pack_dir / "sub_probe_cache.json"
+    merged: Dict[str, bool] = {}
+    if upload_r2:
+        try:
+            req = urllib.request.Request(
+                f"{public_base.rstrip('/')}/cc/probe-cache.json",
+                headers={"User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                remote = json.loads(resp.read().decode("utf-8"))
+            if isinstance(remote, dict):
+                for k, v in remote.items():
+                    if str(k).isdigit() and isinstance(v, bool):
+                        merged[str(k)] = v
+        except Exception:
+            pass
+    merged.update({str(k): bool(v) for k, v in cache.items() if str(k).isdigit() and isinstance(v, bool)})
     try:
-        payload = json.dumps(cache, separators=(",", ":"), sort_keys=True)
+        payload = json.dumps(merged, separators=(",", ":"), sort_keys=True)
         cache_path.write_text(payload, encoding="utf-8")
     except Exception:
         return
@@ -880,13 +898,13 @@ def iter_prioritized_dramas(
                             with cache_lock:
                                 snapshot = dict(probe_cache)
                                 dirty_probes[0] = 0
-                            save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token)
+                            save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token, args.r2_public_base)
         finally:
             with cache_lock:
                 snapshot = dict(probe_cache)
                 dirty_probes[0] = 0
             if snapshot:
-                save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token)
+                save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token, args.r2_public_base)
             with cond:
                 probing_done[0] = True
                 cond.notify_all()
@@ -987,6 +1005,34 @@ def load_wav_float32(wav_path: str):
     if channels > 1:
         pcm = pcm.reshape(-1, channels).mean(axis=1)
     return pcm
+
+
+def claim_r2_episode(
+    admin_base: str,
+    token: str,
+    doc_id: str,
+    worker_id: str,
+    ttl_sec: int = 2700,
+) -> Tuple[bool, str]:
+    """Acquire a short-lived R2 lease so multiple Colab accounts never duplicate an episode."""
+    try:
+        res = http_json(
+            f"{admin_base}/admin/cc-claim",
+            method="POST",
+            body=json.dumps({
+                "docId": doc_id,
+                "workerId": worker_id,
+                "ttlSec": ttl_sec,
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            timeout=10,
+        )
+        return bool(res.get("claimed", True)), str(res.get("reason") or "")
+    except Exception:
+        return True, "claim_error_bypass"
 
 
 def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
@@ -1422,6 +1468,11 @@ def main() -> None:
         help="Priority 1: dramas missing built-in English subtitles, then remaining dramas (missing-first).",
     )
     parser.add_argument("--probe-workers", type=int, default=6, help="Parallel subtitle-probe workers")
+    parser.add_argument("--worker-index", type=int, default=0, help="0-based worker shard index for multi-account runs")
+    parser.add_argument("--worker-count", type=int, default=1, help="Total concurrent workers/accounts for sharding")
+    parser.add_argument("--worker-id", default="", help="Optional unique worker identifier for R2 lease claims")
+    parser.add_argument("--pack-interval-sec", type=int, default=600, help="Periodic R2 manifest/series/ZIP flush interval in seconds (0=off)")
+    parser.add_argument("--no-claim-r2", action="store_true", help="Disable R2 episode lease claims before transcription")
     parser.add_argument("--upload-r2", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--sync-series-only", action="store_true", help="Sync existing R2 VTTs into per-series JSON bundles, manifest.json, and ZIP without running GPU inference")
@@ -1532,12 +1583,19 @@ def main() -> None:
 
     pending_uploads: List[dict] = []
     done_count = 0
+    done_since_pack = 0
     error_count = 0
     skipped_count = 0
     started_at = time.time()
     last_batch_upload_at = started_at
+    last_pack_at = started_at
+    last_r2_refresh_at = started_at
+    worker_count = max(1, int(args.worker_count or 1))
+    worker_index = max(0, min(worker_count - 1, int(args.worker_index or 0)))
+    worker_id = (args.worker_id or "").strip() or f"w{worker_index}of{worker_count}-{os.getpid()}-{int(started_at) % 100000}"
     stop_probe_event = threading.Event()
     total_dramas_queued = len(dramas)
+    print(f"[INIT] worker_id={worker_id} shard={worker_index}/{worker_count} pack_interval={args.pack_interval_sec}s")
 
     try:
         for d_idx, drama in enumerate(
@@ -1545,6 +1603,14 @@ def main() -> None:
             start=1,
         ):
             vid = drama["id"]
+            if worker_count > 1 and (vid % worker_count) != worker_index:
+                continue
+            if args.upload_r2 and not args.force and (time.time() - last_r2_refresh_at >= 180.0):
+                try:
+                    known_ids.update(fetch_existing_r2_ids(args.r2_admin_base, token))
+                    last_r2_refresh_at = time.time()
+                except Exception:
+                    pass
             ep_count = drama["episode_count"]
             ep_list = drama.get("ep_nums") or list(range(1, ep_count + 1))
             if args.max_eps_per_drama > 0:
@@ -1556,6 +1622,13 @@ def main() -> None:
                 if not args.force and doc_id in known_ids:
                     skipped_count += 1
                     continue
+                if args.upload_r2 and not args.force and not args.no_claim_r2:
+                    claimed, claim_reason = claim_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
+                    if not claimed:
+                        if claim_reason == "exists":
+                            known_ids.add(doc_id)
+                        skipped_count += 1
+                        continue
 
                 ep_t0 = time.time()
                 stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
@@ -1627,6 +1700,7 @@ def main() -> None:
                     out_path.write_bytes(vtt_bytes)
                     known_ids.add(doc_id)
                     done_count += 1
+                    done_since_pack += 1
                     dt = time.time() - ep_t0
                     cjk_count = sum(len(CJK_RE.findall(t)) for _, _, t in cues)
                     cjk_note = f" cjk={cjk_count}" if cjk_count > 0 else ""
@@ -1644,7 +1718,13 @@ def main() -> None:
                             pending_uploads.clear()
                             last_batch_upload_at = now_up
 
-                    if args.pack_every > 0 and done_count % args.pack_every == 0:
+                    need_count_pack = args.pack_every > 0 and done_count % args.pack_every == 0
+                    need_time_pack = (
+                        done_since_pack > 0
+                        and args.pack_interval_sec > 0
+                        and (time.time() - last_pack_at) >= args.pack_interval_sec
+                    )
+                    if need_count_pack or need_time_pack:
                         if args.upload_r2 and pending_uploads:
                             res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
                             print(f"[R2_BATCH] {res}")
@@ -1654,6 +1734,8 @@ def main() -> None:
                             out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
                             uploaded_series_hashes=uploaded_series_hashes,
                         )
+                        done_since_pack = 0
+                        last_pack_at = time.time()
                 except Exception as exc:
                     error_count += 1
                     print(f"[ERR] {doc_id}: {exc}")
