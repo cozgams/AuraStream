@@ -105,6 +105,7 @@ def launch_studio(
     repo_dir: str = "/content/AuraStream",
     default_out_dir: str = "/content/aurastream_cc/out_vtt",
     default_pack_dir: str = "/content/aurastream_cc/out_packs",
+    auto_start: bool = False,
 ) -> None:
     """Render the interactive AuraStream CC Studio control panel inside Colab / Jupyter."""
     try:
@@ -238,6 +239,11 @@ def launch_studio(
         description="Auto-upload VTTs, Series JSON, Manifest & ZIP to Cloudflare R2",
         indent=False,
     )
+    keepalive_chk = widgets.Checkbox(
+        value=True,
+        description="Auto-keepalive Jupyter widget comms (reduces Colab idle disconnects)",
+        indent=False,
+    )
     token_in = widgets.Password(
         value="",
         placeholder="Using Colab Secret CC_UPLOAD_TOKEN" if has_secret else "Paste CC_UPLOAD_TOKEN here",
@@ -314,7 +320,7 @@ def launch_studio(
         </div>
         """
 
-    def schedule_ui_refresh(include_stats: bool = False) -> None:
+    def schedule_ui_refresh(include_stats: bool = False, force_emit: bool = False) -> None:
         # Colab drops ipywidget comms emitted from secondary Python threads lacking parent_header;
         # schedule on IPython/Tornado main loop when present, while also supporting Refresh click.
         try:
@@ -322,13 +328,13 @@ def launch_studio(
 
             loop = main_loop_ref[0]
             if loop is not None and not loop.is_closed():
-                loop.call_soon_threadsafe(render_console)
+                loop.call_soon_threadsafe(lambda: render_console(force_emit=force_emit))
                 if include_stats:
                     loop.call_soon_threadsafe(render_stats_async)
                 return
         except Exception:
             pass
-        render_console()
+        render_console(force_emit=force_emit)
         if include_stats:
             render_stats_async()
 
@@ -520,7 +526,18 @@ def launch_studio(
                 btn_stop.disabled = False
                 schedule_ui_refresh(include_stats=True)
 
+        def keepalive_loop() -> None:
+            while True:
+                time.sleep(120)
+                with state_lock:
+                    running_here = state["proc"] is proc and proc.poll() is None
+                if not running_here:
+                    break
+                if keepalive_chk.value:
+                    schedule_ui_refresh(include_stats=False, force_emit=True)
+
         threading.Thread(target=reader, daemon=True).start()
+        threading.Thread(target=keepalive_loop, daemon=True).start()
 
     btn_start.on_click(lambda _: spawn_runner([]))
     btn_sync.on_click(lambda _: spawn_runner(["--sync-series-only"]))
@@ -584,7 +601,7 @@ def launch_studio(
                 [worker_index_in, worker_count_in, pack_interval_in],
                 layout=widgets.Layout(gap="8px", flex_flow="row wrap"),
             ),
-            widgets.HBox([token_in, upload_r2_chk], layout=widgets.Layout(gap="14px", align_items="center", flex_flow="row wrap")),
+            widgets.HBox([token_in, upload_r2_chk, keepalive_chk], layout=widgets.Layout(gap="14px", align_items="center", flex_flow="row wrap")),
             widgets.HBox([btn_start, btn_stop, btn_sync, btn_refresh], layout=widgets.Layout(gap="10px", margin="8px 0 4px 0", flex_flow="row wrap")),
         ],
         layout=widgets.Layout(padding="12px", border="1px solid #1E293B", border_radius="12px"),
@@ -598,3 +615,5 @@ def launch_studio(
     )
 
     display(banner_html, stats_html, controls_grid, live_metrics_html, log_area, inspector_box)
+    if auto_start or os.environ.get("AURASTREAM_AUTO_START", "").strip() == "1":
+        spawn_runner([])

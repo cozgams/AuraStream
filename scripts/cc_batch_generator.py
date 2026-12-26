@@ -998,15 +998,21 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         cmd = _build_ffmpeg_wav_cmd(media_url, wav_path, headers, fast_hls=(attempt == 0))
+        t0 = time.time()
         try:
-            subprocess.run(cmd, check=True, timeout=240)
+            subprocess.run(cmd, check=True, timeout=120)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
                 return
             raise RuntimeError("Extracted audio WAV is empty or too short")
+        except subprocess.TimeoutExpired as exc:
+            # Do not burn another full 120s timeout on a stalled/dead CDN stream
+            raise exc
         except Exception as exc:
             last_exc = exc
-            if attempt == 0:
+            if attempt == 0 and (time.time() - t0) < 25.0:
                 time.sleep(1.5)
+                continue
+            break
     raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
 
 
@@ -1051,6 +1057,25 @@ def claim_r2_episode(
         return bool(res.get("claimed", True)), str(res.get("reason") or "")
     except Exception:
         return True, "claim_error_bypass"
+
+
+def release_r2_episode(admin_base: str, token: str, doc_id: str, worker_id: str) -> None:
+    """Release an R2 episode lease after a local failure so other workers are not blocked."""
+    if not token:
+        return
+    try:
+        http_json(
+            f"{admin_base}/admin/cc-release",
+            method="POST",
+            body=json.dumps({"docId": doc_id, "workerId": worker_id}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            timeout=8,
+        )
+    except Exception:
+        pass
 
 
 def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
@@ -1161,7 +1186,7 @@ def sync_remote_vtts_to_local(
         return False
 
     if missing_ids:
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=20) as pool:
             futs = {pool.submit(_download_one, doc_id): doc_id for doc_id in missing_ids}
             for fut in as_completed(futs):
                 try:
@@ -1236,8 +1261,7 @@ def build_and_upload_pack(
     failed_series_uploads: Set[int] = set()
     if upload_r2 and token:
         if sync_failed > 0:
-            print(f"[WARN] Aborting global R2 manifest/index/ZIP overwrite because {sync_failed} R2 VTT sync(s) failed.")
-            return
+            print(f"[WARN] {sync_failed} R2 VTT download(s) failed during sync; continuing merge-safe series/manifest upload and skipping monolithic ZIP overwrite.")
         series_uploaded = 0
         for vid, eps in sorted(series_episodes.items()):
             payload_obj = {
@@ -1297,7 +1321,7 @@ def build_and_upload_pack(
 
     if upload_r2 and token:
         zip_size = zip_path.stat().st_size if zip_path.exists() else 0
-        if 22 <= zip_size <= 95 * 1024 * 1024:
+        if sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024:
             try:
                 zip_bytes = zip_path.read_bytes()
                 req = urllib.request.Request(
@@ -1589,6 +1613,7 @@ def main() -> None:
     print(f"[INIT] dramas_queued={len(dramas)}")
 
     known_ids: Set[str] = set()
+    session_failed_ids: Set[str] = set()
     if not args.force:
         known_ids.update(scan_local_existing_ids(out_dir))
         if args.upload_r2:
@@ -1639,9 +1664,10 @@ def main() -> None:
                 if args.max_episodes > 0 and done_count >= args.max_episodes:
                     raise StopIteration
                 doc_id = f"{vid}_{ep_num}"
-                if not args.force and doc_id in known_ids:
+                if doc_id in session_failed_ids or (not args.force and doc_id in known_ids):
                     skipped_count += 1
                     continue
+                claimed_here = False
                 if args.upload_r2 and not args.force and not args.no_claim_r2:
                     claimed, claim_reason = claim_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
                     if not claimed:
@@ -1651,11 +1677,15 @@ def main() -> None:
                             print(f"[CLAIM_SKIP] {doc_id} busy on another worker")
                         skipped_count += 1
                         continue
+                    claimed_here = True
 
                 ep_t0 = time.time()
                 stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
                 if not stream_url:
                     error_count += 1
+                    session_failed_ids.add(doc_id)
+                    if claimed_here:
+                        release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
                     drama_unavail += 1
                     if drama_succeeded == 0 and drama_unavail >= 2 and len(ep_list) > 2:
                         print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
@@ -1740,7 +1770,7 @@ def main() -> None:
                     if args.upload_r2:
                         pending_uploads.append({"docId": doc_id, "vtt": vtt})
                         now_up = time.time()
-                        if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 120.0):
+                        if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 60.0):
                             res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
                             print(f"[R2_BATCH] {res}")
                             pending_uploads.clear()
@@ -1766,6 +1796,9 @@ def main() -> None:
                         last_pack_at = time.time()
                 except Exception as exc:
                     error_count += 1
+                    session_failed_ids.add(doc_id)
+                    if claimed_here:
+                        release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
                     print(f"[ERR] {doc_id}: {exc}")
     except StopIteration:
         pass
