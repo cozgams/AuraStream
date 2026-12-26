@@ -948,7 +948,12 @@ def iter_prioritized_dramas(
             probe_thread.join(timeout=3.0)
 
 
-def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]] = None) -> None:
+def _build_ffmpeg_wav_cmd(
+    media_url: str,
+    wav_path: str,
+    headers: Optional[Dict[str, str]] = None,
+    fast_hls: bool = True,
+) -> List[str]:
     cmd = [
         "ffmpeg",
         "-y",
@@ -966,6 +971,8 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         "-reconnect_delay_max",
         "4",
     ]
+    if fast_hls and ".m3u8" in media_url.lower():
+        cmd.extend(["-http_persistent", "1", "-http_multiple", "1"])
     if headers:
         header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
         if header_blob:
@@ -984,8 +991,13 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         "wav",
         wav_path,
     ])
+    return cmd
+
+
+def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]] = None) -> None:
     last_exc: Optional[Exception] = None
     for attempt in range(2):
+        cmd = _build_ffmpeg_wav_cmd(media_url, wav_path, headers, fast_hls=(attempt == 0))
         try:
             subprocess.run(cmd, check=True, timeout=240)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
