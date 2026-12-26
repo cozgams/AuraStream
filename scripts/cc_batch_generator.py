@@ -959,6 +959,12 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         USER_AGENT,
         "-rw_timeout",
         "15000000",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "4",
     ]
     if headers:
         header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
@@ -981,7 +987,7 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         try:
-            subprocess.run(cmd, check=True, timeout=120)
+            subprocess.run(cmd, check=True, timeout=240)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
                 return
             raise RuntimeError("Extracted audio WAV is empty or too short")
