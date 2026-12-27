@@ -1260,16 +1260,22 @@ def sync_remote_vtts_to_local(
             return False
         vid, ep = parts
         url = f"{public_base.rstrip('/')}/cc/{doc_id}.vtt"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
-        if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
-            (out_dir / f"{vid}_ep{ep}_en.vtt").write_bytes(raw)
-            return True
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read()
+                if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
+                    (out_dir / f"{vid}_ep{ep}_en.vtt").write_bytes(raw)
+                    return True
+                return False
+            except Exception:
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
         return False
 
     if missing_ids:
-        with ThreadPoolExecutor(max_workers=20) as pool:
+        with ThreadPoolExecutor(max_workers=12) as pool:
             futs = {pool.submit(_download_one, doc_id): doc_id for doc_id in missing_ids}
             for fut in as_completed(futs):
                 try:
