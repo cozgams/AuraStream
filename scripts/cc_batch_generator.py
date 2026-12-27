@@ -65,13 +65,18 @@ def _record_cdn_result(url: str, ok: bool) -> None:
     host = (urlparse(url).netloc or "").lower()
     if not host:
         return
+    now = time.time()
     with _CDN_HOST_LOCK:
         if ok:
             _CDN_HOST_FAILURES.pop(host, None)
         else:
-            prev_cnt, _ = _CDN_HOST_FAILURES.get(host, (0, 0.0))
-            new_cnt = prev_cnt + 1
-            until = (time.time() + _CDN_COOLDOWN_SEC) if new_cnt >= _CDN_FAIL_THRESHOLD else 0.0
+            prev_cnt, prev_until = _CDN_HOST_FAILURES.get(host, (0, 0.0))
+            if prev_cnt >= _CDN_FAIL_THRESHOLD and now >= prev_until:
+                # Reset failure count after cooldown window expires so 1 failed probe doesn't re-lock immediately.
+                new_cnt = 1
+            else:
+                new_cnt = prev_cnt + 1
+            until = (now + _CDN_COOLDOWN_SEC) if new_cnt >= _CDN_FAIL_THRESHOLD else 0.0
             _CDN_HOST_FAILURES[host] = (new_cnt, until)
 
 UPSTREAM_BASES = [
@@ -119,13 +124,48 @@ WHISPER_OUTRO_IF_LOW_SPEECH = {
 
 WHISPER_HALLUCINATION_REGEXES = [
     re.compile(r"请不吝点赞|点赞.*订阅|订阅.*转发|打赏支持|谢谢观看|感谢收看|欢迎订阅|字幕由"),
+    re.compile(r"中剧独播|中文字幕小组|字幕组|译制"),
     re.compile(
         r"don'?t forget to like.*subscribe|like,\s*subscribe,?\s*(and\s*)?share|subscribe to (my|the|our) channel",
         re.IGNORECASE,
     ),
-    re.compile(r"^(thank you|thanks)( very much)?\s+for watching[.!~]*$", re.IGNORECASE),
-    re.compile(r"^(subtitles|captions) (by|provided by)\b", re.IGNORECASE),
+    re.compile(r"^(thank you|thanks)( very much)?\s+for watching[.!~,\s]*$", re.IGNORECASE),
+    re.compile(
+        r"(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching\b.*(?:next\s+video|next\s+time|until\s+the\s+end|subscribe|like)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+)?(?:like|subscribe|comment)(?:\s*(?:,|and)\s*(?:like|subscribe|comment|share))+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:english\s+)?(?:subtitles?|captions?|translations?)\s+(?:and\s+timing\s+)?(?:by|brought\s+to\s+you|provided\s+by|courtesy|are\s+available\s+in)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:translated|transcribed|subtitled|timing|synced?)(?:\s+and\s+\w+)?\s+by\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:viki(?:\.com)?|amara\.org|figaro\s+cuisine|hua\s+chenyu|cdramabase|tomb\s+riders\s+team|king'?s\s+beloved\s+volunteer|xiaozhanlovejianguo|nougat1005|mbc\s+news|kbs\s+news|sbs\s+news)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:natural,\s+idiomatic\s+)?english\s+(?:closed\s+captions?|subtitles?)(?:\s+for\b.*)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^translator'?s\s+note[.!:\s]*$", re.IGNORECASE),
 ]
+
+FULLWIDTH_CJK_PUNCT_RE = re.compile(r"[\u3000-\u303F\uFF01-\uFF60]")
+PURE_FILLER_REPEAT_RE = re.compile(
+    r"^(?:ah|oh|uh|um|hmm|mm|ha|eh|aah|ooh)(?:[,.!?\s]+(?:ah|oh|uh|um|hmm|mm|ha|eh|aah|ooh)){3,}[.!?,~]*$",
+    re.IGNORECASE,
+)
+INTRA_CUE_REPEAT_RE = re.compile(
+    r"(\b[\w']+(?:\s+[\w']+){0,3}\b)(?:[,.!?\s]+\1){3,}",
+    re.IGNORECASE,
+)
 
 LANG_MAP = {
     "zh": "Mandarin",
@@ -313,15 +353,52 @@ def align_translated_segment(seg) -> List[Tuple[int, int, str, Optional[float]]]
     return out
 
 
+def clean_bilingual_cjk_and_repeats(text: str) -> str:
+    t = clean_text(text)
+    if not t:
+        return ""
+    if CJK_RE.search(t):
+        cjk_chars = len(CJK_RE.findall(t))
+        ascii_letters = len(re.findall(r"[A-Za-z]", t))
+        if ascii_letters < 4 or cjk_chars >= ascii_letters * 1.2:
+            return ""
+        t = CJK_RE.sub(" ", t)
+        t = FULLWIDTH_CJK_PUNCT_RE.sub(" ", t)
+        t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+        t = re.sub(r"([,.;:!?])\s*([,.;:!?])+", r"\1", t)
+        t = SPACE_RE.sub(" ", t).strip(" ,;:-–—!?.") if not re.search(r"[.!?]$", t) else SPACE_RE.sub(" ", t).strip(" ,;:-–—")
+        t = t.strip()
+        if not t or len(re.findall(r"[A-Za-z]", t)) < 2:
+            return ""
+        if is_likely_hallucination(t):
+            return ""
+    if PURE_FILLER_REPEAT_RE.match(t):
+        return ""
+    if INTRA_CUE_REPEAT_RE.search(t):
+        def _collapse_repeat(m: re.Match) -> str:
+            phrase = m.group(1)
+            full = m.group(0)
+            sep = "," if "," in full else ""
+            if phrase.lower() in {"ah", "oh", "uh", "um", "hmm", "mm", "ha", "eh"}:
+                return ""
+            return f"{phrase}{sep} {phrase}" if sep else f"{phrase} {phrase}"
+        t = INTRA_CUE_REPEAT_RE.sub(_collapse_repeat, t)
+        t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+        t = SPACE_RE.sub(" ", t).strip(" ,;:-–—")
+        if not t or len(re.findall(r"[A-Za-z]", t)) < 2:
+            return ""
+    return t
+
+
 def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List[Tuple[int, int, str]]:
     cleaned: List[Tuple[int, int, str]] = []
     for start_ms, end_ms, text, no_speech_prob in raw_cues:
         if is_likely_hallucination(text, no_speech_prob):
             continue
-        t = clean_text(text)
+        t = clean_bilingual_cjk_and_repeats(text)
         if not t or end_ms <= start_ms:
             continue
-        if CJK_RE.search(t) and not re.search(r"[A-Za-z]", t):
+        if is_likely_hallucination(t, no_speech_prob):
             continue
         max_allowed_ms = max(4500, min(7500, len(t) * 160))
         start_clamped = max(0, int(start_ms))
@@ -460,10 +537,32 @@ def _resolve_media_url(raw: str, base: str) -> str:
     return ""
 
 
-def _parse_playback_payload(res: dict, base: str) -> Tuple[Optional[str], Dict[str, str]]:
+def _extract_stream_headers(data: dict, obj: dict) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    cdn = obj.get("cdn") if isinstance(obj.get("cdn"), dict) else data.get("cdn")
+    if isinstance(cdn, dict):
+        auth_key = str(cdn.get("authKey") or cdn.get("auth_key") or "").strip()
+        auth_value = str(cdn.get("authValue") or cdn.get("auth_value") or cdn.get("token") or "").strip()
+        if auth_key and auth_value:
+            headers[auth_key] = auth_value
+
+    for container in (cdn, obj, data):
+        if not isinstance(container, dict):
+            continue
+        hdr_dict = container.get("headers")
+        if isinstance(hdr_dict, dict):
+            for k, v in hdr_dict.items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if ks and vs:
+                    headers[ks] = vs
+    return headers
+
+
+def _parse_playback_payload_candidates(res: dict, base: str) -> Tuple[List[str], Dict[str, str]]:
     data = res.get("data") if isinstance(res.get("data"), dict) else res
     if not isinstance(data, dict):
-        return None, {}
+        return [], {}
     obj = data.get("playback") if isinstance(data.get("playback"), dict) else None
     if obj is None:
         obj = data.get("episode") if isinstance(data.get("episode"), dict) else data
@@ -500,96 +599,84 @@ def _parse_playback_payload(res: dict, base: str) -> Tuple[Optional[str], Dict[s
         "h265",
     )
 
-    chosen_url: Optional[str] = None
+    urls: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(raw_val) -> None:
+        resolved = _resolve_media_url(raw_val, base)
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            urls.append(resolved)
+
     streams = obj.get("streams")
     if isinstance(streams, dict):
         for key in stream_keys:
-            resolved = _resolve_media_url(streams.get(key), base)
-            if resolved:
-                chosen_url = resolved
-                break
+            _add(streams.get(key))
 
-    if not chosen_url:
-        for key in flat_keys:
-            resolved = _resolve_media_url(obj.get(key), base)
-            if resolved:
-                chosen_url = resolved
-                break
+    for key in flat_keys:
+        _add(obj.get(key))
 
-    if not chosen_url:
-        for arr_key in ("streams", "sources", "urls"):
-            arr = obj.get(arr_key)
-            if not isinstance(arr, list):
-                continue
-            for entry in arr:
-                if isinstance(entry, str):
-                    resolved = _resolve_media_url(entry, base)
-                    if resolved:
-                        chosen_url = resolved
-                        break
-                elif isinstance(entry, dict):
-                    for ek in ("url", "src", "play_url", "hls", "video_url"):
-                        resolved = _resolve_media_url(entry.get(ek), base)
-                        if resolved:
-                            chosen_url = resolved
-                            break
-                    if chosen_url:
-                        break
-            if chosen_url:
-                break
-
-    if not chosen_url:
-        return None, {}
-
-    headers: Dict[str, str] = {}
-    cdn = obj.get("cdn") if isinstance(obj.get("cdn"), dict) else data.get("cdn")
-    if isinstance(cdn, dict):
-        auth_key = str(cdn.get("authKey") or cdn.get("auth_key") or "").strip()
-        auth_value = str(cdn.get("authValue") or cdn.get("auth_value") or cdn.get("token") or "").strip()
-        if auth_key and auth_value:
-            headers[auth_key] = auth_value
-
-    for container in (cdn, obj, data):
-        if not isinstance(container, dict):
+    for arr_key in ("streams", "sources", "urls"):
+        arr = obj.get(arr_key)
+        if not isinstance(arr, list):
             continue
-        hdr_dict = container.get("headers")
-        if isinstance(hdr_dict, dict):
-            for k, v in hdr_dict.items():
-                ks = str(k or "").strip()
-                vs = str(v or "").strip()
-                if ks and vs:
-                    headers[ks] = vs
+        for entry in arr:
+            if isinstance(entry, str):
+                _add(entry)
+            elif isinstance(entry, dict):
+                for ek in ("url", "src", "play_url", "hls", "video_url"):
+                    _add(entry.get(ek))
 
-    return chosen_url, headers
+    if not urls:
+        return [], {}
+    return urls, _extract_stream_headers(data, obj)
+
+
+def _parse_playback_payload(res: dict, base: str) -> Tuple[Optional[str], Dict[str, str]]:
+    urls, headers = _parse_playback_payload_candidates(res, base)
+    if not urls:
+        return None, {}
+    return urls[0], headers
+
+
+def _candidate_upstream_bases(primary_base: str) -> List[str]:
+    p = (primary_base or "").rstrip("/")
+    return ([p] if p else []) + [b for b in UPSTREAM_BASES if b != p]
+
+
+def resolve_stream_candidates(base: str, video_id: int, ep_num: int) -> Tuple[List[str], Dict[str, str]]:
+    for b_cand in _candidate_upstream_bases(base):
+        try:
+            res = http_json(
+                f"{b_cand}/api/videos/{video_id}/episodes/{ep_num}/playback",
+                method="POST",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+                timeout=15,
+            )
+            urls, headers = _parse_playback_payload_candidates(res, b_cand)
+            if urls:
+                return urls, headers
+        except Exception:
+            pass
+
+        try:
+            res = http_json(f"{b_cand}/api/videos/{video_id}/play?ep={ep_num}", timeout=15)
+            urls, headers = _parse_playback_payload_candidates(res, b_cand)
+            if urls:
+                return urls, headers
+        except Exception:
+            pass
+
+    print(f"[WARN] {video_id}_{ep_num}: stream URL unavailable")
+    return [], {}
 
 
 def resolve_stream_info(base: str, video_id: int, ep_num: int) -> Tuple[Optional[str], Dict[str, str]]:
-    # Modern POST endpoint first (mirrors AuraApiClient.fetchPlayInfo)
-    try:
-        res = http_json(
-            f"{base}/api/videos/{video_id}/episodes/{ep_num}/playback",
-            method="POST",
-            body=b"{}",
-            headers={"Content-Type": "application/json"},
-            timeout=15,
-        )
-        url, headers = _parse_playback_payload(res, base)
-        if url:
-            return url, headers
-    except Exception:
-        pass
-
-    # Legacy GET fallback
-    try:
-        res = http_json(f"{base}/api/videos/{video_id}/play?ep={ep_num}", timeout=15)
-        url, headers = _parse_playback_payload(res, base)
-        if url:
-            return url, headers
-    except Exception:
-        pass
-
-    print(f"[WARN] {video_id}_{ep_num}: stream URL unavailable")
-    return None, {}
+    urls, headers = resolve_stream_candidates(base, video_id, ep_num)
+    if not urls:
+        return None, {}
+    return urls[0], headers
 
 
 SUB_URL_OR_HANDLE_RE = re.compile(r"(?:https?://|www\.|\.[a-z]{2,5}\b|@[a-z0-9_]{2,})", re.IGNORECASE)
@@ -792,8 +879,8 @@ def load_probe_cache(pack_dir: Path, upload_r2: bool, public_base: str) -> Dict[
     if upload_r2:
         try:
             req = urllib.request.Request(
-                f"{public_base.rstrip('/')}/cc/probe-cache.json",
-                headers={"User-Agent": USER_AGENT},
+                f"{public_base.rstrip('/')}/cc/probe-cache.json?t={int(time.time())}",
+                headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 remote = json.loads(resp.read().decode("utf-8"))
@@ -828,8 +915,8 @@ def save_probe_cache(
     if upload_r2:
         try:
             req = urllib.request.Request(
-                f"{public_base.rstrip('/')}/cc/probe-cache.json",
-                headers={"User-Agent": USER_AGENT},
+                f"{public_base.rstrip('/')}/cc/probe-cache.json?t={int(time.time())}",
+                headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 remote = json.loads(resp.read().decode("utf-8"))
@@ -1068,13 +1155,169 @@ def _build_ffmpeg_wav_cmd(
     return cmd
 
 
+def _fetch_binary(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 12) -> bytes:
+    hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.3)
+    raise last_exc if last_exc is not None else RuntimeError("Binary fetch failed")
+
+
+def _extract_wav_parallel_hls(
+    media_url: str,
+    wav_path: str,
+    headers: Optional[Dict[str, str]] = None,
+    max_workers: int = 10,
+) -> bool:
+    """Download HLS segments & AES keys concurrently, then decode audio locally via ffmpeg.
+
+    Returns True on success, False if the playlist is not suitable for parallel rewrite
+    (e.g. non-HLS, SAMPLE-AES, or byte-range), or raises on hard network/CDN failure.
+    """
+    from urllib.parse import urljoin
+
+    if ".m3u8" not in media_url.lower():
+        return False
+
+    playlist_url = media_url
+    playlist_text = ""
+    for _depth in range(3):
+        raw = _fetch_binary(playlist_url, headers=headers, timeout=12).decode("utf-8", errors="replace")
+        if "#EXTM3U" not in raw:
+            return False
+        if "#EXT-X-STREAM-INF" in raw:
+            # Pick the highest-bandwidth variant URI if master playlist
+            best_bw = -1
+            best_uri = None
+            pending_bw = 0
+            for raw_ln in raw.splitlines():
+                s = raw_ln.strip()
+                if s.startswith("#EXT-X-STREAM-INF"):
+                    m_bw = re.search(r"BANDWIDTH=(\d+)", s)
+                    pending_bw = int(m_bw.group(1)) if m_bw else 0
+                elif s and not s.startswith("#"):
+                    if pending_bw >= best_bw:
+                        best_bw = pending_bw
+                        best_uri = s
+                    pending_bw = 0
+            if not best_uri:
+                return False
+            playlist_url = urljoin(playlist_url, best_uri)
+            continue
+        playlist_text = raw
+        break
+
+    if not playlist_text or "SAMPLE-AES" in playlist_text or "#EXT-X-BYTERANGE" in playlist_text:
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="hls_par_") as dl_dir:
+        tasks: Dict[str, str] = {}
+        out_lines: List[str] = []
+        seg_idx = 0
+        key_idx = 0
+        for raw_ln in playlist_text.splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            if s.startswith("#EXT-X-KEY:") or s.startswith("#EXT-X-MAP:"):
+                m_uri = re.search(r'URI="([^"]+)"', s)
+                if m_uri:
+                    orig_uri = m_uri.group(1)
+                    if not orig_uri.lower().startswith("data:"):
+                        abs_uri = urljoin(playlist_url, orig_uri)
+                        ext = os.path.splitext(urlparse(abs_uri).path)[1] or ".bin"
+                        if len(ext) > 8:
+                            ext = ".bin"
+                        fname = f"k_{key_idx}{ext}"
+                        key_idx += 1
+                        tasks[fname] = abs_uri
+                        s = s.replace(f'URI="{orig_uri}"', f'URI="{fname}"', 1)
+                out_lines.append(s)
+            elif s.startswith("#"):
+                out_lines.append(s)
+            else:
+                seg_url = urljoin(playlist_url, s)
+                ext = os.path.splitext(urlparse(seg_url).path)[1] or ".ts"
+                if len(ext) > 8:
+                    ext = ".ts"
+                fname = f"s_{seg_idx:05d}{ext}"
+                seg_idx += 1
+                tasks[fname] = seg_url
+                out_lines.append(fname)
+
+        if seg_idx == 0:
+            return False
+
+        workers = min(max_workers, max(2, len(tasks)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fut_map = {
+                pool.submit(_fetch_binary, seg_url, headers, 12): os.path.join(dl_dir, fname)
+                for fname, seg_url in tasks.items()
+            }
+            for fut in as_completed(fut_map):
+                dest = fut_map[fut]
+                data = fut.result()
+                with open(dest, "wb") as fp:
+                    fp.write(data)
+
+        local_m3u8 = os.path.join(dl_dir, "local.m3u8")
+        with open(local_m3u8, "w", encoding="utf-8") as fp:
+            fp.write("\n".join(out_lines) + "\n")
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-allowed_extensions",
+                "ALL",
+                "-protocol_whitelist",
+                "file,crypto,data",
+                "-i",
+                local_m3u8,
+                "-t",
+                "1800",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                wav_path,
+            ],
+            check=True,
+            timeout=60,
+        )
+    return os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096
+
+
 def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]] = None) -> None:
+    try:
+        if _extract_wav_parallel_hls(media_url, wav_path, headers=headers):
+            _record_cdn_result(media_url, True)
+            return
+    except Exception as exc:
+        _record_cdn_result(media_url, False)
+        raise exc
+
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         cmd = _build_ffmpeg_wav_cmd(media_url, wav_path, headers, fast_hls=(attempt == 0))
         t0 = time.time()
         try:
-            subprocess.run(cmd, check=True, timeout=50)
+            subprocess.run(cmd, check=True, timeout=120)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
                 _record_cdn_result(media_url, True)
                 return
@@ -1084,12 +1327,12 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
             # Do not burn another timeout on a stalled/dead CDN stream
             raise exc
         except Exception as exc:
-            _record_cdn_result(media_url, False)
             last_exc = exc
             if attempt == 0 and (time.time() - t0) < 20.0:
                 time.sleep(1.0)
                 continue
             break
+    _record_cdn_result(media_url, False)
     raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
 
 
@@ -1115,22 +1358,30 @@ def _prepare_episode_audio(
         claimed_here = True
 
     try:
-        stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
-        if not stream_url:
+        candidates, stream_headers = resolve_stream_candidates(base, vid, ep_num)
+        if not candidates:
             if claimed_here:
                 release_r2_episode(admin_base, token, doc_id, worker_id)
             return ("unavail", "no stream URL", None, False, ep_t0)
-        cool_host = _cdn_host_in_cooldown(stream_url)
-        if cool_host:
+
+        active_candidates = [u for u in candidates if not _cdn_host_in_cooldown(u)]
+        if not active_candidates:
+            cool_host = _cdn_host_in_cooldown(candidates[0]) or "cdn"
             if claimed_here:
                 release_r2_episode(admin_base, token, doc_id, worker_id)
-            return ("unavail", f"CDN host {cool_host} in cooldown", None, False, ep_t0)
+            return ("cooldown", f"CDN host {cool_host} in cooldown", None, False, ep_t0)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            wav_path = os.path.join(tmp, "audio.wav")
-            extract_wav(stream_url, wav_path, stream_headers)
-            audio_pcm = load_wav_float32(wav_path)
-        return ("ok", "", audio_pcm, claimed_here, ep_t0)
+        last_exc: Optional[Exception] = None
+        for cand_url in active_candidates[:2]:
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    wav_path = os.path.join(tmp, "audio.wav")
+                    extract_wav(cand_url, wav_path, stream_headers)
+                    audio_pcm = load_wav_float32(wav_path)
+                return ("ok", "", audio_pcm, claimed_here, ep_t0)
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
     except Exception as exc:
         if claimed_here:
             release_r2_episode(admin_base, token, doc_id, worker_id)
@@ -1306,6 +1557,38 @@ def upload_vtt_batch(admin_base: str, token: str, items: List[dict]) -> dict:
     return {"ok": True, "uploaded": total_uploaded, "skipped": total_skipped}
 
 
+def upload_vtt_batch_tolerant(
+    admin_base: str,
+    token: str,
+    pending_items: List[dict],
+    worker_id: str,
+) -> dict:
+    """Upload queued items; isolate bad single items on partial failures without wedging future batches."""
+    if not pending_items:
+        return {"ok": True, "uploaded": 0, "skipped": 0, "dropped": 0}
+    payload_list = [{"docId": x["docId"], "vtt": x["vtt"]} for x in pending_items]
+    try:
+        res = upload_vtt_batch(admin_base, token, payload_list)
+        pending_items.clear()
+        return {**res, "dropped": 0}
+    except Exception:
+        total_uploaded = 0
+        total_skipped = 0
+        dropped = 0
+        for item in list(pending_items):
+            try:
+                one = upload_vtt_batch(admin_base, token, [{"docId": item["docId"], "vtt": item["vtt"]}])
+                total_uploaded += int(one.get("uploaded") or 0)
+                total_skipped += int(one.get("skipped") or 0)
+            except Exception as item_exc:
+                dropped += 1
+                print(f"[WARN] Dropping failed upload {item.get('docId')}: {item_exc}")
+                if item.get("claimedHere") and item.get("docId"):
+                    release_r2_episode(admin_base, token, item["docId"], worker_id)
+        pending_items.clear()
+        return {"ok": dropped == 0, "uploaded": total_uploaded, "skipped": total_skipped, "dropped": dropped}
+
+
 def sync_remote_vtts_to_local(
     out_dir: Path,
     admin_base: str,
@@ -1404,18 +1687,25 @@ def build_and_upload_pack(
         series_episodes.setdefault(vid, {})[ep_num] = vtt_text
 
     # When sharded workers skip full R2 VTT sync, preserve any pre-existing episodes in dirty series from R2 JSON
+    series_fetch_failed: Set[int] = set()
     if upload_r2 and token and skip_global_sync and dirty_series_ids:
+        ts_bust = int(time.time())
         for vid in sorted(dirty_series_ids):
             try:
-                existing_s = http_json(f"{public_base}/cc/series/{vid}.json", timeout=15)
+                existing_s = http_json(f"{public_base}/cc/series/{vid}.json?t={ts_bust}", timeout=15)
                 eps_map = existing_s.get("episodes") if isinstance(existing_s, dict) else None
                 if isinstance(eps_map, dict):
                     merged_ep = series_episodes.setdefault(vid, {})
                     for k_ep, v_vtt in eps_map.items():
                         if str(k_ep).isdigit() and isinstance(v_vtt, str) and int(k_ep) not in merged_ep:
                             merged_ep[int(k_ep)] = v_vtt
-            except Exception:
-                pass
+            except urllib.error.HTTPError as he:
+                if he.code != 404:
+                    series_fetch_failed.add(vid)
+                    print(f"[WARN] Skipped merging cc/series/{vid}.json due to HTTP {he.code}")
+            except Exception as exc:
+                series_fetch_failed.add(vid)
+                print(f"[WARN] Skipped merging cc/series/{vid}.json: {exc}")
 
     ids = sorted(set(ids))
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1439,13 +1729,15 @@ def build_and_upload_pack(
     else:
         index_bytes = b""
 
-    failed_series_uploads: Set[int] = set()
+    failed_series_uploads: Set[int] = set(series_fetch_failed)
     uploaded_series_this_run: Set[int] = set()
     if upload_r2 and token:
         if sync_failed > 0:
-            print(f"[WARN] {sync_failed} R2 VTT download(s) failed during sync; continuing merge-safe series/manifest upload and skipping monolithic ZIP overwrite.")
+            print(f"[WARN] {sync_failed} R2 VTT download(s) failed during sync; continuing merge-safe series upload and skipping monolithic ZIP/index overwrite.")
         series_uploaded = 0
         for vid, eps in sorted(series_episodes.items()):
+            if vid in failed_series_uploads:
+                continue
             # During active multi-worker batch generation, only upload series touched by this worker
             # (or retry previously failed series) so workers never hammer all ~300+ series bundles concurrently.
             if dirty_series_ids is not None and vid not in dirty_series_ids:
@@ -1498,13 +1790,14 @@ def build_and_upload_pack(
         if series_uploaded > 0:
             print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
 
-    # Only include series whose cc/series/{vid}.json is guaranteed uploaded (when dirty_series_ids is scoped)
-    # so sharded workers never advertise another worker's un-bundled series into global manifest.json.
+    # When performing a full global sync, include all valid series in manifest.json;
+    # when sharded (skip_global_sync=True), include only verified uploaded dirty series so server merges safely.
+    include_all_global = (not upload_r2) or (not skip_global_sync and sync_failed == 0)
     manifest_series = {
         str(vid): sorted(eps.keys())
         for vid, eps in sorted(series_episodes.items())
         if eps and vid not in failed_series_uploads and (
-            not upload_r2
+            include_all_global
             or dirty_series_ids is None
             or vid in uploaded_series_this_run
             or (uploaded_series_hashes is not None and vid in uploaded_series_hashes)
@@ -1552,8 +1845,9 @@ def build_and_upload_pack(
         elif not skip_global_sync and zip_size > 95 * 1024 * 1024:
             print(f"[WARN] ZIP size ({zip_size} bytes) exceeds 95 MB Worker cap; skipping monolithic ZIP upload")
 
-        meta_routes = [("cc-manifest", manifest_bytes, "manifest.json")]
-        if not skip_global_sync and index_bytes:
+        abort_incomplete_global = (not skip_global_sync and sync_failed > 0 and dirty_series_ids is None)
+        meta_routes = [] if abort_incomplete_global else [("cc-manifest", manifest_bytes, "manifest.json")]
+        if not skip_global_sync and index_bytes and sync_failed == 0:
             meta_routes.insert(0, ("cc-index", index_bytes, "index.json"))
         for route, body_bytes, label in meta_routes:
             ok_up = False
@@ -1897,10 +2191,6 @@ def main() -> None:
                 "beam_size": 5,
                 "condition_on_previous_text": False,
             }
-            if whisper_task == "translate":
-                transcribe_kwargs["initial_prompt"] = (
-                    "Natural, idiomatic English closed captions for short drama dialogue."
-                )
             segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
             seg_list = list(segments_iter)
             lang_code = (getattr(info, "language", "") or "").lower()
@@ -1952,12 +2242,11 @@ def main() -> None:
             )
 
             if args.upload_r2:
-                pending_uploads.append({"docId": doc_id, "vtt": vtt})
+                pending_uploads.append({"docId": doc_id, "vtt": vtt, "claimedHere": claimed_here})
                 now_up = time.time()
                 if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 60.0):
-                    res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                    res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)
                     print(f"[R2_BATCH] {res}")
-                    pending_uploads.clear()
                     last_batch_upload_at = now_up
 
             need_count_pack = args.pack_every > 0 and done_count % args.pack_every == 0
@@ -1968,14 +2257,14 @@ def main() -> None:
             )
             if need_count_pack or need_time_pack:
                 if args.upload_r2 and pending_uploads:
-                    res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                    res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)
                     print(f"[R2_BATCH] {res}")
-                    pending_uploads.clear()
                     last_batch_upload_at = time.time()
                 build_and_upload_pack(
                     out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
                     uploaded_series_hashes=uploaded_series_hashes,
                     dirty_series_ids=dirty_series_ids,
+                    skip_global_sync=skip_global_sync if args.upload_r2 else False,
                 )
                 done_since_pack = 0
                 last_pack_at = time.time()
@@ -2028,6 +2317,9 @@ def main() -> None:
             error_count += 1
             session_failed_ids.add(doc_id)
             return (False, ep_total > 2)
+        if st == "cooldown":
+            error_count += 1
+            return (False, True)
         if st != "ok" or audio_pcm is None:
             error_count += 1
             session_failed_ids.add(doc_id)
@@ -2045,7 +2337,7 @@ def main() -> None:
             if shutdown_event.is_set() or (max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec):
                 raise StopIteration
             vid = drama["id"]
-            if args.upload_r2 and not args.force and (time.time() - last_r2_refresh_at >= 180.0):
+            if worker_count == 1 and args.upload_r2 and not args.force and (time.time() - last_r2_refresh_at >= 180.0):
                 try:
                     known_ids.update(fetch_existing_r2_ids(args.r2_admin_base, token))
                     last_r2_refresh_at = time.time()
@@ -2061,11 +2353,19 @@ def main() -> None:
             for ep_num in ep_list:
                 if skip_drama:
                     break
-                in_flight_n = 1 if pending_prefetch is not None else 0
-                if shutdown_event.is_set() or (args.max_episodes > 0 and (done_count + in_flight_n) >= args.max_episodes):
+                if shutdown_event.is_set() or (max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec):
                     raise StopIteration
-                if max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec:
-                    raise StopIteration
+                if args.max_episodes > 0 and (done_count + (1 if pending_prefetch is not None else 0)) >= args.max_episodes:
+                    if pending_prefetch is not None and done_count < args.max_episodes:
+                        p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
+                        pending_prefetch = None
+                        try:
+                            prep_res = p_fut.result(timeout=120)
+                        except Exception as exc:
+                            prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                        _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
+                    if done_count >= args.max_episodes:
+                        raise StopIteration
                 doc_id = f"{vid}_{ep_num}"
                 if doc_id in session_failed_ids or (not args.force and doc_id in known_ids):
                     skipped_count += 1
@@ -2150,17 +2450,8 @@ def main() -> None:
         prefetch_pool.shutdown(wait=False)
         stop_probe_event.set()
         if args.upload_r2 and pending_uploads:
-            try:
-                upload_payload = [{"docId": x["docId"], "vtt": x["vtt"]} for x in pending_uploads]
-                res = upload_vtt_batch(args.r2_admin_base, token, upload_payload)
-                print(f"[R2_BATCH_FINAL] {res}")
-                pending_uploads.clear()
-            except Exception as exc:
-                print(f"[ERR] final batch upload failed: {exc}")
-                for leftover in pending_uploads:
-                    if leftover.get("claimedHere"):
-                        release_r2_episode(args.r2_admin_base, token, leftover["docId"], worker_id)
-                pending_uploads.clear()
+            res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)
+            print(f"[R2_BATCH_FINAL] {res}")
         if done_since_pack > 0 or dirty_series_ids or (not args.upload_r2 and done_count > 0 and list(out_dir.glob("*.vtt"))):
             try:
                 build_and_upload_pack(

@@ -21,7 +21,7 @@ on:
         default: "0"
 
 concurrency:
-  group: aurastream-cc-batch-${{ github.run_id }}
+  group: aurastream-cc-batch
   cancel-in-progress: false
 
 jobs:
@@ -36,6 +36,15 @@ jobs:
     steps:
       - name: Checkout AuraStream
         uses: actions/checkout@v4
+
+      - name: Verify upload token before installing dependencies
+        env:
+          CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
+        run: |
+          if [ -z "$CC_UPLOAD_TOKEN" ]; then
+            echo "ERROR: CC_UPLOAD_TOKEN secret is not configured." >&2
+            exit 1
+          fi
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -66,6 +75,7 @@ jobs:
             --device cpu \
             --compute-type int8 \
             --priority-mode missing-first \
+            --probe-workers 2 \
             --worker-index "${{ matrix.shard }}" \
             --worker-count 6 \
             --max-episodes "${{ inputs.max_episodes || '0' }}" \
@@ -74,5 +84,29 @@ jobs:
             --pack-interval-sec 600 \
             --upload-r2 \
             --worker-id "gha-${{ github.run_id }}-s${{ matrix.shard }}" \
+            --out-dir /tmp/aurastream_vtt \
+            --pack-dir /tmp/aurastream_pack
+
+  sync-pack:
+    name: Sync Global R2 Manifest & ZIP Pack
+    needs: generate-cc
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout AuraStream
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sync Global R2 Pack
+        env:
+          CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
+        run: |
+          python scripts/cc_batch_generator.py \
+            --sync-series-only \
             --out-dir /tmp/aurastream_vtt \
             --pack-dir /tmp/aurastream_pack

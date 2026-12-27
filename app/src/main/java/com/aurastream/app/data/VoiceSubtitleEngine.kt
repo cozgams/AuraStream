@@ -237,6 +237,10 @@ object VoiceSubtitleEngine {
     private val PURE_NON_SPEECH_LINE_REGEX = Regex(
         """^(?:\[[^\]]+\]|\([^)]+\)|\*[^*]+\*|[♪♫\s.,!?…\-–—]+)$"""
     )
+    private val WHISPER_HALLUCINATION_CUE_REGEX = Regex(
+        """(?:(?:english\s+)?(?:subtitles?|captions?|translations?)\s+(?:and\s+timing\s+)?(?:by|brought\s+to\s+you|provided\s+by|courtesy|are\s+available\s+in)\b|^(?:translated|transcribed|subtitled|timing|synced?)(?:\s+and\s+\w+)?\s+by\b|\b(?:viki(?:\.com)?|amara\.org|figaro\s+cuisine|hua\s+chenyu|cdramabase|tomb\s+riders\s+team|king'?s\s+beloved\s+volunteer|xiaozhanlovejianguo|nougat1005|mbc\s+news|kbs\s+news|sbs\s+news)\b|中剧独播|中文字幕小组|字幕组|译制|^(?:natural,\s+idiomatic\s+)?english\s+(?:closed\s+captions?|subtitles?)(?:\s+for\b.*)?$|^translator'?s\s+note[.!:\s]*$|^(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching[.!~,\s]*$|(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching\b.*(?:next\s+video|next\s+time|until\s+the\s+end|subscribe|like)|^(?:please\s+)?(?:like|subscribe|comment)(?:\s*(?:,|and)\s*(?:like|subscribe|comment|share))+)""",
+        RegexOption.IGNORE_CASE
+    )
     private val FOREIGN_SCRIPT_CHAR_REGEX = Regex(
         """[\u2E80-\u2FDF\u3040-\u30FF\u3100-\u312F\u31A0-\u31BF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF65-\uFF9F]"""
     )
@@ -3354,7 +3358,9 @@ object VoiceSubtitleEngine {
                     .trim()
             }
             .filter { line ->
-                line.isNotEmpty() && !PURE_NON_SPEECH_LINE_REGEX.matches(line)
+                line.isNotEmpty() &&
+                    !PURE_NON_SPEECH_LINE_REGEX.matches(line) &&
+                    !WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(line)
             }
 
         if (cleanedLines.isEmpty()) return ""
@@ -3364,8 +3370,12 @@ object VoiceSubtitleEngine {
                 .mapNotNull { line ->
                     val hasDash = line.startsWith("- ")
                     val body = if (hasDash) line.removePrefix("- ").trim() else line
+                    if (WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(body)) return@mapNotNull null
                     val cleanedBody = stripOrDropForeignScript(body)
-                    if (cleanedBody.isEmpty() || PURE_NON_SPEECH_LINE_REGEX.matches(cleanedBody)) {
+                    if (cleanedBody.isEmpty() ||
+                        PURE_NON_SPEECH_LINE_REGEX.matches(cleanedBody) ||
+                        WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(cleanedBody)
+                    ) {
                         null
                     } else {
                         hasDash to cleanedBody
@@ -3385,8 +3395,12 @@ object VoiceSubtitleEngine {
         ) {
             joined = joined.substring(1, joined.length - 1).trim()
         }
+        if (WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(joined)) return ""
         joined = stripOrDropForeignScript(joined)
-        if (joined.isEmpty() || PURE_NON_SPEECH_LINE_REGEX.matches(joined)) return ""
+        if (joined.isEmpty() ||
+            PURE_NON_SPEECH_LINE_REGEX.matches(joined) ||
+            WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(joined)
+        ) return ""
         return balanceSubtitleLines(joined, maxLineChars = MAX_LINE_CHARS)
     }
 
@@ -3458,6 +3472,7 @@ object VoiceSubtitleEngine {
             .replace(STRAY_BEFORE_TERMINAL_REGEX, "$1")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim(' ', ',', ';', ':', '-', '–', '—')
+            .trimStart('?', '!', '.')
             .trim()
     }
 

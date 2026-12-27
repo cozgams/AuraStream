@@ -60,14 +60,23 @@ def _resolve_colab_secret(name: str) -> str:
     try:
         from google.colab import userdata
 
-        return (userdata.get(name) or "").strip()
+        val = (userdata.get(name) or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        return (UserSecretsClient().get_secret(name) or "").strip()
     except Exception:
         return ""
 
 
 def _fetch_r2_stats() -> dict:
-    manifest_raw = _http_get_text(f"{PUBLIC_R2_BASE}/cc/manifest.json")
-    index_raw = _http_get_text(f"{PUBLIC_R2_BASE}/cc/index.json")
+    ts = int(time.time())
+    manifest_raw = _http_get_text(f"{PUBLIC_R2_BASE}/cc/manifest.json?t={ts}")
+    index_raw = _http_get_text(f"{PUBLIC_R2_BASE}/cc/index.json?t={ts}")
     stats = {
         "series": 0,
         "episodes": 0,
@@ -253,7 +262,7 @@ def launch_studio(
     )
 
     btn_start = widgets.Button(description="Start / Resume GPU Studio", button_style="success", layout=widgets.Layout(width="220px", height="38px"))
-    btn_stop = widgets.Button(description="Stop & Flush to R2", button_style="danger", layout=widgets.Layout(width="170px", height="38px"))
+    btn_stop = widgets.Button(description="Stop & Flush to R2", button_style="danger", disabled=True, layout=widgets.Layout(width="170px", height="38px"))
     btn_sync = widgets.Button(description="Sync Series DB & ZIP", button_style="info", layout=widgets.Layout(width="180px", height="38px"))
     btn_refresh = widgets.Button(description="Refresh Stats & Logs", button_style="", layout=widgets.Layout(width="170px", height="38px"))
 
@@ -483,15 +492,22 @@ def launch_studio(
                 cmd.append("--upload-r2")
             cmd.extend(extra_flags)
 
-            # Stop only our prior recorded studio PID/PGID and wait for GPU/disk release before spawning.
+            # Stop only our prior recorded studio PID/PGID if it belongs to cc_batch_generator.py.
             if "--sync-series-only" not in extra_flags and pid_file.is_file():
                 try:
                     old_pid = int(pid_file.read_text().strip())
-                    os.killpg(old_pid, signal.SIGTERM)
-                    for _ in range(20):
-                        time.sleep(0.5)
-                        os.killpg(old_pid, 0)
-                    os.killpg(old_pid, signal.SIGKILL)
+                    cmdline_path = Path(f"/proc/{old_pid}/cmdline")
+                    cmdline = cmdline_path.read_text(errors="ignore") if cmdline_path.is_file() else ""
+                    if "cc_batch_generator.py" in cmdline:
+                        os.killpg(old_pid, signal.SIGTERM)
+                        for _ in range(10):
+                            time.sleep(0.5)
+                            os.killpg(old_pid, 0)
+                        os.killpg(old_pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                try:
+                    pid_file.unlink(missing_ok=True)
                 except Exception:
                     pass
 
@@ -518,10 +534,11 @@ def launch_studio(
                 bufsize=1,
                 start_new_session=True,
             )
-            try:
-                pid_file.write_text(str(proc.pid))
-            except Exception:
-                pass
+            if "--sync-series-only" not in extra_flags:
+                try:
+                    pid_file.write_text(str(proc.pid))
+                except Exception:
+                    pass
             with state_lock:
                 state["proc"] = proc
         finally:
@@ -529,6 +546,9 @@ def launch_studio(
                 state["starting"] = False
 
         log_file_path = Path("/tmp/aurastream_studio.log")
+
+        keepalive_stop = threading.Event()
+        is_sync_only = "--sync-series-only" in extra_flags
 
         def reader() -> None:
             last_ui = 0.0
@@ -568,6 +588,13 @@ def launch_studio(
                             schedule_ui_refresh(include_stats=("[PACK]" in line or "[DONE]" in line))
             finally:
                 rc = proc.wait()
+                keepalive_stop.set()
+                if not is_sync_only:
+                    try:
+                        if pid_file.is_file() and pid_file.read_text().strip() == str(proc.pid):
+                            pid_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 with state_lock:
                     if state["proc"] is proc:
                         state["proc"] = None
@@ -575,8 +602,7 @@ def launch_studio(
                 schedule_ui_refresh(include_stats=True, stop_disabled=True, stop_desc="Stop & Flush to R2")
 
         def keepalive_loop() -> None:
-            while True:
-                time.sleep(120)
+            while not keepalive_stop.wait(120):
                 with state_lock:
                     running_here = state["proc"] is proc and proc.poll() is None
                 if not running_here:
@@ -644,7 +670,11 @@ def launch_studio(
 
     btn_inspect.on_click(on_inspect)
 
-    render_stats()
+    _apply_stats_html(
+        "<div style='background:#0F172A;border:1px solid #1E293B;border-radius:10px;padding:12px 16px;"
+        "font-family:monospace;font-size:12.5px;color:#94A3B8;'>Loading Cloudflare R2 stats...</div>"
+    )
+    render_stats_async()
 
     controls_grid = widgets.VBox(
         [

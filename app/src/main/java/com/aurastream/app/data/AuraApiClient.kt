@@ -555,7 +555,7 @@ object AuraApiClient {
         runCatching { oldBase?.connectionPool?.evictAll() }
         // Shut down dedicated Dispatchers owned by oldBase, oldStreaming, and oldDownload so their
         // idle worker thread pools exit cleanly once active calls drain (prevents thread leaks).
-        // Singleton clients (CloudflareAiClient, CloudSubtitleRepository) supply their own Dispatcher().
+        // Callers like AppUpdater resolve client(60L) per attempt so retired dispatchers aren't reused.
         runCatching { oldStreaming?.dispatcher?.executorService?.shutdown() }
         runCatching { oldDownload?.dispatcher?.executorService?.shutdown() }
         runCatching { oldBase?.dispatcher?.executorService?.shutdown() }

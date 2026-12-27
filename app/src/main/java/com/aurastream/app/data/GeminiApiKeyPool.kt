@@ -2177,138 +2177,157 @@ object GeminiApiKeyPool {
             return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
         }
 
+        val previousHealth = synchronized(stateLock) {
+            runtimeHealth[record.id]?.takeIf { it.status != ApiKeyHealthStatus.TESTING }
+        }
         updateKeyHealth(record.id) {
             it.copy(status = ApiKeyHealthStatus.TESTING, lastError = null)
         }
 
-        if (record.resolvedProvider() == AiKeyProvider.GROQ) {
-            val startMs = System.currentTimeMillis()
-            val res = try {
-                withTimeout(LIVE_TEST_TIMEOUT_MS) {
-                    val override = testHttpExecutorOverride
-                    if (override != null) {
-                        override(plainKey, GROQ_WHISPER_MODEL, true)
-                    } else {
-                        executeGroqLivePingRest(plainKey)
+        var completedProbe = false
+        try {
+            if (record.resolvedProvider() == AiKeyProvider.GROQ) {
+                val startMs = System.currentTimeMillis()
+                val res = try {
+                    withTimeout(LIVE_TEST_TIMEOUT_MS) {
+                        val override = testHttpExecutorOverride
+                        if (override != null) {
+                            override(plainKey, GROQ_WHISPER_MODEL, true)
+                        } else {
+                            executeGroqLivePingRest(plainKey)
+                        }
+                    }
+                } catch (ce: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    RestCallResult(408, "", "Groq live test timed out", System.currentTimeMillis() - startMs, ce)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
+                }
+
+                if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                    val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            status = ApiKeyHealthStatus.ACTIVE,
+                            lastLatencyMs = latency,
+                            lastModel = GROQ_WHISPER_MODEL,
+                            lastError = null,
+                            cooldownUntilMs = 0L
+                        )
+                    }
+                } else {
+                    val (status, msg) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
+                    val isClientTimeoutOrNet = res.httpCode == 408 || res.httpCode == 0
+                    val displayMsg = if (res.httpCode == 408) "Timed out — check connection and tap Test again" else msg
+                    val cooldownDurationMs = if (isClientTimeoutOrNet) 0L else resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
+                    val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            status = status,
+                            lastLatencyMs = res.latencyMs.takeIf { l -> l > 0L },
+                            lastModel = GROQ_WHISPER_MODEL,
+                            lastError = displayMsg,
+                            cooldownUntilMs = cooldownUntil
+                        )
                     }
                 }
-            } catch (ce: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                RestCallResult(408, "", "Groq live test timed out", System.currentTimeMillis() - startMs, ce)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
+                completedProbe = true
+                return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
             }
 
-            if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
-                val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
-                updateKeyHealth(record.id) {
-                    it.copy(
-                        status = ApiKeyHealthStatus.ACTIVE,
-                        lastLatencyMs = latency,
-                        lastModel = GROQ_WHISPER_MODEL,
-                        lastError = null,
-                        cooldownUntilMs = 0L
-                    )
+            // Gemini live probe: start with fastest lightweight model, fall through on 404 or one transient timeout/5xx
+            var lastResult: RestCallResult? = null
+            var testedModel = ""
+            var transientFallbackAttempts = 0
+            for (spec in LIVE_TEST_MODEL_CASCADE) {
+                currentCoroutineContext().ensureActive()
+                testedModel = spec.modelName
+                val startMs = System.currentTimeMillis()
+                val res = try {
+                    withTimeout(LIVE_TEST_TIMEOUT_MS) {
+                        val override = testHttpExecutorOverride
+                        if (override != null) {
+                            override(plainKey, spec.modelName, true)
+                        } else {
+                            executeLivePingRest(plainKey, spec)
+                        }
+                    }
+                } catch (ce: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    RestCallResult(408, "", "Live test timed out", System.currentTimeMillis() - startMs, ce)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
                 }
-            } else {
-                val (status, msg) = classifyHttpFailure(res.httpCode, res.errorBody, res.retryAfterMs)
-                val isClientTimeoutOrNet = res.httpCode == 408 || res.httpCode == 0
-                val displayMsg = if (res.httpCode == 408) "Timed out — check connection and tap Test again" else msg
-                val cooldownDurationMs = if (isClientTimeoutOrNet) 0L else resolveCooldownDurationMs(status, res.errorBody, res.retryAfterMs)
+                lastResult = res
+
+                if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                    val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            status = ApiKeyHealthStatus.ACTIVE,
+                            lastLatencyMs = latency,
+                            lastModel = spec.modelName,
+                            lastError = null,
+                            cooldownUntilMs = 0L
+                        )
+                    }
+                    completedProbe = true
+                    return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
+                }
+
+                if (isModelNotFound(res.httpCode, res.errorBody)) {
+                    continue
+                }
+                val isTransientModelBlip = res.httpCode == 408 || res.httpCode == 500 || res.httpCode == 502 || res.httpCode == 503 || res.httpCode == 504
+                if (isTransientModelBlip && transientFallbackAttempts < 1) {
+                    transientFallbackAttempts++
+                    continue
+                }
+                break
+            }
+
+            val finalRes = lastResult
+            if (finalRes != null) {
+                val (status, msg) = classifyHttpFailure(finalRes.httpCode, finalRes.errorBody, finalRes.retryAfterMs)
+                val isClientTimeoutOrNet = finalRes.httpCode == 408 || finalRes.httpCode == 0
+                val displayMsg = if (finalRes.httpCode == 408) {
+                    "Timed out — check connection and tap Test again"
+                } else {
+                    msg
+                }
+                val cooldownDurationMs = if (isClientTimeoutOrNet) {
+                    0L
+                } else {
+                    resolveCooldownDurationMs(status, finalRes.errorBody, finalRes.retryAfterMs)
+                }
                 val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
                 updateKeyHealth(record.id) {
                     it.copy(
                         status = status,
-                        lastLatencyMs = res.latencyMs.takeIf { l -> l > 0L },
-                        lastModel = GROQ_WHISPER_MODEL,
+                        lastLatencyMs = finalRes.latencyMs.takeIf { l -> l > 0L },
+                        lastModel = testedModel,
                         lastError = displayMsg,
                         cooldownUntilMs = cooldownUntil
                     )
                 }
             }
-            return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
-        }
-
-        // Gemini live probe: start with fastest lightweight model, fall through on 404 or one transient timeout/5xx
-        var lastResult: RestCallResult? = null
-        var testedModel = ""
-        var transientFallbackAttempts = 0
-        for (spec in LIVE_TEST_MODEL_CASCADE) {
-            currentCoroutineContext().ensureActive()
-            testedModel = spec.modelName
-            val startMs = System.currentTimeMillis()
-            val res = try {
-                withTimeout(LIVE_TEST_TIMEOUT_MS) {
-                    val override = testHttpExecutorOverride
-                    if (override != null) {
-                        override(plainKey, spec.modelName, true)
+            completedProbe = true
+            _stateFlow.value.keys.firstOrNull { it.id == keyId }
+        } finally {
+            if (!completedProbe) {
+                updateKeyHealth(record.id) { current ->
+                    if (current.status == ApiKeyHealthStatus.TESTING) {
+                        previousHealth ?: RuntimeKeyHealth(status = ApiKeyHealthStatus.UNTESTED)
                     } else {
-                        executeLivePingRest(plainKey, spec)
+                        current
                     }
                 }
-            } catch (ce: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                RestCallResult(408, "", "Live test timed out", System.currentTimeMillis() - startMs, ce)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
-            }
-            lastResult = res
-
-            if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
-                val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
-                updateKeyHealth(record.id) {
-                    it.copy(
-                        status = ApiKeyHealthStatus.ACTIVE,
-                        lastLatencyMs = latency,
-                        lastModel = spec.modelName,
-                        lastError = null,
-                        cooldownUntilMs = 0L
-                    )
-                }
-                return@withContext _stateFlow.value.keys.firstOrNull { it.id == keyId }
-            }
-
-            if (isModelNotFound(res.httpCode, res.errorBody)) {
-                continue
-            }
-            val isTransientModelBlip = res.httpCode == 408 || res.httpCode == 500 || res.httpCode == 502 || res.httpCode == 503 || res.httpCode == 504
-            if (isTransientModelBlip && transientFallbackAttempts < 1) {
-                transientFallbackAttempts++
-                continue
-            }
-            break
-        }
-
-        val finalRes = lastResult
-        if (finalRes != null) {
-            val (status, msg) = classifyHttpFailure(finalRes.httpCode, finalRes.errorBody, finalRes.retryAfterMs)
-            val isClientTimeoutOrNet = finalRes.httpCode == 408 || finalRes.httpCode == 0
-            val displayMsg = if (finalRes.httpCode == 408) {
-                "Timed out — check connection and tap Test again"
-            } else {
-                msg
-            }
-            val cooldownDurationMs = if (isClientTimeoutOrNet) {
-                0L
-            } else {
-                resolveCooldownDurationMs(status, finalRes.errorBody, finalRes.retryAfterMs)
-            }
-            val cooldownUntil = if (cooldownDurationMs > 0L) System.currentTimeMillis() + cooldownDurationMs else 0L
-            updateKeyHealth(record.id) {
-                it.copy(
-                    status = status,
-                    lastLatencyMs = finalRes.latencyMs.takeIf { l -> l > 0L },
-                    lastModel = testedModel,
-                    lastError = displayMsg,
-                    cooldownUntilMs = cooldownUntil
-                )
             }
         }
-        _stateFlow.value.keys.firstOrNull { it.id == keyId }
     }
 
     /**
@@ -2344,6 +2363,7 @@ object GeminiApiKeyPool {
             return@withContext
         }
         if (targetIds.isEmpty()) return@withContext
+        var completedNormally = false
         try {
             val sem = Semaphore(4)
             coroutineScope {
@@ -2355,6 +2375,7 @@ object GeminiApiKeyPool {
                     }
                 }.awaitAll()
             }
+            completedNormally = true
         } finally {
             val batchToComplete = synchronized(stateLock) {
                 testingAllInProgress = false
@@ -2365,7 +2386,11 @@ object GeminiApiKeyPool {
                 publishSnapshotLocked()
                 done
             }
-            batchToComplete?.complete(Unit)
+            if (completedNormally) {
+                batchToComplete?.complete(Unit)
+            } else {
+                batchToComplete?.cancel(CancellationException("API key live-test batch did not complete"))
+            }
         }
     }
 

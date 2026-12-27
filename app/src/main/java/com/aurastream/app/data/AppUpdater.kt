@@ -945,7 +945,6 @@ object AppUpdater {
 
         val maxAttemptsPerUrl = 3
         var lastError: Throwable? = null
-        val downloadClient = client(60L)
 
         for ((urlIdx, activeDownloadUrl) in mirrorUrls.withIndex()) {
             if (urlIdx > 0) {
@@ -959,6 +958,7 @@ object AppUpdater {
 
             while (attempt < maxAttemptsPerUrl) {
                 currentCoroutineContext().ensureActive()
+                val downloadClient = client(60L)
                 var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
                 val activePartSig = "$activeDownloadUrl|${update.sizeBytes}|$expectedSha"
                 if (existingBytes == 0L && !tempMetaFile.exists()) {
@@ -979,23 +979,33 @@ object AppUpdater {
                 try {
                     val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
                         cont.invokeOnCancellation { call.cancel() }
-                        call.enqueue(object : okhttp3.Callback {
-                            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                                if (cont.isActive) {
-                                    cont.resumeWith(Result.failure(e))
-                                }
-                            }
-
-                            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
-                                if (cont.isActive) {
-                                    cont.resume(response) { _, value, _ ->
-                                        runCatching { value.close() }
+                        try {
+                            call.enqueue(object : okhttp3.Callback {
+                                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                                    if (cont.isActive) {
+                                        cont.resumeWith(Result.failure(e))
                                     }
-                                } else {
-                                    runCatching { response.close() }
                                 }
+
+                                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                                    if (cont.isActive) {
+                                        cont.resume(response) { _, value, _ ->
+                                            runCatching { value.close() }
+                                        }
+                                    } else {
+                                        runCatching { response.close() }
+                                    }
+                                }
+                            })
+                        } catch (re: java.util.concurrent.RejectedExecutionException) {
+                            if (cont.isActive) {
+                                cont.resumeWith(
+                                    Result.failure(
+                                        java.io.IOException("HTTP dispatcher recycled during download attempt", re)
+                                    )
+                                )
                             }
-                        })
+                        }
                     }
                     val callerJob = currentCoroutineContext()[Job]
                     bodyCancelWatcher = callerJob?.let { parentJob ->

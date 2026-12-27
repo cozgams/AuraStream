@@ -950,6 +950,106 @@ class CcAccuracyAndSyncTest {
     }
 
     @Test
+    fun cancelledKeyProbeRestoresStatusAndCancelsCoalescedTestAllKeysCallers() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        GeminiApiKeyPool.resetForTesting(context)
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+            GeminiApiKeyPool.initialize(context)
+            GeminiApiKeyPool.addKeys(context, "AIzaTestCancelProbeKey0001", "CancelKey")
+            val keyId = GeminiApiKeyPool.stateFlow.value.keys.single().id
+
+            val probeEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                probeEntered.complete(Unit)
+                kotlinx.coroutines.delay(60_000L)
+                GeminiApiKeyPool.RestCallResult(httpCode = 200, responseText = "OK", latencyMs = 10L)
+            }
+
+            // 1. Single-key cancel restores UNTESTED instead of leaving TESTING stuck
+            val singleJob = launch(kotlinx.coroutines.Dispatchers.Default) {
+                GeminiApiKeyPool.testSingleKey(keyId)
+            }
+            probeEntered.await()
+            singleJob.cancel()
+            singleJob.join()
+            assertEquals(
+                com.aurastream.app.data.ApiKeyHealthStatus.UNTESTED,
+                GeminiApiKeyPool.stateFlow.value.keys.single().status
+            )
+
+            // 2. Cancelling owner of testAllKeys() must NOT complete coalesced waiter normally
+            val batchEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                batchEntered.complete(Unit)
+                delay(60_000L)
+                GeminiApiKeyPool.RestCallResult(httpCode = 200, responseText = "OK", latencyMs = 10L)
+            }
+            val ownerJob = launch(kotlinx.coroutines.Dispatchers.Default) {
+                GeminiApiKeyPool.testAllKeys()
+            }
+            batchEntered.await()
+            val waiterJob = async(kotlinx.coroutines.Dispatchers.Default) {
+                GeminiApiKeyPool.testAllKeys()
+            }
+            delay(50L)
+            ownerJob.cancel()
+            ownerJob.join()
+            var waiterCancelled = false
+            try {
+                waiterJob.await()
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                waiterCancelled = true
+            }
+            assertTrue("Coalesced testAllKeys() waiter must be cancelled when owner aborts", waiterCancelled)
+            assertEquals(
+                com.aurastream.app.data.ApiKeyHealthStatus.UNTESTED,
+                GeminiApiKeyPool.stateFlow.value.keys.single().status
+            )
+        } finally {
+            GeminiApiKeyPool.resetForTesting(context)
+        }
+    }
+
+    @Test
+    fun parseWebVttFiltersWhisperFansubCreditsAndPromptEchoes() {
+        val sampleVtt = """
+            WEBVTT
+            NOTE EngineVersion: 3
+            NOTE Language: Mandarin
+
+            1
+            00:00:01.000 --> 00:00:04.000
+            Subtitles brought to you by the Figaro Cuisine Squad at Viki.
+
+            2
+            00:00:05.000 --> 00:00:08.000
+            Translated by Hua Chenyu English Subs
+
+            3
+            00:00:09.000 --> 00:00:11.500
+            Translated by 中剧独播
+
+            4
+            00:00:12.000 --> 00:00:15.000
+            English closed captions for modern Mandarin short drama dialogue.
+
+            5
+            00:00:16.000 --> 00:00:19.000
+            导演,我洗好了,我来帮你洗好吗? Director, I'm done washing.
+
+            6
+            00:00:20.000 --> 00:00:23.000
+            Wait, don't leave yet!
+        """.trimIndent()
+
+        val (_, cues) = VoiceSubtitleEngine.parseWebVtt(sampleVtt)
+        assertEquals(2, cues.size)
+        assertEquals("Director, I'm done washing.", cues[0].text)
+        assertEquals("Wait, don't leave yet!", cues[1].text)
+    }
+
+    @Test
     fun coverLruCachePromotesHotBitmapRecencyOnFastIndexHit() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prevInterval = com.aurastream.app.data.AesImageDecryptor.lruPromoteIntervalMs

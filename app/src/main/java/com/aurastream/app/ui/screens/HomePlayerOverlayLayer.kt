@@ -710,42 +710,19 @@ internal fun ActivePlayerOverlayLayer(
 
         // Direct-touch English CC overlay: pinch to resize, drag to reposition, double-tap to reset (works in Clean View too)
         if (!isInPipMode && ccEnabled && subtitleTrack != null) {
-            val isClean = cleanViewMode || playbackLocked
-            val activeSubPosMs = if (timelineState.isScrubbing) {
-                timelineState.scrubPreviewSec.toLong() * 1000L
-            } else {
-                timelineState.positionMs
-            }
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val isLandscapeNow = maxWidth > maxHeight
-                InteractiveSubtitleOverlay(
-                    subtitleTrack = subtitleTrack,
-                    activePosMs = activeSubPosMs,
-                    cleanViewMode = isClean,
-                    cinemaShadow = PLAYER_CINEMA_SHADOW,
-                    ccTextScale = ccTextScale,
-                    ccStyle = ccStyle,
-                    ccBgOpacity = ccBgOpacity,
-                    ccPosX = ccPosX,
-                    ccPosY = ccPosY,
-                    bottomDockOffset = bottomDockOffset,
-                    defaultPosX = if (isLandscapeNow) DEFAULT_CC_LANDSCAPE_POS_X else com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X,
-                    defaultPosY = if (isLandscapeNow) DEFAULT_CC_LANDSCAPE_POS_Y else com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
-                    onGestureActiveChanged = { active ->
-                        bridge.isInteractingWithCcState.value = active
-                    },
-                    onCommitTransform = { x, y, scale ->
-                        if (isLandscapeNow) {
-                            viewModel.setCcLandscapeTransform(x, y, scale)
-                        } else {
-                            viewModel.setCcTransform(x, y, scale, persist = true)
-                        }
-                    },
-                    onResetTransform = {
-                        viewModel.resetCcOrientationTransform(isLandscape = isLandscapeNow, showFeedback = false)
-                    }
-                )
-            }
+            ActivePlayerSubtitleLayer(
+                subtitleTrack = subtitleTrack,
+                timelineState = timelineState,
+                cleanViewMode = cleanViewMode || playbackLocked,
+                ccTextScale = ccTextScale,
+                ccStyle = ccStyle,
+                ccBgOpacity = ccBgOpacity,
+                ccPosX = ccPosX,
+                ccPosY = ccPosY,
+                bottomDockOffset = bottomDockOffset,
+                bridge = bridge,
+                viewModel = viewModel
+            )
         }
 
         // Clean Bottom Editorial Metadata (hidden in Clean View & Lock) + Hairline Scrubber (always active)
@@ -956,5 +933,57 @@ internal fun ActivePlayerOverlayLayer(
                 )
             }
         }
+    }
+}
+
+/** Isolates 35ms timeline position reads from the full player overlay tree. */
+@Composable
+private fun ActivePlayerSubtitleLayer(
+    subtitleTrack: EpisodeSubtitleTrack,
+    timelineState: PlaybackTimelineState,
+    cleanViewMode: Boolean,
+    ccTextScale: Float,
+    ccStyle: CcStyle,
+    ccBgOpacity: Float,
+    ccPosX: Float,
+    ccPosY: Float,
+    bottomDockOffset: androidx.compose.ui.unit.Dp,
+    bridge: ActivePlayerBridge,
+    viewModel: AuraViewModel
+) {
+    val activeSubPosMs = if (timelineState.isScrubbing) {
+        timelineState.scrubPreviewSec.toLong() * 1000L
+    } else {
+        timelineState.positionMs
+    }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isLandscapeNow = maxWidth > maxHeight
+        InteractiveSubtitleOverlay(
+            subtitleTrack = subtitleTrack,
+            activePosMs = activeSubPosMs,
+            cleanViewMode = cleanViewMode,
+            cinemaShadow = PLAYER_CINEMA_SHADOW,
+            ccTextScale = ccTextScale,
+            ccStyle = ccStyle,
+            ccBgOpacity = ccBgOpacity,
+            ccPosX = ccPosX,
+            ccPosY = ccPosY,
+            bottomDockOffset = bottomDockOffset,
+            defaultPosX = if (isLandscapeNow) DEFAULT_CC_LANDSCAPE_POS_X else com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X,
+            defaultPosY = if (isLandscapeNow) DEFAULT_CC_LANDSCAPE_POS_Y else com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
+            onGestureActiveChanged = { active ->
+                bridge.isInteractingWithCcState.value = active
+            },
+            onCommitTransform = { x, y, scale ->
+                if (isLandscapeNow) {
+                    viewModel.setCcLandscapeTransform(x, y, scale)
+                } else {
+                    viewModel.setCcTransform(x, y, scale, persist = true)
+                }
+            },
+            onResetTransform = {
+                viewModel.resetCcOrientationTransform(isLandscape = isLandscapeNow, showFeedback = false)
+            }
+        )
     }
 }
