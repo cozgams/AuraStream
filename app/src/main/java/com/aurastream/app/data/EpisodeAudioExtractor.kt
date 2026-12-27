@@ -362,31 +362,44 @@ object EpisodeAudioExtractor {
         // Fast path 1: if the episode is not already fully cached in SimpleCache, stream audio
         // directly via HTTP Range requests so chunk 0 (12s) emits immediately without waiting for
         // a 30-160 MB full MP4 download to finish.
-        var alreadyEmittedFromStream = 0
+        var skipContiguousFromStream = 0
+        var streamEmittedTotal = 0
+        val emittedFromStreamIndices = HashSet<Int>()
+        val deferredStreamDrops = mutableListOf<Pair<String, Int?>>()
         if (!EpisodePrebufferManager.isEpisodeFullyCached(context, streamUrl)) {
             val streamResult = extractFromRemoteMp4Stream(
                 context = context,
                 streamUrl = streamUrl,
                 headers = headers,
-                onExtractionIncomplete = onExtractionIncomplete,
-                onChunkReady = onChunkReady
+                onExtractionIncomplete = { msg, idx -> deferredStreamDrops.add(msg to idx) },
+                onChunkReady = { chunk ->
+                    emittedFromStreamIndices.add(chunk.index)
+                    onChunkReady(chunk)
+                }
             )
-            if (streamResult.isComplete()) {
-                return streamResult.emittedCount
+            while (skipContiguousFromStream in emittedFromStreamIndices) {
+                skipContiguousFromStream++
             }
-            alreadyEmittedFromStream = streamResult.emittedCount
-            if (alreadyEmittedFromStream > 0) {
+            streamEmittedTotal = streamResult.emittedCount
+            if (streamResult.isComplete()) {
+                for ((msg, idx) in deferredStreamDrops) {
+                    onExtractionIncomplete?.invoke(msg, idx)
+                }
+                return streamEmittedTotal
+            }
+            if (streamEmittedTotal > 0) {
                 Log.w(
                     TAG,
-                    "Direct HTTP MP4 stream stopped early after $alreadyEmittedFromStream chunk(s) " +
-                        "(${streamResult.lastSampleTimeMs}ms / ${streamResult.expectedDurationMs}ms); " +
-                        "resuming remaining chunks from cached/local copy"
+                    "Direct HTTP MP4 stream stopped early after $streamEmittedTotal chunk(s) " +
+                        "(contiguous=$skipContiguousFromStream, ${streamResult.lastSampleTimeMs}ms / " +
+                        "${streamResult.expectedDurationMs}ms); resuming remaining chunks from cached/local copy"
                 )
             }
         }
 
         // Fast path 2 / fallback: read from SimpleCache (instant when cached) or copy to temp file,
-        // skipping chunks already emitted cleanly during Fast Path 1 so zero captions are lost or duplicated.
+        // skipping only contiguous chunks already emitted cleanly during Fast Path 1 so zero captions
+        // are lost (even after a dropped chunk) or duplicated.
         val tempDir = File(context.applicationContext.cacheDir, AUDIO_TMP_DIR_NAME).apply { mkdirs() }
         val tempVideo = File(tempDir, "ep_${System.nanoTime()}.mp4")
         try {
@@ -397,22 +410,36 @@ object EpisodeAudioExtractor {
                 destFile = tempVideo
             )
             if (!copied || !tempVideo.exists() || tempVideo.length() < 4096L) {
-                if (alreadyEmittedFromStream > 0) {
+                for ((msg, idx) in deferredStreamDrops) {
+                    onExtractionIncomplete?.invoke(msg, idx)
+                }
+                if (streamEmittedTotal > 0) {
                     onExtractionIncomplete?.invoke(
-                        "Online MP4 stream interrupted after $alreadyEmittedFromStream chunk(s)",
-                        alreadyEmittedFromStream
+                        "Online MP4 stream interrupted after $streamEmittedTotal chunk(s)",
+                        streamEmittedTotal
                     )
                 }
-                return alreadyEmittedFromStream
+                return streamEmittedTotal
             }
+            val recoveredLocalIndices = HashSet<Int>()
             val localResult = extractFromLocalMp4FileDetailed(
                 context = context,
                 mp4File = tempVideo,
-                skipBeforeChunkIndex = alreadyEmittedFromStream,
+                skipBeforeChunkIndex = skipContiguousFromStream,
                 onExtractionIncomplete = onExtractionIncomplete,
-                onChunkReady = onChunkReady
+                onChunkReady = { chunk ->
+                    if (emittedFromStreamIndices.add(chunk.index)) {
+                        recoveredLocalIndices.add(chunk.index)
+                        onChunkReady(chunk)
+                    }
+                }
             )
-            val totalEmitted = alreadyEmittedFromStream + localResult.emittedCount
+            for ((msg, idx) in deferredStreamDrops) {
+                if (idx == null || idx !in recoveredLocalIndices) {
+                    onExtractionIncomplete?.invoke(msg, idx)
+                }
+            }
+            val totalEmitted = streamEmittedTotal + recoveredLocalIndices.size
             if (totalEmitted > 0 && !localResult.isComplete()) {
                 onExtractionIncomplete?.invoke(
                     "MP4 audio extraction ended early (${localResult.lastSampleTimeMs}ms / ${localResult.expectedDurationMs}ms)",
@@ -882,12 +909,17 @@ object EpisodeAudioExtractor {
                             chunkFile = null
                             if (emitted == 0) {
                                 Log.w(TAG, "MediaMuxer rejected container audio ($sourceAudioMime); decoding directly via MediaCodec: ${muxErr?.message}")
+                                val rewindRawPtsUs = (basePtsOffsetUs.coerceAtLeast(0L) + chunkStartUs.coerceAtLeast(0L))
+                                runCatching {
+                                    extractor.seekTo(rewindRawPtsUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                                }
                                 val directEmitted = extractChunksDirectlyViaCodec(
                                     extractor = extractor,
                                     audioFormat = audioFormat,
                                     basePtsOffsetUs = basePtsOffsetUs,
-                                    firstSampleTimeUs = sampleTimeUs,
+                                    firstSampleTimeUs = chunkStartUs.coerceAtLeast(0L),
                                     skipBeforeChunkIndex = skipBeforeChunkIndex,
+                                    initialChunkIdx = chunkIdx,
                                     useSinglePass = useSinglePass,
                                     singlePassLimitMs = singlePassLimitMs,
                                     firstLongChunkMs = firstLongChunkMs,
@@ -2581,6 +2613,7 @@ object EpisodeAudioExtractor {
         basePtsOffsetUs: Long,
         firstSampleTimeUs: Long,
         skipBeforeChunkIndex: Int,
+        initialChunkIdx: Int = 0,
         useSinglePass: Boolean,
         singlePassLimitMs: Long,
         firstLongChunkMs: Long,
@@ -2628,7 +2661,7 @@ object EpisodeAudioExtractor {
             var pcmEncoding = runCatching { audioFormat.getInteger(MediaFormat.KEY_PCM_ENCODING) }
                 .getOrDefault(AudioFormat.ENCODING_PCM_16BIT)
 
-            var chunkIdx = 0
+            var chunkIdx = initialChunkIdx
             var chunkLogicalStartUs = firstSampleTimeUs.coerceAtLeast(0L)
             var chunkLastUs = chunkLogicalStartUs
             var downsampler = StreamingPcmMonoDownsampler(targetSampleRateHz = 16_000)

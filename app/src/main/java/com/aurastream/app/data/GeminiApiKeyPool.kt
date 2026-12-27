@@ -1255,6 +1255,7 @@ object GeminiApiKeyPool {
         transform: (RuntimeKeyHealth) -> RuntimeKeyHealth
     ) {
         synchronized(stateLock) {
+            if (cachedRecords.none { it.id == keyId }) return
             val current = runtimeHealth[keyId] ?: RuntimeKeyHealth()
             val updated = transform(current)
             runtimeHealth[keyId] = updated

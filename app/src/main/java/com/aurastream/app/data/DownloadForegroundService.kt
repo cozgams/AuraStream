@@ -307,6 +307,13 @@ class DownloadForegroundService : Service() {
                 val parallelCcCount = intent?.getIntExtra(EXTRA_PARALLEL_CC_COUNT, 0)?.coerceAtLeast(0) ?: 0
 
                 ensureChannel(this)
+                val intentGeneration = intent?.getLongExtra(EXTRA_SYNC_GENERATION, -1L) ?: -1L
+                val shouldAbortStaleEmptyIntent = synchronized(stateLock) {
+                    intentGeneration >= 0L &&
+                        intentGeneration < syncGeneration &&
+                        lastActiveCount <= 0 &&
+                        parallelCcActiveCount <= 0
+                }
                 val fallbackNotification = buildNotification(
                     context = this,
                     title = title,
@@ -319,7 +326,18 @@ class DownloadForegroundService : Service() {
                     ccOnlyMode = ccOnlyMode,
                     parallelCcCount = parallelCcCount
                 )
-                val intentGeneration = intent?.getLongExtra(EXTRA_SYNC_GENERATION, -1L) ?: -1L
+                if (shouldAbortStaleEmptyIntent) {
+                    promoteForegroundCompat(fallbackNotification)
+                    synchronized(stateLock) {
+                        isServiceRunning = false
+                        pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
+                    }
+                    releaseLocks()
+                    stopForegroundCompat()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 val effectivePlan = synchronized(stateLock) {
                     val isStaleSyncIntent = intentGeneration >= 0L &&
                         intentGeneration < syncGeneration &&
@@ -1074,11 +1092,23 @@ class DownloadForegroundService : Service() {
                 when (syncMode) {
                     1 -> {
                         val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                        mgr?.notify(NOTIFICATION_ID, notification)
+                        synchronized(stateLock) {
+                            if (intentSyncGeneration == syncGeneration) {
+                                mgr?.notify(NOTIFICATION_ID, notification)
+                            }
+                        }
                     }
                     2 -> {
                         val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                        mgr?.notify(NOTIFICATION_ID, notification)
+                        val isCurrentBeforeNotify = synchronized(stateLock) {
+                            if (intentSyncGeneration == syncGeneration) {
+                                mgr?.notify(NOTIFICATION_ID, notification)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (!isCurrentBeforeNotify) return
                         val syncLockIntent = Intent(appCtx, DownloadForegroundService::class.java).apply {
                             action = ACTION_UPDATE
                             putExtra(EXTRA_TITLE, notifTitle)

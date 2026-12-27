@@ -358,6 +358,7 @@ object AuraApiClient {
                 .connectTimeout(safeTimeoutSec, TimeUnit.SECONDS)
                 .readTimeout(safeTimeoutSec, TimeUnit.SECONDS)
                 .writeTimeout(safeTimeoutSec, TimeUnit.SECONDS)
+                .callTimeout(safeTimeoutSec + 10L, TimeUnit.SECONDS)
                 .build()
                 .also { timeoutClients[safeTimeoutSec] = it }
         }
@@ -554,6 +555,7 @@ object AuraApiClient {
         runCatching { oldBase?.connectionPool?.evictAll() }
         // Shut down dedicated Dispatchers owned by oldBase, oldStreaming, and oldDownload so their
         // idle worker thread pools exit cleanly once active calls drain (prevents thread leaks).
+        // Singleton clients (CloudflareAiClient, CloudSubtitleRepository) supply their own Dispatcher().
         runCatching { oldStreaming?.dispatcher?.executorService?.shutdown() }
         runCatching { oldDownload?.dispatcher?.executorService?.shutdown() }
         runCatching { oldBase?.dispatcher?.executorService?.shutdown() }
@@ -850,8 +852,13 @@ object AuraApiClient {
                     val lastStatus = intArrayOf(0)
                     val result = if (preferDx150) {
                         tryDx150Call(client, base, method, path, bodyJson)
-                            ?: tryDirectCall(client, base, method, path, bodyJson, lastStatus)
-                            ?: tryEdgeIfEnabled(base, lastStatus)
+                            ?: run {
+                                val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus)
+                                if (directRes == null && lastStatus[0] == 400) {
+                                    deterministicBadRequest = true
+                                }
+                                directRes ?: tryEdgeIfEnabled(base, lastStatus)
+                            }
                     } else {
                         val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus)
                         if (directRes != null) {
@@ -1774,7 +1781,7 @@ object AuraApiClient {
                 return try {
                     call.execute().use { resp ->
                         val code = resp.code
-                        val body = resp.body?.string().orEmpty()
+                        val body = resp.peekBody(512L * 1024L).string()
                         val validJson = parseEnvelopeData(body) != null
                         val ok = resp.isSuccessful && validJson
                         val err = if (ok) null else if (!resp.isSuccessful) "HTTP $code" else "Non-JSON response"

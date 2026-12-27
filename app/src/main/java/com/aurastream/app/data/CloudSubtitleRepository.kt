@@ -106,6 +106,10 @@ object CloudSubtitleRepository {
     private val r2HttpClient: OkHttpClient by lazy {
         AuraApiClient.buildHttpClient(timeoutSec = 6L)
             .newBuilder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 6
+            })
             .pingInterval(0L, TimeUnit.SECONDS)
             .callTimeout(8L, TimeUnit.SECONDS)
             .build()
