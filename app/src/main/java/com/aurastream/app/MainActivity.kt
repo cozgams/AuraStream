@@ -445,6 +445,9 @@ fun AuraStreamRoot() {
                                         val keysToMigrate = withContext(Dispatchers.IO) {
                                             GeminiApiKeyPool.exportKeysForCloudSync()
                                         }
+                                        // Flush debounced vault edits and stop outgoing workers before merging
+                                        // and switching key(currentLocal.accountKey) to the Google session.
+                                        vm.prepareForSignOut()
                                         val googleSession = accountStore.signInGoogleAccount(
                                             uid = outcome.identity.uid,
                                             email = outcome.identity.email,
@@ -868,8 +871,8 @@ fun AuraStreamApp(
                             val involvesVideoPlayer =
                                 targetState.first.startsWith("sub:context:") ||
                                     initialState.first.startsWith("sub:context:") ||
-                                    targetState.first == "sub:cc_editor" ||
-                                    initialState.first == "sub:cc_editor" ||
+                                    targetState.first.startsWith("sub:cc_editor:") ||
+                                    initialState.first.startsWith("sub:cc_editor:") ||
                                     targetState.first == "tab:HOME" ||
                                     initialState.first == "tab:HOME"
                             when {

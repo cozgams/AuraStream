@@ -1765,7 +1765,7 @@ internal fun DramaPlayerPage(
                                 dragFraction = (dragFraction - overSlop / 480f).coerceIn(0f, 1f)
                                 val targetVol = kotlin.math.round(dragFraction * maxVol).toInt().coerceIn(0, maxVol)
                                 runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
-                                if (targetVol > 0 && pageState.isMuted) {
+                                if (targetVol > 0 && latestIsMuted) {
                                     viewModel.setMuted(false)
                                 }
                                 volumeHudValue = dragFraction
@@ -1787,7 +1787,7 @@ internal fun DramaPlayerPage(
                                         dragFraction = (dragFraction - dy / 480f).coerceIn(0f, 1f)
                                         val targetVol = kotlin.math.round(dragFraction * maxVol).toInt().coerceIn(0, maxVol)
                                         runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
-                                        if (targetVol > 0 && pageState.isMuted) {
+                                        if (targetVol > 0 && latestIsMuted) {
                                             viewModel.setMuted(false)
                                         }
                                         volumeHudValue = dragFraction

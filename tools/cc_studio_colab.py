@@ -650,6 +650,8 @@ def launch_studio(
                 state["lines"].append("[STUDIO] No active job running.")
             render_console()
 
+    btn_stop.on_click(on_stop)
+
     def on_inspect(_btn) -> None:
         doc_id = inspect_id_in.value.strip()
         if not re.match(r"^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$", doc_id):

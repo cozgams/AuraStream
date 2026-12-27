@@ -1050,6 +1050,125 @@ class CcAccuracyAndSyncTest {
     }
 
     @Test
+    fun mergeFromAccountPreservesCustomCollectionsAndBumpsLibraryTimestamp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("merge_coll_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val guestRepo = com.aurastream.app.data.AuraRepository(context = null, prefs = prefs, accountKey = "guest_coll")
+        val googleRepo = com.aurastream.app.data.AuraRepository(context = null, prefs = prefs, accountKey = "google_coll")
+
+        guestRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                favs = setOf(202),
+                customCollections = listOf(
+                    DramaCollection(
+                        id = "shared",
+                        name = "Newer Guest Name",
+                        videoIds = listOf(10, 20),
+                        createdAt = 100L,
+                        updatedAt = 500L
+                    ),
+                    DramaCollection(
+                        id = "guest_only",
+                        name = "Guest List",
+                        videoIds = listOf(30),
+                        createdAt = 200L,
+                        updatedAt = 200L
+                    )
+                ),
+                libraryUpdatedAtMs = 500L
+            )
+        )
+        googleRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                favs = setOf(101),
+                customCollections = listOf(
+                    DramaCollection(
+                        id = "shared",
+                        name = "Old Google Name",
+                        videoIds = listOf(20, 40),
+                        createdAt = 150L,
+                        updatedAt = 300L
+                    )
+                ),
+                libraryUpdatedAtMs = 1_000L
+            )
+        )
+
+        val merged = googleRepo.mergeFromAccount("guest_coll")
+        assertNotNull(merged)
+        assertEquals(2, merged!!.customCollections.size)
+        val shared = merged.customCollections.first { it.id == "shared" }
+        assertEquals("Newer Guest Name", shared.name)
+        assertEquals(setOf(10, 20, 40), shared.videoIds.toSet())
+        assertEquals(100L, shared.createdAt)
+        assertTrue(merged.customCollections.any { it.id == "guest_only" && it.videoIds == listOf(30) })
+        assertTrue(
+            "Merged libraryUpdatedAtMs must advance strictly past existing cloud timestamp",
+            merged.libraryUpdatedAtMs > 1_000L
+        )
+    }
+
+    @Test
+    fun selectEpisodeAutoDeleteUsesResolvedActiveEpisodeNotEpisodeOne() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(ctx.cacheDir, "test_auto_delete_active_ep_${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        try {
+            val ep1File = File(tempDir, "ep1.mp4").apply { writeBytes(ByteArray(2048) { 0x11 }) }
+            val ep5File = File(tempDir, "ep5.mp4").apply { writeBytes(ByteArray(2048) { 0x55 }) }
+            val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "auto_del_ep5_${System.nanoTime()}")
+            repo.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(
+                    autoDeleteWatched = true,
+                    history = listOf(
+                        com.aurastream.app.data.WatchProgress(
+                            id = 919,
+                            ep = 5,
+                            t = 120,
+                            dur = 120,
+                            at = System.currentTimeMillis(),
+                            title = "Resume Drama",
+                            cover = ""
+                        )
+                    ),
+                    offlineEpisodes = listOf(
+                        com.aurastream.app.data.OfflineEpisode(
+                            videoId = 919,
+                            epNum = 1,
+                            title = "Resume Drama",
+                            epTitle = "EP 1",
+                            cover = "",
+                            videoUrl = "file://${ep1File.absolutePath}",
+                            sizeBytes = ep1File.length()
+                        ),
+                        com.aurastream.app.data.OfflineEpisode(
+                            videoId = 919,
+                            epNum = 5,
+                            title = "Resume Drama",
+                            epTitle = "EP 5",
+                            cover = "",
+                            videoUrl = "file://${ep5File.absolutePath}",
+                            sizeBytes = ep5File.length()
+                        )
+                    )
+                )
+            )
+            val vm = com.aurastream.app.ui.AuraViewModel(repo)
+            assertEquals(5, vm.getActiveEpisode(919))
+            vm.selectEpisode(
+                com.aurastream.app.data.VideoCard(id = 919, title = "Resume Drama", cover = "", episodeCount = 10),
+                epNum = 6,
+                completedPreviousEp = true
+            )
+            assertTrue("EP 1 must NOT be deleted when finishing resumed EP 5", vm.uiState.value.offlineEpisodes.any { it.videoId == 919 && it.epNum == 1 })
+            assertFalse("Completed EP 5 must be deleted when autoDeleteWatched is enabled", vm.uiState.value.offlineEpisodes.any { it.videoId == 919 && it.epNum == 5 })
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun coverLruCachePromotesHotBitmapRecencyOnFastIndexHit() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prevInterval = com.aurastream.app.data.AesImageDecryptor.lruPromoteIntervalMs

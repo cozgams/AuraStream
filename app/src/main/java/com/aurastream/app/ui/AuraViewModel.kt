@@ -852,11 +852,28 @@ class AuraViewModel(
         cloudLibraryJob = null
         cloudLibraryUploadJob?.cancel()
         cloudLibraryUploadJob = null
+        localCcBackfillJob?.cancel()
+        localCcBackfillJob = null
+        downloadWatchdogJob?.cancel()
+        downloadWatchdogJob = null
+        localSaveJob?.cancel()
+        localSaveJob = null
+        lastWorkerProgressMs.clear()
+        val jobsToCancel = synchronized(downloadSchedulerLock) {
+            downloadJobs.values.toList().also { downloadJobs.clear() }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        retryWakeJobs.values.forEach { it.cancel() }
+        retryWakeJobs.clear()
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
         activeFirebaseUid = null
         cloudSyncRepo = null
+        AuraApiClient.isLivePlaybackActive = false
+        runCatching { WifiTurboController.release() }
+        hasActiveOrQueuedDownloads.set(false)
+        runCatching { repository.syncDownloadNotification(emptyMap()) }
         _uiState.update { it.copy(isCloudSyncActive = false) }
         runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
     }
@@ -893,9 +910,11 @@ class AuraViewModel(
         lastWorkerProgressMs.clear()
         localSaveJob?.cancel()
         localSaveJob = null
-        runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
-        AuraApiClient.isLivePlaybackActive = false
-        runCatching { WifiTurboController.release() }
+        if (!isSigningOutForClear) {
+            runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
+            AuraApiClient.isLivePlaybackActive = false
+            runCatching { WifiTurboController.release() }
+        }
         val jobsToCancel = synchronized(downloadSchedulerLock) {
             downloadJobs.values.toList().also { downloadJobs.clear() }
         }
@@ -937,11 +956,13 @@ class AuraViewModel(
                 history = snap.history
             )
         }
-        if (handedOff) {
-            hasActiveOrQueuedDownloads.set(true)
-        } else {
-            hasActiveOrQueuedDownloads.set(false)
-            runCatching { repository.syncDownloadNotification(emptyMap()) }
+        if (!isSigningOutForClear) {
+            if (handedOff) {
+                hasActiveOrQueuedDownloads.set(true)
+            } else {
+                hasActiveOrQueuedDownloads.set(false)
+                runCatching { repository.syncDownloadNotification(emptyMap()) }
+            }
         }
         sleepTimerJob?.cancel()
         toastJob?.cancel()
@@ -2951,7 +2972,7 @@ class AuraViewModel(
     }
 
     fun selectEpisode(video: VideoCard, epNum: Int, completedPreviousEp: Boolean = false) {
-        val prevActiveEp = _uiState.value.activeEpisodeByVideo[video.id] ?: 1
+        val prevActiveEp = getActiveEpisode(video.id)
         val detail = _uiState.value.detailCache[video.id]
         val detailTotal = maxOf(detail?.episodeCount ?: 0, detail?.episodes?.size ?: 0)
         val knownTotal = _uiState.value.knownVideos[video.id]?.episodeCount ?: 0

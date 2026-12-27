@@ -43,6 +43,41 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+_FFMPEG_BIN: Optional[str] = None
+
+
+def resolve_ffmpeg_bin() -> str:
+    """Resolve a working ffmpeg binary even under minimal non-interactive SSH PATH."""
+    global _FFMPEG_BIN
+    if _FFMPEG_BIN and os.path.isfile(_FFMPEG_BIN) and os.access(_FFMPEG_BIN, os.X_OK):
+        return _FFMPEG_BIN
+    candidates: List[str] = []
+    env_bin = os.environ.get("FFMPEG_BIN", "").strip()
+    if env_bin:
+        candidates.append(env_bin)
+    which_bin = shutil.which("ffmpeg")
+    if which_bin:
+        candidates.append(which_bin)
+    candidates.extend([
+        str(Path.home() / ".local" / "bin" / "ffmpeg"),
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ])
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            _FFMPEG_BIN = cand
+            return cand
+    try:
+        import imageio_ffmpeg
+
+        img_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        if img_bin and os.path.isfile(img_bin) and os.access(img_bin, os.X_OK):
+            _FFMPEG_BIN = img_bin
+            return img_bin
+    except Exception:
+        pass
+    return ""
+
 _CDN_HOST_LOCK = threading.Lock()
 _CDN_HOST_FAILURES: Dict[str, Tuple[int, float]] = {}  # host -> (consecutive_fails, cooldown_until)
 _CDN_FAIL_THRESHOLD = 4
@@ -645,29 +680,31 @@ def _candidate_upstream_bases(primary_base: str) -> List[str]:
 
 
 def resolve_stream_candidates(base: str, video_id: int, ep_num: int) -> Tuple[List[str], Dict[str, str]]:
+    fallback_cooled: Optional[Tuple[List[str], Dict[str, str]]] = None
     for b_cand in _candidate_upstream_bases(base):
-        try:
-            res = http_json(
-                f"{b_cand}/api/videos/{video_id}/episodes/{ep_num}/playback",
-                method="POST",
-                body=b"{}",
-                headers={"Content-Type": "application/json"},
-                timeout=15,
-            )
-            urls, headers = _parse_playback_payload_candidates(res, b_cand)
-            if urls:
-                return urls, headers
-        except Exception:
-            pass
+        for ep_mode in ("playback", "play"):
+            try:
+                if ep_mode == "playback":
+                    res = http_json(
+                        f"{b_cand}/api/videos/{video_id}/episodes/{ep_num}/playback",
+                        method="POST",
+                        body=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        timeout=15,
+                    )
+                else:
+                    res = http_json(f"{b_cand}/api/videos/{video_id}/play?ep={ep_num}", timeout=15)
+                urls, headers = _parse_playback_payload_candidates(res, b_cand)
+                if urls:
+                    if any(not _cdn_host_in_cooldown(u) for u in urls):
+                        return urls, headers
+                    if fallback_cooled is None:
+                        fallback_cooled = (urls, headers)
+            except Exception:
+                pass
 
-        try:
-            res = http_json(f"{b_cand}/api/videos/{video_id}/play?ep={ep_num}", timeout=15)
-            urls, headers = _parse_playback_payload_candidates(res, b_cand)
-            if urls:
-                return urls, headers
-        except Exception:
-            pass
-
+    if fallback_cooled is not None:
+        return fallback_cooled
     print(f"[WARN] {video_id}_{ep_num}: stream URL unavailable")
     return [], {}
 
@@ -822,8 +859,11 @@ def probe_drama_has_english_sub(
             if stop_event is not None and stop_event.is_set():
                 return None
             img_path = os.path.join(tmp, f"p{idx}.png")
+            ffmpeg_bin = resolve_ffmpeg_bin()
+            if not ffmpeg_bin:
+                return None
             ff_cmd = [
-                "ffmpeg",
+                ffmpeg_bin,
                 "-y",
                 "-hide_banner",
                 "-loglevel",
@@ -1113,8 +1153,9 @@ def _build_ffmpeg_wav_cmd(
     fast_hls: bool = True,
 ) -> List[str]:
     is_hls = ".m3u8" in media_url.lower()
+    ffmpeg_bin = resolve_ffmpeg_bin() or "ffmpeg"
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -1155,19 +1196,82 @@ def _build_ffmpeg_wav_cmd(
     return cmd
 
 
-def _fetch_binary(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 12) -> bytes:
+def _fetch_binary_with_url(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 12,
+) -> Tuple[bytes, str]:
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         try:
             req = urllib.request.Request(url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                return resp.read(), (resp.geturl() or url)
         except Exception as exc:
             last_exc = exc
             if attempt == 0:
                 time.sleep(0.3)
     raise last_exc if last_exc is not None else RuntimeError("Binary fetch failed")
+
+
+def _fetch_binary(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 12) -> bytes:
+    data, _ = _fetch_binary_with_url(url, headers=headers, timeout=timeout)
+    return data
+
+
+def _select_hls_variant_uri(master_text: str) -> Tuple[Optional[str], bool]:
+    """Select the best audio-friendly playlist URI from an HLS master playlist.
+
+    Returns (uri, handled_ok). When demuxed #EXT-X-MEDIA:TYPE=AUDIO exists without a
+    usable URI, returns (None, False) so callers fall back to streaming ffmpeg.
+    """
+    audio_uris: List[Tuple[bool, str]] = []
+    has_demuxed_audio = False
+    for raw_ln in master_text.splitlines():
+        s = raw_ln.strip()
+        if s.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in s.upper():
+            has_demuxed_audio = True
+            m_uri = re.search(r'URI="([^"]+)"', s)
+            if m_uri:
+                is_default = bool(re.search(r"\bDEFAULT=YES\b", s, re.IGNORECASE))
+                audio_uris.append((is_default, m_uri.group(1)))
+    if has_demuxed_audio:
+        if not audio_uris:
+            return None, False
+        audio_uris.sort(key=lambda item: (not item[0],))
+        return audio_uris[0][1], True
+
+    best_bw: Optional[int] = None
+    best_uri: Optional[str] = None
+    pending_bw = 0
+    for raw_ln in master_text.splitlines():
+        s = raw_ln.strip()
+        if s.startswith("#EXT-X-STREAM-INF"):
+            m_bw = re.search(r"BANDWIDTH=(\d+)", s)
+            pending_bw = int(m_bw.group(1)) if m_bw else 0
+        elif s and not s.startswith("#"):
+            # Pick lowest positive bandwidth variant since we extract audio-only (-vn).
+            if best_uri is None or (pending_bw > 0 and (best_bw is None or best_bw <= 0 or pending_bw < best_bw)):
+                best_bw = pending_bw
+                best_uri = s
+            pending_bw = 0
+    return best_uri, best_uri is not None
+
+
+def _order_candidates_distinct_hosts(candidates: List[str]) -> List[str]:
+    """Order URLs so distinct CDN hosts are attempted before secondary variants on the same host."""
+    seen_hosts: Set[str] = set()
+    primary: List[str] = []
+    secondary: List[str] = []
+    for u in candidates:
+        host = (urlparse(u).hostname or "").lower()
+        if host and host not in seen_hosts:
+            seen_hosts.add(host)
+            primary.append(u)
+        else:
+            secondary.append(u)
+    return primary + secondary
 
 
 def _extract_wav_parallel_hls(
@@ -1189,32 +1293,23 @@ def _extract_wav_parallel_hls(
     playlist_url = media_url
     playlist_text = ""
     for _depth in range(3):
-        raw = _fetch_binary(playlist_url, headers=headers, timeout=12).decode("utf-8", errors="replace")
+        raw_bytes, final_url = _fetch_binary_with_url(playlist_url, headers=headers, timeout=12)
+        playlist_url = final_url
+        raw = raw_bytes.decode("utf-8", errors="replace")
         if "#EXTM3U" not in raw:
             return False
         if "#EXT-X-STREAM-INF" in raw:
-            # Pick the highest-bandwidth variant URI if master playlist
-            best_bw = -1
-            best_uri = None
-            pending_bw = 0
-            for raw_ln in raw.splitlines():
-                s = raw_ln.strip()
-                if s.startswith("#EXT-X-STREAM-INF"):
-                    m_bw = re.search(r"BANDWIDTH=(\d+)", s)
-                    pending_bw = int(m_bw.group(1)) if m_bw else 0
-                elif s and not s.startswith("#"):
-                    if pending_bw >= best_bw:
-                        best_bw = pending_bw
-                        best_uri = s
-                    pending_bw = 0
-            if not best_uri:
+            next_uri, ok = _select_hls_variant_uri(raw)
+            if not ok or not next_uri:
                 return False
-            playlist_url = urljoin(playlist_url, best_uri)
+            playlist_url = urljoin(playlist_url, next_uri)
             continue
         playlist_text = raw
         break
 
     if not playlist_text or "SAMPLE-AES" in playlist_text or "#EXT-X-BYTERANGE" in playlist_text:
+        return False
+    if any(ln.strip().startswith("#EXT-X-MAP:") and "BYTERANGE=" in ln.upper() for ln in playlist_text.splitlines()):
         return False
 
     with tempfile.TemporaryDirectory(prefix="hls_par_") as dl_dir:
@@ -1256,7 +1351,9 @@ def _extract_wav_parallel_hls(
             return False
 
         workers = min(max_workers, max(2, len(tasks)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        aborted = False
+        try:
             fut_map = {
                 pool.submit(_fetch_binary, seg_url, headers, 12): os.path.join(dl_dir, fname)
                 for fname, seg_url in tasks.items()
@@ -1266,14 +1363,24 @@ def _extract_wav_parallel_hls(
                 data = fut.result()
                 with open(dest, "wb") as fp:
                     fp.write(data)
+        except Exception:
+            aborted = True
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        finally:
+            if not aborted:
+                pool.shutdown(wait=True)
 
         local_m3u8 = os.path.join(dl_dir, "local.m3u8")
         with open(local_m3u8, "w", encoding="utf-8") as fp:
             fp.write("\n".join(out_lines) + "\n")
 
+        ffmpeg_bin = resolve_ffmpeg_bin()
+        if not ffmpeg_bin:
+            raise FileNotFoundError("ffmpeg binary not found (install ffmpeg or imageio-ffmpeg)")
         subprocess.run(
             [
-                "ffmpeg",
+                ffmpeg_bin,
                 "-y",
                 "-hide_banner",
                 "-loglevel",
@@ -1308,6 +1415,10 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         if _extract_wav_parallel_hls(media_url, wav_path, headers=headers):
             _record_cdn_result(media_url, True)
             return
+    except (FileNotFoundError, PermissionError):
+        raise
+    except subprocess.CalledProcessError as exc:
+        print(f"[WARN] Parallel HLS decode fallback to ffmpeg for {urlparse(media_url).hostname or 'cdn'}: {exc}")
     except Exception as exc:
         _record_cdn_result(media_url, False)
         raise exc
@@ -1322,6 +1433,8 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
                 _record_cdn_result(media_url, True)
                 return
             raise RuntimeError("Extracted audio WAV is empty or too short")
+        except (FileNotFoundError, PermissionError):
+            raise
         except subprocess.TimeoutExpired as exc:
             _record_cdn_result(media_url, False)
             # Do not burn another timeout on a stalled/dead CDN stream
@@ -1371,8 +1484,11 @@ def _prepare_episode_audio(
                 release_r2_episode(admin_base, token, doc_id, worker_id)
             return ("cooldown", f"CDN host {cool_host} in cooldown", None, False, ep_t0)
 
+        ordered_candidates = _order_candidates_distinct_hosts(active_candidates)
         last_exc: Optional[Exception] = None
-        for cand_url in active_candidates[:2]:
+        for cand_url in ordered_candidates[:3]:
+            if _cdn_host_in_cooldown(cand_url):
+                continue
             try:
                 with tempfile.TemporaryDirectory() as tmp:
                     wav_path = os.path.join(tmp, "audio.wav")
@@ -1381,7 +1497,7 @@ def _prepare_episode_audio(
                 return ("ok", "", audio_pcm, claimed_here, ep_t0)
             except Exception as exc:
                 last_exc = exc
-        raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
+        raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed (all candidate CDNs in cooldown)")
     except Exception as exc:
         if claimed_here:
             release_r2_episode(admin_base, token, doc_id, worker_id)
@@ -2053,6 +2169,11 @@ def main() -> None:
             uploaded_series_hashes=uploaded_series_hashes,
         )
         return
+
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise SystemExit("ffmpeg binary not found. Install ffmpeg or imageio-ffmpeg, or set FFMPEG_BIN.")
+    print(f"[INIT] ffmpeg={ffmpeg_bin}")
 
     device = detect_device(args.device)
     if args.compute_type == "auto":

@@ -186,14 +186,15 @@ def analyze_vtt(doc_id: str, vtt_text: str) -> dict:
 
     raw_for_sanitize = [(st, en, txt, None) for st, en, txt in cues]
     cleaned_cues = sanitize_cues(raw_for_sanitize)
-    quality_changed = False
-    if len(cleaned_cues) != len(cues):
-        quality_changed = True
-    else:
-        for (o_st, o_en, o_txt), (c_st, c_en, c_txt) in zip(cues, cleaned_cues):
-            if o_txt != c_txt:
-                quality_changed = True
-                break
+    quality_changed = bool(struct_errors or non_pos or non_mono)
+    if not quality_changed:
+        if len(cleaned_cues) != len(cues):
+            quality_changed = True
+        else:
+            for (o_st, o_en, o_txt), (c_st, c_en, c_txt) in zip(cues, cleaned_cues):
+                if o_st != c_st or o_en != c_en or o_txt != c_txt:
+                    quality_changed = True
+                    break
     return {
         "doc_id": doc_id,
         "lang": lang,
@@ -251,8 +252,8 @@ def main() -> int:
 
     do_repair = bool(args.repair and not args.audit_only)
     token = (args.r2_token or "").strip()
-    if do_repair and not token:
-        print("[ERR] --repair requires CC_UPLOAD_TOKEN env var or --r2-token.", file=sys.stderr)
+    if (do_repair or args.sync_pack) and not token:
+        print("[ERR] --repair and --sync-pack require CC_UPLOAD_TOKEN env var or --r2-token.", file=sys.stderr)
         return 2
 
     ts = int(time.time())
@@ -376,8 +377,10 @@ def main() -> int:
     series_bundles_updated = 0
     series_bundles_failed = 0
     manifest_synced = 0
+    dirty_for_pack: Set[int] = set()
 
     if do_repair:
+        result_by_id = {r["doc_id"]: r for r in results}
         # 1. Upload cleaned VTTs for all salvageable episodes (batches of 50)
         pending_items: List[dict] = []
         series_updates: Dict[int, Dict[str, str]] = defaultdict(dict)
@@ -396,17 +399,27 @@ def main() -> int:
             repaired_dropped += int(res.get("dropped") or 0)
             print(f"[REPAIR_BATCH] {i // 50 + 1}: {res}")
 
-        # 2. Also merge any in_r2_not_manifest episodes into affected series bundles & manifest/index
+        # 2. Only promote valid, non-empty in_r2_not_manifest episodes into series bundles & manifest/index
         additive_series_map: Dict[str, List[int]] = defaultdict(list)
         additive_ids: List[str] = []
         for doc_id in drift_in_r2_not_manifest:
-            if doc_id in vtts and DOC_ID_RE.match(doc_id):
-                vid_str, ep_str = doc_id.split("_", 1)
-                series_updates[int(vid_str)][ep_str] = vtts[doc_id]
-                additive_series_map[vid_str].append(int(ep_str))
-                additive_ids.append(doc_id)
+            rec = result_by_id.get(doc_id)
+            if not rec or not DOC_ID_RE.match(doc_id):
+                continue
+            if rec["cleaned_cues"] <= 0:
+                continue
+            candidate_vtt = rec["cleaned_vtt"] if rec["quality_changed"] else vtts.get(doc_id, "")
+            cand_bytes = len(candidate_vtt.encode("utf-8"))
+            if cand_bytes <= 12 or cand_bytes > MAX_VTT_BYTES:
+                continue
+            vtts[doc_id] = candidate_vtt
+            vid_str, ep_str = doc_id.split("_", 1)
+            series_updates[int(vid_str)][ep_str] = candidate_vtt
+            additive_series_map[vid_str].append(int(ep_str))
+            additive_ids.append(doc_id)
 
         # 3. Update affected cc/series/{vid}.json bundles (additive merge per episode key on Worker)
+        failed_series_vids: Set[int] = set()
         for vid in sorted(series_updates.keys()):
             ep_map = series_updates[vid]
             try:
@@ -417,49 +430,41 @@ def main() -> int:
                 )
                 if resp.get("ok"):
                     series_bundles_updated += 1
+                    dirty_for_pack.add(vid)
                 else:
                     series_bundles_failed += 1
+                    failed_series_vids.add(vid)
                     print(f"[WARN] cc-series/{vid} response: {resp}")
             except Exception as exc:
                 series_bundles_failed += 1
+                failed_series_vids.add(vid)
                 print(f"[WARN] cc-series/{vid} failed: {exc}")
 
-        # 4. Additive manifest/index merge ONLY for newly discovered R2 episodes
-        if additive_ids:
+        # 4. Additive manifest/index merge ONLY for episodes whose series bundle succeeded
+        ok_additive_series_map = {
+            vid_s: sorted(set(eps))
+            for vid_s, eps in additive_series_map.items()
+            if int(vid_s) not in failed_series_vids
+        }
+        ok_additive_ids = sorted(
+            doc_id for doc_id in additive_ids if int(doc_id.split("_", 1)[0]) not in failed_series_vids
+        )
+        if ok_additive_ids:
             try:
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 http_post_json(
                     f"{admin_base}/admin/cc-manifest",
-                    {"v": 2, "series": dict(additive_series_map)},
+                    {"v": 2, "series": ok_additive_series_map},
                     token=token,
                 )
                 http_post_json(
                     f"{admin_base}/admin/cc-index",
-                    {"ids": sorted(additive_ids)},
+                    {"updatedAt": now_iso, "ids": ok_additive_ids},
                     token=token,
                 )
-                manifest_synced = len(additive_ids)
+                manifest_synced = len(ok_additive_ids)
             except Exception as exc:
                 print(f"[WARN] Additive manifest/index sync failed: {exc}")
-
-        # 5. Optional full ZIP/index/manifest rebuild (only when explicitly requested)
-        if args.sync_pack:
-            with tempfile.TemporaryDirectory(prefix="aurastream_repair_pack_") as tmp_dir:
-                out_dir = Path(tmp_dir) / "vtts"
-                pack_dir = Path(tmp_dir) / "pack"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                for doc_id, vtt_txt in vtts.items():
-                    vid_str, ep_str = doc_id.split("_", 1)
-                    (out_dir / f"{vid_str}_ep{ep_str}_en.vtt").write_text(vtt_txt, encoding="utf-8")
-                build_and_upload_pack(
-                    out_dir=out_dir,
-                    pack_dir=pack_dir,
-                    upload_r2=True,
-                    admin_base=admin_base,
-                    public_base=public_base,
-                    token=token,
-                    dirty_series_ids=set(series_updates.keys()),
-                    skip_global_sync=False,
-                )
 
         report["repairSummary"] = {
             "salvageableTargeted": len(salvageable),
@@ -469,6 +474,26 @@ def main() -> int:
             "seriesBundlesFailed": series_bundles_failed,
             "manifestAdditiveSynced": manifest_synced,
         }
+
+    # 5. Optional full ZIP/index/manifest rebuild (works standalone with --sync-pack or after --repair)
+    if args.sync_pack:
+        with tempfile.TemporaryDirectory(prefix="aurastream_repair_pack_") as tmp_dir:
+            out_dir = Path(tmp_dir) / "vtts"
+            pack_dir = Path(tmp_dir) / "pack"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for doc_id, vtt_txt in vtts.items():
+                vid_str, ep_str = doc_id.split("_", 1)
+                (out_dir / f"{vid_str}_ep{ep_str}_en.vtt").write_text(vtt_txt, encoding="utf-8")
+            build_and_upload_pack(
+                out_dir=out_dir,
+                pack_dir=pack_dir,
+                upload_r2=True,
+                admin_base=admin_base,
+                public_base=public_base,
+                token=token,
+                dirty_series_ids=dirty_for_pack if do_repair else None,
+                skip_global_sync=False,
+            )
 
     report_path = Path(args.report_json)
     report_path.parent.mkdir(parents=True, exist_ok=True)

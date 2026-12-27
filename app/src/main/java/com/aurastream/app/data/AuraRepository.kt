@@ -544,6 +544,39 @@ class AuraRepository internal constructor(
                     .thenByDescending { it.addedAt }
             )
             .take(80)
+        val mergedCollections = (target.customCollections + source.customCollections)
+            .groupBy { it.id }
+            .values
+            .map { entries ->
+                entries.reduce { acc, item ->
+                    val useItemMeta = item.updatedAt > acc.updatedAt
+                    DramaCollection(
+                        id = acc.id,
+                        name = if (useItemMeta && item.name.isNotBlank()) item.name else acc.name.ifBlank { item.name },
+                        videoIds = (acc.videoIds + item.videoIds).distinct().take(200),
+                        createdAt = minOf(acc.createdAt, item.createdAt),
+                        updatedAt = maxOf(acc.updatedAt, item.updatedAt)
+                    )
+                }
+            }
+            .sortedByDescending { it.updatedAt }
+            .take(40)
+        val mergedLikes = target.likes + source.likes
+        val mergedFavs = target.favs + source.favs
+        val mergedWatchLater = target.watchLater + source.watchLater
+        val mergedFollows = target.follows + source.follows
+        val libraryChanged = mergedLikes != target.likes ||
+            mergedFavs != target.favs ||
+            mergedWatchLater != target.watchLater ||
+            mergedFollows != target.follows ||
+            mergedHistory != target.history ||
+            mergedReminders != target.episodeReminders ||
+            mergedCollections != target.customCollections
+        val mergedLibraryUpdatedAtMs = if (libraryChanged) {
+            maxOf(target.libraryUpdatedAtMs, source.libraryUpdatedAtMs, System.currentTimeMillis())
+        } else {
+            target.libraryUpdatedAtMs
+        }
         val completedOfflineKeys = mergedOffline.map { "${it.videoId}:${it.epNum}" }.toSet()
         val mergedPendingDownloads = (target.pendingDownloads + source.pendingDownloads)
             .distinctBy { "${it.videoId}:${it.epNum}" }
@@ -556,10 +589,10 @@ class AuraRepository internal constructor(
             target.ccPosYLandscape == 0.86f
         val targetUsesDefaultCcBgOpacity = kotlin.math.abs(target.ccBgOpacity - 0.80f) < 0.008f
         val merged = target.copy(
-            likes = target.likes + source.likes,
-            favs = target.favs + source.favs,
-            watchLater = target.watchLater + source.watchLater,
-            follows = target.follows + source.follows,
+            likes = mergedLikes,
+            favs = mergedFavs,
+            watchLater = mergedWatchLater,
+            follows = mergedFollows,
             history = mergedHistory,
             searchHist = (target.searchHist + source.searchHist)
                 .map { it.trim() }
@@ -569,6 +602,8 @@ class AuraRepository internal constructor(
             offlineEpisodes = mergedOffline,
             pendingDownloads = mergedPendingDownloads,
             episodeReminders = mergedReminders,
+            customCollections = mergedCollections,
+            libraryUpdatedAtMs = mergedLibraryUpdatedAtMs,
             ccEnabled = target.ccEnabled || source.ccEnabled,
             ccStyle = if (target.ccStyle == CcStyle.STUDIO.name) source.ccStyle else target.ccStyle,
             ccTextSize = if (target.ccTextSize == CcTextSize.MEDIUM.name) source.ccTextSize else target.ccTextSize,
