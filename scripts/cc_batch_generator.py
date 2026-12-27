@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import site
 import subprocess
 import sys
@@ -65,8 +66,6 @@ CJK_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
 WHISPER_HALLUCINATION_PHRASES = {
     "thank you for watching",
     "thanks for watching",
-    "thank you",
-    "thanks",
     "please subscribe",
     "don't forget to like",
     "dont forget to like",
@@ -75,7 +74,14 @@ WHISPER_HALLUCINATION_PHRASES = {
     "like subscribe share",
     "subtitles by",
     "amara.org",
+}
+
+WHISPER_OUTRO_IF_LOW_SPEECH = {
+    "thank you",
+    "thanks",
     "bye",
+    "bye bye",
+    "goodbye",
     "you",
 }
 
@@ -85,7 +91,7 @@ WHISPER_HALLUCINATION_REGEXES = [
         r"don'?t forget to like.*subscribe|like,\s*subscribe,?\s*(and\s*)?share|subscribe to (my|the|our) channel",
         re.IGNORECASE,
     ),
-    re.compile(r"^(thank you|thanks)( very much)?( for watching)?[.!~]*$", re.IGNORECASE),
+    re.compile(r"^(thank you|thanks)( very much)?\s+for watching[.!~]*$", re.IGNORECASE),
     re.compile(r"^(subtitles|captions) (by|provided by)\b", re.IGNORECASE),
 ]
 
@@ -152,7 +158,11 @@ def is_likely_hallucination(text: str, no_speech_prob: Optional[float] = None) -
     normalized = re.sub(r"[.!?,~\"'`]", "", cleaned.lower()).strip()
     if not normalized:
         return True
-    return normalized in WHISPER_HALLUCINATION_PHRASES or "like subscribe share" in normalized
+    if normalized in WHISPER_HALLUCINATION_PHRASES or "like subscribe share" in normalized:
+        return True
+    if no_speech_prob is not None and no_speech_prob >= 0.55 and normalized in WHISPER_OUTRO_IF_LOW_SPEECH:
+        return True
+    return False
 
 
 def split_segment_by_words(
@@ -279,6 +289,8 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
         t = clean_text(text)
         if not t or end_ms <= start_ms:
             continue
+        if CJK_RE.search(t) and not re.search(r"[A-Za-z]", t):
+            continue
         max_allowed_ms = max(4500, min(7500, len(t) * 160))
         start_clamped = max(0, int(start_ms))
         end_clamped = int(end_ms)
@@ -352,10 +364,17 @@ def find_working_base() -> str:
 def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict]:
     by_id: Dict[int, dict] = {}
     for page in range(1, 200):
-        try:
-            payload = http_json(f"{base}/api/videos?page={page}&size=100", timeout=20)
-        except Exception as exc:
-            print(f"[CATALOG] page {page} failed: {exc}")
+        payload = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                payload = http_json(f"{base}/api/videos?page={page}&size=100", timeout=20)
+                break
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(1.0 * (attempt + 1))
+        if payload is None:
+            print(f"[CATALOG] page {page} failed: {last_exc}")
             break
         data = payload.get("data") or {}
         items = data.get("items") or []
@@ -809,13 +828,10 @@ def iter_prioritized_dramas(
             yield d
         return
 
-    if not has_tesseract_binary():
-        print("[WARN] tesseract OCR binary not found; install tesseract-ocr to enable missing-EN-sub first priority. Using hot-all order.")
-        for d in dramas:
-            yield d
-        return
-
     probe_cache = load_probe_cache(pack_dir, args.upload_r2, args.r2_public_base)
+    can_ocr_probe = has_tesseract_binary()
+    if not can_ocr_probe:
+        print("[WARN] tesseract OCR binary not found; using shared R2 probe-cache order for missing-EN-sub priority.")
     cache_lock = threading.Lock()
     dirty_probes = [0]
 
@@ -844,6 +860,9 @@ def iter_prioritized_dramas(
             heapq.heappush(tier2_heap, (rank_idx, d))
             counts["scanned"] += 1
             counts["has_en"] += 1
+        elif not can_ocr_probe:
+            # When OCR binary is unavailable, treat unprobed dramas as tier1 after known no_en entries
+            heapq.heappush(tier1_heap, (rank_idx + len(pending_dramas), d))
         else:
             unprobed.append((rank_idx, d))
 
@@ -884,20 +903,22 @@ def iter_prioritized_dramas(
                             else:
                                 counts["no_en"] += 1
                                 heapq.heappush(tier1_heap, (r_idx, d_obj))
+                            should_flush_cache = False
                             if has_en is not None:
                                 with cache_lock:
                                     probe_cache[str(d_obj["id"])] = has_en
                                     dirty_probes[0] += 1
+                                    if dirty_probes[0] >= 25:
+                                        snapshot = dict(probe_cache)
+                                        dirty_probes[0] = 0
+                                        should_flush_cache = True
                             if counts["scanned"] % 15 == 0 or counts["scanned"] == counts["total"]:
                                 print(
                                     f"[PROBE] scanned={counts['scanned']}/{counts['total']} "
                                     f"no_en={counts['no_en']} has_en={counts['has_en']}"
                                 )
                             cond.notify_all()
-                        if dirty_probes[0] >= 25:
-                            with cache_lock:
-                                snapshot = dict(probe_cache)
-                                dirty_probes[0] = 0
+                        if should_flush_cache:
                             save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token, args.r2_public_base)
         finally:
             with cache_lock:
@@ -1077,25 +1098,31 @@ def claim_r2_episode(
     worker_id: str,
     ttl_sec: int = 2700,
 ) -> Tuple[bool, str]:
-    """Acquire a short-lived R2 lease so multiple Colab accounts never duplicate an episode."""
-    try:
-        res = http_json(
-            f"{admin_base}/admin/cc-claim",
-            method="POST",
-            body=json.dumps({
-                "docId": doc_id,
-                "workerId": worker_id,
-                "ttlSec": ttl_sec,
-            }).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json; charset=utf-8",
-            },
-            timeout=10,
-        )
-        return bool(res.get("claimed", True)), str(res.get("reason") or "")
-    except Exception:
-        return True, "claim_error_bypass"
+    """Acquire a short-lived R2 lease so multiple workers never duplicate an episode."""
+    last_err = ""
+    for attempt in range(3):
+        try:
+            res = http_json(
+                f"{admin_base}/admin/cc-claim",
+                method="POST",
+                body=json.dumps({
+                    "docId": doc_id,
+                    "workerId": worker_id,
+                    "ttlSec": ttl_sec,
+                }).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+                timeout=10,
+            )
+            return bool(res.get("claimed", False)), str(res.get("reason") or "")
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < 2:
+                time.sleep(0.6 * (attempt + 1))
+    print(f"[WARN] claim_r2_episode failed for {doc_id}: {last_err}")
+    return False, "claim_error"
 
 
 def release_r2_episode(admin_base: str, token: str, doc_id: str, worker_id: str) -> None:
@@ -1124,11 +1151,22 @@ def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
         url = f"{admin_base}/admin/cc-list"
         if cursor:
             url += f"?cursor={urllib.request.quote(cursor)}"
-        res = http_json(
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=20,
-        )
+        res: Optional[dict] = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                res = http_json(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=20,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+        if res is None:
+            raise last_exc if last_exc is not None else RuntimeError("Failed to list R2 keys")
         for key in res.get("keys") or []:
             if isinstance(key, str) and key.startswith("cc/") and key.endswith(".vtt"):
                 doc_id = key[3:-4]
@@ -1187,8 +1225,14 @@ def upload_vtt_batch(admin_base: str, token: str, items: List[dict]) -> dict:
         if resp_obj is None:
             del items[:idx]
             raise last_exc if last_exc is not None else RuntimeError("Batch upload failed")
-        total_uploaded += int(resp_obj.get("uploaded") or 0)
-        total_skipped += int(resp_obj.get("skipped") or 0)
+        chunk_uploaded = int(resp_obj.get("uploaded") or 0)
+        chunk_skipped = int(resp_obj.get("skipped") or 0)
+        chunk_failed = int(resp_obj.get("failed") or 0)
+        total_uploaded += chunk_uploaded
+        total_skipped += chunk_skipped
+        if chunk_failed > 0 or resp_obj.get("ok") is False:
+            del items[:idx]
+            raise RuntimeError(f"Batch upload partial failure (failed={chunk_failed}, uploaded={chunk_uploaded})")
         idx += len(chunk)
     items.clear()
     return {"ok": True, "uploaded": total_uploaded, "skipped": total_skipped}
@@ -1248,6 +1292,7 @@ def build_and_upload_pack(
     public_base: str,
     token: str,
     uploaded_series_hashes: Optional[Dict[int, str]] = None,
+    dirty_series_ids: Optional[Set[int]] = None,
 ) -> None:
     pack_dir.mkdir(parents=True, exist_ok=True)
     sync_failed = 0
@@ -1286,12 +1331,14 @@ def build_and_upload_pack(
             zf.write(vtt_file, arcname=vtt_file.name)
 
     ids = sorted(set(ids))
+    zip_size = zip_path.stat().st_size if zip_path.exists() else 0
+    will_upload_zip = bool(upload_r2 and token and sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024)
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     index_obj = {
         "updatedAt": now_iso,
         "totalEpisodes": len(ids),
         "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
-        "packBytes": zip_path.stat().st_size if zip_path.exists() else 0,
+        "packBytes": zip_size if (not upload_r2 or will_upload_zip) else 0,
         "ids": ids,
     }
     index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
@@ -1303,6 +1350,10 @@ def build_and_upload_pack(
             print(f"[WARN] {sync_failed} R2 VTT download(s) failed during sync; continuing merge-safe series/manifest upload and skipping monolithic ZIP overwrite.")
         series_uploaded = 0
         for vid, eps in sorted(series_episodes.items()):
+            # During active multi-worker batch generation, only upload series touched by this worker
+            # (or retry previously failed series) so workers never hammer all ~300+ series bundles concurrently.
+            if dirty_series_ids is not None and vid not in dirty_series_ids:
+                continue
             payload_obj = {
                 "v": 2,
                 "videoId": vid,
@@ -1317,23 +1368,35 @@ def build_and_upload_pack(
             if uploaded_series_hashes is not None and uploaded_series_hashes.get(vid) == digest:
                 continue
             (series_dir / f"{vid}.json").write_bytes(payload_bytes)
-            try:
-                http_json(
-                    f"{admin_base}/admin/cc-series/{vid}",
-                    method="POST",
-                    body=payload_bytes,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json; charset=utf-8",
-                    },
-                    timeout=60,
-                )
+            series_ok = False
+            last_series_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    http_json(
+                        f"{admin_base}/admin/cc-series/{vid}",
+                        method="POST",
+                        body=payload_bytes,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json; charset=utf-8",
+                        },
+                        timeout=60,
+                    )
+                    series_ok = True
+                    break
+                except Exception as exc:
+                    last_series_exc = exc
+                    if attempt < 2:
+                        time.sleep(1.2 * (attempt + 1))
+            if series_ok:
                 if uploaded_series_hashes is not None:
                     uploaded_series_hashes[vid] = digest
+                if dirty_series_ids is not None:
+                    dirty_series_ids.discard(vid)
                 series_uploaded += 1
-            except Exception as exc:
+            else:
                 failed_series_uploads.add(vid)
-                print(f"[WARN] cc-series/{vid} upload failed: {exc}")
+                print(f"[WARN] cc-series/{vid} upload failed: {last_series_exc}")
         if series_uploaded > 0:
             print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
 
@@ -1359,7 +1422,6 @@ def build_and_upload_pack(
     )
 
     if upload_r2 and token:
-        zip_size = zip_path.stat().st_size if zip_path.exists() else 0
         if sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024:
             try:
                 zip_bytes = zip_path.read_bytes()
@@ -1380,29 +1442,33 @@ def build_and_upload_pack(
         elif zip_size > 95 * 1024 * 1024:
             print(f"[WARN] ZIP size ({zip_size} bytes) exceeds 95 MB Worker cap; skipping monolithic ZIP upload")
 
-        idx_res = http_json(
-            f"{admin_base}/admin/cc-index",
-            method="POST",
-            body=index_bytes,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json; charset=utf-8",
-            },
-            timeout=60,
-        )
-        print("[PACK] Uploaded index.json:", idx_res)
-
-        man_res = http_json(
-            f"{admin_base}/admin/cc-manifest",
-            method="POST",
-            body=manifest_bytes,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json; charset=utf-8",
-            },
-            timeout=60,
-        )
-        print("[PACK] Uploaded manifest.json:", man_res)
+        for route, body_bytes, label in (
+            ("cc-index", index_bytes, "index.json"),
+            ("cc-manifest", manifest_bytes, "manifest.json"),
+        ):
+            ok_up = False
+            last_meta_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    res_meta = http_json(
+                        f"{admin_base}/admin/{route}",
+                        method="POST",
+                        body=body_bytes,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json; charset=utf-8",
+                        },
+                        timeout=60,
+                    )
+                    print(f"[PACK] Uploaded {label}:", res_meta)
+                    ok_up = True
+                    break
+                except Exception as exc:
+                    last_meta_exc = exc
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+            if not ok_up:
+                print(f"[WARN] {label} upload failed after retries: {last_meta_exc}")
 
 
 def load_nllb_translator(device: str, model_name: str = "facebook/nllb-200-distilled-1.3B"):
@@ -1650,6 +1716,13 @@ def main() -> None:
         dramas = crawl_catalog(base, max_dramas=args.max_dramas, min_hot=args.min_hot)
         if args.start_rank > 0:
             dramas = dramas[args.start_rank :]
+
+    started_at = time.time()
+    worker_count = max(1, int(args.worker_count or 1))
+    worker_index = max(0, min(worker_count - 1, int(args.worker_index or 0)))
+    worker_id = (args.worker_id or "").strip() or f"w{worker_index}of{worker_count}-{os.getpid()}-{int(started_at) % 100000}"
+    if worker_count > 1 and not args.series_id.strip():
+        dramas = [d for d in dramas if (int(d["id"]) % worker_count) == worker_index]
     print(f"[INIT] dramas_queued={len(dramas)}")
 
     known_ids: Set[str] = set()
@@ -1665,18 +1738,29 @@ def main() -> None:
                 print(f"[WARN] Could not list existing R2 keys: {exc}")
 
     pending_uploads: List[dict] = []
+    dirty_series_ids: Set[int] = set()
     done_count = 0
     done_since_pack = 0
     error_count = 0
     skipped_count = 0
-    started_at = time.time()
     last_batch_upload_at = started_at
     last_pack_at = started_at
     last_r2_refresh_at = started_at
-    worker_count = max(1, int(args.worker_count or 1))
-    worker_index = max(0, min(worker_count - 1, int(args.worker_index or 0)))
-    worker_id = (args.worker_id or "").strip() or f"w{worker_index}of{worker_count}-{os.getpid()}-{int(started_at) % 100000}"
     stop_probe_event = threading.Event()
+    shutdown_event = threading.Event()
+
+    def _on_signal(signum, _frame):
+        if not shutdown_event.is_set():
+            print(f"\n[SIGNAL] Received signal {signum}; finishing cleanly and flushing R2 state...")
+        shutdown_event.set()
+        stop_probe_event.set()
+
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(_sig, _on_signal)
+        except Exception:
+            pass
+
     total_dramas_queued = len(dramas)
     print(f"[INIT] worker_id={worker_id} shard={worker_index}/{worker_count} pack_interval={args.pack_interval_sec}s")
     max_duration_sec = (args.max_minutes * 60.0) if (args.max_minutes and args.max_minutes > 0) else 0.0
@@ -1702,7 +1786,7 @@ def main() -> None:
             }
             if whisper_task == "translate":
                 transcribe_kwargs["initial_prompt"] = (
-                    "Natural, idiomatic English closed captions for modern Mandarin short drama dialogue."
+                    "Natural, idiomatic English closed captions for short drama dialogue."
                 )
             segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
             seg_list = list(segments_iter)
@@ -1743,6 +1827,7 @@ def main() -> None:
             out_path = out_dir / f"{vid_part}_ep{ep_part}_en.vtt"
             out_path.write_bytes(vtt_bytes)
             known_ids.add(doc_id)
+            dirty_series_ids.add(int(vid_part))
             done_count += 1
             done_since_pack += 1
             dt = time.time() - ep_t0
@@ -1777,6 +1862,7 @@ def main() -> None:
                 build_and_upload_pack(
                     out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
                     uploaded_series_hashes=uploaded_series_hashes,
+                    dirty_series_ids=dirty_series_ids,
                 )
                 done_since_pack = 0
                 last_pack_at = time.time()
@@ -1792,18 +1878,27 @@ def main() -> None:
     prefetch_pool = ThreadPoolExecutor(max_workers=1)
     pending_prefetch = None
 
-    def _release_pending_prefetch():
+    def _release_pending_prefetch(wait_timeout: float = 2.0):
         nonlocal pending_prefetch
         if pending_prefetch is None:
             return
         p_doc_id, _p_vid, _p_d_idx, _p_total_eps, fut = pending_prefetch
         pending_prefetch = None
-        try:
-            st, _rsn, _pcm, p_claimed, _t0 = fut.result(timeout=70)
-            if st == "ok" and p_claimed:
-                release_r2_episode(args.r2_admin_base, token, p_doc_id, worker_id)
-        except Exception:
-            pass
+
+        def _cleanup():
+            try:
+                st, _rsn, _pcm, p_claimed, _t0 = fut.result(timeout=70)
+                if st == "ok" and p_claimed:
+                    release_r2_episode(args.r2_admin_base, token, p_doc_id, worker_id)
+            except Exception:
+                pass
+
+        if fut.done():
+            _cleanup()
+        else:
+            t_clean = threading.Thread(target=_cleanup, daemon=True)
+            t_clean.start()
+            t_clean.join(timeout=wait_timeout)
 
     def _handle_prepared(d_idx: int, vid: int, ep_total: int, doc_id: str, prep) -> Tuple[bool, bool]:
         """Process one prepared episode; returns (succeeded, should_skip_drama)."""
@@ -1833,11 +1928,9 @@ def main() -> None:
             iter_prioritized_dramas(dramas, known_ids, args, base, pack_dir, token, stop_probe_event),
             start=1,
         ):
-            if max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec:
+            if shutdown_event.is_set() or (max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec):
                 raise StopIteration
             vid = drama["id"]
-            if worker_count > 1 and (vid % worker_count) != worker_index:
-                continue
             if args.upload_r2 and not args.force and (time.time() - last_r2_refresh_at >= 180.0):
                 try:
                     known_ids.update(fetch_existing_r2_ids(args.r2_admin_base, token))
@@ -1850,8 +1943,11 @@ def main() -> None:
                 ep_list = ep_list[: args.max_eps_per_drama]
             drama_unavail = 0
             drama_succeeded = 0
+            skip_drama = False
             for ep_num in ep_list:
-                if args.max_episodes > 0 and done_count >= args.max_episodes:
+                if skip_drama:
+                    break
+                if shutdown_event.is_set() or (args.max_episodes > 0 and done_count >= args.max_episodes):
                     raise StopIteration
                 if max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec:
                     raise StopIteration
@@ -1894,10 +1990,10 @@ def main() -> None:
                     if drama_unavail >= 2:
                         print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
                         _release_pending_prefetch()
-                        break
+                        skip_drama = True
 
         if pending_prefetch is not None:
-            if (args.max_episodes <= 0 or done_count < args.max_episodes) and (
+            if not shutdown_event.is_set() and (args.max_episodes <= 0 or done_count < args.max_episodes) and (
                 max_duration_sec <= 0 or (time.time() - started_at) < max_duration_sec
             ):
                 p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
@@ -1918,11 +2014,12 @@ def main() -> None:
                 pending_uploads.clear()
             except Exception as exc:
                 print(f"[ERR] final batch upload failed: {exc}")
-        if done_count > 0 or list(out_dir.glob("*.vtt")):
+        if done_count > 0 or (not args.upload_r2 and list(out_dir.glob("*.vtt"))):
             try:
                 build_and_upload_pack(
                     out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
                     uploaded_series_hashes=uploaded_series_hashes,
+                    dirty_series_ids=dirty_series_ids if args.upload_r2 else None,
                 )
             except Exception as exc:
                 print(f"[ERR] pack build/upload failed: {exc}")

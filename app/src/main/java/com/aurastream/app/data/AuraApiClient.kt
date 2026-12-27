@@ -943,7 +943,10 @@ object AuraApiClient {
             }
             val queryParts = mutableListOf("page=$page", "size=$size")
             if (isOriginal != null) queryParts.add("is_original=$isOriginal")
-            if (!sort.isNullOrBlank()) queryParts.add("sort=$sort")
+            val safeSortParam = sort?.takeIf { it.isNotBlank() }?.let {
+                java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+            }
+            if (safeSortParam != null) queryParts.add("sort=$safeSortParam")
             val path = "/api/videos?${queryParts.joinToString("&")}"
             val remote = requestUpstream("GET", path)
             val parsed = parseVideoCards(remote)
@@ -969,26 +972,28 @@ object AuraApiClient {
                 getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
             }
             val requestSort = if (sort.equals("score", ignoreCase = true)) "hot" else sort
+            val safeCate = URLEncoder.encode(cate, "UTF-8").replace("+", "%20")
+            val safeSort = URLEncoder.encode(requestSort, "UTF-8").replace("+", "%20")
             val path = if (cate == "original") {
-                "/api/videos?is_original=1&page=$page&size=24&sort=$requestSort"
+                "/api/videos?is_original=1&page=$page&size=24&sort=$safeSort"
             } else {
-                "/api/videos/category/$cate?page=$page&size=24&sort=$requestSort"
+                "/api/videos/category/$safeCate?page=$page&size=24&sort=$safeSort"
             }
             var parsed = parseVideoCards(requestUpstream("GET", path), fallbackCate = cate)
             if (parsed.isEmpty() && cate != "original") {
                 parsed = parseVideoCards(
-                    requestUpstream("GET", "/api/videos?cate=$cate&page=$page&size=24&sort=$requestSort"),
+                    requestUpstream("GET", "/api/videos?cate=$safeCate&page=$page&size=24&sort=$safeSort"),
                     fallbackCate = cate
                 )
             }
             if (parsed.isEmpty() && cate == "ai-manju") {
                 for (altSlug in listOf("manju", "dongman", "anime")) {
                     val alt = parseVideoCards(
-                        requestUpstream("GET", "/api/videos/category/$altSlug?page=$page&size=24&sort=$requestSort"),
+                        requestUpstream("GET", "/api/videos/category/$altSlug?page=$page&size=24&sort=$safeSort"),
                         fallbackCate = cate
                     ).ifEmpty {
                         parseVideoCards(
-                            requestUpstream("GET", "/api/videos?cate=$altSlug&page=$page&size=24&sort=$requestSort"),
+                            requestUpstream("GET", "/api/videos?cate=$altSlug&page=$page&size=24&sort=$safeSort"),
                             fallbackCate = cate
                         )
                     }
@@ -1002,7 +1007,7 @@ object AuraApiClient {
                 val hotFallbackPath = if (cate == "original") {
                     "/api/videos?is_original=1&page=$page&size=24&sort=hot"
                 } else {
-                    "/api/videos/category/$cate?page=$page&size=24&sort=hot"
+                    "/api/videos/category/$safeCate?page=$page&size=24&sort=hot"
                 }
                 parsed = parseVideoCards(requestUpstream("GET", hotFallbackPath), fallbackCate = cate)
             }
@@ -1334,12 +1339,13 @@ object AuraApiClient {
             if (!forceRefresh) {
                 getValidMemoryCache<List<VideoCard>>(cacheKey)?.let { return@coalesceInFlight it }
             }
-            val enc = URLEncoder.encode(cleanSlug, "UTF-8")
-            val direct = parseVideoCards(requestUpstream("GET", "/api/topics/$enc"))
+            val pathEnc = URLEncoder.encode(cleanSlug, "UTF-8").replace("+", "%20")
+            val queryEnc = URLEncoder.encode(cleanSlug, "UTF-8")
+            val direct = parseVideoCards(requestUpstream("GET", "/api/topics/$pathEnc"))
             val resolved = if (direct.isNotEmpty()) {
                 direct
             } else {
-                parseVideoCards(requestUpstream("GET", "/api/topics?slug=$enc"))
+                parseVideoCards(requestUpstream("GET", "/api/topics?slug=$queryEnc"))
             }
             if (resolved.isNotEmpty()) {
                 putMemoryCache(cacheKey, 3 * 60 * 1000L, resolved)
@@ -1923,25 +1929,32 @@ object AuraApiClient {
                 dnsOk && tcpOk -> "DEGRADED"
                 else -> "UNREACHABLE"
             }
+            val maskedHost = AuraSecurityGuard.maskSecretDomains(host)
+            val maskedBase = AuraSecurityGuard.maskSecretDomains(base)
+            val maskedProxy = customProxyUrl
+                .takeIf { it.isNotEmpty() }
+                ?.replace(Regex("://[^/@]+@"), "://***@")
+                ?.let { AuraSecurityGuard.maskSecretDomains(it) }
+                ?: "none"
             val summary = when (verdict) {
-                "HEALTHY" -> "All transport layers healthy ($host responded in ${httpMs}ms)"
-                "DEGRADED" -> "Host reachable over TCP but API probe returned ${probe.error ?: "HTTP $httpStatus"}"
-                else -> "Cannot reach $host (${probe.error ?: "DNS/TCP blocked"}). Switch mirror line or configure proxy."
+                "HEALTHY" -> "All transport layers healthy ($maskedHost responded in ${httpMs}ms)"
+                "DEGRADED" -> "Host reachable over TCP but API probe returned ${probe.error?.let { AuraSecurityGuard.maskSecretDomains(it) } ?: "HTTP $httpStatus"}"
+                else -> "Cannot reach $maskedHost (${probe.error?.let { AuraSecurityGuard.maskSecretDomains(it) } ?: "DNS/TCP blocked"}). Switch mirror line or configure proxy."
             }
-            val advice = "Active Line: $base | Proxy: ${proxyMode.label} | Strict Security: ${if (strictSecurity) "ON" else "OFF"}"
+            val advice = "Active Line: $maskedBase | Proxy: ${proxyMode.label} | Strict Security: ${if (strictSecurity) "ON" else "OFF"}"
             val rawReport = buildString {
                 appendLine("=== AuraStream Network Diagnostic Report ===")
                 appendLine("Version: ${com.aurastream.app.BuildConfig.VERSION_NAME} (Android Native Client)")
                 appendLine("Verdict: $verdict")
                 appendLine("Summary: $summary")
-                appendLine("Active Line: $base (custom=$isCustomLine)")
-                appendLine("DNS Lookup ($host): ${if (dnsOk) "OK" else "FAIL"} (${dnsMs}ms)")
+                appendLine("Active Line: $maskedBase (custom=$isCustomLine)")
+                appendLine("DNS Lookup ($maskedHost): ${if (dnsOk) "OK" else "FAIL"} (${dnsMs}ms)")
                 appendLine("TCP Handshake (:$port): ${if (tcpOk) "OK" else "FAIL"} (${tcpMs}ms)")
                 appendLine("HTTPS Edge Probe: ${if (probe.ok) "OK" else "FAIL"} (HTTP $httpStatus, ${httpMs}ms)")
                 if (!probe.error.isNullOrBlank()) {
-                    appendLine("Probe Error: ${probe.error}")
+                    appendLine("Probe Error: ${AuraSecurityGuard.maskSecretDomains(probe.error)}")
                 }
-                appendLine("Proxy Mode: ${proxyMode.id} (${customProxyUrl.ifEmpty { "none" }})")
+                appendLine("Proxy Mode: ${proxyMode.id} ($maskedProxy)")
                 appendLine("Strict Security Guard: $strictSecurity")
                 appendLine("Author: This App Created by AAA. All rights reserved.")
             }

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       max_minutes:
-        description: Max runtime in minutes per shard before graceful flush (<=330)
+        description: Max runtime in minutes per shard before graceful flush (<=320)
         required: false
-        default: "310"
+        default: "300"
       mode:
         description: Whisper translation mode
         required: false
@@ -21,18 +21,18 @@ on:
         default: "0"
 
 concurrency:
-  group: aurastream-cc-batch
+  group: aurastream-cc-batch-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   generate-cc:
-    name: CC Worker (rank ${{ matrix.start_rank }})
+    name: CC Worker (shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 345
     strategy:
       fail-fast: false
       matrix:
-        start_rank: [250, 350, 450, 550, 650, 750]
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - name: Checkout AuraStream
         uses: actions/checkout@v4
@@ -42,10 +42,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg and Python dependencies
+      - name: Install FFmpeg, Tesseract OCR, and Python dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          sudo apt-get install -y -qq ffmpeg tesseract-ocr
           python -m pip install --upgrade pip -q
           python -m pip install -q --upgrade faster-whisper numpy
 
@@ -53,7 +53,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: hf-whisper-${{ runner.os }}-${{ inputs.mode || 'medium-translate' }}-v1
+          key: hf-whisper-${{ runner.os }}-${{ inputs.mode || 'medium-translate' }}-v2
+          restore-keys: |
+            hf-whisper-${{ runner.os }}-
 
       - name: Run CC Batch Generator
         env:
@@ -64,12 +66,13 @@ jobs:
             --device cpu \
             --compute-type int8 \
             --priority-mode missing-first \
-            --start-rank "${{ matrix.start_rank }}" \
+            --worker-index "${{ matrix.shard }}" \
+            --worker-count 6 \
             --max-episodes "${{ inputs.max_episodes || '0' }}" \
-            --max-minutes "${{ inputs.max_minutes || '310' }}" \
+            --max-minutes "${{ inputs.max_minutes || '300' }}" \
             --pack-every 25 \
             --pack-interval-sec 600 \
             --upload-r2 \
-            --worker-id "gha-${{ github.run_id }}-r${{ matrix.start_rank }}" \
+            --worker-id "gha-${{ github.run_id }}-s${{ matrix.shard }}" \
             --out-dir /tmp/aurastream_vtt \
             --pack-dir /tmp/aurastream_pack

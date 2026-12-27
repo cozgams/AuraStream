@@ -5272,5 +5272,72 @@ class CcAccuracyAndSyncTest {
             }
         }
     }
+
+    @Test
+    fun v01306_bomSeriesHydrationManualProtectionAndOfflineSourceNote() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val offlineDir = java.io.File(ctx.cacheDir, "v01306_offline_ep").apply { mkdirs() }
+        kotlinx.coroutines.runBlocking<Unit> {
+            try {
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                GeminiApiKeyPool.resetForTesting(ctx)
+                GeminiApiKeyPool.testEditionOverride = false
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+                com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+
+                // 1. Offline-only manually imported subtitle is detected as manual even after online cache eviction
+                VoiceSubtitleEngine.saveSubtitlesToFile(
+                    VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                    "Imported",
+                    listOf(SubtitleCue(100L, 1200L, "My custom offline line.")),
+                    sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_MANUAL
+                )
+                assertTrue(
+                    "Offline manual subtitle must be recognized when online cache is absent",
+                    VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(ctx, 2901, 1, offlineDir)
+                )
+
+                // 2. UTF-8 BOM in per-series R2 JSON bundle hydrates cleanly while manual ep 1 stays protected
+                val manifestJson = """{"v":2,"totalSeries":1,"totalEpisodes":2,"series":{"2901":[1,2]}}"""
+                val ep1Curated = "\uFEFFWEBVTT\nNOTE EngineVersion: 3\n\n1\n00:00:01.000 --> 00:00:02.000\nShould not overwrite manual ep1.\n"
+                val ep2Bom = "\uFEFFWEBVTT\nNOTE EngineVersion: 3\n\n1\n00:00:01.000 --> 00:00:02.000\nBOM hydrated episode 2.\n"
+                val seriesJson = org.json.JSONObject().apply {
+                    put("v", 2)
+                    put("videoId", 2901)
+                    put("episodes", org.json.JSONObject().apply {
+                        put("1", ep1Curated)
+                        put("2", ep2Bom)
+                    })
+                }.toString()
+
+                com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = { manifestJson }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2SeriesDownloaderOverride = { vid ->
+                    if (vid == 2901) seriesJson else null
+                }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2DownloaderOverride = { _ -> null }
+                com.aurastream.app.data.CloudSubtitleRepository.testR2UploaderOverride = { _, _ -> false }
+
+                assertTrue(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx))
+                val hydrated = com.aurastream.app.data.CloudSubtitleRepository.prefetchSeriesIfPersonal(
+                    ctx,
+                    2901
+                ) { vid, ep -> if (vid == 2901 && ep == 1) offlineDir else null }
+                assertEquals(1, hydrated)
+
+                val ep2Loaded = VoiceSubtitleEngine.loadCachedSubtitles(ctx, 2901, 2)
+                assertEquals(listOf("BOM hydrated episode 2."), ep2Loaded?.cues?.map { it.text })
+
+                // Manual ep1 must not be relabeled as Cloud CC even though ep2 hydrated
+                val ep1Result = com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, 2901, 1, offlineDir)
+                org.junit.Assert.assertNull(ep1Result)
+            } finally {
+                offlineDir.deleteRecursively()
+                VoiceSubtitleEngine.resetForTesting()
+                VoiceSubtitleEngine.clearOnlineCache(ctx)
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            }
+        }
+    }
 }
 

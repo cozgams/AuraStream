@@ -729,6 +729,8 @@ internal fun ActivePlayerOverlayLayer(
                     ccPosX = ccPosX,
                     ccPosY = ccPosY,
                     bottomDockOffset = bottomDockOffset,
+                    defaultPosX = if (isLandscapeNow) DEFAULT_CC_LANDSCAPE_POS_X else com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_X,
+                    defaultPosY = if (isLandscapeNow) DEFAULT_CC_LANDSCAPE_POS_Y else com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
                     onGestureActiveChanged = { active ->
                         bridge.isInteractingWithCcState.value = active
                     },

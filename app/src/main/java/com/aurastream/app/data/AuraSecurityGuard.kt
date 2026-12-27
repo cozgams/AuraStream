@@ -305,11 +305,7 @@ object AuraSecurityGuard {
                 val info = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
                 val signingInfo = info.signingInfo
                 val sigs = if (signingInfo != null) {
-                    if (signingInfo.hasMultipleSigners()) {
-                        signingInfo.apkContentsSigners
-                    } else {
-                        signingInfo.signingCertificateHistory
-                    }
+                    signingInfo.apkContentsSigners
                 } else {
                     null
                 }

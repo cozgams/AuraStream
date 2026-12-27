@@ -102,6 +102,8 @@ fun InteractiveSubtitleOverlay(
     ccPosY: Float,
     ccBgOpacity: Float = 0.80f,
     bottomDockOffset: Dp,
+    defaultPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
+    defaultPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
     onGestureActiveChanged: (Boolean) -> Unit,
     onCommitTransform: (x: Float, y: Float, scale: Float) -> Unit,
     onResetTransform: () -> Unit,
@@ -147,13 +149,18 @@ fun InteractiveSubtitleOverlay(
     }
 
     var isTransforming by remember { mutableStateOf(false) }
+    var lastGestureCaptionText by remember { mutableStateOf<String?>(null) }
+    if (!isTransforming && !captionText.isNullOrBlank() && !isStatusOnly) {
+        lastGestureCaptionText = captionText
+    }
+    val effectiveCaptionText = if (isTransforming) (captionText ?: lastGestureCaptionText) else captionText
     var showTransformHud by remember { mutableStateOf(false) }
     var resetFlashActive by remember { mutableStateOf(false) }
     var draftX by remember { mutableFloatStateOf(clampedPropX) }
     var draftY by remember { mutableFloatStateOf(clampedPropY) }
     var draftScale by remember { mutableFloatStateOf(clampedPropScale) }
-    var snappedCenterX by remember { mutableStateOf(abs(clampedPropX - VoiceSubtitleEngine.DEFAULT_CC_POS_X) < 0.008f) }
-    var snappedDefaultY by remember { mutableStateOf(abs(clampedPropY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.008f) }
+    var snappedCenterX by remember { mutableStateOf(abs(clampedPropX - defaultPosX) < 0.008f) }
+    var snappedDefaultY by remember { mutableStateOf(abs(clampedPropY - defaultPosY) < 0.008f) }
     var cueBoxSize by remember { mutableStateOf(IntSize.Zero) }
     var hudHideJob by remember { mutableStateOf<Job?>(null) }
     var lastTapUpMs by remember { mutableLongStateOf(0L) }
@@ -162,14 +169,16 @@ fun InteractiveSubtitleOverlay(
     val latestOnGestureActiveChanged by rememberUpdatedState(onGestureActiveChanged)
     val latestOnCommitTransform by rememberUpdatedState(onCommitTransform)
     val latestOnResetTransform by rememberUpdatedState(onResetTransform)
+    val latestDefaultPosX by rememberUpdatedState(defaultPosX)
+    val latestDefaultPosY by rememberUpdatedState(defaultPosY)
 
-    LaunchedEffect(clampedPropX, clampedPropY, clampedPropScale, isTransforming) {
+    LaunchedEffect(clampedPropX, clampedPropY, clampedPropScale, defaultPosX, defaultPosY, isTransforming) {
         if (!isTransforming) {
             draftX = clampedPropX
             draftY = clampedPropY
             draftScale = clampedPropScale
-            snappedCenterX = abs(clampedPropX - VoiceSubtitleEngine.DEFAULT_CC_POS_X) < 0.008f
-            snappedDefaultY = abs(clampedPropY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.008f
+            snappedCenterX = abs(clampedPropX - defaultPosX) < 0.008f
+            snappedDefaultY = abs(clampedPropY - defaultPosY) < 0.008f
         }
     }
 
@@ -217,10 +226,10 @@ fun InteractiveSubtitleOverlay(
         }
 
         // Whisper-thin magnetic snap guides visible strictly while dragging or pinching
-        if (isTransforming && !isStatusOnly) {
+        if (isTransforming) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val midX = size.width * 0.50f
-                val defaultY = size.height * VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+                val midX = size.width * latestDefaultPosX
+                val defY = size.height * latestDefaultPosY
                 drawLine(
                     color = if (snappedCenterX) auraColors.accent.copy(alpha = 0.82f) else Color.White.copy(alpha = 0.16f),
                     start = Offset(midX, 0f),
@@ -230,21 +239,21 @@ fun InteractiveSubtitleOverlay(
                 )
                 drawLine(
                     color = if (snappedDefaultY) auraColors.accent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.13f),
-                    start = Offset(0f, defaultY),
-                    end = Offset(size.width, defaultY),
+                    start = Offset(0f, defY),
+                    end = Offset(size.width, defY),
                     strokeWidth = if (snappedDefaultY) 1.5.dp.toPx() else 0.8.dp.toPx(),
                     cap = StrokeCap.Round
                 )
             }
         }
 
-        if (!captionText.isNullOrBlank()) {
+        if (!effectiveCaptionText.isNullOrBlank()) {
             val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
-            val isAtDefaultY = abs(displayY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.02f
-            val resolvedX = if (isStatusOnly && !cleanViewMode) 0.44f else displayX
+            val isAtDefaultY = abs(displayY - latestDefaultPosY) < 0.02f
+            val resolvedX = if (isStatusOnly && !isTransforming && !cleanViewMode) 0.44f else displayX
             val resolvedY = when {
-                isStatusOnly && !cleanViewMode && displayY > 0.62f -> 0.60f
-                !isStatusOnly && isPortraitWithMetadata && isAtDefaultY -> displayY.coerceAtMost(0.68f)
+                isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f -> 0.60f
+                (!isStatusOnly || isTransforming) && isPortraitWithMetadata && isAtDefaultY -> displayY.coerceAtMost(0.68f)
                 else -> displayY
             }
             val currentAlignment = BiasAlignment(
@@ -257,19 +266,20 @@ fun InteractiveSubtitleOverlay(
                 modifier = Modifier
                     .align(currentAlignment)
                     .then(
-                        if (isStatusOnly && !cleanViewMode) {
+                        if (isStatusOnly && !isTransforming && !cleanViewMode) {
                             Modifier.padding(end = 68.dp)
                         } else {
                             Modifier
                         }
                     )
                     .then(
-                        if (!isStatusOnly) {
+                        if (!isStatusOnly || isTransforming) {
                             Modifier
                                 .pointerInput(Unit) {
                                     val touchSlop = viewConfiguration.touchSlop * 0.55f
                                     awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = true)
+                                        val down = awaitFirstDown(requireUnconsumed = true)
+                                        down.consume()
                                         hudHideJob?.cancel()
                                         latestOnGestureActiveChanged(true)
 
@@ -281,8 +291,8 @@ fun InteractiveSubtitleOverlay(
                                         var prevPressedCount = 1
                                         var totalPanX = 0f
                                         var totalPanY = 0f
-                                        var wasSnappedX = abs(rawX - VoiceSubtitleEngine.DEFAULT_CC_POS_X) < 0.008f
-                                        var wasSnappedY = abs(rawY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.008f
+                                        var wasSnappedX = abs(rawX - latestDefaultPosX) < 0.008f
+                                        var wasSnappedY = abs(rawY - latestDefaultPosY) < 0.008f
                                         var wasSnappedScale = abs(rawScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.008f
                                         var hitScaleBoundary = false
                                         lastScaleFeedbackBucket = (rawScale * 10f).roundToInt()
@@ -299,11 +309,11 @@ fun InteractiveSubtitleOverlay(
                                             rawY = clampedRawY
                                             val (sx, snapX) = VoiceSubtitleEngine.snapCcAxis(
                                                 rawX,
-                                                VoiceSubtitleEngine.DEFAULT_CC_POS_X
+                                                latestDefaultPosX
                                             )
                                             val (sy, snapY) = VoiceSubtitleEngine.snapCcAxis(
                                                 rawY,
-                                                VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
+                                                latestDefaultPosY,
                                                 threshold = 0.022f
                                             )
                                             if ((snapX && !wasSnappedX) || (snapY && !wasSnappedY)) {
@@ -323,7 +333,10 @@ fun InteractiveSubtitleOverlay(
                                                 val event = awaitPointerEvent()
                                                 val pressedChanges = event.changes.filter { it.pressed }
                                                 val pressedCount = pressedChanges.size
-                                                if (pressedCount == 0) break
+                                                if (pressedCount == 0) {
+                                                    event.changes.forEach { it.consume() }
+                                                    break
+                                                }
 
                                                 val countChanged = pressedCount != prevPressedCount
                                                 prevPressedCount = pressedCount
@@ -356,7 +369,7 @@ fun InteractiveSubtitleOverlay(
                                                         draftScale = snappedScale
                                                     }
                                                     applyPan(pan)
-                                                    event.changes.forEach { if (it.pressed) it.consume() }
+                                                    event.changes.forEach { it.consume() }
                                                 } else {
                                                     if (pan != Offset.Zero) {
                                                         totalPanX += pan.x
@@ -372,11 +385,7 @@ fun InteractiveSubtitleOverlay(
                                                     if (gestureEngaged) {
                                                         applyPan(pan)
                                                     }
-                                                    event.changes.forEach {
-                                                        if (it.pressed && (gestureEngaged || it.positionChanged())) {
-                                                            it.consume()
-                                                        }
-                                                    }
+                                                    event.changes.forEach { it.consume() }
                                                 }
                                             } while (event.changes.any { it.pressed })
                                             completedNormally = true
@@ -390,8 +399,8 @@ fun InteractiveSubtitleOverlay(
                                                 val nowMs = SystemClock.uptimeMillis()
                                                 if (lastTapUpMs > 0L && nowMs - lastTapUpMs <= 300L) {
                                                     lastTapUpMs = 0L
-                                                    draftX = VoiceSubtitleEngine.DEFAULT_CC_POS_X
-                                                    draftY = VoiceSubtitleEngine.DEFAULT_CC_POS_Y
+                                                    draftX = latestDefaultPosX
+                                                    draftY = latestDefaultPosY
                                                     draftScale = VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE
                                                     snappedCenterX = true
                                                     snappedDefaultY = true
@@ -487,7 +496,8 @@ fun InteractiveSubtitleOverlay(
                         ccTextScale = displayScale,
                         ccStyle = ccStyle,
                         ccBgOpacity = ccBgOpacity,
-                        maxWidthOverride = adaptiveMaxWidth
+                        maxWidthOverride = adaptiveMaxWidth,
+                        overrideCaptionText = if (isTransforming) effectiveCaptionText else null
                     )
                 }
             }
@@ -535,6 +545,7 @@ fun YouTubeStyleSubtitleOverlay(
     ccStyle: CcStyle = CcStyle.STUDIO,
     ccBgOpacity: Float = 0.80f,
     maxWidthOverride: Dp? = null,
+    overrideCaptionText: String? = null,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
@@ -543,6 +554,7 @@ fun YouTubeStyleSubtitleOverlay(
     }
 
     val captionText: String? = when {
+        !overrideCaptionText.isNullOrBlank() -> overrideCaptionText
         activeCue != null -> activeCue.text
         subtitleTrack.isGenerating && subtitleTrack.cues.isEmpty() -> {
             val langPart = subtitleTrack.detectedLanguage.takeIf { it.isNotBlank() }
@@ -562,7 +574,7 @@ fun YouTubeStyleSubtitleOverlay(
         }
         else -> null
     }
-    val isStatusOnly = activeCue == null
+    val isStatusOnly = overrideCaptionText.isNullOrBlank() && activeCue == null
 
     AnimatedContent(
         targetState = captionText to isStatusOnly,

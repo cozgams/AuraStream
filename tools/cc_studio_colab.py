@@ -288,6 +288,9 @@ def launch_studio(
 
     token_in.observe(on_token_change, names="value")
 
+    def _apply_stats_html(markup: str) -> None:
+        stats_html.value = markup
+
     def render_stats() -> None:
         st = _fetch_r2_stats()
         drift_badge = (
@@ -295,7 +298,7 @@ def launch_studio(
             if st.get("drift")
             else ""
         )
-        stats_html.value = f"""
+        markup = f"""
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-family:system-ui,-apple-system,sans-serif;">
           <div style="flex:1;min-width:140px;background:#0F172A;border:1px solid #1E293B;border-radius:10px;padding:10px 14px;">
             <div style="font-size:11px;color:#94A3B8;">Series Covered</div>
@@ -319,22 +322,33 @@ def launch_studio(
           </div>
         </div>
         """
+        loop = main_loop_ref[0]
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(_apply_stats_html, markup)
+                return
+            except Exception:
+                pass
+        _apply_stats_html(markup)
 
-    def schedule_ui_refresh(include_stats: bool = False, force_emit: bool = False) -> None:
+    def schedule_ui_refresh(include_stats: bool = False, force_emit: bool = False, enable_stop: bool = False) -> None:
         # Colab drops ipywidget comms emitted from secondary Python threads lacking parent_header;
         # schedule on IPython/Tornado main loop when present, while also supporting Refresh click.
-        try:
-            import asyncio
+        def _ui_tick() -> None:
+            if enable_stop:
+                btn_stop.disabled = False
+            render_console(force_emit=force_emit)
 
+        try:
             loop = main_loop_ref[0]
             if loop is not None and not loop.is_closed():
-                loop.call_soon_threadsafe(lambda: render_console(force_emit=force_emit))
+                loop.call_soon_threadsafe(_ui_tick)
                 if include_stats:
                     loop.call_soon_threadsafe(render_stats_async)
                 return
         except Exception:
             pass
-        render_console(force_emit=force_emit)
+        _ui_tick()
         if include_stats:
             render_stats_async()
 
@@ -404,7 +418,7 @@ def launch_studio(
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
         tok = token_in.value.strip() or _resolve_colab_secret("CC_UPLOAD_TOKEN")
-        want_upload = bool(upload_r2_chk.value or tok or "--sync-series-only" in extra_flags)
+        want_upload = bool(upload_r2_chk.value or "--sync-series-only" in extra_flags)
         if want_upload:
             if not tok:
                 with state_lock:
@@ -523,8 +537,7 @@ def launch_studio(
                 rc = proc.wait()
                 with state_lock:
                     state["status"] = "FINISHED" if rc == 0 else f"EXITED ({rc})"
-                btn_stop.disabled = False
-                schedule_ui_refresh(include_stats=True)
+                schedule_ui_refresh(include_stats=True, enable_stop=True)
 
         def keepalive_loop() -> None:
             while True:
@@ -560,7 +573,10 @@ def launch_studio(
                 state["lines"].append("[STUDIO] Sending clean interrupt so pending uploads & ZIP pack flush to R2...")
                 state["status"] = "FLUSHING"
             render_console()
-            proc.send_signal(signal.SIGINT)
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+            except Exception:
+                proc.send_signal(signal.SIGINT)
         else:
             with state_lock:
                 state["lines"].append("[STUDIO] No active job running.")

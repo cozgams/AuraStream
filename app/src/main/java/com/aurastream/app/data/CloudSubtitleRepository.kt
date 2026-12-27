@@ -250,10 +250,15 @@ object CloudSubtitleRepository {
         return seriesCatalog[videoId].orEmpty()
     }
 
-    internal fun shouldUpgradeLocalToCuratedR2(context: Context, videoId: Int, epNum: Int): Boolean {
+    internal fun shouldUpgradeLocalToCuratedR2(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        offlineEpisodeDir: File? = null
+    ): Boolean {
         if (!isCloudCcEnabledForCurrentEdition() || videoId <= 0 || epNum <= 0) return false
         if (isEpisodeListedInManifest(videoId, epNum) != true) return false
-        val note = VoiceSubtitleEngine.readLocalSubtitleSourceNote(context, videoId, epNum)
+        val note = VoiceSubtitleEngine.readLocalSubtitleSourceNote(context, videoId, epNum, offlineEpisodeDir)
         return note != VoiceSubtitleEngine.SOURCE_NOTE_MANUAL &&
             note != VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
     }
@@ -358,8 +363,8 @@ object CloudSubtitleRepository {
                     parsed[vid] = eps
                 }
             }
-            seriesCatalog.clear()
             seriesCatalog.putAll(parsed)
+            seriesCatalog.keys.retainAll(parsed.keys)
             true
         }.getOrDefault(false)
     }
@@ -453,14 +458,14 @@ object CloudSubtitleRepository {
                         val epKey = keys.next()
                         val epNum = epKey.toIntOrNull()?.takeIf { it in 1..5000 } ?: continue
                         val docId = sharedSubtitleDocId(videoId, epNum) ?: continue
-                        val rawVtt = episodesObj.optString(epKey, "").trimStart()
+                        val rawVtt = episodesObj.optString(epKey, "").trimStart('\uFEFF').trimStart()
                         if (!rawVtt.startsWith("WEBVTT") || !isUtf8ByteSizeWithinLimit(rawVtt)) continue
                         discoveredEps.add(epNum)
 
-                        if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(appCtx, videoId, epNum)) {
+                        val offlineDir = offlineEpisodeDirResolver?.invoke(videoId, epNum)
+                        if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(appCtx, videoId, epNum, offlineDir)) {
                             continue
                         }
-                        val offlineDir = offlineEpisodeDirResolver?.invoke(videoId, epNum)
                         val track = persistDownloadedVtt(
                             context = appCtx,
                             docId = docId,
@@ -525,9 +530,12 @@ object CloudSubtitleRepository {
             } catch (_: Throwable) {
                 0
             }
-            if (hydrated > 0) {
+            if (hydrated > 0 &&
+                !VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir) &&
+                (!manifestLoaded.get() || seriesCatalog[videoId]?.contains(epNum) == true)
+            ) {
                 val loaded = VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
-                if (loaded != null && loaded.cues.isNotEmpty()) {
+                if (loaded != null && loaded.cues.isNotEmpty() && loaded.sourceLabel != "Imported") {
                     return@withContext loaded.copy(sourceLabel = "Cloud CC")
                 }
             }

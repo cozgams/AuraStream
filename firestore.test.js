@@ -537,4 +537,85 @@ test("hardened rules reject missing required fields, immutable key mutations, ba
   );
 });
 
+test("hardened rules enforce shared_subtitles VTT/language/timestamps, profile enums, api_key immutability, and mid-list checks", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+  const keyRef = profileRef.collection("api_keys").doc("key_hardened_01");
+  const libRef = profileRef.collection("library").doc("main");
+  const subRef = aliceDb.collection("shared_subtitles").doc("54321_2");
+
+  // shared_subtitles: empty/whitespace detectedLanguage and malformed WEBVTT header rejected
+  await assertFails(
+    subRef.set({ ...validSharedSubtitle(ALICE_UID, 54321, 2), detectedLanguage: "" })
+  );
+  await assertFails(
+    subRef.set({ ...validSharedSubtitle(ALICE_UID, 54321, 2), detectedLanguage: "   \t\n" })
+  );
+  await assertFails(
+    subRef.set({ ...validSharedSubtitle(ALICE_UID, 54321, 2), vtt: "WEBVTTgarbage\n\n1\n00:00:00.000 --> 00:00:01.000\nhi" })
+  );
+  await assertFails(
+    subRef.set({
+      ...validSharedSubtitle(ALICE_UID, 54321, 2),
+      createdAt: new Date(Date.now() - 5000),
+      updatedAt: new Date(Date.now() - 10000),
+    })
+  );
+  await assertSucceeds(subRef.set(validSharedSubtitle(ALICE_UID, 54321, 2)));
+
+  // Profile enum validation
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), streamQualityMode: "ULTRA_8K" })
+  );
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), downloadQuality: "RAW_4K" })
+  );
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), themePreference: "NEON" })
+  );
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), accentColor: "MAGENTA" })
+  );
+  await assertFails(
+    profileRef.set({ ...validUserProfile(ALICE_UID), videoScaleMode: "STRETCH" })
+  );
+  await assertSucceeds(
+    profileRef.set({
+      ...validUserProfile(ALICE_UID),
+      streamQualityMode: "DATA_SAVER",
+      downloadQuality: "HEVC",
+      themePreference: "DARK",
+      accentColor: "VIOLET",
+      videoScaleMode: "SHORTS",
+    })
+  );
+
+  // api_keys: cv1: prefix required and provider/addedAtMs immutable on update
+  await assertFails(
+    profileRef
+      .collection("api_keys")
+      .doc("key_bad_payload")
+      .set({ ...validApiKey(ALICE_UID), encryptedPayload: "plain:secret" })
+  );
+  await assertSucceeds(keyRef.set(validApiKey(ALICE_UID)));
+  await assertFails(
+    keyRef.update({ provider: "GEMINI", updatedAt: new Date(Date.now() - 500) })
+  );
+  await assertFails(
+    keyRef.update({ addedAtMs: 123456789, updatedAt: new Date(Date.now() - 500) })
+  );
+
+  // library: mid-list invalid elements rejected
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), likes: [1, 2, 0, 4, 5] })
+  );
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), favs: [1, "bad", 3, 4] })
+  );
+  await assertFails(
+    libRef.set({ ...validUserLibrary(ALICE_UID), watchLater: [1, 2, 3, 4, null, 6] })
+  );
+});
+
+
 

@@ -71,6 +71,10 @@ internal object CloudflareAiClient {
     private val httpClient: OkHttpClient by lazy {
         AuraApiClient.buildHttpClient(timeoutSec = 60L)
             .newBuilder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 8
+                maxRequestsPerHost = 4
+            })
             .pingInterval(0L, TimeUnit.SECONDS)
             .connectTimeout(15L, TimeUnit.SECONDS)
             .writeTimeout(30L, TimeUnit.SECONDS)
@@ -121,9 +125,13 @@ internal object CloudflareAiClient {
         }
         val url = urlBuilder.build()
         return workerConcurrencyGate.withPermit {
-            executeTranscribeRequest(url = url, bytes = chunk.bytes, mime = mime)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                executeTranscribeRequest(url = url, bytes = chunk.bytes, mime = mime)
+            }
         }
     }
+
+    private class NonRetryableCloudflareException(message: String) : IOException(message)
 
     private suspend fun executeTranscribeRequest(
         url: okhttp3.HttpUrl,
@@ -160,11 +168,12 @@ internal object CloudflareAiClient {
                             "Cloudflare AI quota exhausted (HTTP $code): ${bodyStr.take(180)}"
                         )
                     }
-                    val retryable = code >= 500
-                    lastError = IOException(
-                        "Cloudflare AI HTTP $code: ${bodyStr.take(180).ifBlank { resp.message }}"
-                    )
-                    if (!retryable || attempt >= MAX_ATTEMPTS) {
+                    val msg = "Cloudflare AI HTTP $code: ${bodyStr.take(180).ifBlank { resp.message }}"
+                    if (code in 400..499 && code != 408 && code != 429) {
+                        throw NonRetryableCloudflareException(msg)
+                    }
+                    lastError = IOException(msg)
+                    if (attempt >= MAX_ATTEMPTS) {
                         throw lastError!!
                     }
                 }
@@ -173,6 +182,8 @@ internal object CloudflareAiClient {
                 throw ce
             } catch (qe: CloudflareQuotaExhaustedException) {
                 throw qe
+            } catch (nre: NonRetryableCloudflareException) {
+                throw nre
             } catch (e: Throwable) {
                 currentCoroutineContext().ensureActive()
                 lastError = e

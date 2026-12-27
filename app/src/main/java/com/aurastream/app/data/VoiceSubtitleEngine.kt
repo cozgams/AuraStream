@@ -726,26 +726,41 @@ object VoiceSubtitleEngine {
         return if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial) mem else null
     }
 
-    internal fun readLocalSubtitleSourceNote(context: Context, videoId: Int, epNum: Int): String {
-        val file = onlineSubtitleFileReadOnly(context, videoId, epNum)
-        if (!file.exists() || !file.isFile) return ""
-        return runCatching {
-            file.bufferedReader(Charsets.UTF_8).use { reader ->
-                repeat(8) {
-                    val line = reader.readLine() ?: return@runCatching ""
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty() && it > 0) return@runCatching ""
-                    if (trimmed.startsWith("NOTE Source:", ignoreCase = true)) {
-                        return@runCatching trimmed.substringAfter(':').trim().lowercase(Locale.ROOT)
+    internal fun readLocalSubtitleSourceNote(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        offlineEpisodeDir: File? = null
+    ): String {
+        val candidateFiles = listOfNotNull(
+            onlineSubtitleFileReadOnly(context, videoId, epNum).takeIf { it.exists() && it.isFile },
+            offlineEpisodeDir?.let { offlineSubtitleFile(it) }?.takeIf { it.exists() && it.isFile }
+        )
+        for (file in candidateFiles) {
+            val note = runCatching {
+                file.bufferedReader(Charsets.UTF_8).use { reader ->
+                    repeat(8) {
+                        val line = reader.readLine() ?: return@runCatching ""
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty() && it > 0) return@runCatching ""
+                        if (trimmed.startsWith("NOTE Source:", ignoreCase = true)) {
+                            return@runCatching trimmed.substringAfter(':').trim().lowercase(Locale.ROOT)
+                        }
                     }
+                    ""
                 }
-                ""
-            }
-        }.getOrDefault("")
+            }.getOrDefault("")
+            if (note.isNotEmpty()) return note
+        }
+        return ""
     }
 
-    internal fun isManuallyImportedLocalSubtitle(context: Context, videoId: Int, epNum: Int): Boolean =
-        readLocalSubtitleSourceNote(context, videoId, epNum) == SOURCE_NOTE_MANUAL
+    internal fun isManuallyImportedLocalSubtitle(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        offlineEpisodeDir: File? = null
+    ): Boolean = readLocalSubtitleSourceNote(context, videoId, epNum, offlineEpisodeDir) == SOURCE_NOTE_MANUAL
 
     fun saveSubtitlesToFile(
         file: File,
@@ -3167,7 +3182,7 @@ object VoiceSubtitleEngine {
         """^([1-9][0-9]{0,11})(?:_ep|_)([1-9][0-9]{0,4})(?:_en)?\.(vtt|srt)$""",
         RegexOption.IGNORE_CASE
     )
-    private const val MAX_ZIP_IMPORT_ENTRIES = 5_000
+    private const val MAX_ZIP_IMPORT_ENTRIES = 25_000
     private const val MAX_ZIP_ENTRY_BYTES = 120_000
 
     /**

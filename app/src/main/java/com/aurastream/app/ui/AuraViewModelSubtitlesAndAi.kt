@@ -369,8 +369,14 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             _uiState.update { st ->
                 st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, memTrack, 24))
             }
-            scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
-            return
+            val needsCuratedUpgrade = VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDir) &&
+                !_uiState.value.offlineOnlyMode &&
+                repository.isNetworkAvailable()
+            if (!needsCuratedUpgrade) {
+                scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
+                return
+            }
         }
         if (existingState != null && existingState.isPartial && !existingState.isGenerating &&
             existingState.missingChunkIndices.isNotEmpty()
@@ -379,7 +385,9 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             // permanently leaving half the episode without captions.
             effectiveRetryMissingOnly = true
         }
-        if (existingState != null && existingState.hasBuiltInEnglishCc && existingState.cues.isEmpty()) {
+        if (existingState != null && existingState.hasBuiltInEnglishCc && existingState.cues.isEmpty() &&
+            !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()
+        ) {
             return
         }
     }
@@ -433,7 +441,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     }
                     var effectiveTrack = cachedTrack
                     if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
-                        CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum) &&
+                        CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDir) &&
                         !_uiState.value.offlineOnlyMode &&
                         repository.isNetworkAvailable()
                     ) {
@@ -646,11 +654,16 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
     val existing = state.subtitleTracks[key]
     if (existing != null && existing.cues.isNotEmpty() && !existing.isPartial) return
     val memTrack = VoiceSubtitleEngine.loadCachedSubtitlesFromMemory(videoId, epNum)
+    val offlineDirForMem = resolveOfflineEpisodeDir(videoId, epNum)
     if (memTrack != null) {
         _uiState.update { st ->
             st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, memTrack, 24))
         }
-        return
+        val needsCuratedUpgrade = VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+            CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDirForMem) &&
+            !state.offlineOnlyMode &&
+            repository.isNetworkAvailable()
+        if (!needsCuratedUpgrade) return
     }
     if (!prefetchingSubtitleKeys.add(key)) return
     viewModelScope.launch(Dispatchers.IO) {
@@ -668,7 +681,7 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, localTrack, 24))
                 }
                 if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
-                    CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum) &&
+                    CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDir) &&
                     !_uiState.value.offlineOnlyMode &&
                     repository.isNetworkAvailable()
                 ) {

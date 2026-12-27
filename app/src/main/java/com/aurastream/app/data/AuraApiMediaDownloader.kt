@@ -1010,18 +1010,18 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         includeOriginHeaders = includeOriginHeaders
                     )
                 ) { resp ->
+                    if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
+                        includeOriginHeaders = false
+                        lastMp4Err = IllegalStateException("HTTP ${resp.code} while downloading stream")
+                        shouldRetryImmediately = true
+                        return@executeCancellable
+                    }
                     if ((resp.code == 416 || resp.code == 400 || resp.code == 403) && existingTempBytes > 0L && !rangeResetUsed) {
                         rangeResetUsed = true
                         tempFile.delete()
                         existingTempBytes = 0L
                         sessionStartBaselineBytes = 0L
                         downloaded = 0L
-                        shouldRetryImmediately = true
-                        return@executeCancellable
-                    }
-                    if ((resp.code == 403 || resp.code == 400) && includeOriginHeaders) {
-                        includeOriginHeaders = false
-                        lastMp4Err = IllegalStateException("HTTP ${resp.code} while downloading stream")
                         shouldRetryImmediately = true
                         return@executeCancellable
                     }

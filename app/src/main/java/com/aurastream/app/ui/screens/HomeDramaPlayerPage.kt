@@ -1446,13 +1446,14 @@ internal fun DramaPlayerPage(
         // Zero-quota on-device burned-in English CC detector for live streams (HLS/MP4).
         // Samples only the lower-center subtitle band from the active TextureView while playing
         // and immediately cancels/skips AI CC if changing multi-word English subtitles are detected.
+        val latestSubtitleTrackForOcr by rememberUpdatedState(pageState.subtitleTrack)
         LaunchedEffect(firstFrameRendered, isActivePage, isPagerSettled, video.id, epNum, activeTextureViewRef, pageState.ccEnabled) {
             val tv = activeTextureViewRef
             if (firstFrameRendered && isActivePage && isPagerSettled && pageState.ccEnabled && tv != null && !isInPreviewOrRobolectric) {
                 if (com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(video.id, epNum)) return@LaunchedEffect
                 if (com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) != null) return@LaunchedEffect
-                val existingTrack = pageState.subtitleTrack
-                if (existingTrack != null && existingTrack.cues.isNotEmpty() && !existingTrack.isGenerating) return@LaunchedEffect
+                val initialTrack = latestSubtitleTrackForOcr
+                if (initialTrack != null && initialTrack.cues.isNotEmpty() && !initialTrack.isGenerating) return@LaunchedEffect
 
                 val collected = mutableListOf<List<String>>()
                 var samplesTaken = 0
@@ -1461,12 +1462,20 @@ internal fun DramaPlayerPage(
                 var intervalIdx = 0
                 var idleChecks = 0
                 while (samplesTaken < sampleIntervalsMs.size && idleChecks < 20) {
+                    val liveTrackBeforeWait = latestSubtitleTrackForOcr
+                    if (liveTrackBeforeWait != null && liveTrackBeforeWait.cues.isNotEmpty() && !liveTrackBeforeWait.isGenerating) {
+                        return@LaunchedEffect
+                    }
                     val waitMs = if (idleChecks == 0 && samplesTaken < sampleIntervalsMs.size) {
                         sampleIntervalsMs[intervalIdx.coerceAtMost(sampleIntervalsMs.lastIndex)]
                     } else {
                         900L
                     }
                     delay(waitMs)
+                    val liveTrackAfterWait = latestSubtitleTrackForOcr
+                    if (liveTrackAfterWait != null && liveTrackAfterWait.cues.isNotEmpty() && !liveTrackAfterWait.isGenerating) {
+                        return@LaunchedEffect
+                    }
                     val player = exoPlayer
                     if (player == null || !player.isPlaying) {
                         idleChecks++
@@ -1507,12 +1516,18 @@ internal fun DramaPlayerPage(
                         fullFrame.recycle()
                     }
                     collected.add(lines)
+                    val liveTrackBeforeVerdict = latestSubtitleTrackForOcr
+                    if (liveTrackBeforeVerdict != null && liveTrackBeforeVerdict.cues.isNotEmpty() && !liveTrackBeforeVerdict.isGenerating) {
+                        return@LaunchedEffect
+                    }
                     if (com.aurastream.app.data.BuiltInSubtitleDetector.evaluateSampledFrames(collected)) {
                         viewModel.onBuiltInEnglishCcDetected(video.id, epNum)
                         return@LaunchedEffect
                     }
                 }
+                val finalTrack = latestSubtitleTrackForOcr
                 if (samplesTaken >= 6 &&
+                    (finalTrack == null || finalTrack.cues.isEmpty()) &&
                     com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) == null
                 ) {
                     com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(context, video.id, epNum, hasBuiltInCc = false)

@@ -616,7 +616,30 @@ object OfflineMediaPipeline {
                     return@launch
                 }
 
-                // Fast path 3: Already verified to have burned-in English CC -> skip network & App Check entirely
+                // Fast path 3: Personal Edition R2 Cloud CC lookup even if an on-video OCR verdict was cached
+                val repo = AuraRepository(appCtx, accountKey = task.accountKey)
+                repo.refreshNetworkStatusNow()
+                val networkUp = repo.isNetworkAvailable()
+                if (networkUp &&
+                    CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
+                    !BuiltInSubtitleDetector.isForceOverridden(task.videoId, task.epNum)
+                ) {
+                    val cloudTrack = runCatching {
+                        CloudSubtitleRepository.tryDownloadIfPersonal(
+                            context = appCtx,
+                            videoId = task.videoId,
+                            epNum = task.epNum,
+                            offlineEpisodeDir = task.offlineEpisodeDir
+                        )
+                    }.getOrNull()
+                    if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
+                        persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
+                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, cloudTrack))
+                        return@launch
+                    }
+                }
+
+                // Fast path 4: Already verified to have burned-in English CC -> skip network & App Check entirely
                 if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, task.videoId, task.epNum) == true) {
                     _failedCcErrors.update { it - key }
                     return@launch
@@ -624,9 +647,7 @@ object OfflineMediaPipeline {
 
                 if (!task.allowAiGeneration || _isPausedByUser.value) return@launch
 
-                val repo = AuraRepository(appCtx, accountKey = task.accountKey)
-                repo.refreshNetworkStatusNow()
-                if (!repo.isNetworkAvailable()) return@launch
+                if (!networkUp) return@launch
 
                 // Ensure Firebase App Check is installed before any background AI subtitle call
                 ensureAppCheckConfigured(appCtx)

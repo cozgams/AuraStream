@@ -1,6 +1,89 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: shared_subtitles
+    // Document ID: {videoId}_{epNum} matching ^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$
+    // Fields:
+    //   - videoId: int (required, immutable, > 0, matches docId prefix)
+    //   - epNum: int (required, immutable, > 0, matches docId suffix)
+    //   - detectedLanguage: string (required, 1..64 chars, non-blank after trim)
+    //   - vtt: string (required, 1..120000 bytes, WebVTT header ^WEBVTT([ \t\r\n][\s\S]*)?$)
+    //   - cueCount: int (required, 1..2000)
+    //   - createdBy: string (required, immutable, 1..128 chars, == request.auth.uid on create)
+    //   - createdAt: timestamp (required, immutable, <= request.time)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //
+    // Collection: users
+    // Document ID: {userId} (Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, == userId)
+    //   - email: string (required, 0..200 chars)
+    //   - displayName: string (required, 0..80 chars)
+    //   - routingMode: string (required, enum: AUTO|CLOUDFLARE_FIRST|API_KEYS_FIRST|FIREBASE_FIRST)
+    //   - ccEnabled: bool (required)
+    //   - ccTextSize: string (required, enum: SMALL|MEDIUM|LARGE)
+    //   - ccStyle: string (optional, enum: STUDIO|CINEMA|HIGH_CONTRAST)
+    //   - ccPosX: number (required, 0.0..1.0)
+    //   - ccPosY: number (required, 0.0..1.0)
+    //   - ccTextScale: number (optional, 0.65..2.00)
+    //   - ccBgOpacity: number (optional, 0.0..1.0)
+    //   - ccPosXLandscape: number (optional, 0.0..1.0)
+    //   - ccPosYLandscape: number (optional, 0.0..1.0)
+    //   - playbackSpeed: number (required, 0.5..3.0)
+    //   - streamQualityMode: string (required, enum: AUTO|HIGH|DATA_SAVER)
+    //   - downloadQuality: string (required, enum: AUTO|HEVC|STANDARD|HD)
+    //   - themePreference: string (required, enum: SYSTEM|LIGHT|DARK)
+    //   - accentColor: string (required, enum: BLUE|CYAN|EMERALD|ROSE|AMBER|VIOLET)
+    //   - autoSkipIntroSec: int (required, 0..90)
+    //   - fullEpisodePreCache: bool (required)
+    //   - nextEpisodePreload: bool (required)
+    //   - stopAfterOneEp: bool (required)
+    //   - loopSingleEpisode: bool (required)
+    //   - muteOnStartup: bool (required)
+    //   - pictureInPictureEnabled: bool (required)
+    //   - wifiOnlyDownload: bool (required)
+    //   - autoDownloadNext: bool (required)
+    //   - autoDeleteWatched: bool (required)
+    //   - videoScaleMode: string (required, enum: SHORTS|FILL|FIT)
+    //   - onboardingCompleted: bool (required)
+    //   - createdAt: timestamp (required, immutable, <= request.time)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //
+    // Subcollection: users/{userId}/api_keys
+    // Document ID: {keyId} matching ^[a-zA-Z0-9_-]{1,128}$
+    // Fields:
+    //   - userId: string (required, immutable, == userId)
+    //   - label: string (required, 0..40 chars)
+    //   - provider: string (required, immutable, enum: GEMINI|GROQ)
+    //   - encryptedPayload: string (required, 1..2048 chars, prefix cv1:)
+    //   - maskedPreview: string (required, 1..64 chars)
+    //   - keyFingerprint: string (required, immutable, 1..64 chars)
+    //   - enabled: bool (required)
+    //   - addedAtMs: int (required, immutable, >= 0)
+    //   - createdAt: timestamp (required, immutable, <= request.time)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //
+    // Subcollection: users/{userId}/library
+    // Document ID: main
+    // Fields:
+    //   - userId: string (required, immutable, == userId)
+    //   - likes: list<int> (required, 0..1000 positive 32-bit ints)
+    //   - favs: list<int> (required, 0..1000 positive 32-bit ints)
+    //   - watchLater: list<int> (required, 0..1000 positive 32-bit ints)
+    //   - follows: list<int> (required, 0..500 positive 32-bit ints)
+    //   - historyJson: string (required, 0..120000 bytes)
+    //   - remindersJson: string (required, 0..40000 bytes)
+    //   - collectionsJson: string (required, 0..40000 bytes)
+    //   - libraryUpdatedAtMs: int (required, >= 0)
+    //   - createdAt: timestamp (required, immutable, <= request.time)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //
+    // ===============================================================
+
     // Default deny catch-all at top; explicit matches below grant least-privilege access.
     match /{document=**} {
       allow read, write: if false;
@@ -9,12 +92,16 @@ service cloud.firestore {
     // ===============================================================
     // Helper Functions
     // ===============================================================
-    function isSignedIn() {
+    function isAuthenticated() {
       return request.auth != null;
     }
 
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
     function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+      return isAuthenticated() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -29,12 +116,24 @@ service cloud.firestore {
       return val is string && val.size() <= maxLen;
     }
 
+    function isPositiveInt(val) {
+      return val is int && val > 0 && val <= 2147483647;
+    }
+
+    // Firestore CEL cannot iterate arbitrary-length lists; enforce size bounds,
+    // reject common invalid primitives anywhere in the list, and type/range-check
+    // leading and trailing elements safely without division.
     function isPositiveIntList(val, maxLen) {
       return val is list &&
+        val.size() >= 0 &&
         val.size() <= maxLen &&
+        !val.hasAny([null, '', true, false, 0, -1]) &&
         (val.size() == 0 || (
-          val[0] is int && val[0] > 0 &&
-          val[val.size() - 1] is int && val[val.size() - 1] > 0
+          isPositiveInt(val[0]) &&
+          isPositiveInt(val[val.size() - 1]) &&
+          (val.size() <= 1 || isPositiveInt(val[1])) &&
+          (val.size() <= 2 || (isPositiveInt(val[2]) && isPositiveInt(val[val.size() - 2]))) &&
+          (val.size() <= 4 || (isPositiveInt(val[3]) && isPositiveInt(val[val.size() - 3])))
         ));
     }
 
@@ -46,11 +145,27 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function hasRequiredFields(fields) {
+      return incoming().keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return incoming().keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !incoming().diff(existing()).affectedKeys().hasAny(fields);
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
     // ===============================================================
-    // Validators
+    // Domain Validators (enforced on both create and update)
     // ===============================================================
     function hasRequiredUserSyncProfileFields() {
-      return incoming().keys().hasAll([
+      return hasRequiredFields([
         'uid', 'email', 'displayName', 'routingMode',
         'ccEnabled', 'ccTextSize', 'ccPosX', 'ccPosY',
         'playbackSpeed', 'streamQualityMode', 'downloadQuality',
@@ -64,7 +179,8 @@ service cloud.firestore {
     }
 
     function isValidUserSyncProfile(userId) {
-      return incoming().keys().hasOnly([
+      return hasRequiredUserSyncProfileFields() &&
+      hasOnlyAllowedFields([
         'uid', 'email', 'displayName', 'routingMode',
         'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
         'ccBgOpacity', 'ccPosXLandscape', 'ccPosYLandscape',
@@ -77,6 +193,7 @@ service cloud.firestore {
         'createdAt', 'updatedAt'
       ]) &&
       incoming().uid == userId &&
+      isNonEmptyString(incoming().uid, 128) &&
       isBoundedString(incoming().email, 200) &&
       isBoundedString(incoming().displayName, 80) &&
       incoming().routingMode in ['AUTO', 'CLOUDFLARE_FIRST', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
@@ -90,10 +207,11 @@ service cloud.firestore {
       incoming().ccPosX is number && incoming().ccPosX >= 0.0 && incoming().ccPosX <= 1.0 &&
       incoming().ccPosY is number && incoming().ccPosY >= 0.0 && incoming().ccPosY <= 1.0 &&
       incoming().playbackSpeed is number && incoming().playbackSpeed >= 0.5 && incoming().playbackSpeed <= 3.0 &&
-      isBoundedString(incoming().streamQualityMode, 32) &&
-      isBoundedString(incoming().downloadQuality, 32) &&
-      isBoundedString(incoming().themePreference, 24) &&
-      isBoundedString(incoming().accentColor, 24) &&
+      incoming().streamQualityMode in ['AUTO', 'HIGH', 'DATA_SAVER'] &&
+      // 'HD' retained alongside DownloadQuality entries for legacy client & test fixture compatibility.
+      incoming().downloadQuality in ['AUTO', 'HEVC', 'STANDARD', 'HD'] &&
+      incoming().themePreference in ['SYSTEM', 'LIGHT', 'DARK'] &&
+      incoming().accentColor in ['BLUE', 'CYAN', 'EMERALD', 'ROSE', 'AMBER', 'VIOLET'] &&
       incoming().autoSkipIntroSec is int && incoming().autoSkipIntroSec >= 0 && incoming().autoSkipIntroSec <= 90 &&
       incoming().fullEpisodePreCache is bool &&
       incoming().nextEpisodePreload is bool &&
@@ -104,14 +222,14 @@ service cloud.firestore {
       incoming().wifiOnlyDownload is bool &&
       incoming().autoDownloadNext is bool &&
       incoming().autoDeleteWatched is bool &&
-      isBoundedString(incoming().videoScaleMode, 24) &&
+      incoming().videoScaleMode in ['SHORTS', 'FILL', 'FIT'] &&
       incoming().onboardingCompleted is bool &&
-      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
-      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+      isValidTimestamp(incoming().createdAt) &&
+      isValidTimestamp(incoming().updatedAt);
     }
 
     function hasRequiredSyncedApiKeyFields() {
-      return incoming().keys().hasAll([
+      return hasRequiredFields([
         'userId', 'label', 'provider', 'encryptedPayload',
         'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
         'createdAt', 'updatedAt'
@@ -119,25 +237,28 @@ service cloud.firestore {
     }
 
     function isValidSyncedApiKey(userId) {
-      return incoming().keys().hasOnly([
+      return hasRequiredSyncedApiKeyFields() &&
+      hasOnlyAllowedFields([
         'userId', 'label', 'provider', 'encryptedPayload',
         'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
         'createdAt', 'updatedAt'
       ]) &&
       incoming().userId == userId &&
+      isNonEmptyString(incoming().userId, 128) &&
       isBoundedString(incoming().label, 40) &&
       incoming().provider in ['GEMINI', 'GROQ'] &&
       isNonEmptyString(incoming().encryptedPayload, 2048) &&
+      incoming().encryptedPayload.matches('^cv1:[\\s\\S]+$') &&
       isNonEmptyString(incoming().maskedPreview, 64) &&
       isNonEmptyString(incoming().keyFingerprint, 64) &&
       incoming().enabled is bool &&
       incoming().addedAtMs is int && incoming().addedAtMs >= 0 &&
-      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
-      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+      isValidTimestamp(incoming().createdAt) &&
+      isValidTimestamp(incoming().updatedAt);
     }
 
     function hasRequiredUserLibraryFields() {
-      return incoming().keys().hasAll([
+      return hasRequiredFields([
         'userId', 'likes', 'favs', 'watchLater', 'follows',
         'historyJson', 'remindersJson', 'collectionsJson',
         'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
@@ -145,12 +266,14 @@ service cloud.firestore {
     }
 
     function isValidUserLibrary(userId) {
-      return incoming().keys().hasOnly([
+      return hasRequiredUserLibraryFields() &&
+      hasOnlyAllowedFields([
         'userId', 'likes', 'favs', 'watchLater', 'follows',
         'historyJson', 'remindersJson', 'collectionsJson',
         'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
       ]) &&
       incoming().userId == userId &&
+      isNonEmptyString(incoming().userId, 128) &&
       isPositiveIntList(incoming().likes, 1000) &&
       isPositiveIntList(incoming().favs, 1000) &&
       isPositiveIntList(incoming().watchLater, 1000) &&
@@ -159,8 +282,8 @@ service cloud.firestore {
       isBoundedString(incoming().remindersJson, 40000) &&
       isBoundedString(incoming().collectionsJson, 40000) &&
       incoming().libraryUpdatedAtMs is int && incoming().libraryUpdatedAtMs >= 0 &&
-      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
-      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+      isValidTimestamp(incoming().createdAt) &&
+      isValidTimestamp(incoming().updatedAt);
     }
 
     function isValidSharedSubtitleId(subId) {
@@ -168,14 +291,15 @@ service cloud.firestore {
     }
 
     function hasRequiredSharedSubtitleFields() {
-      return incoming().keys().hasAll([
+      return hasRequiredFields([
         'videoId', 'epNum', 'detectedLanguage', 'vtt',
         'cueCount', 'createdBy', 'createdAt', 'updatedAt'
       ]);
     }
 
     function isValidSharedSubtitle(subId) {
-      return incoming().keys().hasOnly([
+      return hasRequiredSharedSubtitleFields() &&
+      hasOnlyAllowedFields([
         'videoId', 'epNum', 'detectedLanguage', 'vtt',
         'cueCount', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
@@ -183,34 +307,37 @@ service cloud.firestore {
       incoming().videoId is int && incoming().videoId > 0 &&
       incoming().epNum is int && incoming().epNum > 0 &&
       string(incoming().videoId) + '_' + string(incoming().epNum) == subId &&
-      isBoundedString(incoming().detectedLanguage, 64) &&
+      isNonEmptyString(incoming().detectedLanguage, 64) &&
+      incoming().detectedLanguage.trim().size() > 0 &&
       isNonEmptyString(incoming().vtt, 120000) &&
-      incoming().vtt.matches('^WEBVTT[\\s\\S]*') &&
+      incoming().vtt.matches('^WEBVTT([ \\t\\r\\n][\\s\\S]*)?$') &&
       incoming().cueCount is int && incoming().cueCount >= 1 && incoming().cueCount <= 2000 &&
       isNonEmptyString(incoming().createdBy, 128) &&
-      incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
-      incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+      isValidTimestamp(incoming().createdAt) &&
+      isValidTimestamp(incoming().updatedAt);
     }
 
     // ===============================================================
-    // Rules
+    // Collection Rules
     // ===============================================================
     match /shared_subtitles/{subId} {
       allow get: if isSignedIn() && isValidSharedSubtitleId(subId);
       allow list: if false;
       allow create: if isSignedIn() &&
         isValidSharedSubtitleId(subId) &&
-        hasRequiredSharedSubtitleFields() &&
         isValidSharedSubtitle(subId) &&
-        incoming().createdBy == request.auth.uid;
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedAt >= incoming().createdAt;
       allow update: if isSignedIn() &&
         isValidSharedSubtitleId(subId) &&
         isValidSharedSubtitle(subId) &&
         existing().createdBy == request.auth.uid &&
+        areImmutableFieldsUnchanged(['createdBy', 'videoId', 'epNum', 'createdAt']) &&
         incoming().createdBy == existing().createdBy &&
         incoming().videoId == existing().videoId &&
         incoming().epNum == existing().epNum &&
         incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt >= existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'detectedLanguage', 'vtt', 'cueCount', 'updatedAt'
         ]);
@@ -222,12 +349,14 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isOwner(userId);
       allow create: if isOwner(userId) &&
-        hasRequiredUserSyncProfileFields() &&
-        isValidUserSyncProfile(userId);
+        isValidUserSyncProfile(userId) &&
+        incoming().updatedAt >= incoming().createdAt;
       allow update: if isOwner(userId) &&
         isValidUserSyncProfile(userId) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt >= existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'email', 'displayName', 'routingMode',
           'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
@@ -247,17 +376,23 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) &&
           isValidId(keyId) &&
-          hasRequiredSyncedApiKeyFields() &&
-          isValidSyncedApiKey(userId);
+          isValidSyncedApiKey(userId) &&
+          incoming().updatedAt >= incoming().createdAt;
         allow update: if isOwner(userId) &&
           isValidId(keyId) &&
           isValidSyncedApiKey(userId) &&
+          areImmutableFieldsUnchanged([
+            'userId', 'keyFingerprint', 'provider', 'addedAtMs', 'createdAt'
+          ]) &&
           incoming().userId == existing().userId &&
           incoming().keyFingerprint == existing().keyFingerprint &&
+          incoming().provider == existing().provider &&
+          incoming().addedAtMs == existing().addedAtMs &&
           incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt >= existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'label', 'provider', 'encryptedPayload',
-            'maskedPreview', 'enabled', 'addedAtMs', 'updatedAt'
+            'label', 'encryptedPayload',
+            'maskedPreview', 'enabled', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(keyId);
       }
@@ -266,13 +401,15 @@ service cloud.firestore {
         allow read: if isOwner(userId) && docId == 'main';
         allow create: if isOwner(userId) &&
           docId == 'main' &&
-          hasRequiredUserLibraryFields() &&
-          isValidUserLibrary(userId);
+          isValidUserLibrary(userId) &&
+          incoming().updatedAt >= incoming().createdAt;
         allow update: if isOwner(userId) &&
           docId == 'main' &&
           isValidUserLibrary(userId) &&
+          areImmutableFieldsUnchanged(['userId', 'createdAt']) &&
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt >= existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'likes', 'favs', 'watchLater', 'follows',
             'historyJson', 'remindersJson', 'collectionsJson',

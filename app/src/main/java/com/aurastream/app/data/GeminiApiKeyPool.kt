@@ -354,6 +354,7 @@ object GeminiApiKeyPool {
     private var lastBackendLabel: String = ""
     private var testingAllInProgress: Boolean = false
     private var inFlightTestAllDeferred: CompletableDeferred<Unit>? = null
+    @Volatile
     private var appContextRef: Context? = null
 
     private val _stateFlow = MutableStateFlow(ApiKeyPoolSnapshot())
@@ -1923,11 +1924,12 @@ object GeminiApiKeyPool {
             }
         }
 
-        // Pass 2A: Alternate non-cooling Gemini models on eligible keys (including after daily quota
-        // on a different model, since Gemini quotas are enforced independently per model per project).
+        // Pass 2A: Alternate non-cooling Gemini models on eligible keys (excluding the already-tried
+        // model at (startIdx - 1), since offset runs up to size - 2 when MODEL_CASCADE.size > 1).
         val audioBase64 = if (fallbackEligibleGeminiKeys.isNotEmpty()) getAudioBase64() else ""
         for ((record, plainKey, startIdx) in fallbackEligibleGeminiKeys) {
-            for (offset in MODEL_CASCADE.indices) {
+            val altCount = (MODEL_CASCADE.size - 1).coerceAtLeast(1)
+            for (offset in 0 until altCount) {
                 val idx = (startIdx + offset) % MODEL_CASCADE.size
                 currentCoroutineContext().ensureActive()
                 val spec = MODEL_CASCADE[idx]

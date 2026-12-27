@@ -78,14 +78,24 @@ internal fun parseEnvelopeData(rawText: String): Any? {
             trimmed.startsWith("{") -> {
                 val obj = JSONObject(trimmed)
                 if (obj.has("status")) {
-                    val status = obj.optInt("status", -1)
+                    val statusRaw = obj.opt("status")
                     val msg = obj.optString("msg", "")
                     val dataVal = obj.opt("data")
-                    val isSuccess = status == 1 ||
-                        (status == 0 && (msg.equals("success", ignoreCase = true) || msg.isBlank()) &&
-                            dataVal != null && dataVal != JSONObject.NULL)
+                    val hasData = dataVal != null && dataVal != JSONObject.NULL
+                    val isSuccess = when (statusRaw) {
+                        is Number -> {
+                            val s = statusRaw.toInt()
+                            s == 1 || (s == 0 && (msg.equals("success", ignoreCase = true) || msg.isBlank()) && hasData) ||
+                                (!hasData && !obj.has("msg"))
+                        }
+                        is String -> statusRaw.equals("ok", ignoreCase = true) ||
+                            statusRaw.equals("success", ignoreCase = true) ||
+                            statusRaw == "1" ||
+                            !hasData
+                        else -> !hasData
+                    }
                     if (isSuccess) {
-                        if (dataVal != null && dataVal != JSONObject.NULL) dataVal else obj
+                        if (hasData) dataVal else obj
                     } else {
                         null
                     }
