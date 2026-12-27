@@ -753,27 +753,8 @@ object BackgroundDownloadRunner {
     internal fun resolveAlternateStreamUrlsForTesting(playInfo: PlayInfo, excludeUrls: Set<String>): List<String> =
         resolveAlternateStreamUrls(playInfo, excludeUrls)
 
-    private fun resolveStreamUrl(playInfo: PlayInfo, quality: DownloadQuality): String {
-        val hevc = playInfo.videoUrlHevc.trim()
-        val std = playInfo.videoUrl.trim()
-        val fallback = playInfo.fallbackVideoUrl.trim()
-        val prefersHevc = quality == DownloadQuality.HEVC ||
-            (quality == DownloadQuality.AUTO && AuraApiClient.preferHevc)
-        return when {
-            prefersHevc && hevc.startsWith("http", ignoreCase = true) -> hevc
-            quality == DownloadQuality.STANDARD &&
-                fallback.startsWith("http", ignoreCase = true) &&
-                std == hevc -> fallback
-            !prefersHevc &&
-                quality == DownloadQuality.AUTO &&
-                fallback.startsWith("http", ignoreCase = true) &&
-                std == hevc -> fallback
-            std.startsWith("http", ignoreCase = true) -> std
-            hevc.startsWith("http", ignoreCase = true) -> hevc
-            fallback.startsWith("http", ignoreCase = true) -> fallback
-            else -> ""
-        }
-    }
+    private fun resolveStreamUrl(playInfo: PlayInfo, quality: DownloadQuality): String =
+        com.aurastream.app.ui.resolveDownloadStreamUrlImpl(playInfo, quality)
 
     private fun resolveAlternateStreamUrls(playInfo: PlayInfo, excludeUrls: Set<String>): List<String> {
         return listOf(playInfo.videoUrl.trim(), playInfo.fallbackVideoUrl.trim(), playInfo.videoUrlHevc.trim())

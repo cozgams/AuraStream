@@ -314,15 +314,29 @@ internal fun AuraViewModel.enqueueEpisodeDownloadImpl(
     return true
 }
 
-internal fun resolveDownloadStreamUrlImpl(playInfo: PlayInfo?, chosenQuality: DownloadQuality): String {
+internal fun resolveDownloadStreamUrlImpl(
+    playInfo: PlayInfo?,
+    chosenQuality: DownloadQuality,
+    preferHevc: Boolean = AuraApiClient.preferHevc,
+): String {
+    if (playInfo == null) return ""
+    val hevc = playInfo.videoUrlHevc.trim()
+    val std = playInfo.videoUrl.trim()
+    val fallback = playInfo.fallbackVideoUrl.trim()
+    val wantsHevc = chosenQuality == DownloadQuality.HEVC ||
+        (chosenQuality == DownloadQuality.AUTO && preferHevc)
     return when {
-        chosenQuality == DownloadQuality.HEVC && playInfo?.videoUrlHevc?.startsWith("http") == true -> playInfo.videoUrlHevc
+        wantsHevc && hevc.startsWith("http", ignoreCase = true) -> hevc
         chosenQuality == DownloadQuality.STANDARD &&
-            playInfo?.fallbackVideoUrl?.startsWith("http") == true &&
-            playInfo.videoUrl == playInfo.videoUrlHevc -> playInfo.fallbackVideoUrl
-        playInfo?.videoUrl?.startsWith("http") == true -> playInfo.videoUrl
-        playInfo?.videoUrlHevc?.startsWith("http") == true -> playInfo.videoUrlHevc
-        playInfo?.fallbackVideoUrl?.startsWith("http") == true -> playInfo.fallbackVideoUrl
+            fallback.startsWith("http", ignoreCase = true) &&
+            std == hevc -> fallback
+        !wantsHevc &&
+            chosenQuality == DownloadQuality.AUTO &&
+            fallback.startsWith("http", ignoreCase = true) &&
+            std == hevc -> fallback
+        std.startsWith("http", ignoreCase = true) -> std
+        hevc.startsWith("http", ignoreCase = true) -> hevc
+        fallback.startsWith("http", ignoreCase = true) -> fallback
         else -> ""
     }
 }

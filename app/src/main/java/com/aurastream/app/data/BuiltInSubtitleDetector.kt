@@ -63,8 +63,21 @@ object BuiltInSubtitleDetector {
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val NON_ALNUM_REGEX = Regex("""[^a-z0-9 ]+""")
 
+    private const val KEY_FORCE_PREFIX = "force_override_"
+
     private val memoryVerdicts = ConcurrentHashMap<String, Boolean>()
     private val userForceOverrides = ConcurrentHashMap.newKeySet<String>()
+
+    private fun isForceOverriddenInStorage(context: Context?, key: String): Boolean {
+        if (key in userForceOverrides) return true
+        val appCtx = context?.applicationContext ?: return false
+        val persisted = runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_FORCE_PREFIX + key, false)
+        }.getOrDefault(false)
+        if (persisted) userForceOverrides.add(key)
+        return persisted
+    }
 
     @Volatile
     private var recognizerRef: TextRecognizer? = null
@@ -90,7 +103,7 @@ object BuiltInSubtitleDetector {
 
     fun getCachedVerdict(context: Context, videoId: Int, epNum: Int): Boolean? {
         val k = keyFor(videoId, epNum)
-        if (k in userForceOverrides) return false
+        if (isForceOverriddenInStorage(context, k)) return false
         memoryVerdicts[k]?.let { return it }
         val stored = runCatching {
             context.applicationContext
@@ -113,7 +126,7 @@ object BuiltInSubtitleDetector {
 
     fun markVerdict(context: Context, videoId: Int, epNum: Int, hasBuiltInCc: Boolean) {
         val k = keyFor(videoId, epNum)
-        if (hasBuiltInCc && k in userForceOverrides) return
+        if (hasBuiltInCc && isForceOverriddenInStorage(context, k)) return
         putMemoryVerdict(k, hasBuiltInCc)
         runCatching {
             context.applicationContext
@@ -133,6 +146,7 @@ object BuiltInSubtitleDetector {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit {
                     remove(KEY_PREFIX + k)
+                    putBoolean(KEY_FORCE_PREFIX + k, true)
                 }
         }
     }
@@ -405,8 +419,10 @@ object BuiltInSubtitleDetector {
         if (cleanUrl.isEmpty()) return@withContext null
 
         val lowerUrl = cleanUrl.lowercase(Locale.US)
-        val offlineMp4File = offlineEpisodeDir?.let { File(it, "video.mp4") }
-            ?.takeIf { it.isFile && it.length() > 16_384L }
+        val offlineMp4File = offlineEpisodeDir?.let { dir ->
+            File(dir, "episode.mp4").takeIf { it.isFile && it.length() > 16_384L }
+                ?: File(dir, "video.mp4").takeIf { it.isFile && it.length() > 16_384L }
+        }
         val isHls = ".m3u8" in lowerUrl
         // Skip blocking MediaMetadataRetriever on HLS playlists (both remote & local .m3u8 manifests).
         if (isHls && offlineMp4File == null) return@withContext null

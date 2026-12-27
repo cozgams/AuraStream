@@ -79,7 +79,7 @@ object CloudSubtitleRepository {
     private const val MANIFEST_PREFS_NAME = "aura_r2_cc_manifest"
     private const val MANIFEST_FILE_NAME = "aura_r2_cc_manifest.json"
     private const val KEY_MANIFEST_FETCHED_AT = "manifest_fetched_at_ms"
-    private const val MANIFEST_TTL_MS = 6L * 60L * 60L * 1_000L
+    private const val MANIFEST_TTL_MS = 5L * 60L * 1_000L
     private const val MANIFEST_FAIL_RETRY_MS = 120_000L
     private const val MAX_SERIES_BUNDLE_BYTES = 2 * 1024 * 1024
     private const val MAX_MANIFEST_BYTES = 5 * 1024 * 1024

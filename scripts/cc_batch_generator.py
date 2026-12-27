@@ -41,6 +41,38 @@ import wave
 import zipfile
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+_CDN_HOST_LOCK = threading.Lock()
+_CDN_HOST_FAILURES: Dict[str, Tuple[int, float]] = {}  # host -> (consecutive_fails, cooldown_until)
+_CDN_FAIL_THRESHOLD = 4
+_CDN_COOLDOWN_SEC = 120.0
+
+
+def _cdn_host_in_cooldown(url: str) -> Optional[str]:
+    host = (urlparse(url).netloc or "").lower()
+    if not host:
+        return None
+    now = time.time()
+    with _CDN_HOST_LOCK:
+        entry = _CDN_HOST_FAILURES.get(host)
+        if entry and entry[0] >= _CDN_FAIL_THRESHOLD and now < entry[1]:
+            return host
+    return None
+
+
+def _record_cdn_result(url: str, ok: bool) -> None:
+    host = (urlparse(url).netloc or "").lower()
+    if not host:
+        return
+    with _CDN_HOST_LOCK:
+        if ok:
+            _CDN_HOST_FAILURES.pop(host, None)
+        else:
+            prev_cnt, _ = _CDN_HOST_FAILURES.get(host, (0, 0.0))
+            new_cnt = prev_cnt + 1
+            until = (time.time() + _CDN_COOLDOWN_SEC) if new_cnt >= _CDN_FAIL_THRESHOLD else 0.0
+            _CDN_HOST_FAILURES[host] = (new_cnt, until)
 
 UPSTREAM_BASES = [
     "https://huangguoai.com",
@@ -363,18 +395,24 @@ def find_working_base() -> str:
 
 def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict]:
     by_id: Dict[int, dict] = {}
+    cur_base = base
+    base_candidates = [cur_base] + [b for b in UPSTREAM_BASES if b != cur_base]
     for page in range(1, 200):
         payload = None
         last_exc: Optional[Exception] = None
-        for attempt in range(3):
-            try:
-                payload = http_json(f"{base}/api/videos?page={page}&size=100", timeout=20)
+        for b_cand in [cur_base] + [b for b in base_candidates if b != cur_base]:
+            for attempt in range(3):
+                try:
+                    payload = http_json(f"{b_cand}/api/videos?page={page}&size=100", timeout=20)
+                    cur_base = b_cand
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    time.sleep(1.0 * (attempt + 1))
+            if payload is not None:
                 break
-            except Exception as exc:
-                last_exc = exc
-                time.sleep(1.0 * (attempt + 1))
         if payload is None:
-            print(f"[CATALOG] page {page} failed: {last_exc}")
+            print(f"[CATALOG] page {page} failed across upstream hosts: {last_exc}")
             break
         data = payload.get("data") or {}
         items = data.get("items") or []
@@ -628,7 +666,14 @@ def _has_soft_english_sub_in_payload(pb_res: dict) -> bool:
     return False
 
 
-def probe_drama_has_english_sub(base: str, video_id: int, ep_nums: List[int]) -> Optional[bool]:
+def probe_drama_has_english_sub(
+    base: str,
+    video_id: int,
+    ep_nums: List[int],
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[bool]:
+    if stop_event is not None and stop_event.is_set():
+        return None
     probe_ep = ep_nums[0] if ep_nums else 1
     duration_s = 120
     try:
@@ -687,6 +732,8 @@ def probe_drama_has_english_sub(base: str, video_id: int, ep_nums: List[int]) ->
 
     with tempfile.TemporaryDirectory() as tmp:
         for idx, sec in enumerate(sample_secs):
+            if stop_event is not None and stop_event.is_set():
+                return None
             img_path = os.path.join(tmp, f"p{idx}.png")
             ff_cmd = [
                 "ffmpeg",
@@ -875,52 +922,55 @@ def iter_prioritized_dramas(
     probing_done = [len(unprobed) == 0]
 
     def _probe_worker() -> None:
+        from concurrent.futures import FIRST_COMPLETED, wait as cf_wait
         workers = max(1, min(12, int(args.probe_workers or 6)))
+        pool = ThreadPoolExecutor(max_workers=workers)
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                idx = 0
-                batch_limit = workers * 2
-                while idx < len(unprobed) and not stop_event.is_set():
-                    slice_items = unprobed[idx : idx + batch_limit]
-                    idx += len(slice_items)
-                    futs = {}
-                    for r_idx, d_obj in slice_items:
-                        ep_list = d_obj.get("ep_nums") or list(range(1, int(d_obj.get("episode_count") or 0) + 1))
-                        futs[pool.submit(probe_drama_has_english_sub, base, d_obj["id"], ep_list)] = (r_idx, d_obj)
-                    for fut in as_completed(futs):
-                        if stop_event.is_set():
-                            break
-                        r_idx, d_obj = futs[fut]
-                        try:
-                            has_en = fut.result()
-                        except Exception:
-                            has_en = None
-                        with cond:
-                            counts["scanned"] += 1
-                            if has_en is True:
-                                counts["has_en"] += 1
-                                heapq.heappush(tier2_heap, (r_idx, d_obj))
-                            else:
-                                counts["no_en"] += 1
-                                heapq.heappush(tier1_heap, (r_idx, d_obj))
-                            should_flush_cache = False
-                            if has_en is not None:
-                                with cache_lock:
-                                    probe_cache[str(d_obj["id"])] = has_en
-                                    dirty_probes[0] += 1
-                                    if dirty_probes[0] >= 25:
-                                        snapshot = dict(probe_cache)
-                                        dirty_probes[0] = 0
-                                        should_flush_cache = True
-                            if counts["scanned"] % 15 == 0 or counts["scanned"] == counts["total"]:
-                                print(
-                                    f"[PROBE] scanned={counts['scanned']}/{counts['total']} "
-                                    f"no_en={counts['no_en']} has_en={counts['has_en']}"
-                                )
-                            cond.notify_all()
-                        if should_flush_cache:
-                            save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token, args.r2_public_base)
+            idx = 0
+            futs = {}
+            max_in_flight = workers * 2
+            while (idx < len(unprobed) or futs) and not stop_event.is_set():
+                while idx < len(unprobed) and len(futs) < max_in_flight and not stop_event.is_set():
+                    r_idx, d_obj = unprobed[idx]
+                    idx += 1
+                    ep_list = d_obj.get("ep_nums") or list(range(1, int(d_obj.get("episode_count") or 0) + 1))
+                    futs[pool.submit(probe_drama_has_english_sub, base, d_obj["id"], ep_list, stop_event)] = (r_idx, d_obj)
+                if not futs:
+                    break
+                done_futs, _ = cf_wait(list(futs.keys()), timeout=1.0, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    r_idx, d_obj = futs.pop(fut)
+                    try:
+                        has_en = fut.result()
+                    except Exception:
+                        has_en = None
+                    with cond:
+                        counts["scanned"] += 1
+                        if has_en is True:
+                            counts["has_en"] += 1
+                            heapq.heappush(tier2_heap, (r_idx, d_obj))
+                        else:
+                            counts["no_en"] += 1
+                            heapq.heappush(tier1_heap, (r_idx, d_obj))
+                        should_flush_cache = False
+                        if has_en is not None:
+                            with cache_lock:
+                                probe_cache[str(d_obj["id"])] = has_en
+                                dirty_probes[0] += 1
+                                if dirty_probes[0] >= 25:
+                                    snapshot = dict(probe_cache)
+                                    dirty_probes[0] = 0
+                                    should_flush_cache = True
+                        if counts["scanned"] % 15 == 0 or counts["scanned"] == counts["total"]:
+                            print(
+                                f"[PROBE] scanned={counts['scanned']}/{counts['total']} "
+                                f"no_en={counts['no_en']} has_en={counts['has_en']}"
+                            )
+                        cond.notify_all()
+                    if should_flush_cache:
+                        save_probe_cache(pack_dir, snapshot, args.upload_r2, args.r2_admin_base, token, args.r2_public_base)
         finally:
+            pool.shutdown(wait=False, cancel_futures=True)
             with cache_lock:
                 snapshot = dict(probe_cache)
                 dirty_probes[0] = 0
@@ -975,6 +1025,7 @@ def _build_ffmpeg_wav_cmd(
     headers: Optional[Dict[str, str]] = None,
     fast_hls: bool = True,
 ) -> List[str]:
+    is_hls = ".m3u8" in media_url.lower()
     cmd = [
         "ffmpeg",
         "-y",
@@ -984,15 +1035,15 @@ def _build_ffmpeg_wav_cmd(
         "-user_agent",
         USER_AGENT,
         "-rw_timeout",
-        "15000000",
+        "8000000",
         "-reconnect",
         "1",
-        "-reconnect_streamed",
-        "1",
         "-reconnect_delay_max",
-        "4",
+        "2",
     ]
-    if fast_hls and ".m3u8" in media_url.lower():
+    if not is_hls:
+        cmd.extend(["-reconnect_streamed", "1"])
+    if fast_hls and is_hls:
         cmd.extend(["-http_persistent", "1", "-http_multiple", "1"])
     if headers:
         header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
@@ -1001,6 +1052,8 @@ def _build_ffmpeg_wav_cmd(
     cmd.extend([
         "-i",
         media_url,
+        "-t",
+        "1800",
         "-vn",
         "-ac",
         "1",
@@ -1021,17 +1074,20 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         cmd = _build_ffmpeg_wav_cmd(media_url, wav_path, headers, fast_hls=(attempt == 0))
         t0 = time.time()
         try:
-            subprocess.run(cmd, check=True, timeout=65)
+            subprocess.run(cmd, check=True, timeout=50)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
+                _record_cdn_result(media_url, True)
                 return
             raise RuntimeError("Extracted audio WAV is empty or too short")
         except subprocess.TimeoutExpired as exc:
+            _record_cdn_result(media_url, False)
             # Do not burn another timeout on a stalled/dead CDN stream
             raise exc
         except Exception as exc:
+            _record_cdn_result(media_url, False)
             last_exc = exc
-            if attempt == 0 and (time.time() - t0) < 25.0:
-                time.sleep(1.5)
+            if attempt == 0 and (time.time() - t0) < 20.0:
+                time.sleep(1.0)
                 continue
             break
     raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
@@ -1064,6 +1120,11 @@ def _prepare_episode_audio(
             if claimed_here:
                 release_r2_episode(admin_base, token, doc_id, worker_id)
             return ("unavail", "no stream URL", None, False, ep_t0)
+        cool_host = _cdn_host_in_cooldown(stream_url)
+        if cool_host:
+            if claimed_here:
+                release_r2_episode(admin_base, token, doc_id, worker_id)
+            return ("unavail", f"CDN host {cool_host} in cooldown", None, False, ep_t0)
 
         with tempfile.TemporaryDirectory() as tmp:
             wav_path = os.path.join(tmp, "audio.wav")
@@ -1125,23 +1186,30 @@ def claim_r2_episode(
     return False, "claim_error"
 
 
-def release_r2_episode(admin_base: str, token: str, doc_id: str, worker_id: str) -> None:
+def release_r2_episode(admin_base: str, token: str, doc_id: str, worker_id: str) -> bool:
     """Release an R2 episode lease after a local failure so other workers are not blocked."""
     if not token:
-        return
-    try:
-        http_json(
-            f"{admin_base}/admin/cc-release",
-            method="POST",
-            body=json.dumps({"docId": doc_id, "workerId": worker_id}).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json; charset=utf-8",
-            },
-            timeout=8,
-        )
-    except Exception:
-        pass
+        return True
+    last_err = ""
+    for attempt in range(3):
+        try:
+            http_json(
+                f"{admin_base}/admin/cc-release",
+                method="POST",
+                body=json.dumps({"docId": doc_id, "workerId": worker_id}).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+                timeout=8,
+            )
+            return True
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    print(f"[WARN] release_r2_episode failed for {doc_id}: {last_err}")
+    return False
 
 
 def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
@@ -1299,10 +1367,11 @@ def build_and_upload_pack(
     token: str,
     uploaded_series_hashes: Optional[Dict[int, str]] = None,
     dirty_series_ids: Optional[Set[int]] = None,
+    skip_global_sync: bool = False,
 ) -> None:
     pack_dir.mkdir(parents=True, exist_ok=True)
     sync_failed = 0
-    if upload_r2 and token:
+    if upload_r2 and token and not skip_global_sync:
         _, sync_failed = sync_remote_vtts_to_local(out_dir, admin_base, public_base, token)
     zip_path = pack_dir / PACK_FILENAME
     index_path = pack_dir / "index.json"
@@ -1322,6 +1391,8 @@ def build_and_upload_pack(
             continue
         vid = int(m.group(1))
         ep_num = int(m.group(2))
+        if skip_global_sync and dirty_series_ids is not None and vid not in dirty_series_ids:
+            continue
         vtt_text = vtt_file.read_text(encoding="utf-8", errors="replace")
         if not vtt_text.lstrip().startswith("WEBVTT"):
             continue
@@ -1332,25 +1403,44 @@ def build_and_upload_pack(
         ids.append(f"{vid}_{ep_num}")
         series_episodes.setdefault(vid, {})[ep_num] = vtt_text
 
-    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for (_, _), vtt_file in sorted(seen_doc_files.items()):
-            zf.write(vtt_file, arcname=vtt_file.name)
+    # When sharded workers skip full R2 VTT sync, preserve any pre-existing episodes in dirty series from R2 JSON
+    if upload_r2 and token and skip_global_sync and dirty_series_ids:
+        for vid in sorted(dirty_series_ids):
+            try:
+                existing_s = http_json(f"{public_base}/cc/series/{vid}.json", timeout=15)
+                eps_map = existing_s.get("episodes") if isinstance(existing_s, dict) else None
+                if isinstance(eps_map, dict):
+                    merged_ep = series_episodes.setdefault(vid, {})
+                    for k_ep, v_vtt in eps_map.items():
+                        if str(k_ep).isdigit() and isinstance(v_vtt, str) and int(k_ep) not in merged_ep:
+                            merged_ep[int(k_ep)] = v_vtt
+            except Exception:
+                pass
 
     ids = sorted(set(ids))
-    zip_size = zip_path.stat().st_size if zip_path.exists() else 0
-    will_upload_zip = bool(upload_r2 and token and sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024)
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    index_obj = {
-        "updatedAt": now_iso,
-        "totalEpisodes": len(ids),
-        "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
-        "packBytes": zip_size if (not upload_r2 or will_upload_zip) else 0,
-        "ids": ids,
-    }
-    index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
-    index_path.write_bytes(index_bytes)
+    zip_size = 0
+    will_upload_zip = False
+    if not skip_global_sync:
+        with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for (_, _), vtt_file in sorted(seen_doc_files.items()):
+                zf.write(vtt_file, arcname=vtt_file.name)
+        zip_size = zip_path.stat().st_size if zip_path.exists() else 0
+        will_upload_zip = bool(upload_r2 and token and sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024)
+        index_obj = {
+            "updatedAt": now_iso,
+            "totalEpisodes": len(ids),
+            "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
+            "packBytes": zip_size if (not upload_r2 or will_upload_zip) else 0,
+            "ids": ids,
+        }
+        index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
+        index_path.write_bytes(index_bytes)
+    else:
+        index_bytes = b""
 
     failed_series_uploads: Set[int] = set()
+    uploaded_series_this_run: Set[int] = set()
     if upload_r2 and token:
         if sync_failed > 0:
             print(f"[WARN] {sync_failed} R2 VTT download(s) failed during sync; continuing merge-safe series/manifest upload and skipping monolithic ZIP overwrite.")
@@ -1372,6 +1462,7 @@ def build_and_upload_pack(
             sig_src = "|".join(f"{k}:{hashlib.sha256(eps[k].encode('utf-8')).hexdigest()}" for k in sorted(eps.keys()))
             digest = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()
             if uploaded_series_hashes is not None and uploaded_series_hashes.get(vid) == digest:
+                uploaded_series_this_run.add(vid)
                 continue
             (series_dir / f"{vid}.json").write_bytes(payload_bytes)
             series_ok = False
@@ -1397,6 +1488,7 @@ def build_and_upload_pack(
             if series_ok:
                 if uploaded_series_hashes is not None:
                     uploaded_series_hashes[vid] = digest
+                uploaded_series_this_run.add(vid)
                 if dirty_series_ids is not None:
                     dirty_series_ids.discard(vid)
                 series_uploaded += 1
@@ -1406,11 +1498,17 @@ def build_and_upload_pack(
         if series_uploaded > 0:
             print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
 
-    # Exclude series whose cc/series/{vid}.json upload failed from manifest.json so mobile never fetches 404
+    # Only include series whose cc/series/{vid}.json is guaranteed uploaded (when dirty_series_ids is scoped)
+    # so sharded workers never advertise another worker's un-bundled series into global manifest.json.
     manifest_series = {
         str(vid): sorted(eps.keys())
         for vid, eps in sorted(series_episodes.items())
-        if eps and vid not in failed_series_uploads
+        if eps and vid not in failed_series_uploads and (
+            not upload_r2
+            or dirty_series_ids is None
+            or vid in uploaded_series_this_run
+            or (uploaded_series_hashes is not None and vid in uploaded_series_hashes)
+        )
     }
     manifest_ep_total = sum(len(v) for v in manifest_series.values())
     manifest_obj = {
@@ -1422,13 +1520,19 @@ def build_and_upload_pack(
     }
     manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
     manifest_path.write_bytes(manifest_bytes)
-    print(
-        f"[PACK] Built {zip_path} ({len(manifest_series)} series, {manifest_ep_total} manifest eps, "
-        f"{index_obj['packBytes']} bytes zip, {len(manifest_bytes)} bytes manifest)"
-    )
+    if not skip_global_sync:
+        print(
+            f"[PACK] Built {zip_path} ({len(manifest_series)} series, {manifest_ep_total} manifest eps, "
+            f"{zip_size if (not upload_r2 or will_upload_zip) else 0} bytes zip, {len(manifest_bytes)} bytes manifest)"
+        )
+    else:
+        print(
+            f"[PACK] Shard sync ({len(manifest_series)} dirty series, {manifest_ep_total} eps, "
+            f"{len(manifest_bytes)} bytes incremental manifest)"
+        )
 
     if upload_r2 and token:
-        if sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024:
+        if not skip_global_sync and will_upload_zip:
             try:
                 zip_bytes = zip_path.read_bytes()
                 req = urllib.request.Request(
@@ -1445,13 +1549,13 @@ def build_and_upload_pack(
                     print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
             except Exception as exc:
                 print(f"[WARN] ZIP upload skipped/failed (continuing to index/manifest): {exc}")
-        elif zip_size > 95 * 1024 * 1024:
+        elif not skip_global_sync and zip_size > 95 * 1024 * 1024:
             print(f"[WARN] ZIP size ({zip_size} bytes) exceeds 95 MB Worker cap; skipping monolithic ZIP upload")
 
-        for route, body_bytes, label in (
-            ("cc-index", index_bytes, "index.json"),
-            ("cc-manifest", manifest_bytes, "manifest.json"),
-        ):
+        meta_routes = [("cc-manifest", manifest_bytes, "manifest.json")]
+        if not skip_global_sync and index_bytes:
+            meta_routes.insert(0, ("cc-index", index_bytes, "index.json"))
+        for route, body_bytes, label in meta_routes:
             ok_up = False
             last_meta_exc: Optional[Exception] = None
             for attempt in range(3):
@@ -1725,7 +1829,10 @@ def main() -> None:
 
     started_at = time.time()
     worker_count = max(1, int(args.worker_count or 1))
-    worker_index = max(0, min(worker_count - 1, int(args.worker_index or 0)))
+    worker_index = int(args.worker_index or 0)
+    if worker_index < 0 or worker_index >= worker_count:
+        raise SystemExit(f"Invalid --worker-index {worker_index} for --worker-count {worker_count} (must be 0..{worker_count - 1}).")
+    skip_global_sync = worker_count > 1 and worker_index > 0
     worker_id = (args.worker_id or "").strip() or f"w{worker_index}of{worker_count}-{os.getpid()}-{int(started_at) % 100000}"
     if worker_count > 1 and not args.series_id.strip():
         dramas = [d for d in dramas if (int(d["id"]) % worker_count) == worker_index]
@@ -1925,7 +2032,8 @@ def main() -> None:
             error_count += 1
             session_failed_ids.add(doc_id)
             print(f"[ERR] {doc_id}: {reason}")
-            return (False, False)
+            is_cdn_stall = "timed out" in reason.lower() or "http" in reason.lower() or "connection" in reason.lower()
+            return (False, bool(is_cdn_stall and ep_total > 2))
         ok = _run_transcribe(doc_id, d_idx, audio_pcm, ep_t0, claimed_here)
         return (ok, False)
 
@@ -1953,7 +2061,8 @@ def main() -> None:
             for ep_num in ep_list:
                 if skip_drama:
                     break
-                if shutdown_event.is_set() or (args.max_episodes > 0 and done_count >= args.max_episodes):
+                in_flight_n = 1 if pending_prefetch is not None else 0
+                if shutdown_event.is_set() or (args.max_episodes > 0 and (done_count + in_flight_n) >= args.max_episodes):
                     raise StopIteration
                 if max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec:
                     raise StopIteration
@@ -1961,6 +2070,25 @@ def main() -> None:
                 if doc_id in session_failed_ids or (not args.force and doc_id in known_ids):
                     skipped_count += 1
                     continue
+
+                if drama_unavail >= 1 and drama_succeeded == 0 and pending_prefetch is not None:
+                    p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
+                    pending_prefetch = None
+                    try:
+                        prep_res = p_fut.result(timeout=120)
+                    except Exception as exc:
+                        prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                    ok, maybe_unavail = _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
+                    if ok:
+                        if p_vid == vid:
+                            drama_succeeded += 1
+                            drama_unavail = 0
+                    elif maybe_unavail and p_vid == vid and drama_succeeded == 0:
+                        drama_unavail += 1
+                        if drama_unavail >= 2:
+                            print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
+                            skip_drama = True
+                            break
 
                 prev_prefetch = pending_prefetch
                 pending_prefetch = (
@@ -1986,7 +2114,11 @@ def main() -> None:
                     continue
 
                 p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = prev_prefetch
-                ok, maybe_unavail = _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, p_fut.result())
+                try:
+                    prep_res = p_fut.result(timeout=120)
+                except Exception as exc:
+                    prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                ok, maybe_unavail = _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
                 if ok:
                     if p_vid == vid:
                         drama_succeeded += 1
@@ -2004,7 +2136,11 @@ def main() -> None:
             ):
                 p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
                 pending_prefetch = None
-                _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, p_fut.result())
+                try:
+                    prep_res = p_fut.result(timeout=120)
+                except Exception as exc:
+                    prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
             else:
                 _release_pending_prefetch()
     except StopIteration:
@@ -2015,17 +2151,23 @@ def main() -> None:
         stop_probe_event.set()
         if args.upload_r2 and pending_uploads:
             try:
-                res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                upload_payload = [{"docId": x["docId"], "vtt": x["vtt"]} for x in pending_uploads]
+                res = upload_vtt_batch(args.r2_admin_base, token, upload_payload)
                 print(f"[R2_BATCH_FINAL] {res}")
                 pending_uploads.clear()
             except Exception as exc:
                 print(f"[ERR] final batch upload failed: {exc}")
-        if done_count > 0 or (not args.upload_r2 and list(out_dir.glob("*.vtt"))):
+                for leftover in pending_uploads:
+                    if leftover.get("claimedHere"):
+                        release_r2_episode(args.r2_admin_base, token, leftover["docId"], worker_id)
+                pending_uploads.clear()
+        if done_since_pack > 0 or dirty_series_ids or (not args.upload_r2 and done_count > 0 and list(out_dir.glob("*.vtt"))):
             try:
                 build_and_upload_pack(
                     out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
                     uploaded_series_hashes=uploaded_series_hashes,
                     dirty_series_ids=dirty_series_ids if args.upload_r2 else None,
+                    skip_global_sync=skip_global_sync if args.upload_r2 else False,
                 )
             except Exception as exc:
                 print(f"[ERR] pack build/upload failed: {exc}")

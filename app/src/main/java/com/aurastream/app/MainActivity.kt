@@ -78,7 +78,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -347,32 +350,42 @@ fun AuraStreamRoot() {
         currentLocal != null -> {
             key(currentLocal.accountKey) {
                 val latestLocal by rememberUpdatedState(currentLocal)
-                val vm: AuraViewModel = viewModel(
-                    key = currentLocal.accountKey,
-                    factory = viewModelFactory {
-                        initializer {
-                            val app = checkNotNull(this[APPLICATION_KEY]) {
-                                "APPLICATION_KEY missing from CreationExtras"
-                            }
-                            val activeFirebaseUid = if (latestLocal.mode == AuthMode.GOOGLE) {
-                                runCatching { FirebaseAuth.getInstance().currentUser }
-                                    .getOrNull()
-                                    ?.takeUnless { it.isAnonymous }
-                                    ?.uid
-                                    ?.takeIf { it.isNotBlank() }
-                            } else {
-                                null
-                            }
-                            AuraViewModel(
-                                repository = AuraRepository(
-                                    app.applicationContext,
-                                    accountKey = latestLocal.accountKey
-                                ),
-                                authMode = latestLocal.mode,
-                                accountDisplayName = latestLocal.displayName,
-                                accountEmail = latestLocal.email.ifBlank { null },
-                                onLocalDisplayNameUpdated = { newName ->
-                                    val updated = accountStore.updateDisplayName(latestLocal, newName)
+                val sessionStore = remember(currentLocal.accountKey) { ViewModelStore() }
+                DisposableEffect(currentLocal.accountKey) {
+                    onDispose { sessionStore.clear() }
+                }
+                val sessionOwner = remember(sessionStore) {
+                    object : ViewModelStoreOwner {
+                        override val viewModelStore: ViewModelStore = sessionStore
+                    }
+                }
+                CompositionLocalProvider(LocalViewModelStoreOwner provides sessionOwner) {
+                    val vm: AuraViewModel = viewModel(
+                        key = currentLocal.accountKey,
+                        factory = viewModelFactory {
+                            initializer {
+                                val app = checkNotNull(this[APPLICATION_KEY]) {
+                                    "APPLICATION_KEY missing from CreationExtras"
+                                }
+                                val activeFirebaseUid = if (latestLocal.mode == AuthMode.GOOGLE) {
+                                    runCatching { FirebaseAuth.getInstance().currentUser }
+                                        .getOrNull()
+                                        ?.takeUnless { it.isAnonymous }
+                                        ?.uid
+                                        ?.takeIf { it.isNotBlank() }
+                                } else {
+                                    null
+                                }
+                                AuraViewModel(
+                                    repository = AuraRepository(
+                                        app.applicationContext,
+                                        accountKey = latestLocal.accountKey
+                                    ),
+                                    authMode = latestLocal.mode,
+                                    accountDisplayName = latestLocal.displayName,
+                                    accountEmail = latestLocal.email.ifBlank { null },
+                                    onLocalDisplayNameUpdated = { newName ->
+                                        val updated = accountStore.updateDisplayName(latestLocal, newName)
                                     localSession = updated
                                 },
                                 firebaseUid = activeFirebaseUid
@@ -487,6 +500,7 @@ fun AuraStreamRoot() {
                         }
                     }
                 )
+                }
             }
         }
         else -> {

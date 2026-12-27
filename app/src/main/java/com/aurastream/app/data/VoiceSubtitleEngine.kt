@@ -1444,7 +1444,13 @@ object VoiceSubtitleEngine {
             }
             val (missingIndicesSnapshot, finalCompletedCount, extractionIncompleteNow) = synchronized(stateLock) {
                 val undispatchedOrIncomplete = dispatchedChunkIndices.filterTo(linkedSetOf()) { it !in completedChunkIndices }
-                val missingAll = ((failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete) - completedChunkIndices).toSet()
+                val abortedTail = if (extractionIncomplete) {
+                    val expectedTotal = maxOf(extractedChunkCount, maxKnownTotalChunks)
+                    (0 until expectedTotal).filterTo(linkedSetOf()) { it !in completedChunkIndices }
+                } else {
+                    emptySet()
+                }
+                val missingAll = ((failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete + abortedTail) - completedChunkIndices).toSet()
                 Triple(missingAll, completedChunkIndices.size, extractionIncomplete)
             }
             val finalFailedCount = missingIndicesSnapshot.size

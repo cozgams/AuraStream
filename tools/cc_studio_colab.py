@@ -273,6 +273,7 @@ def launch_studio(
     state_lock = threading.Lock()
     state = {
         "proc": None,
+        "starting": False,
         "lines": [],
         "done": 0,
         "skipped": 0,
@@ -331,12 +332,19 @@ def launch_studio(
                 pass
         _apply_stats_html(markup)
 
-    def schedule_ui_refresh(include_stats: bool = False, force_emit: bool = False, enable_stop: bool = False) -> None:
+    def schedule_ui_refresh(
+        include_stats: bool = False,
+        force_emit: bool = False,
+        stop_disabled: Optional[bool] = None,
+        stop_desc: Optional[str] = None,
+    ) -> None:
         # Colab drops ipywidget comms emitted from secondary Python threads lacking parent_header;
         # schedule on IPython/Tornado main loop when present, while also supporting Refresh click.
         def _ui_tick() -> None:
-            if enable_stop:
-                btn_stop.disabled = False
+            if stop_disabled is not None:
+                btn_stop.disabled = stop_disabled
+            if stop_desc is not None:
+                btn_stop.description = stop_desc
             render_console(force_emit=force_emit)
 
         try:
@@ -396,104 +404,129 @@ def launch_studio(
 
     def spawn_runner(extra_flags: list) -> None:
         with state_lock:
-            if state["proc"] is not None and state["proc"].poll() is None:
-                state["lines"].append("[STUDIO] A job is already running. Click Stop & Flush first.")
+            if state["starting"] or (state["proc"] is not None and state["proc"].poll() is None):
+                state["lines"].append("[STUDIO] A job is already running or starting. Click Stop & Flush first.")
                 render_needed = True
             else:
+                state["starting"] = True
                 render_needed = False
         if render_needed:
             render_console()
             return
 
-        script_path = Path(repo_dir) / "scripts" / "cc_batch_generator.py"
-        if not script_path.is_file():
-            with state_lock:
-                state["lines"].append(f"[STUDIO_ERR] Script not found: {script_path}")
-            render_console()
-            return
-
-        os.makedirs(out_dir_in.value.strip() or default_out_dir, exist_ok=True)
-        os.makedirs(pack_dir_in.value.strip() or default_pack_dir, exist_ok=True)
-
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"
-        tok = token_in.value.strip() or _resolve_colab_secret("CC_UPLOAD_TOKEN")
-        want_upload = bool(upload_r2_chk.value or "--sync-series-only" in extra_flags)
-        if want_upload:
-            if not tok:
+        pid_file = Path(pack_dir_in.value.strip() or default_pack_dir) / "studio_runner.pid"
+        try:
+            script_path = Path(repo_dir) / "scripts" / "cc_batch_generator.py"
+            if not script_path.is_file():
                 with state_lock:
-                    state["lines"].append("[STUDIO_ERR] CC_UPLOAD_TOKEN missing. Add it in Colab Secrets or the Upload Token box.")
+                    state["lines"].append(f"[STUDIO_ERR] Script not found: {script_path}")
                 render_console()
                 return
-            env["CC_UPLOAD_TOKEN"] = tok
 
-        cmd = [
-            sys.executable,
-            "-u",
-            str(script_path),
-            "--device",
-            "auto" if "CPU" not in gpu_label else "cpu",
-            "--mode",
-            str(mode_dd.value),
-            "--priority-mode",
-            str(priority_dd.value),
-            "--probe-workers",
-            "2" if "CPU Mode" in gpu_label else "3",
-            "--out-dir",
-            out_dir_in.value.strip() or default_out_dir,
-            "--pack-dir",
-            pack_dir_in.value.strip() or default_pack_dir,
-            "--pack-every",
-            str(max(1, int(pack_every_in.value or 25))),
-            "--max-episodes",
-            str(max(0, int(max_episodes_in.value or 0))),
-            "--max-eps-per-drama",
-            str(max(0, int(max_eps_drama_in.value or 0))),
-            "--start-rank",
-            str(max(0, int(start_rank_in.value or 0))),
-            "--worker-index",
-            str(max(0, int(worker_index_in.value or 0))),
-            "--worker-count",
-            str(max(1, int(worker_count_in.value or 1))),
-            "--pack-interval-sec",
-            str(max(0, int(pack_interval_in.value or 600))),
-        ]
-        if series_id_in.value.strip():
-            cmd.extend(["--series-id", series_id_in.value.strip()])
-        if want_upload and "--sync-series-only" not in extra_flags:
-            cmd.append("--upload-r2")
-        cmd.extend(extra_flags)
+            w_idx = int(worker_index_in.value or 0)
+            w_cnt = max(1, int(worker_count_in.value or 1))
+            if w_idx < 0 or w_idx >= w_cnt:
+                with state_lock:
+                    state["lines"].append(f"[STUDIO_ERR] Invalid Worker # ({w_idx}) for Workers ({w_cnt}); must be 0..{w_cnt - 1}.")
+                render_console()
+                return
 
-        # Stop any orphaned prior batch process from previous cell runs before starting a fresh one.
-        if "--sync-series-only" not in extra_flags:
+            os.makedirs(out_dir_in.value.strip() or default_out_dir, exist_ok=True)
+            os.makedirs(pack_dir_in.value.strip() or default_pack_dir, exist_ok=True)
+
+            env = dict(os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            tok = token_in.value.strip() or _resolve_colab_secret("CC_UPLOAD_TOKEN")
+            want_upload = bool(upload_r2_chk.value or "--sync-series-only" in extra_flags)
+            if want_upload:
+                if not tok:
+                    with state_lock:
+                        state["lines"].append("[STUDIO_ERR] CC_UPLOAD_TOKEN missing. Add it in Colab Secrets or the Upload Token box.")
+                    render_console()
+                    return
+                env["CC_UPLOAD_TOKEN"] = tok
+
+            cmd = [
+                sys.executable,
+                "-u",
+                str(script_path),
+                "--device",
+                "auto" if "CPU" not in gpu_label else "cpu",
+                "--mode",
+                str(mode_dd.value),
+                "--priority-mode",
+                str(priority_dd.value),
+                "--probe-workers",
+                "2" if "CPU Mode" in gpu_label else "3",
+                "--out-dir",
+                out_dir_in.value.strip() or default_out_dir,
+                "--pack-dir",
+                pack_dir_in.value.strip() or default_pack_dir,
+                "--pack-every",
+                str(max(1, int(pack_every_in.value or 25))),
+                "--max-episodes",
+                str(max(0, int(max_episodes_in.value or 0))),
+                "--max-eps-per-drama",
+                str(max(0, int(max_eps_drama_in.value or 0))),
+                "--start-rank",
+                str(max(0, int(start_rank_in.value or 0))),
+                "--worker-index",
+                str(w_idx),
+                "--worker-count",
+                str(w_cnt),
+                "--pack-interval-sec",
+                str(max(0, int(pack_interval_in.value or 600))),
+            ]
+            if series_id_in.value.strip():
+                cmd.extend(["--series-id", series_id_in.value.strip()])
+            if want_upload and "--sync-series-only" not in extra_flags:
+                cmd.append("--upload-r2")
+            cmd.extend(extra_flags)
+
+            # Stop only our prior recorded studio PID/PGID and wait for GPU/disk release before spawning.
+            if "--sync-series-only" not in extra_flags and pid_file.is_file():
+                try:
+                    old_pid = int(pid_file.read_text().strip())
+                    os.killpg(old_pid, signal.SIGTERM)
+                    for _ in range(20):
+                        time.sleep(0.5)
+                        os.killpg(old_pid, 0)
+                    os.killpg(old_pid, signal.SIGKILL)
+                except Exception:
+                    pass
+
+            with state_lock:
+                state["lines"] = ["[STUDIO] Starting AuraStream GPU CC pipeline..."]
+                state["done"] = 0
+                state["skipped"] = 0
+                state["total_sec"] = 0.0
+                state["last_ep"] = "-"
+                state["probe_summary"] = "-"
+                state["status"] = "RUNNING"
+            btn_stop.disabled = False
+            btn_stop.description = "Stop & Flush to R2"
+            render_console()
+
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
             try:
-                subprocess.run(["pkill", "-TERM", "-f", "scripts/cc_batch_generator.py"], check=False, capture_output=True, timeout=3)
+                pid_file.write_text(str(proc.pid))
             except Exception:
                 pass
-
-        with state_lock:
-            state["lines"] = ["[STUDIO] Starting AuraStream GPU CC pipeline..."]
-            state["done"] = 0
-            state["skipped"] = 0
-            state["total_sec"] = 0.0
-            state["last_ep"] = "-"
-            state["status"] = "RUNNING"
-        btn_stop.disabled = False
-        render_console()
-
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,
-        )
-        with state_lock:
-            state["proc"] = proc
+            with state_lock:
+                state["proc"] = proc
+        finally:
+            with state_lock:
+                state["starting"] = False
 
         log_file_path = Path("/tmp/aurastream_studio.log")
 
@@ -536,8 +569,10 @@ def launch_studio(
             finally:
                 rc = proc.wait()
                 with state_lock:
+                    if state["proc"] is proc:
+                        state["proc"] = None
                     state["status"] = "FINISHED" if rc == 0 else f"EXITED ({rc})"
-                schedule_ui_refresh(include_stats=True, enable_stop=True)
+                schedule_ui_refresh(include_stats=True, stop_disabled=True, stop_desc="Stop & Flush to R2")
 
         def keepalive_loop() -> None:
             while True:
@@ -557,7 +592,7 @@ def launch_studio(
 
     def on_refresh(_btn) -> None:
         render_console(force_emit=True)
-        render_stats()
+        render_stats_async()
 
     btn_refresh.on_click(on_refresh)
 
@@ -565,10 +600,17 @@ def launch_studio(
         with state_lock:
             proc = state["proc"]
             already_flushing = state["status"] == "FLUSHING"
-        if already_flushing:
-            return
         if proc is not None and proc.poll() is None:
-            btn_stop.disabled = True
+            if already_flushing:
+                with state_lock:
+                    state["lines"].append("[STUDIO] Force killing stalled worker (SIGKILL)...")
+                render_console()
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                return
+            btn_stop.description = "Force Kill (SIGKILL)"
             with state_lock:
                 state["lines"].append("[STUDIO] Sending clean interrupt so pending uploads & ZIP pack flush to R2...")
                 state["status"] = "FLUSHING"

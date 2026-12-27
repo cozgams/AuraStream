@@ -249,7 +249,11 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     fun clearHlsArtifacts(dir: File) {
         dir.listFiles()?.forEach { f ->
             val name = f.name
-            if (name == "index.m3u8" || name == "index.m3u8.tmp" || name == ".hls_source_sig" ||
+            if (name == "audio" && f.isDirectory) {
+                f.deleteRecursively()
+            } else if (name == "index.m3u8" || name == "index.m3u8.tmp" ||
+                name == "video.m3u8" || name == "video.m3u8.tmp" ||
+                name == ".hls_source_sig" ||
                 name.startsWith("seg_") || name.startsWith("key_") || name.startsWith("init_") ||
                 name.startsWith("media_") || name.endsWith(".part")
             ) {
@@ -1202,11 +1206,27 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     if (!playlistText.trimStart().startsWith("#EXTM3U")) {
         error("Upstream did not return a valid HLS playlist")
     }
+    var pendingAudioPlaylistUrl: String? = null
     if (playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
-        val variants = orderedVariants(mediaPlaylistUrl, playlistText)
+        val masterBaseUrl = mediaPlaylistUrl
+        val masterRawText = playlistText
+        val variants = orderedVariants(masterBaseUrl, masterRawText)
         if (variants.isEmpty()) {
             error("HLS master playlist contained no variant streams")
         }
+        val audioRenditions = masterRawText.lines()
+            .map { it.trim() }
+            .filter { it.startsWith("#EXT-X-MEDIA", ignoreCase = true) && it.contains("TYPE=AUDIO", ignoreCase = true) }
+            .mapNotNull { ln ->
+                val uriMatch = HLS_DOWNLOAD_URI_ATTR_REGEX.find(ln) ?: return@mapNotNull null
+                val rawUri = (1..3).firstNotNullOfOrNull { i -> uriMatch.groupValues.getOrNull(i)?.takeIf { it.isNotBlank() } }
+                    ?: return@mapNotNull null
+                val url = resolveRelative(masterBaseUrl, rawUri)
+                val isDefault = ln.contains("DEFAULT=YES", ignoreCase = true)
+                Triple(isDefault, url, ln)
+            }
+        val preferredAudioUrl = audioRenditions.firstOrNull { it.first }?.second ?: audioRenditions.firstOrNull()?.second
+
         var resolvedVariantText: String? = null
         var resolvedVariantUrl: String? = null
         var lastVariantErr: Exception? = null
@@ -1228,6 +1248,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         if (resolvedVariantUrl != null && resolvedVariantText != null) {
             mediaPlaylistUrl = resolvedVariantUrl
             playlistText = resolvedVariantText
+            if (preferredAudioUrl != null && preferredAudioUrl != resolvedVariantUrl) {
+                pendingAudioPlaylistUrl = preferredAudioUrl
+            }
         } else {
             throw (lastVariantErr ?: IllegalStateException("All ${variants.size} HLS variant playlists failed validation"))
         }
@@ -1237,11 +1260,12 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     val segmentLines = lines.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
     if (segmentLines.isEmpty()) error("HLS playlist contained no playable media segments")
 
-    val hlsSig = "${normalizeSourceSig(mediaPlaylistUrl)}|segs=${segmentLines.size}|keys=${lines.count { it.trim().startsWith("#EXT-X-KEY") }}|maps=${lines.count { it.trim().startsWith("#EXT-X-MAP") }}"
+    val hlsSig = "${normalizeSourceSig(mediaPlaylistUrl)}|segs=${segmentLines.size}|keys=${lines.count { it.trim().startsWith("#EXT-X-KEY") }}|maps=${lines.count { it.trim().startsWith("#EXT-X-MAP") }}|aud=${if (pendingAudioPlaylistUrl != null) 1 else 0}"
     val hlsSigFile = File(targetDir, ".hls_source_sig")
     val hasExistingHlsFiles = targetDir.listFiles()?.any {
         val n = it.name
-        n == "index.m3u8" || n.startsWith("seg_") || n.startsWith("key_") ||
+        n == "index.m3u8" || n == "video.m3u8" || (n == "audio" && it.isDirectory) ||
+            n.startsWith("seg_") || n.startsWith("key_") ||
             n.startsWith("init_") || n.startsWith("media_") || n.endsWith(".part")
     } == true
     val existingSig = if (hlsSigFile.exists()) {
@@ -1255,9 +1279,6 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     val totalDownloaded = AtomicLong(0L)
     val newlyDownloaded = AtomicLong(0L)
     val completedSegs = AtomicInteger(0)
-    var keyCount = 0
-    var mapCount = 0
-    var segCount = 0
     fun extractUriMatch(line: String): Pair<MatchResult, String>? {
         val m = HLS_DOWNLOAD_URI_ATTR_REGEX.find(line) ?: return null
         val uri = (1..3).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }
@@ -1265,22 +1286,6 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         return m to uri
     }
     val byteRangeAttrRegex = HLS_DOWNLOAD_BYTERANGE_ATTR_REGEX
-    val lastByteRangeEndByUrl = HashMap<String, Long>()
-    var pendingByteRangeRaw: String? = null
-    var audioMediaCount = 0
-
-    fun parseByteRangeSpec(spec: String, resourceUrl: String): Pair<Long, Long>? {
-        val parts = spec.trim().split("@")
-        val len = parts.getOrNull(0)?.toLongOrNull() ?: return null
-        if (len <= 0L) return null
-        val offset = parts.getOrNull(1)?.toLongOrNull() ?: lastByteRangeEndByUrl[resourceUrl] ?: 0L
-        if (offset < 0L || offset > Long.MAX_VALUE - len) return null
-        val end = offset + len - 1L
-        if (end < Long.MAX_VALUE) {
-            lastByteRangeEndByUrl[resourceUrl] = end + 1L
-        }
-        return offset to end
-    }
 
     data class HlsSegJob(
         val segIndex: Int,
@@ -1289,238 +1294,318 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         val byteRange: Pair<Long, Long>?
     )
 
-    val rewrittenLines = ArrayList<String>(lines.size + 4)
-    val segJobs = mutableListOf<HlsSegJob>()
-    val hasPlaylistType = lines.any { it.trim().startsWith("#EXT-X-PLAYLIST-TYPE", ignoreCase = true) }
+    suspend fun materializeHlsTrack(
+        trackUrl: String,
+        trackText: String,
+        trackDir: File,
+        manifestFileName: String,
+        totalExpectedSegs: Int,
+    ): File {
+        if (!trackDir.exists()) trackDir.mkdirs()
+        val trackLines = trackText.lines()
+        val trackSegCount = trackLines.count { val s = it.trim(); s.isNotEmpty() && !s.startsWith("#") }
+        if (trackSegCount <= 0) error("HLS playlist contained no playable media segments")
+        val lastByteRangeEndByUrl = HashMap<String, Long>()
+        var pendingByteRangeRaw: String? = null
+        var keyCount = 0
+        var mapCount = 0
+        var audioMediaCount = 0
+        var segCount = 0
 
-    for (rawLine in lines) {
-        waitIfPaused()
-        val trimmed = rawLine.trim()
-        if (trimmed == "#EXTM3U") {
-            rewrittenLines.add(trimmed)
-            if (!hasPlaylistType) {
-                rewrittenLines.add("#EXT-X-PLAYLIST-TYPE:VOD")
+        fun parseByteRangeSpec(spec: String, resourceUrl: String): Pair<Long, Long>? {
+            val parts = spec.trim().split("@")
+            val len = parts.getOrNull(0)?.toLongOrNull() ?: return null
+            if (len <= 0L) return null
+            val offset = parts.getOrNull(1)?.toLongOrNull() ?: lastByteRangeEndByUrl[resourceUrl] ?: 0L
+            if (offset < 0L || offset > Long.MAX_VALUE - len) return null
+            val end = offset + len - 1L
+            if (end < Long.MAX_VALUE) {
+                lastByteRangeEndByUrl[resourceUrl] = end + 1L
             }
-            continue
+            return offset to end
         }
-        if (trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true) ||
-            trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true) ||
-            trimmed.startsWith("#EXT-X-SESSION-DATA", ignoreCase = true)
-        ) {
-            continue
-        }
-        if (trimmed.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true)) {
-            pendingByteRangeRaw = trimmed.substringAfter(":").trim()
-            continue
-        }
-        if (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
-            val extracted = extractUriMatch(trimmed)
-            if (extracted != null) {
-                val (match, rawKeyUri) = extracted
-                if (rawKeyUri.startsWith("data:", ignoreCase = true)) {
-                    rewrittenLines.add(rawLine)
-                    continue
+
+        val rewrittenLines = ArrayList<String>(trackLines.size + 4)
+        val segJobs = mutableListOf<HlsSegJob>()
+        val hasPlaylistType = trackLines.any { it.trim().startsWith("#EXT-X-PLAYLIST-TYPE", ignoreCase = true) }
+
+        for (rawLine in trackLines) {
+            waitIfPaused()
+            val trimmed = rawLine.trim()
+            if (trimmed == "#EXTM3U") {
+                rewrittenLines.add(trimmed)
+                if (!hasPlaylistType) {
+                    rewrittenLines.add("#EXT-X-PLAYLIST-TYPE:VOD")
                 }
-                val keyUrl = resolveRelative(mediaPlaylistUrl, rawKeyUri)
-                val keyFile = File(targetDir, "key_${keyCount++}.key")
-                val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount", checkErrorPrefix = false)
-                totalDownloaded.addAndGet(bytes)
-                if (fresh) newlyDownloaded.addAndGet(bytes)
-                rewrittenLines.add(trimmed.replace(match.value, """URI="${keyFile.name}""""))
                 continue
             }
-        }
-        if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)) {
-            val extracted = extractUriMatch(trimmed)
-            if (extracted != null) {
-                val (match, rawMapUri) = extracted
-                val mapUrl = resolveRelative(mediaPlaylistUrl, rawMapUri)
-                val mapByteRangeSpec = byteRangeAttrRegex.find(trimmed)?.groupValues?.getOrNull(1)
-                val mapRange = mapByteRangeSpec?.let { parseByteRangeSpec(it, mapUrl) }
-                val ext = if (mapUrl.substringBefore('?').endsWith(".mp4", true)) "mp4" else "m4s"
-                val mapFile = File(targetDir, "init_${mapCount++}.$ext")
-                val (bytes, fresh) = streamToFileWithRetry(mapUrl, mapFile, "init segment $mapCount", mapRange)
-                totalDownloaded.addAndGet(bytes)
-                if (fresh) newlyDownloaded.addAndGet(bytes)
-                val cleanedMapLine = trimmed
-                    .replace(match.value, """URI="${mapFile.name}"""")
-                    .replace(byteRangeAttrRegex, "")
-                rewrittenLines.add(cleanedMapLine)
+            if (trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true) ||
+                trimmed.startsWith("#EXT-X-SESSION-KEY", ignoreCase = true) ||
+                trimmed.startsWith("#EXT-X-SESSION-DATA", ignoreCase = true)
+            ) {
                 continue
             }
-        }
-        if (trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true)) {
-            val extracted = extractUriMatch(trimmed)
-            if (extracted != null) {
-                val (match, rawMediaUri) = extracted
-                val mediaUrl = resolveRelative(mediaPlaylistUrl, rawMediaUri)
-                if (mediaUrl.contains(".m3u8", ignoreCase = true)) {
-                    continue
-                }
-                val mediaFile = File(targetDir, "media_${audioMediaCount++}.bin")
-                val auxRes = runSuspendCatching {
-                    streamToFileWithRetry(mediaUrl, mediaFile, "aux media $audioMediaCount")
-                }.getOrNull()
-                if (auxRes != null) {
-                    val (bytes, fresh) = auxRes
+            if (trimmed.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true)) {
+                pendingByteRangeRaw = trimmed.substringAfter(":").trim()
+                continue
+            }
+            if (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
+                val extracted = extractUriMatch(trimmed)
+                if (extracted != null) {
+                    val (match, rawKeyUri) = extracted
+                    if (rawKeyUri.startsWith("data:", ignoreCase = true)) {
+                        rewrittenLines.add(rawLine)
+                        continue
+                    }
+                    val keyUrl = resolveRelative(trackUrl, rawKeyUri)
+                    val keyFile = File(trackDir, "key_${keyCount++}.key")
+                    val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount", checkErrorPrefix = false)
                     totalDownloaded.addAndGet(bytes)
                     if (fresh) newlyDownloaded.addAndGet(bytes)
-                    rewrittenLines.add(trimmed.replace(match.value, """URI="${mediaFile.name}""""))
+                    rewrittenLines.add(trimmed.replace(match.value, """URI="${keyFile.name}""""))
+                    continue
                 }
-                continue
+            }
+            if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)) {
+                val extracted = extractUriMatch(trimmed)
+                if (extracted != null) {
+                    val (match, rawMapUri) = extracted
+                    val mapUrl = resolveRelative(trackUrl, rawMapUri)
+                    val mapByteRangeSpec = byteRangeAttrRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                    val mapRange = mapByteRangeSpec?.let { parseByteRangeSpec(it, mapUrl) }
+                    val ext = if (mapUrl.substringBefore('?').endsWith(".mp4", true)) "mp4" else "m4s"
+                    val mapFile = File(trackDir, "init_${mapCount++}.$ext")
+                    val (bytes, fresh) = streamToFileWithRetry(mapUrl, mapFile, "init segment $mapCount", mapRange)
+                    totalDownloaded.addAndGet(bytes)
+                    if (fresh) newlyDownloaded.addAndGet(bytes)
+                    val cleanedMapLine = trimmed
+                        .replace(match.value, """URI="${mapFile.name}"""")
+                        .replace(byteRangeAttrRegex, "")
+                    rewrittenLines.add(cleanedMapLine)
+                    continue
+                }
+            }
+            if (trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true)) {
+                val extracted = extractUriMatch(trimmed)
+                if (extracted != null) {
+                    val (match, rawMediaUri) = extracted
+                    val mediaUrl = resolveRelative(trackUrl, rawMediaUri)
+                    if (mediaUrl.contains(".m3u8", ignoreCase = true)) {
+                        continue
+                    }
+                    val mediaFile = File(trackDir, "media_${audioMediaCount++}.bin")
+                    val auxRes = runSuspendCatching {
+                        streamToFileWithRetry(mediaUrl, mediaFile, "aux media $audioMediaCount")
+                    }.getOrNull()
+                    if (auxRes != null) {
+                        val (bytes, fresh) = auxRes
+                        totalDownloaded.addAndGet(bytes)
+                        if (fresh) newlyDownloaded.addAndGet(bytes)
+                        rewrittenLines.add(trimmed.replace(match.value, """URI="${mediaFile.name}""""))
+                    }
+                    continue
+                }
+            }
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                val segUrl = resolveRelative(trackUrl, trimmed)
+                val segRange = pendingByteRangeRaw?.let { parseByteRangeSpec(it, segUrl) }
+                pendingByteRangeRaw = null
+                val segExt = when {
+                    segUrl.substringBefore('?').endsWith(".m4s", true) -> "m4s"
+                    segUrl.substringBefore('?').endsWith(".mp4", true) -> "mp4"
+                    segUrl.substringBefore('?').endsWith(".aac", true) -> "aac"
+                    else -> "ts"
+                }
+                val segIdx = segCount++
+                val segFile = File(trackDir, "seg_${segIdx}.$segExt")
+                segJobs.add(HlsSegJob(segIdx, segUrl, segFile, segRange))
+                rewrittenLines.add(segFile.name)
+            } else if (!trimmed.contains("http://", ignoreCase = true) && !trimmed.contains("https://", ignoreCase = true)) {
+                rewrittenLines.add(rawLine)
             }
         }
-        if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-            val segUrl = resolveRelative(mediaPlaylistUrl, trimmed)
-            val segRange = pendingByteRangeRaw?.let { parseByteRangeSpec(it, segUrl) }
-            pendingByteRangeRaw = null
-            val segExt = when {
-                segUrl.substringBefore('?').endsWith(".m4s", true) -> "m4s"
-                segUrl.substringBefore('?').endsWith(".mp4", true) -> "mp4"
-                else -> "ts"
-            }
-            val segIdx = segCount++
-            val segFile = File(targetDir, "seg_${segIdx}.$segExt")
-            segJobs.add(HlsSegJob(segIdx, segUrl, segFile, segRange))
-            rewrittenLines.add(segFile.name)
-        } else if (!trimmed.contains("http://", ignoreCase = true) && !trimmed.contains("https://", ignoreCase = true)) {
-            rewrittenLines.add(rawLine)
+        if (rewrittenLines.none { it.trim() == "#EXT-X-ENDLIST" }) {
+            rewrittenLines.add("#EXT-X-ENDLIST")
         }
-    }
-    if (rewrittenLines.none { it.trim() == "#EXT-X-ENDLIST" }) {
-        rewrittenLines.add("#EXT-X-ENDLIST")
-    }
 
-    fun emitHlsProgress(force: Boolean) {
-        val done = completedSegs.get().coerceAtLeast(1)
-        val bytes = totalDownloaded.get()
-        val freshBytes = newlyDownloaded.get()
-        val now = monotonicMs()
-        val prev = lastProgressEmitMs.get()
-        if (force || (now - prev >= 200L && lastProgressEmitMs.compareAndSet(prev, now))) {
-            val speed = if (freshBytes > 0L) speedSampler.sample(freshBytes, now) else 0L
-            val estTotal = maxOf(bytes, (bytes * segmentLines.size) / done)
-            val pct = if (estTotal > 0L) {
-                ((bytes * 100L) / estTotal).toInt().coerceIn(1, 99)
+        val denom = totalExpectedSegs.coerceAtLeast(trackSegCount)
+        fun emitHlsProgress(force: Boolean) {
+            val done = completedSegs.get().coerceAtLeast(1)
+            val bytes = totalDownloaded.get()
+            val freshBytes = newlyDownloaded.get()
+            val now = monotonicMs()
+            val prev = lastProgressEmitMs.get()
+            if (force || (now - prev >= 200L && lastProgressEmitMs.compareAndSet(prev, now))) {
+                val speed = if (freshBytes > 0L) speedSampler.sample(freshBytes, now) else 0L
+                val estTotal = maxOf(bytes, (bytes * denom) / done)
+                val pct = if (estTotal > 0L) {
+                    ((bytes * 100L) / estTotal).toInt().coerceIn(1, 99)
+                } else {
+                    ((done * 100) / denom).coerceIn(1, 99)
+                }
+                onProgress(bytes, estTotal, pct, speed)
+            }
+        }
+
+        val pendingSegJobs = ArrayList<HlsSegJob>(segJobs.size)
+        for (job in segJobs) {
+            val expectedRangeLen = job.byteRange?.let { (it.second - it.first + 1L).coerceAtLeast(1L) }
+            val existingLen = if (job.destFile.exists() && job.destFile.isFile) job.destFile.length() else 0L
+            val validOnDisk = existingLen > 0L && (expectedRangeLen == null || existingLen == expectedRangeLen)
+            if (validOnDisk) {
+                totalDownloaded.addAndGet(existingLen)
+                completedSegs.incrementAndGet()
             } else {
-                ((done * 100) / segmentLines.size).coerceIn(1, 99)
+                if (job.destFile.exists()) job.destFile.delete()
+                pendingSegJobs.add(job)
             }
-            onProgress(bytes, estTotal, pct, speed)
         }
-    }
-
-    val pendingSegJobs = ArrayList<HlsSegJob>(segJobs.size)
-    for (job in segJobs) {
-        val expectedRangeLen = job.byteRange?.let { (it.second - it.first + 1L).coerceAtLeast(1L) }
-        val existingLen = if (job.destFile.exists() && job.destFile.isFile) job.destFile.length() else 0L
-        val validOnDisk = existingLen > 0L && (expectedRangeLen == null || existingLen == expectedRangeLen)
-        if (validOnDisk) {
-            totalDownloaded.addAndGet(existingLen)
-            completedSegs.incrementAndGet()
-        } else {
-            if (job.destFile.exists()) job.destFile.delete()
-            pendingSegJobs.add(job)
+        if (completedSegs.get() > 0 && pendingSegJobs.isNotEmpty()) {
+            emitHlsProgress(force = true)
+        } else if (pendingSegJobs.isNotEmpty()) {
+            onProgress(totalDownloaded.get().coerceAtLeast(1L), maxOf(totalDownloaded.get(), 1L), 1, 0L)
         }
-    }
-    if (completedSegs.get() > 0 && pendingSegJobs.isNotEmpty()) {
-        emitHlsProgress(force = true)
-    } else if (pendingSegJobs.isNotEmpty()) {
-        onProgress(totalDownloaded.get().coerceAtLeast(1L), maxOf(totalDownloaded.get(), 1L), 1, 0L)
-    }
 
-    if (pendingSegJobs.size >= 4) {
-        val workerPermits = resolveHlsWorkerPermits(isLowRamDevice, wifiTurboMode)
-        val sem = Semaphore(workerPermits)
-        val deferredRetries = java.util.Collections.synchronizedList(mutableListOf<HlsSegJob>())
-        val waveError = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
-        val hardAuthMissCount = AtomicInteger(0)
-        val rateLimitHits = AtomicInteger(0)
-        coroutineScope {
-            pendingSegJobs.map { job ->
-                async(Dispatchers.IO) {
-                    sem.withPermit {
-                        if (rateLimitHits.get() >= 2) {
-                            delay(180L)
-                        }
-                        waitIfPaused()
-                        try {
-                            val (segBytes, fresh) = streamToFileWithRetry(
-                                job.url,
-                                job.destFile,
-                                "segment ${job.segIndex + 1}/${segmentLines.size}",
-                                job.byteRange
-                            )
-                            totalDownloaded.addAndGet(segBytes)
-                            if (fresh) newlyDownloaded.addAndGet(segBytes)
-                            val done = completedSegs.incrementAndGet()
-                            emitHlsProgress(force = done == segmentLines.size)
-                        } catch (e: Exception) {
-                            if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
-                            rethrowIfStorageFull(e)
-                            val msg = e.message.orEmpty()
-                            if (msg.contains("HTTP 429") || msg.contains("HTTP 503")) {
-                                rateLimitHits.incrementAndGet()
+        if (pendingSegJobs.size >= 4) {
+            val workerPermits = resolveHlsWorkerPermits(isLowRamDevice, wifiTurboMode)
+            val sem = Semaphore(workerPermits)
+            val deferredRetries = java.util.Collections.synchronizedList(mutableListOf<HlsSegJob>())
+            val waveError = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
+            val hardAuthMissCount = AtomicInteger(0)
+            val rateLimitHits = AtomicInteger(0)
+            coroutineScope {
+                pendingSegJobs.map { job ->
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            if (rateLimitHits.get() >= 2) {
+                                delay(180L)
                             }
-                            val isImmediateAbort = msg.startsWith("Unexpected ") ||
-                                msg.startsWith("Upstream returned") ||
-                                msg.contains("HTTP 401") ||
-                                msg.contains("HTTP 410")
-                            val isAuthOrMissing = msg.contains("HTTP 403") || msg.contains("HTTP 404")
-                            if (isImmediateAbort || (isAuthOrMissing && hardAuthMissCount.incrementAndGet() >= 3)) {
-                                throw e
+                            waitIfPaused()
+                            try {
+                                val (segBytes, fresh) = streamToFileWithRetry(
+                                    job.url,
+                                    job.destFile,
+                                    "segment ${job.segIndex + 1}/$trackSegCount",
+                                    job.byteRange
+                                )
+                                totalDownloaded.addAndGet(segBytes)
+                                if (fresh) newlyDownloaded.addAndGet(segBytes)
+                                val done = completedSegs.incrementAndGet()
+                                emitHlsProgress(force = done >= denom)
+                            } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
+                                rethrowIfStorageFull(e)
+                                val msg = e.message.orEmpty()
+                                if (msg.contains("HTTP 429") || msg.contains("HTTP 503")) {
+                                    rateLimitHits.incrementAndGet()
+                                }
+                                val isImmediateAbort = msg.startsWith("Unexpected ") ||
+                                    msg.startsWith("Upstream returned") ||
+                                    msg.contains("HTTP 401") ||
+                                    msg.contains("HTTP 410")
+                                val isAuthOrMissing = msg.contains("HTTP 403") || msg.contains("HTTP 404")
+                                if (isImmediateAbort || (isAuthOrMissing && hardAuthMissCount.incrementAndGet() >= 3)) {
+                                    throw e
+                                }
+                                deferredRetries.add(job)
+                                waveError.compareAndSet(null, e)
                             }
-                            deferredRetries.add(job)
-                            waveError.compareAndSet(null, e)
                         }
                     }
+                }.awaitAll()
+            }
+            if (deferredRetries.isNotEmpty()) {
+                val sortedRecovery = deferredRetries.sortedBy { it.segIndex }
+                for (job in sortedRecovery) {
+                    waitIfPaused()
+                    delay(450L)
+                    val (segBytes, fresh) = streamToFileWithRetry(
+                        job.url,
+                        job.destFile,
+                        "segment ${job.segIndex + 1}/$trackSegCount",
+                        job.byteRange
+                    )
+                    totalDownloaded.addAndGet(segBytes)
+                    if (fresh) newlyDownloaded.addAndGet(segBytes)
+                    val done = completedSegs.incrementAndGet()
+                    emitHlsProgress(force = done >= denom)
                 }
-            }.awaitAll()
-        }
-        if (deferredRetries.isNotEmpty()) {
-            val sortedRecovery = deferredRetries.sortedBy { it.segIndex }
-            for (job in sortedRecovery) {
+            }
+        } else {
+            for (job in pendingSegJobs) {
                 waitIfPaused()
-                delay(450L)
                 val (segBytes, fresh) = streamToFileWithRetry(
                     job.url,
                     job.destFile,
-                    "segment ${job.segIndex + 1}/${segmentLines.size}",
+                    "segment ${job.segIndex + 1}/$trackSegCount",
                     job.byteRange
                 )
                 totalDownloaded.addAndGet(segBytes)
                 if (fresh) newlyDownloaded.addAndGet(segBytes)
                 val done = completedSegs.incrementAndGet()
-                emitHlsProgress(force = done == segmentLines.size)
+                emitHlsProgress(force = done >= denom)
+            }
+        }
+
+        val tempManifest = File(trackDir, "$manifestFileName.tmp")
+        val targetManifest = File(trackDir, manifestFileName)
+        tempManifest.writeText(rewrittenLines.joinToString("\n", postfix = "\n"))
+        if (!tempManifest.renameTo(targetManifest)) {
+            if (targetManifest.exists()) targetManifest.delete()
+            if (!tempManifest.renameTo(targetManifest)) {
+                tempManifest.copyTo(targetManifest, overwrite = true)
+                tempManifest.delete()
+            }
+        }
+        return targetManifest
+    }
+
+    var resolvedAudioUrl: String? = null
+    var resolvedAudioText: String? = null
+    if (pendingAudioPlaylistUrl != null) {
+        val fetchedAudio = runSuspendCatching {
+            val (audBytes, finalAudUrl) = fetchBytesWithRetry(pendingAudioPlaylistUrl, "audio playlist")
+            val audText = String(audBytes, Charsets.UTF_8).trimStart('\uFEFF')
+            if (audText.trimStart().startsWith("#EXTM3U") &&
+                audText.lines().any { val s = it.trim(); s.isNotEmpty() && !s.startsWith("#") }
+            ) {
+                finalAudUrl to audText
+            } else null
+        }.getOrNull()
+        if (fetchedAudio != null) {
+            resolvedAudioUrl = fetchedAudio.first
+            resolvedAudioText = fetchedAudio.second
+        }
+    }
+
+    val totalSegEstimate = segmentLines.size + (resolvedAudioText?.lines()?.count {
+        val s = it.trim(); s.isNotEmpty() && !s.startsWith("#")
+    } ?: 0)
+
+    val localIndex = File(targetDir, "index.m3u8")
+    if (resolvedAudioUrl != null && resolvedAudioText != null) {
+        materializeHlsTrack(mediaPlaylistUrl, playlistText, targetDir, "video.m3u8", totalSegEstimate)
+        materializeHlsTrack(resolvedAudioUrl, resolvedAudioText, File(targetDir, "audio"), "audio.m3u8", totalSegEstimate)
+        val masterTemp = File(targetDir, "index.m3u8.tmp")
+        masterTemp.writeText(
+            "#EXTM3U\n" +
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/audio.m3u8\"\n" +
+                "#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\n" +
+                "video.m3u8\n"
+        )
+        if (!masterTemp.renameTo(localIndex)) {
+            if (localIndex.exists()) localIndex.delete()
+            if (!masterTemp.renameTo(localIndex)) {
+                masterTemp.copyTo(localIndex, overwrite = true)
+                masterTemp.delete()
             }
         }
     } else {
-        for (job in pendingSegJobs) {
-            waitIfPaused()
-            val (segBytes, fresh) = streamToFileWithRetry(
-                job.url,
-                job.destFile,
-                "segment ${job.segIndex + 1}/${segmentLines.size}",
-                job.byteRange
-            )
-            totalDownloaded.addAndGet(segBytes)
-            if (fresh) newlyDownloaded.addAndGet(segBytes)
-            val done = completedSegs.incrementAndGet()
-            emitHlsProgress(force = done == segmentLines.size)
-        }
+        materializeHlsTrack(mediaPlaylistUrl, playlistText, targetDir, "index.m3u8", totalSegEstimate)
     }
 
     val finalBytes = totalDownloaded.get()
     if (finalBytes <= 0L) error("Downloaded HLS episode had zero bytes")
-    val tempIndex = File(targetDir, "index.m3u8.tmp")
-    val localIndex = File(targetDir, "index.m3u8")
-    tempIndex.writeText(rewrittenLines.joinToString("\n", postfix = "\n"))
-    if (!tempIndex.renameTo(localIndex)) {
-        if (localIndex.exists()) localIndex.delete()
-        if (!tempIndex.renameTo(localIndex)) {
-            tempIndex.copyTo(localIndex, overwrite = true)
-            tempIndex.delete()
-        }
-    }
     val elapsedSec = ((monotonicMs() - started).coerceAtLeast(200L)) / 1000.0
     val finalSpeed = (newlyDownloaded.get() / elapsedSec).toLong()
     onProgress(finalBytes, finalBytes, 100, finalSpeed)
