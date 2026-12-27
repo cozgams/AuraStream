@@ -1000,12 +1000,12 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
         cmd = _build_ffmpeg_wav_cmd(media_url, wav_path, headers, fast_hls=(attempt == 0))
         t0 = time.time()
         try:
-            subprocess.run(cmd, check=True, timeout=120)
+            subprocess.run(cmd, check=True, timeout=65)
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
                 return
             raise RuntimeError("Extracted audio WAV is empty or too short")
         except subprocess.TimeoutExpired as exc:
-            # Do not burn another full 120s timeout on a stalled/dead CDN stream
+            # Do not burn another timeout on a stalled/dead CDN stream
             raise exc
         except Exception as exc:
             last_exc = exc
@@ -1014,6 +1014,45 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
                 continue
             break
     raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
+
+
+def _prepare_episode_audio(
+    base: str,
+    vid: int,
+    ep_num: int,
+    doc_id: str,
+    upload_r2: bool,
+    force: bool,
+    no_claim_r2: bool,
+    admin_base: str,
+    token: str,
+    worker_id: str,
+) -> Tuple[str, str, Optional[object], bool, float]:
+    """Claim episode on R2 (if enabled), download stream, and decode 16kHz PCM."""
+    ep_t0 = time.time()
+    claimed_here = False
+    if upload_r2 and not force and not no_claim_r2:
+        claimed, claim_reason = claim_r2_episode(admin_base, token, doc_id, worker_id)
+        if not claimed:
+            return ("skip", claim_reason, None, False, ep_t0)
+        claimed_here = True
+
+    try:
+        stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
+        if not stream_url:
+            if claimed_here:
+                release_r2_episode(admin_base, token, doc_id, worker_id)
+            return ("unavail", "no stream URL", None, False, ep_t0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = os.path.join(tmp, "audio.wav")
+            extract_wav(stream_url, wav_path, stream_headers)
+            audio_pcm = load_wav_float32(wav_path)
+        return ("ok", "", audio_pcm, claimed_here, ep_t0)
+    except Exception as exc:
+        if claimed_here:
+            release_r2_episode(admin_base, token, doc_id, worker_id)
+        return ("error", str(exc), None, False, ep_t0)
 
 
 def load_wav_float32(wav_path: str):
@@ -1498,6 +1537,7 @@ def main() -> None:
     parser.add_argument("--pack-dir", default="out_packs")
     parser.add_argument("--max-dramas", type=int, default=0, help="0 = all dramas")
     parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
+    parser.add_argument("--max-minutes", type=float, default=0.0, help="0 = unlimited wall-clock cap before graceful flush")
     parser.add_argument("--max-eps-per-drama", type=int, default=0, help="0 = all episodes per drama")
     parser.add_argument("--series-id", default="", help="Optional comma-separated drama IDs to process first/only")
     parser.add_argument("--start-rank", type=int, default=0, help="Skip top N dramas in hot order")
@@ -1639,12 +1679,162 @@ def main() -> None:
     stop_probe_event = threading.Event()
     total_dramas_queued = len(dramas)
     print(f"[INIT] worker_id={worker_id} shard={worker_index}/{worker_count} pack_interval={args.pack_interval_sec}s")
+    max_duration_sec = (args.max_minutes * 60.0) if (args.max_minutes and args.max_minutes > 0) else 0.0
+
+    def _run_transcribe(doc_id: str, d_idx: int, audio_pcm, ep_t0: float, claimed_here: bool) -> bool:
+        nonlocal done_count, done_since_pack, error_count, last_batch_upload_at, last_pack_at
+        try:
+            transcribe_kwargs = {
+                "task": whisper_task,
+                "word_timestamps": True,
+                "vad_filter": True,
+                "vad_parameters": {
+                    "threshold": 0.30,
+                    "min_speech_duration_ms": 180,
+                    "min_silence_duration_ms": 300,
+                    "speech_pad_ms": 180,
+                },
+                "no_speech_threshold": 0.85,
+                "log_prob_threshold": -1.2,
+                "compression_ratio_threshold": 2.6,
+                "beam_size": 5,
+                "condition_on_previous_text": False,
+            }
+            if whisper_task == "translate":
+                transcribe_kwargs["initial_prompt"] = (
+                    "Natural, idiomatic English closed captions for modern Mandarin short drama dialogue."
+                )
+            segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
+            seg_list = list(segments_iter)
+            lang_code = (getattr(info, "language", "") or "").lower()
+            lang_name = LANG_MAP.get(lang_code, lang_code[:24].capitalize() or "Unknown")
+
+            if whisper_task == "transcribe" and nllb_bundle is not None and lang_code != "en":
+                is_cjk = lang_code in ("zh", "yue", "ja")
+                phrase_cues: List[Tuple[int, int, str, Optional[float]]] = []
+                for s in seg_list:
+                    for st_ms, en_ms, txt, nsp in split_segment_by_words(s, is_cjk=is_cjk):
+                        if not is_likely_hallucination(txt, nsp):
+                            phrase_cues.append((st_ms, en_ms, txt, nsp))
+                translated = translate_lines_nllb(
+                    nllb_bundle, [c[2] for c in phrase_cues], lang_code, device
+                )
+                raw_cues = [
+                    (st_ms, en_ms, tr_txt, None)
+                    for (st_ms, en_ms, _, _), tr_txt in zip(phrase_cues, translated)
+                ]
+            else:
+                raw_cues = []
+                for s in seg_list:
+                    raw_cues.extend(align_translated_segment(s))
+
+            cues = sanitize_cues(raw_cues)
+            if not cues:
+                print(f"[EMPTY] {doc_id} (drama {d_idx}/{total_dramas_queued})")
+                return False
+
+            vtt = format_webvtt(lang_name, cues)
+            vtt_bytes = vtt.encode("utf-8")
+            if len(vtt_bytes) > MAX_VTT_BYTES:
+                print(f"[SKIP_SIZE] {doc_id} {len(vtt_bytes)} bytes")
+                return False
+
+            vid_part, ep_part = doc_id.split("_", 1)
+            out_path = out_dir / f"{vid_part}_ep{ep_part}_en.vtt"
+            out_path.write_bytes(vtt_bytes)
+            known_ids.add(doc_id)
+            done_count += 1
+            done_since_pack += 1
+            dt = time.time() - ep_t0
+            cjk_count = sum(len(CJK_RE.findall(t)) for _, _, t in cues)
+            cjk_note = f" cjk={cjk_count}" if cjk_count > 0 else ""
+            print(
+                f"[OK] {doc_id} cues={len(cues)} lang={lang_name} "
+                f"bytes={len(vtt_bytes)} time={dt:.2f}s{cjk_note} done={done_count} skipped={skipped_count}"
+            )
+
+            if args.upload_r2:
+                pending_uploads.append({"docId": doc_id, "vtt": vtt})
+                now_up = time.time()
+                if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 60.0):
+                    res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                    print(f"[R2_BATCH] {res}")
+                    pending_uploads.clear()
+                    last_batch_upload_at = now_up
+
+            need_count_pack = args.pack_every > 0 and done_count % args.pack_every == 0
+            need_time_pack = (
+                done_since_pack > 0
+                and args.pack_interval_sec > 0
+                and (time.time() - last_pack_at) >= args.pack_interval_sec
+            )
+            if need_count_pack or need_time_pack:
+                if args.upload_r2 and pending_uploads:
+                    res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
+                    print(f"[R2_BATCH] {res}")
+                    pending_uploads.clear()
+                    last_batch_upload_at = time.time()
+                build_and_upload_pack(
+                    out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
+                    uploaded_series_hashes=uploaded_series_hashes,
+                )
+                done_since_pack = 0
+                last_pack_at = time.time()
+            return True
+        except Exception as exc:
+            error_count += 1
+            session_failed_ids.add(doc_id)
+            if claimed_here:
+                release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
+            print(f"[ERR] {doc_id}: {exc}")
+            return False
+
+    prefetch_pool = ThreadPoolExecutor(max_workers=1)
+    pending_prefetch = None
+
+    def _release_pending_prefetch():
+        nonlocal pending_prefetch
+        if pending_prefetch is None:
+            return
+        p_doc_id, _p_vid, _p_d_idx, _p_total_eps, fut = pending_prefetch
+        pending_prefetch = None
+        try:
+            st, _rsn, _pcm, p_claimed, _t0 = fut.result(timeout=70)
+            if st == "ok" and p_claimed:
+                release_r2_episode(args.r2_admin_base, token, p_doc_id, worker_id)
+        except Exception:
+            pass
+
+    def _handle_prepared(d_idx: int, vid: int, ep_total: int, doc_id: str, prep) -> Tuple[bool, bool]:
+        """Process one prepared episode; returns (succeeded, should_skip_drama)."""
+        nonlocal skipped_count, error_count
+        st, reason, audio_pcm, claimed_here, ep_t0 = prep
+        if st == "skip":
+            if reason == "exists":
+                known_ids.add(doc_id)
+            elif reason == "busy":
+                print(f"[CLAIM_SKIP] {doc_id} busy on another worker")
+            skipped_count += 1
+            return (False, False)
+        if st == "unavail":
+            error_count += 1
+            session_failed_ids.add(doc_id)
+            return (False, ep_total > 2)
+        if st != "ok" or audio_pcm is None:
+            error_count += 1
+            session_failed_ids.add(doc_id)
+            print(f"[ERR] {doc_id}: {reason}")
+            return (False, False)
+        ok = _run_transcribe(doc_id, d_idx, audio_pcm, ep_t0, claimed_here)
+        return (ok, False)
 
     try:
         for d_idx, drama in enumerate(
             iter_prioritized_dramas(dramas, known_ids, args, base, pack_dir, token, stop_probe_event),
             start=1,
         ):
+            if max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec:
+                raise StopIteration
             vid = drama["id"]
             if worker_count > 1 and (vid % worker_count) != worker_index:
                 continue
@@ -1663,146 +1853,63 @@ def main() -> None:
             for ep_num in ep_list:
                 if args.max_episodes > 0 and done_count >= args.max_episodes:
                     raise StopIteration
+                if max_duration_sec > 0 and (time.time() - started_at) >= max_duration_sec:
+                    raise StopIteration
                 doc_id = f"{vid}_{ep_num}"
                 if doc_id in session_failed_ids or (not args.force and doc_id in known_ids):
                     skipped_count += 1
                     continue
-                claimed_here = False
-                if args.upload_r2 and not args.force and not args.no_claim_r2:
-                    claimed, claim_reason = claim_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
-                    if not claimed:
-                        if claim_reason == "exists":
-                            known_ids.add(doc_id)
-                        elif claim_reason == "busy":
-                            print(f"[CLAIM_SKIP] {doc_id} busy on another worker")
-                        skipped_count += 1
-                        continue
-                    claimed_here = True
 
-                ep_t0 = time.time()
-                stream_url, stream_headers = resolve_stream_info(base, vid, ep_num)
-                if not stream_url:
-                    error_count += 1
-                    session_failed_ids.add(doc_id)
-                    if claimed_here:
-                        release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
-                    drama_unavail += 1
-                    if drama_succeeded == 0 and drama_unavail >= 2 and len(ep_list) > 2:
-                        print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
-                        break
+                prev_prefetch = pending_prefetch
+                pending_prefetch = (
+                    doc_id,
+                    vid,
+                    d_idx,
+                    len(ep_list),
+                    prefetch_pool.submit(
+                        _prepare_episode_audio,
+                        base,
+                        vid,
+                        ep_num,
+                        doc_id,
+                        args.upload_r2,
+                        args.force,
+                        args.no_claim_r2,
+                        args.r2_admin_base,
+                        token,
+                        worker_id,
+                    ),
+                )
+                if prev_prefetch is None:
                     continue
 
-                try:
-                    with tempfile.TemporaryDirectory() as tmp:
-                        wav_path = os.path.join(tmp, "audio.wav")
-                        extract_wav(stream_url, wav_path, stream_headers)
-                        audio_pcm = load_wav_float32(wav_path)
-                        transcribe_kwargs = {
-                            "task": whisper_task,
-                            "word_timestamps": True,
-                            "vad_filter": True,
-                            "vad_parameters": {
-                                "threshold": 0.30,
-                                "min_speech_duration_ms": 180,
-                                "min_silence_duration_ms": 300,
-                                "speech_pad_ms": 180,
-                            },
-                            "no_speech_threshold": 0.85,
-                            "log_prob_threshold": -1.2,
-                            "compression_ratio_threshold": 2.6,
-                            "beam_size": 5,
-                            "condition_on_previous_text": False,
-                        }
-                        if whisper_task == "translate":
-                            transcribe_kwargs["initial_prompt"] = (
-                                "Natural, idiomatic English closed captions for modern Mandarin short drama dialogue."
-                            )
-                        segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
-                        seg_list = list(segments_iter)
-                        lang_code = (getattr(info, "language", "") or "").lower()
-                        lang_name = LANG_MAP.get(lang_code, lang_code[:24].capitalize() or "Unknown")
+                p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = prev_prefetch
+                ok, maybe_unavail = _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, p_fut.result())
+                if ok:
+                    if p_vid == vid:
+                        drama_succeeded += 1
+                        drama_unavail = 0
+                elif maybe_unavail and p_vid == vid and drama_succeeded == 0:
+                    drama_unavail += 1
+                    if drama_unavail >= 2:
+                        print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
+                        _release_pending_prefetch()
+                        break
 
-                        if whisper_task == "transcribe" and nllb_bundle is not None and lang_code != "en":
-                            is_cjk = lang_code in ("zh", "yue", "ja")
-                            phrase_cues: List[Tuple[int, int, str, Optional[float]]] = []
-                            for s in seg_list:
-                                for st_ms, en_ms, txt, nsp in split_segment_by_words(s, is_cjk=is_cjk):
-                                    if not is_likely_hallucination(txt, nsp):
-                                        phrase_cues.append((st_ms, en_ms, txt, nsp))
-                            translated = translate_lines_nllb(
-                                nllb_bundle, [c[2] for c in phrase_cues], lang_code, device
-                            )
-                            raw_cues = [
-                                (st_ms, en_ms, tr_txt, None)
-                                for (st_ms, en_ms, _, _), tr_txt in zip(phrase_cues, translated)
-                            ]
-                        else:
-                            raw_cues = []
-                            for s in seg_list:
-                                raw_cues.extend(align_translated_segment(s))
-
-                    cues = sanitize_cues(raw_cues)
-                    if not cues:
-                        print(f"[EMPTY] {doc_id} (drama {d_idx}/{total_dramas_queued})")
-                        continue
-
-                    vtt = format_webvtt(lang_name, cues)
-                    vtt_bytes = vtt.encode("utf-8")
-                    if len(vtt_bytes) > MAX_VTT_BYTES:
-                        print(f"[SKIP_SIZE] {doc_id} {len(vtt_bytes)} bytes")
-                        continue
-
-                    out_path = out_dir / f"{vid}_ep{ep_num}_en.vtt"
-                    out_path.write_bytes(vtt_bytes)
-                    known_ids.add(doc_id)
-                    done_count += 1
-                    done_since_pack += 1
-                    drama_succeeded += 1
-                    drama_unavail = 0
-                    dt = time.time() - ep_t0
-                    cjk_count = sum(len(CJK_RE.findall(t)) for _, _, t in cues)
-                    cjk_note = f" cjk={cjk_count}" if cjk_count > 0 else ""
-                    print(
-                        f"[OK] {doc_id} cues={len(cues)} lang={lang_name} "
-                        f"bytes={len(vtt_bytes)} time={dt:.2f}s{cjk_note} done={done_count} skipped={skipped_count}"
-                    )
-
-                    if args.upload_r2:
-                        pending_uploads.append({"docId": doc_id, "vtt": vtt})
-                        now_up = time.time()
-                        if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 60.0):
-                            res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
-                            print(f"[R2_BATCH] {res}")
-                            pending_uploads.clear()
-                            last_batch_upload_at = now_up
-
-                    need_count_pack = args.pack_every > 0 and done_count % args.pack_every == 0
-                    need_time_pack = (
-                        done_since_pack > 0
-                        and args.pack_interval_sec > 0
-                        and (time.time() - last_pack_at) >= args.pack_interval_sec
-                    )
-                    if need_count_pack or need_time_pack:
-                        if args.upload_r2 and pending_uploads:
-                            res = upload_vtt_batch(args.r2_admin_base, token, pending_uploads)
-                            print(f"[R2_BATCH] {res}")
-                            pending_uploads.clear()
-                            last_batch_upload_at = time.time()
-                        build_and_upload_pack(
-                            out_dir, pack_dir, args.upload_r2, args.r2_admin_base, args.r2_public_base, token,
-                            uploaded_series_hashes=uploaded_series_hashes,
-                        )
-                        done_since_pack = 0
-                        last_pack_at = time.time()
-                except Exception as exc:
-                    error_count += 1
-                    session_failed_ids.add(doc_id)
-                    if claimed_here:
-                        release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
-                    print(f"[ERR] {doc_id}: {exc}")
+        if pending_prefetch is not None:
+            if (args.max_episodes <= 0 or done_count < args.max_episodes) and (
+                max_duration_sec <= 0 or (time.time() - started_at) < max_duration_sec
+            ):
+                p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
+                pending_prefetch = None
+                _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, p_fut.result())
+            else:
+                _release_pending_prefetch()
     except StopIteration:
-        pass
+        _release_pending_prefetch()
     finally:
+        _release_pending_prefetch()
+        prefetch_pool.shutdown(wait=False)
         stop_probe_event.set()
         if args.upload_r2 and pending_uploads:
             try:

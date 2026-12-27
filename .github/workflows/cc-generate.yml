@@ -1,0 +1,75 @@
+name: AuraStream CC Batch Generator
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_minutes:
+        description: Max runtime in minutes per shard before graceful flush (<=330)
+        required: false
+        default: "310"
+      mode:
+        description: Whisper translation mode
+        required: false
+        default: "medium-translate"
+        type: choice
+        options:
+          - medium-translate
+          - large-v3-translate
+      max_episodes:
+        description: Max episodes per runner (0 = unlimited until timeout)
+        required: false
+        default: "0"
+
+concurrency:
+  group: aurastream-cc-batch
+  cancel-in-progress: false
+
+jobs:
+  generate-cc:
+    name: CC Worker (rank ${{ matrix.start_rank }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        start_rank: [250, 350, 450, 550, 650, 750]
+    steps:
+      - name: Checkout AuraStream
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --upgrade pip -q
+          python -m pip install -q --upgrade faster-whisper numpy
+
+      - name: Cache Whisper models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-whisper-${{ runner.os }}-${{ inputs.mode || 'medium-translate' }}-v1
+
+      - name: Run CC Batch Generator
+        env:
+          CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
+        run: |
+          python scripts/cc_batch_generator.py \
+            --mode "${{ inputs.mode || 'medium-translate' }}" \
+            --device cpu \
+            --compute-type int8 \
+            --priority-mode missing-first \
+            --start-rank "${{ matrix.start_rank }}" \
+            --max-episodes "${{ inputs.max_episodes || '0' }}" \
+            --max-minutes "${{ inputs.max_minutes || '310' }}" \
+            --pack-every 25 \
+            --pack-interval-sec 600 \
+            --upload-r2 \
+            --worker-id "gha-${{ github.run_id }}-r${{ matrix.start_rank }}" \
+            --out-dir /tmp/aurastream_vtt \
+            --pack-dir /tmp/aurastream_pack
