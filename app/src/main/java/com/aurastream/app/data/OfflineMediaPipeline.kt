@@ -33,7 +33,8 @@ import java.util.concurrent.atomic.AtomicLong
 data class OfflineCcCompletedEvent(
     val videoId: Int,
     val epNum: Int,
-    val track: EpisodeSubtitleTrack?
+    val track: EpisodeSubtitleTrack?,
+    val accountKey: String = ""
 )
 
 internal data class PendingOfflineCcTask(
@@ -604,7 +605,7 @@ object OfflineMediaPipeline {
                 if (offlineFile.isFile && offlineFile.length() > 12L) {
                     val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)
                     persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
-                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded))
+                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded, task.accountKey))
                     return@launch
                 }
 
@@ -612,7 +613,7 @@ object OfflineMediaPipeline {
                 if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)) {
                     val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)
                     persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
-                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded))
+                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded, task.accountKey))
                     return@launch
                 }
 
@@ -634,7 +635,7 @@ object OfflineMediaPipeline {
                     }.getOrNull()
                     if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
                         persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
-                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, cloudTrack))
+                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, cloudTrack, task.accountKey))
                         return@launch
                     }
                 }
@@ -685,7 +686,7 @@ object OfflineMediaPipeline {
                         offlineFile.length() > 12L
                     ) {
                         persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
-                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, generatedTrack))
+                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, generatedTrack, task.accountKey))
                         lastErr = null
                         break
                     }

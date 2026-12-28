@@ -488,6 +488,7 @@ class AuraViewModel(
     private fun observeParallelOfflineCcCompletions() {
         viewModelScope.launch {
             com.aurastream.app.data.OfflineMediaPipeline.ccCompletedEvents.collect { event ->
+                if (event.accountKey.isNotEmpty() && event.accountKey != repository.activeAccountKey) return@collect
                 val key = VoiceSubtitleEngine.cacheKey(event.videoId, event.epNum)
                 var updatedOfflineFlag = false
                 _uiState.update { st ->
@@ -550,7 +551,7 @@ class AuraViewModel(
                 _uiState.update { it.copy(wifiMetrics = metrics) }
                 val prev = previous
                 previous = current
-                if (prev != null) {
+                if (prev != null && !_uiState.value.offlineOnlyMode) {
                     val internetReturned = !prev.isConnected && current.isConnected
                     val wifiReturnedForWifiOnly = !prev.isWifi && current.isWifi && _uiState.value.wifiOnlyDownload
                     if (internetReturned || wifiReturnedForWifiOnly) {
@@ -703,12 +704,62 @@ class AuraViewModel(
                                 if (prev == null || item.downloadedBytes > prev.first) {
                                     lastWorkerProgressMs[item.key] = item.downloadedBytes to nowMs
                                 } else if ((nowMs - prev.second) >= 45_000L) {
-                                    lastWorkerProgressMs[item.key] = item.downloadedBytes to nowMs
+                                    lastWorkerProgressMs.remove(item.key)
                                     synchronized(downloadSchedulerLock) {
                                         downloadJobs.remove(item.key)
                                     }?.let { job ->
+                                        val nextAttempt = (retryAttemptByKey[item.key] ?: 0) + 1
+                                        if (nextAttempt > MAX_AUTO_DOWNLOAD_RETRIES) {
+                                            retryAttemptByKey.remove(item.key)
+                                            retryCooldownUntilMs.remove(item.key)
+                                            retryWakeJobs.remove(item.key)?.cancel()
+                                            markDownloadFailedImpl(
+                                                key = item.key,
+                                                partialBytes = item.downloadedBytes,
+                                                reason = "Download stalled",
+                                                silentQueue = true
+                                            )
+                                        } else {
+                                            val backoffSec = when (nextAttempt) {
+                                                1 -> 3L
+                                                2 -> 6L
+                                                3 -> 10L
+                                                4 -> 16L
+                                                else -> 25L
+                                            }
+                                            retryAttemptByKey[item.key] = nextAttempt
+                                            retryCooldownUntilMs[item.key] = nowMs + backoffSec * 1000L
+                                            updateActiveDownloadItem(item.key) { cur ->
+                                                cur.copy(
+                                                    isActivelyDownloading = false,
+                                                    speedBytesPerSec = 0L,
+                                                    retryCount = nextAttempt,
+                                                    maxRetries = MAX_AUTO_DOWNLOAD_RETRIES,
+                                                    waitingReason = "Retry $nextAttempt/$MAX_AUTO_DOWNLOAD_RETRIES in ${backoffSec}s"
+                                                )
+                                            }
+                                            val stalledKey = item.key
+                                            retryWakeJobs.remove(stalledKey)?.cancel()
+                                            retryWakeJobs[stalledKey] = viewModelScope.launch(Dispatchers.IO) {
+                                                val selfWake = currentCoroutineContext()[Job]
+                                                try {
+                                                    delay(backoffSec * 1000L)
+                                                    retryCooldownUntilMs.remove(stalledKey)
+                                                    updateActiveDownloadItem(stalledKey) { cur ->
+                                                        if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
+                                                            cur.copy(waitingReason = null)
+                                                        } else cur
+                                                    }
+                                                    scheduleDownloadWorkers()
+                                                } finally {
+                                                    if (selfWake != null) {
+                                                        retryWakeJobs.remove(stalledKey, selfWake)
+                                                    }
+                                                }
+                                            }
+                                            stalledKeys.add(item.key)
+                                        }
                                         stalledJobs.add(job)
-                                        stalledKeys.add(item.key)
                                     }
                                 }
                             }
@@ -784,7 +835,7 @@ class AuraViewModel(
             _uiState.update { it.copy(wifiMetrics = metrics) }
             networkWakeFlow.tryEmit(Unit)
             val snap = _uiState.value
-            if (repository.isNetworkAvailable()) {
+            if (isOnlineRequestsAllowed(snap)) {
                 AesImageDecryptor.clearFailedUrls()
                 if (snap.playErrorByKey.isNotEmpty()) {
                     _uiState.update { it.copy(playErrorByKey = emptyMap()) }
@@ -818,7 +869,8 @@ class AuraViewModel(
         }
     }
 
-    private fun bootstrapUpstreamData() {
+    internal fun bootstrapUpstreamData() {
+        if (_uiState.value.offlineOnlyMode) return
         // Start Home feed and discovery metadata immediately so carousels never swap cards after startup
         refreshHomeFeed()
         loadDiscoveryMetadata()
@@ -827,7 +879,7 @@ class AuraViewModel(
             viewModelScope.launch(Dispatchers.IO) {
                 launch { api.discoverMirrors() }
                 delay(2000)
-                if (repository.isNetworkAvailable()) {
+                if (isOnlineRequestsAllowed()) {
                     launch { checkForAppUpdate(manual = false) }
                     if (_uiState.value.episodeReminders.isNotEmpty()) {
                         launch { checkEpisodeReminders(manual = false) }
@@ -840,6 +892,7 @@ class AuraViewModel(
     fun prepareForSignOut() {
         isSigningOutForClear = true
         BackgroundDownloadRunner.stopAll(repository.appContext)
+        com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null
         cloudSettingsJob?.cancel()

@@ -154,11 +154,53 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         fullCacheJob?.cancel()
         nextEpisodeCcPreGenJob?.cancel()
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
+        val jobsToCancel = synchronized(downloadSchedulerLock) {
+            downloadJobs.values.toList().also { downloadJobs.clear() }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        _uiState.update { state ->
+            val updatedDownloads = if (state.activeDownloads.isEmpty()) {
+                state.activeDownloads
+            } else {
+                state.activeDownloads.mapValues { (_, item) ->
+                    if (!item.paused && item.failedReason == null) {
+                        item.copy(
+                            isActivelyDownloading = false,
+                            speedBytesPerSec = 0L,
+                            waitingReason = "Offline-Only Mode"
+                        )
+                    } else {
+                        item
+                    }
+                }
+            }
+            state.copy(offlineOnlyMode = true, activeDownloads = updatedDownloads)
+        }
+        syncBackgroundServiceNotification(_uiState.value)
+    } else {
+        _uiState.update { state ->
+            val updatedDownloads = if (state.activeDownloads.isEmpty()) {
+                state.activeDownloads
+            } else {
+                state.activeDownloads.mapValues { (_, item) ->
+                    if (item.waitingReason == "Offline-Only Mode") {
+                        item.copy(waitingReason = null)
+                    } else {
+                        item
+                    }
+                }
+            }
+            state.copy(offlineOnlyMode = false, activeDownloads = updatedDownloads)
+        }
     }
-    _uiState.update { it.copy(offlineOnlyMode = enabled) }
+    networkWakeFlow.tryEmit(Unit)
     saveLocalOnly()
     if (!enabled) {
+        scheduleDownloadWorkers()
         backfillOfflineMediaIfNeeded()
+        if (_uiState.value.homeCatalog.isEmpty()) {
+            bootstrapUpstreamData()
+        }
     }
     showToast(
         if (enabled) {

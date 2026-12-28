@@ -992,6 +992,40 @@ object EpisodeAudioExtractor {
         }
     }
 
+    internal fun resolveLocalHlsMediaPlaylist(
+        parentDir: File,
+        entryPlaylistFile: File,
+        entryPlaylistText: String
+    ): Pair<File, String> {
+        val childRef = extractPreferredAudioRenditionUrl("", entryPlaylistText)
+            ?: if (entryPlaylistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                var afterStreamInf = false
+                var found: String? = null
+                for (rawLine in entryPlaylistText.lineSequence()) {
+                    val line = rawLine.trim()
+                    if (line.isEmpty()) continue
+                    if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                        afterStreamInf = true
+                        continue
+                    }
+                    if (afterStreamInf && !line.startsWith("#")) {
+                        found = line
+                        break
+                    }
+                }
+                found
+            } else {
+                null
+            }
+        if (childRef.isNullOrBlank()) return entryPlaylistFile to entryPlaylistText
+        val resolvedChild = resolveSafeLocalHlsFile(parentDir, childRef)
+            ?: return entryPlaylistFile to entryPlaylistText
+        val childText = runCatching { resolvedChild.readText(Charsets.UTF_8) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: return entryPlaylistFile to entryPlaylistText
+        return resolvedChild to childText
+    }
+
     private suspend fun extractFromLocalHls(
         context: Context,
         playlistFile: File,
@@ -999,14 +1033,21 @@ object EpisodeAudioExtractor {
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
         val parentDir = playlistFile.parentFile ?: return 0
-        val text = runCatching { playlistFile.readText(Charsets.UTF_8) }.getOrNull() ?: return 0
-        val segments = parseHlsMediaSegments(playlistUrl = "", playlistText = text)
+        val entryText = runCatching { playlistFile.readText(Charsets.UTF_8) }.getOrNull() ?: return 0
+        val (activePlaylistFile, activeText) = resolveLocalHlsMediaPlaylist(parentDir, playlistFile, entryText)
+        val activeBaseDir = activePlaylistFile.parentFile ?: parentDir
+        val parentCanonical = runCatching { parentDir.canonicalPath }.getOrNull() ?: return 0
+        val segments = parseHlsMediaSegments(playlistUrl = "", playlistText = activeText)
         if (segments.isEmpty()) return 0
         return extractFromHlsSegments(
             context = context,
             segments = segments,
             readAsset = { ref ->
-                val f = resolveSafeLocalHlsFile(parentDir, ref)
+                val relCandidate = resolveSafeLocalHlsFile(activeBaseDir, ref)
+                    ?.takeIf { f ->
+                        runCatching { f.canonicalPath.startsWith("$parentCanonical${File.separator}") }.getOrDefault(false)
+                    }
+                val f = relCandidate ?: resolveSafeLocalHlsFile(parentDir, ref)
                 if (f != null) runCatching { f.readBytes() }.getOrNull() else null
             },
             onExtractionIncomplete = onExtractionIncomplete,
@@ -2411,10 +2452,12 @@ object EpisodeAudioExtractor {
                 var inputDone = false
                 var outputDone = false
                 var idleRetries = 0
-                while (!outputDone && idleRetries < 250) {
+                while (!outputDone && idleRetries < 250 && !Thread.currentThread().isInterrupted) {
+                    var madeProgress = false
                     if (!inputDone) {
                         val inIdx = decoder.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
+                            madeProgress = true
                             val inBuf = decoder.getInputBuffer(inIdx)
                             if (inBuf != null) {
                                 inBuf.clear()
@@ -2444,7 +2487,7 @@ object EpisodeAudioExtractor {
                     val outIdx = decoder.dequeueOutputBuffer(info, 10_000L)
                     when {
                         outIdx >= 0 -> {
-                            idleRetries = 0
+                            madeProgress = true
                             val outBuf = decoder.getOutputBuffer(outIdx)
                             if (outBuf != null && info.size > 0) {
                                 val chunk = ByteArray(info.size)
@@ -2460,15 +2503,15 @@ object EpisodeAudioExtractor {
                             }
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
                             val newFmt = decoder.outputFormat
                             sampleRate = runCatching { newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(sampleRate)
                             channelCount = runCatching { newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channelCount)
                             pcmEncoding = runCatching { newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrDefault(pcmEncoding)
                         }
-                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (inputDone) idleRetries++
-                        }
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                     }
+                    if (madeProgress) idleRetries = 0 else idleRetries++
                 }
                 val wav = downsampler.toWavBytes()
                 if (wav != null) return@synchronized wav
@@ -2528,10 +2571,12 @@ object EpisodeAudioExtractor {
                 var outputDone = false
                 var idleRetries = 0
                 val data = clean.bytes
-                while (!outputDone && idleRetries < 250) {
+                while (!outputDone && idleRetries < 250 && !Thread.currentThread().isInterrupted) {
+                    var madeProgress = false
                     if (!inputDone) {
                         val inIdx = decoder.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
+                            madeProgress = true
                             val inBuf = decoder.getInputBuffer(inIdx)
                             if (inBuf != null) {
                                 inBuf.clear()
@@ -2563,7 +2608,7 @@ object EpisodeAudioExtractor {
                     val outIdx = decoder.dequeueOutputBuffer(info, 10_000L)
                     when {
                         outIdx >= 0 -> {
-                            idleRetries = 0
+                            madeProgress = true
                             val outBuf = decoder.getOutputBuffer(outIdx)
                             if (outBuf != null && info.size > 0) {
                                 val chunk = ByteArray(info.size)
@@ -2579,15 +2624,15 @@ object EpisodeAudioExtractor {
                             }
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
                             val newFmt = decoder.outputFormat
                             sampleRate = runCatching { newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(sampleRate)
                             channelCount = runCatching { newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channelCount)
                             pcmEncoding = runCatching { newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrDefault(pcmEncoding)
                         }
-                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (inputDone) idleRetries++
-                        }
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                     }
+                    if (madeProgress) idleRetries = 0 else idleRetries++
                 }
                 val wav = downsampler.toWavBytes()
                 if (wav != null) return@synchronized wav
@@ -2700,9 +2745,11 @@ object EpisodeAudioExtractor {
             }
 
             while (!outputDone && idleRetries < 250 && currentCoroutineContext().isActive) {
+                var madeProgress = false
                 if (!inputDone) {
                     val inIdx = decoder.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
+                        madeProgress = true
                         val inBuf = decoder.getInputBuffer(inIdx)
                         if (inBuf != null) {
                             inBuf.clear()
@@ -2735,7 +2782,7 @@ object EpisodeAudioExtractor {
                 val outIdx = decoder.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx >= 0 -> {
-                        idleRetries = 0
+                        madeProgress = true
                         val ptsUs = info.presentationTimeUs.coerceAtLeast(0L)
                         val activeTargetUs = (
                             when {
@@ -2764,15 +2811,15 @@ object EpisodeAudioExtractor {
                         }
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         val newFmt = decoder.outputFormat
                         sampleRate = runCatching { newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(sampleRate)
                         channelCount = runCatching { newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channelCount)
                         pcmEncoding = runCatching { newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrDefault(pcmEncoding)
                     }
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (inputDone) idleRetries++
-                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                 }
+                if (madeProgress) idleRetries = 0 else idleRetries++
             }
             flushDirectWavChunk(chunkLastUs)
             Mp4ExtractionResult(emitted, outputDone, lastSampleTimeMs, 0L)

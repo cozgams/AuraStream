@@ -349,11 +349,14 @@ internal fun resolveAlternateDownloadStreamUrlsImpl(playInfo: PlayInfo?, exclude
 }
 
 internal fun AuraViewModel.canUseDownloadNetworkImpl(): Boolean {
-    return repository.isNetworkAvailable() && (!_uiState.value.wifiOnlyDownload || repository.isOnWifi())
+    return !_uiState.value.offlineOnlyMode &&
+        repository.isNetworkAvailable() &&
+        (!_uiState.value.wifiOnlyDownload || repository.isOnWifi())
 }
 
 internal fun AuraViewModel.downloadNetworkWaitReasonImpl(): String? {
     return when {
+        _uiState.value.offlineOnlyMode -> "Offline-Only Mode"
         !repository.isNetworkAvailable() -> "Waiting for internet"
         _uiState.value.wifiOnlyDownload && !repository.isOnWifi() -> "Waiting for Wi-Fi"
         else -> null

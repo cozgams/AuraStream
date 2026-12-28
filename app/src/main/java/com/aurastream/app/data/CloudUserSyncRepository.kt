@@ -935,10 +935,10 @@ class CloudUserSyncRepository(
             }
 
             val cloudIsAuthoritative = cloud.libraryUpdatedAtMs >= local.libraryUpdatedAtMs
-            val isLegacyLocalMigration = local.libraryUpdatedAtMs == 0L && cloud.libraryUpdatedAtMs > 0L
+            val isLegacyLocalMigration = local.libraryUpdatedAtMs == 0L
 
             val mergedHistory = when {
-                isLegacyLocalMigration || (local.libraryUpdatedAtMs == 0L && cloud.libraryUpdatedAtMs == 0L) -> {
+                isLegacyLocalMigration -> {
                     val mergedHistoryMap = LinkedHashMap<Int, WatchProgress>()
                     (local.history + cloud.history).forEach { entry ->
                         val existing = mergedHistoryMap[entry.id]

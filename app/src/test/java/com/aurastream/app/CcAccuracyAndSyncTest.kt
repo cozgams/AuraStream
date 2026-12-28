@@ -1169,6 +1169,76 @@ class CcAccuracyAndSyncTest {
     }
 
     @Test
+    fun mergeLibrarySnapshotsUnionsNonEmptyLocalWhenBothTimestampsAreZero() {
+        val local = DecodedUserLibrary(
+            likes = setOf(10, 20),
+            favs = setOf(30),
+            watchLater = setOf(40),
+            follows = setOf(50),
+            history = listOf(com.aurastream.app.data.WatchProgress(10, 2, 15, 60, 100L, "Drama A", "")),
+            reminders = emptyList(),
+            collections = listOf(DramaCollection(id = "c1", name = "My List", videoIds = listOf(10), createdAt = 10L, updatedAt = 10L)),
+            libraryUpdatedAtMs = 0L
+        )
+        val cloud = DecodedUserLibrary(
+            likes = setOf(20, 60),
+            favs = emptySet(),
+            watchLater = emptySet(),
+            follows = emptySet(),
+            history = emptyList(),
+            reminders = emptyList(),
+            collections = emptyList(),
+            libraryUpdatedAtMs = 0L
+        )
+        val (merged, _) = CloudUserSyncRepository.mergeLibrarySnapshots(local, cloud)
+        assertEquals(setOf(10, 20, 60), merged.likes)
+        assertEquals(setOf(30), merged.favs)
+        assertEquals(setOf(40), merged.watchLater)
+        assertEquals(setOf(50), merged.follows)
+        assertEquals(1, merged.collections.size)
+        assertEquals("c1", merged.collections[0].id)
+    }
+
+    @Test
+    fun resolveLocalHlsMediaPlaylistFollowsSeparateAudioChildPlaylist() {
+        val tempDir = java.nio.file.Files.createTempDirectory("local_hls_audio_test").toFile()
+        try {
+            val audioDir = File(tempDir, "audio").apply { mkdirs() }
+            val audioPlaylist = File(audioDir, "audio.m3u8").apply {
+                writeText("#EXTM3U\n#EXTINF:2.0,\nseg_000.ts\n#EXT-X-ENDLIST\n")
+            }
+            val masterPlaylist = File(tempDir, "index.m3u8").apply {
+                writeText(
+                    "#EXTM3U\n" +
+                        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Main\",DEFAULT=YES,URI=\"audio/audio.m3u8\"\n" +
+                        "#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"aud\"\n" +
+                        "video.m3u8\n"
+                )
+            }
+            val (resolvedFile, resolvedText) = EpisodeAudioExtractor.resolveLocalHlsMediaPlaylist(
+                parentDir = tempDir,
+                entryPlaylistFile = masterPlaylist,
+                entryPlaylistText = masterPlaylist.readText()
+            )
+            assertEquals(audioPlaylist.canonicalPath, resolvedFile.canonicalPath)
+            assertTrue(resolvedText.contains("seg_000.ts"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun offlineOnlyModeBlocksDownloadNetworkAndSetsWaitReason() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "offline_mode_test_${System.nanoTime()}")
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+        vm.setOfflineOnlyMode(true)
+        assertFalse(vm.canUseDownloadNetwork())
+        assertEquals("Offline-Only Mode", vm.downloadNetworkWaitReason())
+        vm.setOfflineOnlyMode(false)
+    }
+
+    @Test
     fun coverLruCachePromotesHotBitmapRecencyOnFastIndexHit() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prevInterval = com.aurastream.app.data.AesImageDecryptor.lruPromoteIntervalMs

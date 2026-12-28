@@ -2338,12 +2338,16 @@ def main() -> None:
 
             cues = sanitize_cues(raw_cues)
             if not cues:
+                if claimed_here:
+                    release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
                 print(f"[EMPTY] {doc_id} (drama {d_idx}/{total_dramas_queued})")
                 return False
 
             vtt = format_webvtt(lang_name, cues)
             vtt_bytes = vtt.encode("utf-8")
             if len(vtt_bytes) > MAX_VTT_BYTES:
+                if claimed_here:
+                    release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
                 print(f"[SKIP_SIZE] {doc_id} {len(vtt_bytes)} bytes")
                 return False
 
@@ -2423,6 +2427,31 @@ def main() -> None:
             t_clean.start()
             t_clean.join(timeout=wait_timeout)
 
+    stuck_prefetch_fut = None
+
+    def _await_prefetch(item, timeout: float = 120.0):
+        nonlocal stuck_prefetch_fut
+        p_doc_id, _p_vid, _p_d_idx, _p_total_eps, p_fut = item
+        try:
+            res = p_fut.result(timeout=timeout)
+            if stuck_prefetch_fut is p_fut:
+                stuck_prefetch_fut = None
+            return res
+        except Exception as exc:
+            if not p_fut.done():
+                stuck_prefetch_fut = p_fut
+
+                def _release_late_claim(done_fut, late_doc_id=p_doc_id):
+                    try:
+                        st, _rsn, _pcm, p_claimed, _t0 = done_fut.result()
+                        if st == "ok" and p_claimed:
+                            release_r2_episode(args.r2_admin_base, token, late_doc_id, worker_id)
+                    except Exception:
+                        pass
+
+                p_fut.add_done_callback(_release_late_claim)
+            return ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+
     def _handle_prepared(d_idx: int, vid: int, ep_total: int, doc_id: str, prep) -> Tuple[bool, bool]:
         """Process one prepared episode; returns (succeeded, should_skip_drama)."""
         nonlocal skipped_count, error_count
@@ -2480,10 +2509,7 @@ def main() -> None:
                     if pending_prefetch is not None and done_count < args.max_episodes:
                         p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
                         pending_prefetch = None
-                        try:
-                            prep_res = p_fut.result(timeout=120)
-                        except Exception as exc:
-                            prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                        prep_res = _await_prefetch((p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut), timeout=120)
                         _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
                     if done_count >= args.max_episodes:
                         raise StopIteration
@@ -2495,10 +2521,7 @@ def main() -> None:
                 if drama_unavail >= 1 and drama_succeeded == 0 and pending_prefetch is not None:
                     p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
                     pending_prefetch = None
-                    try:
-                        prep_res = p_fut.result(timeout=120)
-                    except Exception as exc:
-                        prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                    prep_res = _await_prefetch((p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut), timeout=120)
                     ok, maybe_unavail = _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
                     if ok:
                         if p_vid == vid:
@@ -2512,6 +2535,37 @@ def main() -> None:
                             break
 
                 prev_prefetch = pending_prefetch
+                # Avoid piling futures onto the 1-worker pool if an earlier prefetch is still stuck.
+                if stuck_prefetch_fut is not None and not stuck_prefetch_fut.done():
+                    pending_prefetch = None
+                    if prev_prefetch is not None:
+                        p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = prev_prefetch
+                        prep_res = _await_prefetch((p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut), timeout=120)
+                        _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
+                    prep_res = _prepare_episode_audio(
+                        base,
+                        vid,
+                        ep_num,
+                        doc_id,
+                        args.upload_r2,
+                        args.force,
+                        args.no_claim_r2,
+                        args.r2_admin_base,
+                        token,
+                        worker_id,
+                    )
+                    ok, maybe_unavail = _handle_prepared(d_idx, vid, len(ep_list), doc_id, prep_res)
+                    if ok:
+                        drama_succeeded += 1
+                        drama_unavail = 0
+                    elif maybe_unavail and drama_succeeded == 0:
+                        drama_unavail += 1
+                        if drama_unavail >= 2:
+                            print(f"[SKIP_DRAMA] {vid} unavailable after {drama_unavail} consecutive episodes")
+                            skip_drama = True
+                    continue
+
+                stuck_prefetch_fut = None
                 pending_prefetch = (
                     doc_id,
                     vid,
@@ -2535,10 +2589,7 @@ def main() -> None:
                     continue
 
                 p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = prev_prefetch
-                try:
-                    prep_res = p_fut.result(timeout=120)
-                except Exception as exc:
-                    prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                prep_res = _await_prefetch((p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut), timeout=120)
                 ok, maybe_unavail = _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
                 if ok:
                     if p_vid == vid:
@@ -2557,10 +2608,7 @@ def main() -> None:
             ):
                 p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut = pending_prefetch
                 pending_prefetch = None
-                try:
-                    prep_res = p_fut.result(timeout=120)
-                except Exception as exc:
-                    prep_res = ("error", f"prefetch timeout/err: {exc}", None, False, time.time())
+                prep_res = _await_prefetch((p_doc_id, p_vid, p_d_idx, p_total_eps, p_fut), timeout=120)
                 _handle_prepared(p_d_idx, p_vid, p_total_eps, p_doc_id, prep_res)
             else:
                 _release_pending_prefetch()
@@ -2568,7 +2616,7 @@ def main() -> None:
         _release_pending_prefetch()
     finally:
         _release_pending_prefetch()
-        prefetch_pool.shutdown(wait=False)
+        prefetch_pool.shutdown(wait=False, cancel_futures=True)
         stop_probe_event.set()
         if args.upload_r2 and pending_uploads:
             res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)

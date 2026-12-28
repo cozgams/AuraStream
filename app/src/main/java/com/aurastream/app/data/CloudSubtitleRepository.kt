@@ -291,7 +291,15 @@ object CloudSubtitleRepository {
             return@withContext true
         }
         val candidate = CompletableDeferred<Boolean>()
-        val existing = inFlightManifestJob.compareAndExchange(null, candidate)
+        var existing: CompletableDeferred<Boolean>? = null
+        while (true) {
+            val current = inFlightManifestJob.get()
+            if (current != null) {
+                existing = current
+                break
+            }
+            if (inFlightManifestJob.compareAndSet(null, candidate)) break
+        }
         if (existing != null) {
             return@withContext try {
                 existing.await()
@@ -763,6 +771,7 @@ object CloudSubtitleRepository {
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return
         val appCtx = context.applicationContext
         uploadScope.launch {
+            if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(appCtx, videoId, epNum)) return@launch
             ensureLedgerLoaded(appCtx)
             val safeLang = sanitizeSharedLanguage(detectedLanguage)
             val vtt = VoiceSubtitleEngine.formatWebVtt(safeLang, cues)
@@ -799,6 +808,7 @@ object CloudSubtitleRepository {
                     if (uploadedCount >= AUTO_BACKUP_MAX_PER_SWEEP) break
                     if (!isCloudCcEnabledForCurrentEdition()) break
                     val docId = sharedSubtitleDocId(ref.videoId, ref.epNum) ?: continue
+                    if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(appCtx, ref.videoId, ref.epNum)) continue
                     val parsed = runCatching {
                         VoiceSubtitleEngine.parseLocalCachedWebVtt(ref.file.readText(Charsets.UTF_8))
                     }.getOrNull() ?: continue
