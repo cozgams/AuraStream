@@ -2619,10 +2619,14 @@ fun ProfileCollectionDetailScreen(
         }
     }
     val favoriteCards = remember(uiState.favs, allKnownCards) {
-        if (section == "favorites") allKnownCards.filter { uiState.favs.contains(it.id) } else emptyList()
+        if (section != "favorites") return@remember emptyList()
+        val byId = allKnownCards.associateBy { it.id }
+        uiState.favs.map { vid -> byId[vid] ?: VideoCard(id = vid, title = "Drama #$vid", cover = "") }
     }
     val watchLaterCards = remember(uiState.watchLater, allKnownCards) {
-        if (section == "watch_later") allKnownCards.filter { uiState.watchLater.contains(it.id) } else emptyList()
+        if (section != "watch_later") return@remember emptyList()
+        val byId = allKnownCards.associateBy { it.id }
+        uiState.watchLater.map { vid -> byId[vid] ?: VideoCard(id = vid, title = "Drama #$vid", cover = "") }
     }
     val customCollectionCards = remember(customCollection, allKnownCards) {
         val col = customCollection ?: return@remember emptyList()
@@ -2631,11 +2635,16 @@ fun ProfileCollectionDetailScreen(
             byId[vid] ?: VideoCard(id = vid, title = "Drama #$vid", cover = "")
         }
     }
-    LaunchedEffect(customCollection?.id, customCollection?.videoIds, uiState.offlineOnlyMode) {
-        val col = customCollection ?: return@LaunchedEffect
+    LaunchedEffect(section, uiState.favs, uiState.watchLater, customCollection?.id, customCollection?.videoIds, uiState.offlineOnlyMode) {
         if (uiState.offlineOnlyMode || !viewModel.isNetworkAvailable()) return@LaunchedEffect
+        val targetIds = when {
+            customCollection != null -> customCollection.videoIds
+            section == "favorites" -> uiState.favs.toList()
+            section == "watch_later" -> uiState.watchLater.toList()
+            else -> emptyList()
+        }
         val knownIds = allKnownCards.mapTo(HashSet()) { it.id }
-        col.videoIds
+        targetIds
             .filter { it > 0 && it !in knownIds }
             .take(12)
             .forEach { vid ->

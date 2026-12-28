@@ -32,7 +32,10 @@ internal class CorruptOfflineDownloadException(message: String) : IllegalStateEx
 
 internal fun AuraViewModel.downloadAllWatchLaterImpl() {
     val state = _uiState.value
-    val targets = buildKnownAndOfflinePool(state).filter { state.watchLater.contains(it.id) }
+    val byId = buildKnownAndOfflinePool(state).associateBy { it.id }
+    val targets = state.watchLater.map { vid ->
+        byId[vid] ?: VideoCard(id = vid, title = "Drama #$vid", cover = "")
+    }
     if (targets.isEmpty()) {
         showToast("Watch Later list is empty")
         return

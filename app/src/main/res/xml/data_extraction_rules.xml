@@ -1,21 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <!-- Never back up hardware-bound App Lock PIN hashes, passkey state, or local account credentials -->
-        <exclude domain="sharedpref" path="aurastream_security_lock_v1.xml" />
-        <exclude domain="sharedpref" path="aurastream_accounts_v1.xml" />
-        <exclude domain="sharedpref" path="aurastream_ad_pacing_prefs.xml" />
-        <exclude domain="sharedpref" path="aurastream_ai_keys_vault.xml" />
-        <exclude domain="sharedpref" path="aura_cloud_cc_backup.xml" />
-        <exclude domain="sharedpref" path="aura_builtin_cc_cache.xml" />
+        <!-- Explicit allowlist keeps backups well under 25 MB and excludes keys/credentials/offline media -->
+        <include domain="sharedpref" path="aurastream_state_v3.xml" />
+        <include domain="sharedpref" path="aurastream_translation_cache_v1.xml" />
     </cloud-backup>
     <device-transfer>
-        <!-- AndroidKeyStore passkey keys do not migrate across devices; exclude lock and account prefs -->
-        <exclude domain="sharedpref" path="aurastream_security_lock_v1.xml" />
-        <exclude domain="sharedpref" path="aurastream_accounts_v1.xml" />
-        <exclude domain="sharedpref" path="aurastream_ad_pacing_prefs.xml" />
-        <exclude domain="sharedpref" path="aurastream_ai_keys_vault.xml" />
-        <exclude domain="sharedpref" path="aura_cloud_cc_backup.xml" />
-        <exclude domain="sharedpref" path="aura_builtin_cc_cache.xml" />
+        <!-- Explicit allowlist excludes AndroidKeyStore/credential prefs, legacy API key vaults, and offline media -->
+        <include domain="sharedpref" path="aurastream_state_v3.xml" />
+        <include domain="sharedpref" path="aurastream_translation_cache_v1.xml" />
     </device-transfer>
 </data-extraction-rules>

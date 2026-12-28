@@ -225,11 +225,15 @@ fun InteractiveSubtitleOverlay(
             (maxWidth * ratio).coerceIn(220.dp, 540.dp)
         }
 
+        val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
+        val effectiveDefaultPosY = if (isPortraitWithMetadata) latestDefaultPosY.coerceAtMost(0.68f) else latestDefaultPosY
+        val latestEffectiveDefaultPosY by rememberUpdatedState(effectiveDefaultPosY)
+
         // Whisper-thin magnetic snap guides visible strictly while dragging or pinching
         if (isTransforming) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val midX = size.width * latestDefaultPosX
-                val defY = size.height * latestDefaultPosY
+                val defY = size.height * effectiveDefaultPosY
                 drawLine(
                     color = if (snappedCenterX) auraColors.accent.copy(alpha = 0.82f) else Color.White.copy(alpha = 0.16f),
                     start = Offset(midX, 0f),
@@ -248,14 +252,14 @@ fun InteractiveSubtitleOverlay(
         }
 
         if (!effectiveCaptionText.isNullOrBlank()) {
-            val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
             val isAtDefaultY = abs(displayY - latestDefaultPosY) < 0.02f
             val resolvedX = if (isStatusOnly && !isTransforming && !cleanViewMode) 0.44f else displayX
             val resolvedY = when {
                 isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f -> 0.60f
-                (!isStatusOnly || isTransforming) && isPortraitWithMetadata && isAtDefaultY -> displayY.coerceAtMost(0.68f)
+                (!isStatusOnly || isTransforming) && isPortraitWithMetadata && isAtDefaultY -> effectiveDefaultPosY
                 else -> displayY
             }
+            val latestResolvedY by rememberUpdatedState(resolvedY)
             val currentAlignment = BiasAlignment(
                 horizontalBias = (resolvedX * 2f - 1f).coerceIn(-1f, 1f),
                 verticalBias = (resolvedY * 2f - 1f).coerceIn(-1f, 1f)
@@ -284,7 +288,7 @@ fun InteractiveSubtitleOverlay(
                                         latestOnGestureActiveChanged(true)
 
                                         var rawX = draftX
-                                        var rawY = draftY
+                                        var rawY = latestResolvedY
                                         var rawScale = draftScale
                                         var gestureEngaged = false
                                         var sawMultiTouch = false
@@ -292,7 +296,7 @@ fun InteractiveSubtitleOverlay(
                                         var totalPanX = 0f
                                         var totalPanY = 0f
                                         var wasSnappedX = abs(rawX - latestDefaultPosX) < 0.008f
-                                        var wasSnappedY = abs(rawY - latestDefaultPosY) < 0.008f
+                                        var wasSnappedY = abs(rawY - latestEffectiveDefaultPosY) < 0.008f
                                         var wasSnappedScale = abs(rawScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.008f
                                         var hitScaleBoundary = false
                                         lastScaleFeedbackBucket = (rawScale * 10f).roundToInt()
@@ -313,7 +317,7 @@ fun InteractiveSubtitleOverlay(
                                             )
                                             val (sy, snapY) = VoiceSubtitleEngine.snapCcAxis(
                                                 rawY,
-                                                latestDefaultPosY,
+                                                latestEffectiveDefaultPosY,
                                                 threshold = 0.022f
                                             )
                                             if ((snapX && !wasSnappedX) || (snapY && !wasSnappedY)) {

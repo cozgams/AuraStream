@@ -127,7 +127,7 @@ class DownloadForegroundService : Service() {
             ACTION_CMD_RESUME -> {
                 _commands.tryEmit(DownloadNotificationCommand.RESUME_ALL)
                 val resumePlan = synchronized(stateLock) {
-                    val needPromotePending = pendingForegroundStart && !isServiceRunning
+                    val needPromotePending = !isServiceRunning
                     Pair(needPromotePending, lastNotification)
                 }
                 if (resumePlan.first) {
@@ -372,6 +372,22 @@ class DownloadForegroundService : Service() {
                         acquireLocks(needWifiLock = effectivePlan.third)
                     } else {
                         releaseLocks()
+                        // Detach non-ongoing paused/failed/waiting notification and stop FGS to save dataSync quota.
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+                        } else {
+                            stopForegroundCompat()
+                        }
+                        runCatching {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            nm?.notify(NOTIFICATION_ID, effectivePlan.first)
+                        }
+                        synchronized(stateLock) {
+                            isServiceRunning = false
+                            pendingForegroundStart = false
+                            pendingForegroundStartAtMs = 0L
+                        }
+                        stopSelf(startId)
                     }
                 } else {
                     releaseLocks()
@@ -408,19 +424,21 @@ class DownloadForegroundService : Service() {
     }
 
     private fun handleTimeout(startId: Int) {
-        _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
-        runCatching { OfflineMediaPipeline.cancelAll() }
         synchronized(stateLock) {
             pendingForegroundStart = false
             pendingForegroundStartAtMs = 0L
             shouldStopAfterForeground = false
             isServiceRunning = false
+            lastActiveCount = 0
+            lastForegroundStartFailureMs = monotonicNowMs()
             parallelCcActiveCount = 0
             parallelCcLabel = ""
             lastHoldLocksState = null
             lastHoldWifiState = null
             lastNotification = null
         }
+        _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
+        runCatching { OfflineMediaPipeline.cancelAll() }
         releaseLocks()
         stopForegroundCompat()
         runCatching {
@@ -770,12 +788,12 @@ class DownloadForegroundService : Service() {
             val intent = Intent(context, DownloadForegroundService::class.java).apply {
                 this.action = action
             }
-            return PendingIntent.getService(
-                context,
-                reqCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            return if (action == ACTION_CMD_RESUME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(context, reqCode, intent, flags)
+            } else {
+                PendingIntent.getService(context, reqCode, intent, flags)
+            }
         }
 
         private fun buildNotification(
@@ -1052,7 +1070,7 @@ class DownloadForegroundService : Service() {
                                     1
                                 }
                             }
-                            shouldAttemptForegroundStart(
+                            holdLocksNow && shouldAttemptForegroundStart(
                                 isServiceRunning = isServiceRunning,
                                 pendingForegroundStart = pendingForegroundStart,
                                 nowMs = now,

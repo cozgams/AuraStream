@@ -753,6 +753,7 @@ fun AuraStreamApp(
             isAppLocked,
             isMandatoryPublicApiKeyGate,
             uiState.showApiKeyOnboardingSheet,
+            isOverlaySheetOpen,
             isExternalAuthActive,
             isGoogleSignInActive,
             isExternalAdLaunchActive
@@ -765,6 +766,7 @@ fun AuraStreamApp(
                     !isAppLocked &&
                     !isMandatoryPublicApiKeyGate &&
                     !uiState.showApiKeyOnboardingSheet &&
+                    !isOverlaySheetOpen &&
                     !externalOverlayActive
             )
         }

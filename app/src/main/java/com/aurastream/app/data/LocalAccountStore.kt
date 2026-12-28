@@ -259,11 +259,18 @@ class LocalAccountStore internal constructor(
     fun resetPasswordWithDisplayName(
         email: String,
         displayName: String,
-        newPassword: String
+        newPassword: String,
+        nowMs: Long = System.currentTimeMillis()
     ): Result<LocalSession> = synchronized(accountLock) {
         val normalizedEmail = normalizeEmail(email)
         if (!isValidEmail(normalizedEmail)) {
             return@synchronized Result.failure(IllegalArgumentException("Please enter a valid email address."))
+        }
+        val lockoutRemainingSec = checkSignInLockoutRemainingSeconds(normalizedEmail, nowMs)
+        if (lockoutRemainingSec > 0) {
+            return@synchronized Result.failure(
+                IllegalStateException("Too many failed attempts. Try again in ${lockoutRemainingSec}s.")
+            )
         }
         val accounts = loadEmailAccounts().toMutableMap()
         val existing = accounts[normalizedEmail]
@@ -277,9 +284,12 @@ class LocalAccountStore internal constructor(
         val nameMatches = cleanInputName.isNotBlank() &&
             cleanInputName.equals(targetName, ignoreCase = true)
         if (!nameMatches) {
-            return@synchronized Result.failure(
-                IllegalArgumentException("Display name does not match the registered account name.")
-            )
+            val lockedSec = recordFailedSignInAttempt(normalizedEmail, nowMs)
+            return@synchronized if (lockedSec > 0) {
+                Result.failure(IllegalStateException("Too many failed attempts. Try again in ${lockedSec}s."))
+            } else {
+                Result.failure(IllegalArgumentException("Display name does not match the registered account name."))
+            }
         }
         if (newPassword.length < MIN_PASSWORD_LENGTH) {
             return@synchronized Result.failure(

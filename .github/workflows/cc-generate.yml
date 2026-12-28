@@ -20,6 +20,9 @@ on:
         required: false
         default: "0"
 
+permissions:
+  contents: read
+
 concurrency:
   group: aurastream-cc-batch
   cancel-in-progress: false
@@ -69,28 +72,39 @@ jobs:
       - name: Run CC Batch Generator
         env:
           CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
+          INPUT_MODE: ${{ inputs.mode || 'medium-translate' }}
+          INPUT_MAX_EPISODES: ${{ inputs.max_episodes || '0' }}
+          INPUT_MAX_MINUTES: ${{ inputs.max_minutes || '300' }}
+          MATRIX_SHARD: ${{ matrix.shard }}
+          RUN_ID: ${{ github.run_id }}
         run: |
+          case "$INPUT_MODE" in
+            medium-translate|large-v3-translate) ;;
+            *) echo "ERROR: Invalid mode: $INPUT_MODE" >&2; exit 1 ;;
+          esac
+          [[ "$INPUT_MAX_EPISODES" =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid max_episodes" >&2; exit 1; }
+          [[ "$INPUT_MAX_MINUTES" =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid max_minutes" >&2; exit 1; }
           python scripts/cc_batch_generator.py \
-            --mode "${{ inputs.mode || 'medium-translate' }}" \
+            --mode "$INPUT_MODE" \
             --device cpu \
             --compute-type int8 \
             --priority-mode missing-first \
             --probe-workers 2 \
-            --worker-index "${{ matrix.shard }}" \
+            --worker-index "$MATRIX_SHARD" \
             --worker-count 6 \
-            --max-episodes "${{ inputs.max_episodes || '0' }}" \
-            --max-minutes "${{ inputs.max_minutes || '300' }}" \
+            --max-episodes "$INPUT_MAX_EPISODES" \
+            --max-minutes "$INPUT_MAX_MINUTES" \
             --pack-every 25 \
             --pack-interval-sec 600 \
             --upload-r2 \
-            --worker-id "gha-${{ github.run_id }}-s${{ matrix.shard }}" \
+            --worker-id "gha-${RUN_ID}-s${MATRIX_SHARD}" \
             --out-dir /tmp/aurastream_vtt \
             --pack-dir /tmp/aurastream_pack
 
   sync-pack:
     name: Sync Global R2 Manifest & ZIP Pack
     needs: generate-cc
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

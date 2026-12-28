@@ -1239,6 +1239,69 @@ class CcAccuracyAndSyncTest {
     }
 
     @Test
+    fun resetPasswordWithDisplayNameEnforcesLockoutAfterRepeatedFailures() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("reset_lockout_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val store = com.aurastream.app.data.LocalAccountStore(prefs)
+        val registered = store.registerEmailAccount("Real Owner", "owner@example.com", "InitialPass123!")
+        assertTrue(registered.isSuccess)
+        val baseNow = 1_000_000L
+        repeat(com.aurastream.app.data.LocalAccountStore.MAX_SIGNIN_ATTEMPTS) { idx ->
+            val bad = store.resetPasswordWithDisplayName(
+                email = "owner@example.com",
+                displayName = "Wrong Name $idx",
+                newPassword = "NewPassword123!",
+                nowMs = baseNow + idx * 100L
+            )
+            assertTrue(bad.isFailure)
+        }
+        val locked = store.resetPasswordWithDisplayName(
+            email = "owner@example.com",
+            displayName = "Real Owner",
+            newPassword = "NewPassword123!",
+            nowMs = baseNow + 1_000L
+        )
+        assertTrue("Correct display name must remain blocked during lockout window", locked.isFailure)
+        assertTrue(locked.exceptionOrNull()?.message.orEmpty().contains("Too many failed attempts"))
+    }
+
+    @Test
+    fun aesImageDecryptorRejectsNonImageErrorBytes() {
+        val jsonErr = """{"error":"access denied","code":403,"detail":"blocked by edge"}""".toByteArray(Charsets.UTF_8)
+        assertFalse(com.aurastream.app.data.AesImageDecryptor.isValidDecodableImageBytes(jsonErr))
+        assertFalse(com.aurastream.app.data.AesImageDecryptor.isValidDecodableImageBytes(ByteArray(4)))
+    }
+
+    @Test
+    fun downloadForegroundServiceSkipsForegroundStartForPausedQueue() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.DownloadForegroundService.clearForegroundStartCooldown()
+        val pausedItem = com.aurastream.app.data.ActiveDownload(
+            key = "404:1",
+            videoId = 404,
+            epNum = 1,
+            title = "Paused Drama - EP 1",
+            cover = "",
+            downloadedBytes = 1024L,
+            totalBytes = 4096L,
+            progressPercent = 25,
+            speedBytesPerSec = 0L,
+            isActivelyDownloading = false,
+            paused = true,
+            waitingReason = "Paused"
+        )
+        com.aurastream.app.data.DownloadForegroundService.sync(ctx, mapOf(pausedItem.key to pausedItem))
+        try {
+            assertFalse(
+                "Paused queue must not start/keep active dataSync foreground service",
+                com.aurastream.app.data.DownloadForegroundService.hasActiveDownloads()
+            )
+        } finally {
+            com.aurastream.app.data.DownloadForegroundService.sync(ctx, emptyMap())
+        }
+    }
+
+    @Test
     fun coverLruCachePromotesHotBitmapRecencyOnFastIndexHit() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prevInterval = com.aurastream.app.data.AesImageDecryptor.lruPromoteIntervalMs

@@ -454,6 +454,7 @@ object AesImageDecryptor {
             candidate = fetchScope.async(start = CoroutineStart.LAZY) {
                 try {
                     // 1. Fast local disk cache hit without waiting on network fetch permits
+                    var evictedCorruptDisk = false
                     readDiskCache(resolved)?.let { diskBytes ->
                         val decoded = decodeSemaphore.withPermit {
                             decodeScaledBitmap(diskBytes, targetDim)
@@ -462,6 +463,8 @@ object AesImageDecryptor {
                             putInMemoryCache(resolved, decoded)
                             return@async decoded
                         }
+                        evictedCorruptDisk = true
+                        runCatching { cacheFileFor(resolved)?.delete() }
                     }
 
                     // Skip repeating failing HTTP mirror probes briefly (12 seconds) during rapid scrolling,
@@ -472,7 +475,11 @@ object AesImageDecryptor {
 
                     // 2. Coalesced network fetch + decryption shared across sm/lg buckets so the same cover URL
                     // is never downloaded twice concurrently.
-                    val plainOrRawBytes = fetchAndDecryptBytesCoalesced(resolved, refererBase)
+                    val plainOrRawBytes = fetchAndDecryptBytesCoalesced(
+                        resolved = resolved,
+                        refererBase = refererBase,
+                        skipDiskCache = evictedCorruptDisk
+                    )
                     if (plainOrRawBytes == null) {
                         recordFailedUrlCooldown(resolved)
                         return@async null
@@ -486,6 +493,7 @@ object AesImageDecryptor {
                         failedUrlUntilMs.remove(resolved)
                         putInMemoryCache(resolved, bitmap)
                     } else {
+                        runCatching { cacheFileFor(resolved)?.delete() }
                         recordFailedUrlCooldown(resolved)
                     }
                     bitmap
@@ -516,9 +524,19 @@ object AesImageDecryptor {
         }
     }
 
+    internal fun isValidDecodableImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 16 || !isStandardImageHeader(bytes)) return false
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            bounds.outWidth > 0 && bounds.outHeight > 0
+        }.getOrDefault(false)
+    }
+
     private suspend fun fetchAndDecryptBytesCoalesced(
         resolved: String,
-        refererBase: String
+        refererBase: String,
+        skipDiskCache: Boolean = false
     ): ByteArray? {
         while (true) {
             val existing = inFlightDownloads[resolved]
@@ -532,12 +550,18 @@ object AesImageDecryptor {
             lateinit var candidate: Deferred<ByteArray?>
             candidate = fetchScope.async(start = CoroutineStart.LAZY) {
                 try {
-                    readDiskCache(resolved)?.let { return@async it }
+                    if (!skipDiskCache) {
+                        readDiskCache(resolved)?.let { diskBytes ->
+                            if (isStandardImageHeader(diskBytes)) return@async diskBytes
+                            runCatching { cacheFileFor(resolved)?.delete() }
+                        }
+                    }
                     val rawBytes = networkFetchSemaphore.withPermit {
                         downloadWithFallback(resolved, refererBase)
                     } ?: return@async null
                     val decrypted = decryptCoverBytes(rawBytes)
                     val bytesToUse = if (isStandardImageHeader(decrypted)) decrypted else rawBytes
+                    if (!isValidDecodableImageBytes(bytesToUse)) return@async null
                     // Persist off the critical UI return path so thumbnails render immediately once decoded
                     diskWriteScope.launch {
                         writeDiskCache(resolved, bytesToUse)

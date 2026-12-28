@@ -584,22 +584,35 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     fun resolveRelative(baseUrl: String, ref: String): String =
         resolveHlsRelativeUrl(baseUrl, ref)
 
-    fun orderedVariants(masterUrl: String, masterText: String): List<String> {
+    fun orderedVariantEntries(masterUrl: String, masterText: String): List<Pair<String, String?>> {
         val lines = masterText.lines().map { it.trim() }
-        val variants = mutableListOf<Pair<Long, String>>()
+        val groupRegex = Regex("""AUDIO=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
+        val variants = mutableListOf<Triple<Long, String, String?>>()
         var pendingBandwidth = 0L
+        var pendingAudioGroup: String? = null
         for (line in lines) {
             if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
                 val bwMatch = HLS_DOWNLOAD_BANDWIDTH_REGEX.find(line)
                 pendingBandwidth = bwMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val grpMatch = groupRegex.find(line)
+                pendingAudioGroup = grpMatch?.let { m ->
+                    (1..3).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }
+                }
             } else if (line.isNotEmpty() && !line.startsWith("#")) {
                 val resolved = resolveRelative(masterUrl, line)
-                variants.add(pendingBandwidth to resolved)
+                variants.add(Triple(pendingBandwidth, resolved, pendingAudioGroup))
                 pendingBandwidth = 0L
+                pendingAudioGroup = null
             }
         }
-        return variants.sortedByDescending { it.first }.map { it.second }.distinct()
+        return variants
+            .sortedByDescending { it.first }
+            .distinctBy { it.second }
+            .map { it.second to it.third }
     }
+
+    fun orderedVariants(masterUrl: String, masterText: String): List<String> =
+        orderedVariantEntries(masterUrl, masterText).map { it.first }
 
     waitIfPaused()
     val started = monotonicMs()
@@ -1210,33 +1223,41 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     if (playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
         val masterBaseUrl = mediaPlaylistUrl
         val masterRawText = playlistText
-        val variants = orderedVariants(masterBaseUrl, masterRawText)
-        if (variants.isEmpty()) {
+        val variantEntries = orderedVariantEntries(masterBaseUrl, masterRawText)
+        if (variantEntries.isEmpty()) {
             error("HLS master playlist contained no variant streams")
         }
+        val groupIdRegex = Regex("""GROUP-ID=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
+        data class AudioRendition(val groupId: String?, val isDefault: Boolean, val uri: String?)
         val audioRenditions = masterRawText.lines()
             .map { it.trim() }
             .filter { it.startsWith("#EXT-X-MEDIA", ignoreCase = true) && it.contains("TYPE=AUDIO", ignoreCase = true) }
-            .mapNotNull { ln ->
-                val uriMatch = HLS_DOWNLOAD_URI_ATTR_REGEX.find(ln) ?: return@mapNotNull null
-                val rawUri = (1..3).firstNotNullOfOrNull { i -> uriMatch.groupValues.getOrNull(i)?.takeIf { it.isNotBlank() } }
-                    ?: return@mapNotNull null
-                val url = resolveRelative(masterBaseUrl, rawUri)
+            .map { ln ->
+                val uriMatch = HLS_DOWNLOAD_URI_ATTR_REGEX.find(ln)
+                val rawUri = uriMatch?.let { m ->
+                    (1..3).firstNotNullOfOrNull { i -> m.groupValues.getOrNull(i)?.takeIf { it.isNotBlank() } }
+                }
+                val grpMatch = groupIdRegex.find(ln)
+                val groupId = grpMatch?.let { m ->
+                    (1..3).firstNotNullOfOrNull { i -> m.groupValues.getOrNull(i)?.takeIf { it.isNotBlank() } }
+                }
+                val url = rawUri?.let { resolveRelative(masterBaseUrl, it) }
                 val isDefault = ln.contains("DEFAULT=YES", ignoreCase = true)
-                Triple(isDefault, url, ln)
+                AudioRendition(groupId = groupId, isDefault = isDefault, uri = url)
             }
-        val preferredAudioUrl = audioRenditions.firstOrNull { it.first }?.second ?: audioRenditions.firstOrNull()?.second
 
         var resolvedVariantText: String? = null
         var resolvedVariantUrl: String? = null
+        var resolvedAudioGroupId: String? = null
         var lastVariantErr: Exception? = null
-        for (variantUrl in variants) {
+        for ((variantUrl, audioGroupId) in variantEntries) {
             try {
                 val (variantBytes, finalVariantUrl) = fetchBytesWithRetry(variantUrl, "media playlist")
                 val text = String(variantBytes, Charsets.UTF_8).trimStart('\uFEFF')
                 if (text.trimStart().startsWith("#EXTM3U")) {
                     resolvedVariantUrl = finalVariantUrl
                     resolvedVariantText = text
+                    resolvedAudioGroupId = audioGroupId
                     break
                 }
             } catch (e: Exception) {
@@ -1248,11 +1269,19 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         if (resolvedVariantUrl != null && resolvedVariantText != null) {
             mediaPlaylistUrl = resolvedVariantUrl
             playlistText = resolvedVariantText
-            if (preferredAudioUrl != null && preferredAudioUrl != resolvedVariantUrl) {
-                pendingAudioPlaylistUrl = preferredAudioUrl
+            val matchingGroupEntries = if (!resolvedAudioGroupId.isNullOrBlank()) {
+                audioRenditions.filter { it.groupId == resolvedAudioGroupId }
+            } else {
+                audioRenditions
+            }
+            val chosenRendition = matchingGroupEntries.firstOrNull { it.isDefault } ?: matchingGroupEntries.firstOrNull()
+            // Only fetch separate audio playlist when the chosen rendition explicitly declares a URI=.
+            val chosenAudioUrl = chosenRendition?.uri
+            if (chosenAudioUrl != null && chosenAudioUrl != resolvedVariantUrl) {
+                pendingAudioPlaylistUrl = chosenAudioUrl
             }
         } else {
-            throw (lastVariantErr ?: IllegalStateException("All ${variants.size} HLS variant playlists failed validation"))
+            throw (lastVariantErr ?: IllegalStateException("All ${variantEntries.size} HLS variant playlists failed validation"))
         }
     }
 
@@ -1563,19 +1592,15 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     var resolvedAudioUrl: String? = null
     var resolvedAudioText: String? = null
     if (pendingAudioPlaylistUrl != null) {
-        val fetchedAudio = runSuspendCatching {
-            val (audBytes, finalAudUrl) = fetchBytesWithRetry(pendingAudioPlaylistUrl, "audio playlist")
-            val audText = String(audBytes, Charsets.UTF_8).trimStart('\uFEFF')
-            if (audText.trimStart().startsWith("#EXTM3U") &&
-                audText.lines().any { val s = it.trim(); s.isNotEmpty() && !s.startsWith("#") }
-            ) {
-                finalAudUrl to audText
-            } else null
-        }.getOrNull()
-        if (fetchedAudio != null) {
-            resolvedAudioUrl = fetchedAudio.first
-            resolvedAudioText = fetchedAudio.second
+        val (audBytes, finalAudUrl) = fetchBytesWithRetry(pendingAudioPlaylistUrl, "audio playlist")
+        val audText = String(audBytes, Charsets.UTF_8).trimStart('\uFEFF')
+        if (!audText.trimStart().startsWith("#EXTM3U") ||
+            audText.lines().none { val s = it.trim(); s.isNotEmpty() && !s.startsWith("#") }
+        ) {
+            throw IllegalStateException("Audio HLS playlist missing or invalid")
         }
+        resolvedAudioUrl = finalAudUrl
+        resolvedAudioText = audText
     }
 
     val totalSegEstimate = segmentLines.size + (resolvedAudioText?.lines()?.count {

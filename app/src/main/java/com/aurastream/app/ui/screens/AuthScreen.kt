@@ -268,44 +268,67 @@ fun AuthScreen(
         val submittedEmail = email
         val submittedPassword = password
 
-        isEmailLoading = true
-        scope.launch {
-            try {
-                val (result, updatedAccounts) = withContext(Dispatchers.Default) {
-                    val authResult = when (activeTab) {
-                        EmailAuthTab.SIGN_IN -> {
-                            accountStore.signInEmailAccount(
-                                email = submittedEmail,
-                                password = submittedPassword
-                            )
+        fun runSubmittedAuth() {
+            isEmailLoading = true
+            scope.launch {
+                try {
+                    val (result, updatedAccounts) = withContext(Dispatchers.Default) {
+                        val authResult = when (activeTab) {
+                            EmailAuthTab.SIGN_IN -> {
+                                accountStore.signInEmailAccount(
+                                    email = submittedEmail,
+                                    password = submittedPassword
+                                )
+                            }
+                            EmailAuthTab.CREATE -> {
+                                accountStore.registerEmailAccount(
+                                    displayName = submittedDisplayName,
+                                    email = submittedEmail,
+                                    password = submittedPassword
+                                )
+                            }
+                            EmailAuthTab.RESET -> {
+                                accountStore.resetPasswordWithDisplayName(
+                                    email = submittedEmail,
+                                    displayName = submittedDisplayName,
+                                    newPassword = submittedPassword
+                                )
+                            }
                         }
-                        EmailAuthTab.CREATE -> {
-                            accountStore.registerEmailAccount(
-                                displayName = submittedDisplayName,
-                                email = submittedEmail,
-                                password = submittedPassword
-                            )
-                        }
-                        EmailAuthTab.RESET -> {
-                            accountStore.resetPasswordWithDisplayName(
-                                email = submittedEmail,
-                                displayName = submittedDisplayName,
-                                newPassword = submittedPassword
-                            )
-                        }
+                        authResult to accountStore.listSavedEmailAccounts()
                     }
-                    authResult to accountStore.listSavedEmailAccounts()
+                    savedAccounts = updatedAccounts
+                    result.onSuccess { session ->
+                        latestOnLocalSessionStarted(session)
+                    }.onFailure { err ->
+                        errorMessage = err.message ?: "Unable to complete sign-in."
+                    }
+                } finally {
+                    isEmailLoading = false
                 }
-                savedAccounts = updatedAccounts
-                result.onSuccess { session ->
-                    latestOnLocalSessionStarted(session)
-                }.onFailure { err ->
-                    errorMessage = err.message ?: "Unable to complete sign-in."
-                }
-            } finally {
-                isEmailLoading = false
             }
         }
+
+        val act = hostActivity
+        if (activeTab == EmailAuthTab.RESET && phoneSecurity.isPhoneProtected && act != null) {
+            lockManager.launchPhonePasskeyPrompt(
+                activity = act,
+                title = "Verify identity to reset password",
+                subtitle = "Confirm phone lock or biometric before resetting local password",
+                allowAppPinFallback = false,
+                onLegacyCredentialIntent = { credIntent: Intent ->
+                    runCatching { legacyPasskeyLauncher.launch(credIntent) }
+                        .onFailure {
+                            errorMessage = "Unable to open device lock confirmation."
+                        }
+                },
+                onSuccess = { runSubmittedAuth() },
+                onCanceled = {},
+                onError = { msg -> errorMessage = msg }
+            )
+            return
+        }
+        runSubmittedAuth()
     }
 
     val bgBrush = remember(auraColors.isDark, auraColors.topGlow, auraColors.background, auraColors.canvas) {
@@ -551,9 +574,12 @@ fun AuthScreen(
                                                     RoundedCornerShape(12.dp)
                                                 )
                                                 .clickable {
+                                                    val wasReset = emailTab == EmailAuthTab.RESET
                                                     emailTab = EmailAuthTab.SIGN_IN
                                                     email = acct.email
-                                                    displayName = acct.displayName
+                                                    if (!wasReset) {
+                                                        displayName = ""
+                                                    }
                                                     errorMessage = null
                                                     infoMessage = "Selected ${acct.displayName} · Enter password to continue."
                                                 }

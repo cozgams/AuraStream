@@ -635,6 +635,11 @@ fun HomeFeedScreen(
     val hostMainActivity = remember(activityForBrightness) { activityForBrightness as? MainActivity }
     val latestActiveBridge by rememberUpdatedState(activeBridge)
     val isInPipMode by com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode && activeSheet != ActivePlayerSheet.NONE) {
+            activeSheet = ActivePlayerSheet.NONE
+        }
+    }
 
     LaunchedEffect(activeBridge.isPlayingState.value) {
         if (!activeBridge.isPlayingState.value) {
@@ -1437,7 +1442,7 @@ fun HomeFeedScreen(
         }
 
         // Bottom Sheets with safe navigation bar clearance (v0.1.12)
-        when (activeSheet) {
+        if (!isInPipMode) when (activeSheet) {
             ActivePlayerSheet.EPISODES -> {
                 LaunchedEffect(currentVideo.id, currentEp, isOfflineOnlyFeed) {
                     if (!isOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
