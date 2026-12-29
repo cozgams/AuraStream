@@ -157,7 +157,7 @@ def compute_alignment_record(
             cc_tol[ta:tb] = 1.0
 
     cc_sum = float(cc_mask.sum())
-    vad_tol = np.convolve(vad_mask, DILATE_KERNEL_31, mode="same").clip(0.0, 1.0)
+    vad_tol = np.convolve(vad_mask, DILATE_KERNEL_31, mode="full")[15 : 15 + nb].clip(0.0, 1.0)
 
     speech_cov = round(float((vad_mask * cc_tol).sum()) / max(1.0, vad_sum), 4) if vad_sum > 0 else 1.0
     uncov_speech_sec = round(float((vad_mask * (1.0 - cc_tol)).sum()) / 10.0, 2)

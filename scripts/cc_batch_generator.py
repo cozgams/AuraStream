@@ -2530,7 +2530,7 @@ def main() -> None:
                         if isinstance(dl_res, tuple) and len(dl_res) >= 2:
                             cand_lang = str(dl_res[0] or "").lower()
                             detected_prob = float(dl_res[1] or 0.0)
-                            if cand_lang in ("zh", "ja", "ko", "en") and detected_prob >= 0.65:
+                            if (cand_lang in ("zh", "ja", "ko", "en") and detected_prob >= 0.70) or detected_prob >= 0.75:
                                 detected_lang = cand_lang
                     except Exception:
                         pass
@@ -2545,7 +2545,7 @@ def main() -> None:
                         )
                         cand_lang = str(getattr(d_info, "language", "") or "").lower()
                         detected_prob = float(getattr(d_info, "language_probability", 0.0) or 0.0)
-                        if cand_lang in ("zh", "ja", "ko", "en") and detected_prob >= 0.65:
+                        if (cand_lang in ("zh", "ja", "ko", "en") and detected_prob >= 0.70) or detected_prob >= 0.75:
                             detected_lang = cand_lang
                     except Exception:
                         pass
