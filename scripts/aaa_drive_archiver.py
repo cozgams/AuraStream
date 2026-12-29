@@ -30,7 +30,9 @@ import tempfile
 import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse
+import urllib.error
+from urllib.parse import urlencode, urljoin, urlparse
+import urllib.request
 import zipfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -75,15 +77,187 @@ def bucket_name(vid: int) -> str:
     return f"{b0:05d}-{b0 + 4999:05d}"
 
 
-def sanitize_title(raw: str, vid: int) -> str:
+def sanitize_title(raw: str, vid: int, max_len: int = 70) -> str:
     cleaned = BAD_NAME_CHARS_RE.sub(" ", str(raw or ""))
     cleaned = WS_RE.sub(" ", cleaned).strip(" .")
-    if len(cleaned) > 70:
-        cleaned = cleaned[:70].rstrip(" .")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" .")
     return cleaned or f"Series_{vid}"
 
 
-def get_or_create_series_dir(drive_root: Path, vid: int, title: str, create: bool = True) -> Optional[Path]:
+def has_non_ascii(s: str) -> bool:
+    return any(ord(ch) > 127 for ch in str(s or ""))
+
+
+def format_series_folder_name(vid: int, orig_title: str, title_en: str = "") -> str:
+    safe_orig = sanitize_title(orig_title, vid, max_len=35)
+    safe_en = sanitize_title(title_en, vid, max_len=55) if str(title_en or "").strip() else ""
+    if safe_en and has_non_ascii(orig_title) and safe_en.lower() != safe_orig.lower():
+        return f"[{vid:05d}] {safe_en} ({safe_orig})"
+    return f"[{vid:05d}] {sanitize_title(orig_title, vid, max_len=70)}"
+
+
+def _google_translate_en(text: str, timeout: int = 20) -> str:
+    endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=auto&tl=en"
+    data = urlencode({"q": text}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    parts = payload[0] if isinstance(payload, list) and payload and isinstance(payload[0], list) else []
+    return "".join(str(p[0]) for p in parts if isinstance(p, list) and p and p[0])
+
+
+def translate_titles_to_english(catalog: List[dict], cache_path: Path) -> Dict[str, str]:
+    cache: Dict[str, str] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = {str(k): str(v) for k, v in loaded.items() if v}
+        except Exception:
+            cache = {}
+
+    todo: List[Tuple[str, str]] = []
+    for s in catalog:
+        vid_s = str(int(s["id"]))
+        orig = str(s.get("title") or "").strip()
+        if not has_non_ascii(orig):
+            s["title_en"] = orig
+            continue
+        if cache.get(vid_s):
+            s["title_en"] = cache[vid_s]
+            continue
+        todo.append((vid_s, orig))
+
+    translated_new = 0
+    if todo:
+        batch_size = 25
+        for b_idx in range(0, len(todo), batch_size):
+            batch = todo[b_idx : b_idx + batch_size]
+            clean_inputs = [t.replace("\n", " ").replace("\r", " ").strip() for _, t in batch]
+            joined = "\n".join(clean_inputs)
+            ok_batch = False
+            for attempt in range(2):
+                try:
+                    out = _google_translate_en(joined)
+                    out_lines = [ln.strip() for ln in out.replace("\r\n", "\n").split("\n")]
+                    if len(out_lines) == len(batch) and all(out_lines):
+                        for (vid_s, _), en_val in zip(batch, out_lines):
+                            cache[vid_s] = en_val
+                            translated_new += 1
+                        ok_batch = True
+                        break
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    break
+
+            if not ok_batch:
+                for (vid_s, _), clean_in in zip(batch, clean_inputs):
+                    for attempt in range(2):
+                        try:
+                            en_val = _google_translate_en(clean_in).strip()
+                            if en_val:
+                                cache[vid_s] = en_val
+                                translated_new += 1
+                            break
+                        except urllib.error.HTTPError as exc:
+                            if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                                time.sleep(1.5)
+                                continue
+                            break
+                        except Exception:
+                            break
+
+            if ((b_idx // batch_size) + 1) % 10 == 0:
+                atomic_write_text(json.dumps(cache, ensure_ascii=False, indent=2), cache_path)
+            time.sleep(0.15)
+
+        atomic_write_text(json.dumps(cache, ensure_ascii=False, indent=2), cache_path)
+
+    for s in catalog:
+        vid_s = str(int(s["id"]))
+        orig = str(s.get("title") or "").strip()
+        if has_non_ascii(orig):
+            s["title_en"] = cache.get(vid_s, "")
+        else:
+            s["title_en"] = orig
+
+    print(f"[TITLES] cached={len(cache)} newly_translated={translated_new} missing={len(todo) - translated_new}")
+    return cache
+
+
+def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
+    renamed = 0
+    for s in catalog:
+        vid = int(s["id"])
+        orig_title = str(s.get("title") or "")
+        title_en = str(s.get("title_en") or "")
+        bucket_dir = drive_root / bucket_name(vid)
+        if not bucket_dir.is_dir():
+            continue
+        prefix = f"[{vid:05d}] "
+        existing_dir: Optional[Path] = None
+        for child in bucket_dir.iterdir():
+            if child.is_dir() and child.name.startswith(prefix):
+                existing_dir = child
+                break
+        if existing_dir is None:
+            continue
+
+        # Clean stale temp .part files on single-process startup before workers launch
+        for pf in existing_dir.glob(".*.part.*"):
+            try:
+                pf.unlink()
+            except OSError:
+                pass
+
+        desired_name = format_series_folder_name(vid, orig_title, title_en)
+        target_dir = bucket_dir / desired_name
+        if existing_dir.name != desired_name and not target_dir.exists():
+            try:
+                os.rename(existing_dir, target_dir)
+                existing_dir = target_dir
+                renamed += 1
+            except OSError as exc:
+                print(f"[WARN] rename failed {existing_dir.name} -> {desired_name}: {exc}")
+
+        meta_path = existing_dir / "meta.json"
+        if meta_path.is_file() and title_en:
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("title_en") != title_en:
+                    meta["title_en"] = title_en
+                    atomic_write_text(json.dumps(meta, ensure_ascii=False, indent=2), meta_path)
+            except Exception:
+                pass
+
+    print(f"[RENAME] renamed={renamed} existing series folder(s) to include English titles")
+    return renamed
+
+
+def get_or_create_series_dir(
+    drive_root: Path,
+    vid: int,
+    title: str,
+    title_en: str = "",
+    create: bool = True,
+) -> Optional[Path]:
     bucket_dir = drive_root / bucket_name(vid)
     prefix = f"[{vid:05d}] "
     if bucket_dir.is_dir():
@@ -93,7 +267,7 @@ def get_or_create_series_dir(drive_root: Path, vid: int, title: str, create: boo
     if not create:
         return None
     bucket_dir.mkdir(parents=True, exist_ok=True)
-    target = bucket_dir / f"[{vid:05d}] {sanitize_title(title, vid)}"
+    target = bucket_dir / format_series_folder_name(vid, title, title_en)
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -603,6 +777,9 @@ def main() -> int:
     base = cbg.find_working_base()
     r2_manifest = fetch_r2_manifest_series()
     catalog = crawl_full_catalog(base, r2_manifest)
+    title_cache_path = index_dir / "title_translations.json"
+    translate_titles_to_english(catalog, title_cache_path)
+    rename_existing_series_dirs(drive_root, catalog)
     atomic_write_text(json.dumps(catalog, ensure_ascii=False, indent=2), catalog_path)
     print(f"[CATALOG] base={base} series={len(catalog)} r2_manifest_series={len(r2_manifest)}")
 
@@ -629,7 +806,9 @@ def main() -> int:
             if doc_id in ok_by_doc:
                 skipped_existing += 1
                 continue
-            existing_sdir = get_or_create_series_dir(drive_root, vid, title, create=False)
+            existing_sdir = get_or_create_series_dir(
+                drive_root, vid, title, title_en=str(s.get("title_en") or ""), create=False
+            )
             if existing_sdir is not None:
                 mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
                 if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
@@ -722,7 +901,13 @@ def main() -> int:
                 return {"status": "error", "doc_id": doc_id, "err": f"invalid_mp4 bytes={sz} dur={dur}"}
             digest = sha256_file(out_mp4)
 
-            sdir = get_or_create_series_dir(drive_root, vid, str(s_info.get("title") or ""), create=True)
+            sdir = get_or_create_series_dir(
+                drive_root,
+                vid,
+                str(s_info.get("title") or ""),
+                title_en=str(s_info.get("title_en") or ""),
+                create=True,
+            )
             assert sdir is not None
             ensure_series_meta_and_cover(sdir, s_info, drive_write_sem, series_init_done, series_init_lock)
 
