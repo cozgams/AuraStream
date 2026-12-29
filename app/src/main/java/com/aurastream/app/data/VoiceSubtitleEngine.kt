@@ -511,7 +511,7 @@ object VoiceSubtitleEngine {
         return localDiskIndexReady && localDiskIndexDirPath == dirPath && localDiskIndex.contains(key)
     }
 
-    private fun onlineSubtitleFileReadOnly(context: Context, videoId: Int, epNum: Int): File {
+    internal fun onlineSubtitleFileReadOnly(context: Context, videoId: Int, epNum: Int): File {
         val fileName = "${videoId}_ep${epNum}_en.vtt"
         val durable = File(durableSubtitleDir(context), fileName)
         if (durable.exists() && durable.length() > 12L) return durable
@@ -730,6 +730,23 @@ object VoiceSubtitleEngine {
         return if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial) mem else null
     }
 
+    internal fun readSubtitleFileSourceNote(file: File): String {
+        if (!file.exists() || !file.isFile) return ""
+        return runCatching {
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                repeat(8) {
+                    val line = reader.readLine() ?: return@runCatching ""
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() && it > 0) return@runCatching ""
+                    if (trimmed.startsWith("NOTE Source:", ignoreCase = true)) {
+                        return@runCatching trimmed.substringAfter(':').trim().lowercase(Locale.ROOT)
+                    }
+                }
+                ""
+            }
+        }.getOrDefault("")
+    }
+
     internal fun readLocalSubtitleSourceNote(
         context: Context,
         videoId: Int,
@@ -737,23 +754,11 @@ object VoiceSubtitleEngine {
         offlineEpisodeDir: File? = null
     ): String {
         val candidateFiles = listOfNotNull(
-            onlineSubtitleFileReadOnly(context, videoId, epNum).takeIf { it.exists() && it.isFile },
-            offlineEpisodeDir?.let { offlineSubtitleFile(it) }?.takeIf { it.exists() && it.isFile }
+            offlineEpisodeDir?.let { offlineSubtitleFile(it) }?.takeIf { it.exists() && it.isFile },
+            onlineSubtitleFileReadOnly(context, videoId, epNum).takeIf { it.exists() && it.isFile }
         )
         for (file in candidateFiles) {
-            val note = runCatching {
-                file.bufferedReader(Charsets.UTF_8).use { reader ->
-                    repeat(8) {
-                        val line = reader.readLine() ?: return@runCatching ""
-                        val trimmed = line.trim()
-                        if (trimmed.isEmpty() && it > 0) return@runCatching ""
-                        if (trimmed.startsWith("NOTE Source:", ignoreCase = true)) {
-                            return@runCatching trimmed.substringAfter(':').trim().lowercase(Locale.ROOT)
-                        }
-                    }
-                    ""
-                }
-            }.getOrDefault("")
+            val note = readSubtitleFileSourceNote(file)
             if (note.isNotEmpty()) return note
         }
         return ""
@@ -764,7 +769,12 @@ object VoiceSubtitleEngine {
         videoId: Int,
         epNum: Int,
         offlineEpisodeDir: File? = null
-    ): Boolean = readLocalSubtitleSourceNote(context, videoId, epNum, offlineEpisodeDir) == SOURCE_NOTE_MANUAL
+    ): Boolean {
+        val offlineNote = offlineEpisodeDir?.let { readSubtitleFileSourceNote(offlineSubtitleFile(it)) }.orEmpty()
+        if (offlineNote == SOURCE_NOTE_MANUAL) return true
+        val onlineNote = readSubtitleFileSourceNote(onlineSubtitleFileReadOnly(context, videoId, epNum))
+        return onlineNote == SOURCE_NOTE_MANUAL
+    }
 
     fun saveSubtitlesToFile(
         file: File,
@@ -811,10 +821,14 @@ object VoiceSubtitleEngine {
         context: Context,
         videoId: Int,
         epNum: Int,
-        offlineEpisodeDir: File
+        offlineEpisodeDir: File,
+        overwriteNonManual: Boolean = false
     ): Boolean {
         val offlineFile = offlineSubtitleFile(offlineEpisodeDir)
-        if (offlineFile.exists() && offlineFile.length() > 12L) return true
+        if (offlineFile.exists() && offlineFile.length() > 12L) {
+            if (!overwriteNonManual) return true
+            if (readSubtitleFileSourceNote(offlineFile) == SOURCE_NOTE_MANUAL) return true
+        }
         val onlineFile = onlineSubtitleFileReadOnly(context, videoId, epNum)
         if (!onlineFile.exists() || onlineFile.length() <= 12L) return false
         return runCatching {
@@ -3196,97 +3210,134 @@ object VoiceSubtitleEngine {
     private const val MAX_ZIP_ENTRY_BYTES = 120_000
 
     /**
-     * Imports a bulk offline subtitle ZIP archive containing files named
-     * `{videoId}_ep{epNum}_en.vtt`, `{videoId}_{epNum}.vtt`, or `.srt` equivalents.
-     * Rejects directory entries, path traversal (`..`), absolute paths, and oversized entries.
+     * Imports a bulk offline subtitle ZIP archive from raw bytes.
+     * Delegates to [importSubtitlesFromZipInputStream] so parsing is fully streaming.
      */
     fun importSubtitlesFromZipBytes(
         context: Context,
         zipBytes: ByteArray
     ): BulkSubtitleImportResult {
         if (zipBytes.size < 22) return BulkSubtitleImportResult(0, 0)
+        return importSubtitlesFromZipInputStream(
+            context = context,
+            inputStream = java.io.ByteArrayInputStream(zipBytes),
+            maxZipBytes = 95L * 1024L * 1024L
+        )
+    }
+
+    /**
+     * Streams and imports a bulk offline subtitle ZIP archive without buffering the full archive
+     * into a contiguous heap ByteArray.
+     */
+    internal fun importSubtitlesFromZipInputStream(
+        context: Context,
+        inputStream: java.io.InputStream,
+        maxZipBytes: Long = 95L * 1024L * 1024L
+    ): BulkSubtitleImportResult {
         var imported = 0
         var skipped = 0
         var seenEntries = 0
         val appCtx = context.applicationContext
         val buf = ByteArray(4096)
 
-        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
-            while (seenEntries < MAX_ZIP_IMPORT_ENTRIES) {
-                val entry = zis.nextEntry ?: break
-                seenEntries++
-                try {
-                    if (entry.isDirectory) continue
-                    val rawName = entry.name.orEmpty().replace('\\', '/')
-                    if (rawName.isBlank() || rawName.startsWith("/") || rawName.contains("..")) {
-                        skipped++
-                        continue
-                    }
-                    val baseName = rawName.substringAfterLast('/')
-                    val match = ZIP_SUBTITLE_ENTRY_REGEX.matchEntire(baseName)
-                    if (match == null) {
-                        skipped++
-                        continue
-                    }
-                    val videoId = match.groupValues[1].toIntOrNull()
-                    val epNum = match.groupValues[2].toIntOrNull()
-                    if (videoId == null || epNum == null || videoId <= 0 || epNum <= 0) {
-                        skipped++
-                        continue
-                    }
-                    val out = java.io.ByteArrayOutputStream()
-                    var total = 0
-                    var oversized = false
-                    while (true) {
-                        val read = zis.read(buf)
-                        if (read <= 0) break
-                        total += read
-                        if (total > MAX_ZIP_ENTRY_BYTES) {
-                            oversized = true
-                            break
+        val bounded = object : java.io.FilterInputStream(java.io.BufferedInputStream(inputStream, 16 * 1024)) {
+            private var bytesReadTotal = 0L
+            override fun read(): Int {
+                val b = super.read()
+                if (b >= 0) {
+                    bytesReadTotal++
+                    if (bytesReadTotal > maxZipBytes) throw java.io.IOException("ZIP archive exceeds size cap")
+                }
+                return b
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val n = super.read(b, off, len)
+                if (n > 0) {
+                    bytesReadTotal += n
+                    if (bytesReadTotal > maxZipBytes) throw java.io.IOException("ZIP archive exceeds size cap")
+                }
+                return n
+            }
+        }
+
+        runCatching {
+            java.util.zip.ZipInputStream(bounded).use { zis ->
+                while (seenEntries < MAX_ZIP_IMPORT_ENTRIES) {
+                    val entry = zis.nextEntry ?: break
+                    seenEntries++
+                    try {
+                        if (entry.isDirectory) continue
+                        val rawName = entry.name.orEmpty().replace('\\', '/')
+                        if (rawName.isBlank() || rawName.startsWith("/") || rawName.contains("..")) {
+                            skipped++
+                            continue
                         }
-                        out.write(buf, 0, read)
-                    }
-                    if (oversized || total == 0) {
-                        skipped++
-                        continue
-                    }
-                    val text = decodeSubtitleBytes(out.toByteArray(), MAX_ZIP_ENTRY_BYTES)
-                    if (text == null) {
-                        skipped++
-                        continue
-                    }
-                    val (lang, cues) = parseImportedSubtitleText(text)
-                    if (cues.isEmpty()) {
-                        skipped++
-                        continue
-                    }
-                    val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(lang.ifBlank { "Imported" })
-                    val onlineFile = onlineSubtitleFile(appCtx, videoId, epNum)
-                    val key = cacheKey(videoId, epNum)
-                    cancelInFlightGeneration(videoId, epNum, "Bulk ZIP import")
-                    partialCheckpoints.remove(key)
-                    BuiltInSubtitleDetector.clearVerdictForForceRegenerate(appCtx, videoId, epNum)
-                    BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = false)
-                    if (saveSubtitlesToFile(onlineFile, safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)) {
-                        putMemoryCache(
-                            key,
-                            EpisodeSubtitleTrack(
-                                videoId = videoId,
-                                epNum = epNum,
-                                detectedLanguage = safeLang,
-                                cues = cues,
-                                isGenerating = false,
-                                isPartial = false,
-                                sourceLabel = "Imported"
+                        val baseName = rawName.substringAfterLast('/')
+                        val match = ZIP_SUBTITLE_ENTRY_REGEX.matchEntire(baseName)
+                        if (match == null) {
+                            skipped++
+                            continue
+                        }
+                        val videoId = match.groupValues[1].toIntOrNull()
+                        val epNum = match.groupValues[2].toIntOrNull()
+                        if (videoId == null || epNum == null || videoId <= 0 || epNum <= 0) {
+                            skipped++
+                            continue
+                        }
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        var oversized = false
+                        while (true) {
+                            val read = zis.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_ZIP_ENTRY_BYTES) {
+                                oversized = true
+                                break
+                            }
+                            out.write(buf, 0, read)
+                        }
+                        if (oversized || total == 0) {
+                            skipped++
+                            continue
+                        }
+                        val text = decodeSubtitleBytes(out.toByteArray(), MAX_ZIP_ENTRY_BYTES)
+                        if (text == null) {
+                            skipped++
+                            continue
+                        }
+                        val (lang, cues) = parseImportedSubtitleText(text)
+                        if (cues.isEmpty()) {
+                            skipped++
+                            continue
+                        }
+                        val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(lang.ifBlank { "Imported" })
+                        val onlineFile = onlineSubtitleFile(appCtx, videoId, epNum)
+                        val key = cacheKey(videoId, epNum)
+                        cancelInFlightGeneration(videoId, epNum, "Bulk ZIP import")
+                        partialCheckpoints.remove(key)
+                        BuiltInSubtitleDetector.clearVerdictForForceRegenerate(appCtx, videoId, epNum)
+                        BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = false)
+                        if (saveSubtitlesToFile(onlineFile, safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)) {
+                            putMemoryCache(
+                                key,
+                                EpisodeSubtitleTrack(
+                                    videoId = videoId,
+                                    epNum = epNum,
+                                    detectedLanguage = safeLang,
+                                    cues = cues,
+                                    isGenerating = false,
+                                    isPartial = false,
+                                    sourceLabel = "Imported"
+                                )
                             )
-                        )
-                        imported++
-                    } else {
-                        skipped++
+                            imported++
+                        } else {
+                            skipped++
+                        }
+                    } finally {
+                        runCatching { zis.closeEntry() }
                     }
-                } finally {
-                    runCatching { zis.closeEntry() }
                 }
             }
         }
@@ -3297,29 +3348,18 @@ object VoiceSubtitleEngine {
     }
 
     /**
-     * Reads and imports a bulk offline subtitle `.zip` archive from a SAF content Uri.
+     * Reads and imports a bulk offline subtitle `.zip` archive from a SAF content Uri using streaming I/O.
      */
     suspend fun importSubtitlePackFromUri(
         context: Context,
         uri: android.net.Uri
     ): BulkSubtitleImportResult = withContext(Dispatchers.IO) {
-        val bytes = runCatching {
-            context.applicationContext.contentResolver.openInputStream(uri)?.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                val maxZipBytes = 95 * 1024 * 1024
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > maxZipBytes) return@use null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
-        }.getOrNull() ?: return@withContext BulkSubtitleImportResult(0, 0)
-        importSubtitlesFromZipBytes(context, bytes)
+        val appCtx = context.applicationContext
+        runCatching {
+            appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                importSubtitlesFromZipInputStream(appCtx, input, maxZipBytes = 95L * 1024L * 1024L)
+            } ?: BulkSubtitleImportResult(0, 0)
+        }.getOrDefault(BulkSubtitleImportResult(0, 0))
     }
 
     internal const val MAX_IMPORTED_SUBTITLE_CHARS = 512 * 1024
@@ -3661,9 +3701,18 @@ object VoiceSubtitleEngine {
                 }
             }
             if (vttFiles.size <= maxFiles && totalBytes <= maxBytes) return
-            val oldestFirst = vttFiles.sortedBy { it.lastModified() }
+            // Evict non-manual cached VTTs first so user-imported/offline pack subtitles are preserved.
+            val manualFiles = mutableListOf<File>()
+            val nonManualFiles = mutableListOf<File>()
+            for (file in vttFiles) {
+                if (readSubtitleFileSourceNote(file) == SOURCE_NOTE_MANUAL) {
+                    manualFiles.add(file)
+                } else {
+                    nonManualFiles.add(file)
+                }
+            }
             var remainingFiles = vttFiles.size
-            for (file in oldestFirst) {
+            for (file in nonManualFiles.sortedBy { it.lastModified() }) {
                 if (remainingFiles <= maxFiles && totalBytes <= maxBytes) break
                 val len = file.length()
                 if (runCatching { file.delete() }.getOrDefault(false)) {
@@ -3674,6 +3723,26 @@ object VoiceSubtitleEngine {
                         val ep = match.groupValues[2].toIntOrNull()
                         if (vid != null && ep != null) {
                             localDiskIndex.remove(cacheKey(vid, ep))
+                        }
+                    }
+                }
+            }
+            // Only trim manual/pack entries above a high safety ceiling (25,000 files / 192 MB).
+            val manualCeilingFiles = maxOf(maxFiles, MAX_ZIP_IMPORT_ENTRIES)
+            val manualCeilingBytes = maxOf(maxBytes, 192L * 1024L * 1024L)
+            if (remainingFiles > manualCeilingFiles || totalBytes > manualCeilingBytes) {
+                for (file in manualFiles.sortedBy { it.lastModified() }) {
+                    if (remainingFiles <= manualCeilingFiles && totalBytes <= manualCeilingBytes) break
+                    val len = file.length()
+                    if (runCatching { file.delete() }.getOrDefault(false)) {
+                        remainingFiles--
+                        totalBytes -= len
+                        LOCAL_SUBTITLE_FILE_REGEX.matchEntire(file.name)?.let { match ->
+                            val vid = match.groupValues[1].toIntOrNull()
+                            val ep = match.groupValues[2].toIntOrNull()
+                            if (vid != null && ep != null) {
+                                localDiskIndex.remove(cacheKey(vid, ep))
+                            }
                         }
                     }
                 }

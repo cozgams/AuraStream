@@ -439,26 +439,43 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                             markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
                         }
                     }
-                    var effectiveTrack = cachedTrack
+                    var effectiveTrack: EpisodeSubtitleTrack = cachedTrack
                     if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
-                        CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDir) &&
-                        !_uiState.value.offlineOnlyMode &&
-                        repository.isNetworkAvailable()
+                        CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDir)
                     ) {
-                        _uiState.update { st ->
-                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
-                        }
-                        val upgraded = CloudSubtitleRepository.tryDownloadIfPersonal(
-                            context = appCtx,
-                            videoId = videoId,
-                            epNum = epNum,
-                            offlineEpisodeDir = offlineDir
-                        )
-                        if (upgraded != null && upgraded.cues.isNotEmpty()) {
-                            effectiveTrack = upgraded
-                            VoiceSubtitleEngine.putMemoryCache(key, upgraded)
-                            if (offlineDir != null && upgraded.isFromOfflineBundle) {
+                        val onlineCachedFile = VoiceSubtitleEngine.onlineSubtitleFileReadOnly(appCtx, videoId, epNum)
+                        if (offlineDir != null &&
+                            VoiceSubtitleEngine.readSubtitleFileSourceNote(onlineCachedFile) ==
+                            VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED &&
+                            VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                                appCtx,
+                                videoId,
+                                epNum,
+                                offlineDir,
+                                overwriteNonManual = true
+                            )
+                        ) {
+                            VoiceSubtitleEngine.loadCachedSubtitles(appCtx, videoId, epNum, offlineDir)?.let { promoted ->
+                                effectiveTrack = promoted
+                                VoiceSubtitleEngine.putMemoryCache(key, promoted)
                                 markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+                            }
+                        } else if (!_uiState.value.offlineOnlyMode && repository.isNetworkAvailable()) {
+                            _uiState.update { st ->
+                                st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, cachedTrack, 24))
+                            }
+                            val upgraded = CloudSubtitleRepository.tryDownloadIfPersonal(
+                                context = appCtx,
+                                videoId = videoId,
+                                epNum = epNum,
+                                offlineEpisodeDir = offlineDir
+                            )
+                            if (upgraded != null && upgraded.cues.isNotEmpty()) {
+                                effectiveTrack = upgraded
+                                VoiceSubtitleEngine.putMemoryCache(key, upgraded)
+                                if (offlineDir != null && upgraded.isFromOfflineBundle) {
+                                    markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+                                }
                             }
                         }
                     }

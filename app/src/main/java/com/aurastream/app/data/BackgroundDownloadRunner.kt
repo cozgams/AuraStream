@@ -113,7 +113,11 @@ object BackgroundDownloadRunner {
         wifiOnlyDownload: Boolean,
         fallbackQuality: DownloadQuality
     ): Boolean {
-        val runnable = downloads.filterValues { !it.paused && it.failedReason == null }
+        val runnable = downloads.filterValues {
+            !it.paused &&
+                it.failedReason == null &&
+                it.waitingReason?.startsWith("Offline-Only", ignoreCase = true) != true
+        }
         if (runnable.isEmpty()) return false
 
         val ctx = context.applicationContext
@@ -343,12 +347,22 @@ object BackgroundDownloadRunner {
             if (slots <= 0) return
 
             val candidates = activeItems.values
-                .filter { !it.paused && it.failedReason == null && !workerJobs.containsKey(it.key) }
+                .filter {
+                    !it.paused &&
+                        it.failedReason == null &&
+                        it.waitingReason?.startsWith("Offline-Only", ignoreCase = true) != true &&
+                        !workerJobs.containsKey(it.key)
+                }
                 .sortedWith(compareBy<ActiveDownload> { it.videoId }.thenBy { it.epNum })
                 .take(slots)
 
             if (candidates.isEmpty()) {
-                if (workerJobs.isEmpty() && activeItems.values.none { !it.paused && it.failedReason == null }) {
+                if (workerJobs.isEmpty() && activeItems.values.none {
+                        !it.paused &&
+                            it.failedReason == null &&
+                            it.waitingReason?.startsWith("Offline-Only", ignoreCase = true) != true
+                    }
+                ) {
                     // All runnable tasks finished; release runner cleanly if queue is empty
                     if (activeItems.isEmpty()) {
                         isTakingOver.set(false)

@@ -193,7 +193,7 @@ class AuraViewModel(
             val isPublicNow = GeminiApiKeyPool.currentIsPublicEdition()
             val poolSnapNow = GeminiApiKeyPool.stateFlow.value
             if (!isSyntheticKey) {
-                if (!isPublicNow && CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
+                if (!vault.offlineOnlyMode && !isPublicNow && CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
                     CloudSubtitleRepository.ensureManifestLoadedAsync(appCtx)
                 }
                 if (isPublicNow && !poolSnapNow.hasMandatoryLiveKeyForPublic) {
@@ -201,7 +201,7 @@ class AuraViewModel(
                 } else if (!isPublicNow && !alreadySeen && poolSnapNow.keys.isEmpty()) {
                     _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
                 }
-                if (isPublicNow && poolSnapNow.enabledCount > 0 && repository.isNetworkAvailable()) {
+                if (!vault.offlineOnlyMode && isPublicNow && poolSnapNow.enabledCount > 0 && repository.isNetworkAvailable()) {
                     viewModelScope.launch(Dispatchers.IO) {
                         com.aurastream.app.data.runSuspendCatching { GeminiApiKeyPool.testAllKeys() }
                         enforcePublicMandatoryApiKeyGateIfNeeded(
@@ -211,7 +211,7 @@ class AuraViewModel(
                 }
             }
             val initialUid = activeFirebaseUid
-            if (authMode == AuthMode.GOOGLE && !initialUid.isNullOrBlank()) {
+            if (!vault.offlineOnlyMode && authMode == AuthMode.GOOGLE && !initialUid.isNullOrBlank()) {
                 startCloudSyncIfAuthenticated(appCtx, initialUid)
             }
         }
@@ -936,9 +936,13 @@ class AuraViewModel(
         val snap = _uiState.value
         val appCtx = repository.appContext
         val hasRunnableDownloads = !isSigningOutForClear &&
+            !snap.offlineOnlyMode &&
             !snap.isDownloadQueuePaused &&
             snap.activeDownloads.values.any {
-                !it.paused && !pausedDownloadKeys.contains(it.key) && it.failedReason == null
+                !it.paused &&
+                    !pausedDownloadKeys.contains(it.key) &&
+                    it.failedReason == null &&
+                    it.waitingReason?.startsWith("Offline-Only", ignoreCase = true) != true
             }
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null

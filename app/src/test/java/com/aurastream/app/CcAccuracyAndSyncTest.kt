@@ -5691,5 +5691,227 @@ class CcAccuracyAndSyncTest {
             }
         }
     }
+
+    @Test
+    fun v313_offlineNotePrecedence_transientSeriesRetry_andPath1BFallback() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val offlineDir = File(ctx.cacheDir, "offline_v313_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            GeminiApiKeyPool.testEditionOverride = false
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+
+            // Bug 1: offline stale device VTT must take precedence over online cloud_curated note
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.onlineSubtitleFile(ctx, 3101, 1),
+                "English",
+                listOf(SubtitleCue(0L, 1000L, "Curated online line.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+            )
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                "Mandarin",
+                listOf(SubtitleCue(0L, 1000L, "Old offline device line.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            assertEquals(
+                VoiceSubtitleEngine.SOURCE_NOTE_DEVICE,
+                VoiceSubtitleEngine.readLocalSubtitleSourceNote(ctx, 3101, 1, offlineDir)
+            )
+            assertTrue(
+                VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                    ctx, 3101, 1, offlineDir, overwriteNonManual = true
+                )
+            )
+            assertEquals(
+                VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED,
+                VoiceSubtitleEngine.readLocalSubtitleSourceNote(ctx, 3101, 1, offlineDir)
+            )
+
+            // Bug 1 safety: manual offline VTT must never be overwritten even with overwriteNonManual=true
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                "Imported",
+                listOf(SubtitleCue(0L, 1000L, "Manual user line.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_MANUAL
+            )
+            VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                ctx, 3101, 1, offlineDir, overwriteNonManual = true
+            )
+            assertEquals(
+                VoiceSubtitleEngine.SOURCE_NOTE_MANUAL,
+                VoiceSubtitleEngine.readLocalSubtitleSourceNote(ctx, 3101, 1, offlineDir)
+            )
+
+            // Bug 2: transient series bundle exception must NOT blacklist series in session
+            var seriesAttempts = 0
+            com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = {
+                """{"v":2,"series":{"3102":[1,2]}}"""
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.testR2SeriesDownloaderOverride = { vid ->
+                if (vid == 3102) {
+                    seriesAttempts++
+                    if (seriesAttempts == 1) throw java.io.IOException("Simulated transient timeout")
+                    """{"v":2,"videoId":3102,"episodes":{"1":"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nRecovered ep1."}}"""
+                } else null
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.testR2DownloaderOverride = { docId ->
+                if (docId == "3102_2") "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSingle VTT ep2." else null
+            }
+            assertTrue(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx, forceRefresh = true))
+            assertEquals(0, com.aurastream.app.data.CloudSubtitleRepository.prefetchSeriesIfPersonal(ctx, 3102))
+            assertEquals(1, com.aurastream.app.data.CloudSubtitleRepository.prefetchSeriesIfPersonal(ctx, 3102))
+            assertEquals(2, seriesAttempts)
+
+            // Bug 3: if series bundle lacks ep 2 while hydrating ep 1, Path 1B single-VTT fallback runs instead of stale local
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = {
+                """{"v":2,"series":{"3102":[1,2]}}"""
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.testR2SeriesDownloaderOverride = { vid ->
+                if (vid == 3102) {
+                    """{"v":2,"videoId":3102,"episodes":{"1":"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nRecovered ep1."}}"""
+                } else null
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.testR2DownloaderOverride = { docId ->
+                if (docId == "3102_2") "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSingle VTT ep2." else null
+            }
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.onlineSubtitleFile(ctx, 3102, 2),
+                "Mandarin",
+                listOf(SubtitleCue(0L, 1000L, "Stale device ep2.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            assertTrue(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx, forceRefresh = true))
+            val ep2 = com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, 3102, 2)
+            assertNotNull(ep2)
+            assertEquals(listOf("Single VTT ep2."), ep2!!.cues.map { it.text })
+        } finally {
+            offlineDir.deleteRecursively()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+        }
+    }
+
+    @Test
+    fun v313_streamingZipImport_preservesManualFilesDuringPruning() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            val baos = ByteArrayOutputStream()
+            java.util.zip.ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("3201_ep1_en.vtt"))
+                zos.write("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nManual pack line.\n".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val imported = VoiceSubtitleEngine.importSubtitlesFromZipBytes(ctx, baos.toByteArray())
+            assertEquals(1, imported.importedCount)
+
+            val autoFile = VoiceSubtitleEngine.onlineSubtitleFile(ctx, 3202, 1)
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                autoFile, "English", listOf(SubtitleCue(0L, 1000L, "Auto cached line.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            autoFile.setLastModified(System.currentTimeMillis() + 60_000L)
+            VoiceSubtitleEngine.pruneOnlineSubtitleCache(ctx, maxFiles = 1, maxBytes = 1024 * 1024)
+            assertTrue("Manual pack subtitle must be kept over auto cache", VoiceSubtitleEngine.onlineSubtitleFileReadOnly(ctx, 3201, 1).exists())
+            assertFalse("Auto cached subtitle should be pruned first", autoFile.exists())
+        } finally {
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+        }
+    }
+
+    @Test
+    fun v313_hlsSplitChunksHaveContiguousIndices() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(ctx.cacheDir, "hls_idx_v313_${System.nanoTime()}").apply { mkdirs() }
+        fun buildAdts(frames: Int, frameLen: Int = 64): ByteArray {
+            val out = ByteArrayOutputStream(frames * frameLen)
+            repeat(frames) {
+                val frame = ByteArray(frameLen) { 0x15 }
+                frame[0] = 0xFF.toByte(); frame[1] = 0xF1.toByte(); frame[2] = 0x50.toByte()
+                frame[3] = (0x80 or ((frameLen ushr 11) and 0x03)).toByte()
+                frame[4] = ((frameLen ushr 3) and 0xFF).toByte()
+                frame[5] = (((frameLen and 0x07) shl 5) or 0x1F).toByte()
+                frame[6] = 0xFC.toByte()
+                out.write(frame)
+            }
+            return out.toByteArray()
+        }
+        try {
+            File(tempDir, "s0.aac").writeBytes(buildAdts(20))
+            // s1.aac missing to force split in window 0
+            File(tempDir, "s2.aac").writeBytes(buildAdts(20))
+            File(tempDir, "s3.aac").writeBytes(buildAdts(20))
+            val m3u8 = File(tempDir, "index.m3u8").apply {
+                writeText(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:60\n" +
+                        "#EXTINF:60.0,\ns0.aac\n#EXTINF:60.0,\ns1.aac\n#EXTINF:60.0,\ns2.aac\n" +
+                        "#EXTINF:60.0,\ns3.aac\n#EXT-X-ENDLIST\n",
+                    Charsets.UTF_8
+                )
+            }
+            val chunks = mutableListOf<ExtractedAudioChunk>()
+            runBlocking {
+                EpisodeAudioExtractor.extractChunks(ctx, "file://${m3u8.absolutePath}") { chunks.add(it) }
+            }
+            val indices = chunks.map { it.index }.sorted()
+            assertEquals("Split HLS chunks must have contiguous 0..N-1 indices", (0 until chunks.size).toList(), indices)
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun v313_offlineOnlyModeBlocksBackgroundRunnerAndWaitingNotificationIsNonOngoing() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val offlineItem = com.aurastream.app.data.ActiveDownload(
+            key = "9001:1",
+            videoId = 9001,
+            epNum = 1,
+            title = "Offline Item",
+            cover = "",
+            progressPercent = 20,
+            speedBytesPerSec = 0L,
+            totalBytes = 1000L,
+            downloadedBytes = 200L,
+            paused = false,
+            waitingReason = "Offline-Only Mode",
+            failedReason = null
+        )
+        assertFalse(
+            "BackgroundDownloadRunner must ignore Offline-Only Mode items",
+            com.aurastream.app.data.BackgroundDownloadRunner.takeOver(
+                context = ctx,
+                accountKey = "test_v313",
+                downloads = mapOf(offlineItem.key to offlineItem),
+                qualities = emptyMap(),
+                playInfoCache = emptyMap(),
+                wifiOnlyDownload = false,
+                fallbackQuality = com.aurastream.app.data.DownloadQuality.AUTO
+            )
+        )
+        val notifMgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        com.aurastream.app.data.DownloadForegroundService.sync(ctx, mapOf(offlineItem.key to offlineItem))
+        val notif = org.robolectric.Shadows.shadowOf(notifMgr).allNotifications.lastOrNull()
+        assertNotNull(notif)
+        assertFalse(
+            "Offline-Only/waiting notification must not stay ongoing",
+            (notif!!.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0
+        )
+        com.aurastream.app.data.DownloadForegroundService.sync(ctx, emptyMap())
+
+        // Zombie resume guard: ACTION_CMD_RESUME with no subscribers stops itself cleanly
+        val resumeIntent = android.content.Intent(ctx, com.aurastream.app.data.DownloadForegroundService::class.java).apply {
+            action = "com.aurastream.app.action.DOWNLOAD_CMD_RESUME"
+        }
+        val controller = org.robolectric.Robolectric.buildService(
+            com.aurastream.app.data.DownloadForegroundService::class.java,
+            resumeIntent
+        ).create()
+        controller.startCommand(0, 1)
+        assertTrue(org.robolectric.Shadows.shadowOf(controller.get()).isStoppedBySelf)
+    }
 }
 

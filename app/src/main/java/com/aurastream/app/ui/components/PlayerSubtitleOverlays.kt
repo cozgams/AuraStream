@@ -252,11 +252,11 @@ fun InteractiveSubtitleOverlay(
         }
 
         if (!effectiveCaptionText.isNullOrBlank()) {
-            val isAtDefaultY = abs(displayY - latestDefaultPosY) < 0.02f
+            val isAtDefaultY = !isTransforming && abs(displayY - latestDefaultPosY) < 0.002f
             val resolvedX = if (isStatusOnly && !isTransforming && !cleanViewMode) 0.44f else displayX
             val resolvedY = when {
                 isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f -> 0.60f
-                (!isStatusOnly || isTransforming) && isPortraitWithMetadata && isAtDefaultY -> effectiveDefaultPosY
+                !isStatusOnly && isPortraitWithMetadata && isAtDefaultY -> effectiveDefaultPosY
                 else -> displayY
             }
             val latestResolvedY by rememberUpdatedState(resolvedY)

@@ -196,6 +196,13 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
     networkWakeFlow.tryEmit(Unit)
     saveLocalOnly()
     if (!enabled) {
+        repository.appContext?.let { appCtx ->
+            if (com.aurastream.app.data.CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
+                repository.isNetworkAvailable()
+            ) {
+                com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoadedAsync(appCtx)
+            }
+        }
         scheduleDownloadWorkers()
         backfillOfflineMediaIfNeeded()
         if (_uiState.value.homeCatalog.isEmpty()) {

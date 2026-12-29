@@ -65,7 +65,7 @@ class DownloadForegroundService : Service() {
                 releaseLocks()
                 val pausePlan = synchronized(stateLock) {
                     val stop = !isServiceRunning && lastActiveCount == 0 && parallelCcActiveCount == 0
-                    val needPromotePending = pendingForegroundStart && !isServiceRunning
+                    val needPromotePending = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
                     val fallbackNotif = lastNotification
                     if (stop) {
                         shouldStopAfterForeground = false
@@ -125,6 +125,40 @@ class DownloadForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_CMD_RESUME -> {
+                val hasReceiver = (_commands.subscriptionCount.value > 0 && lastActiveCount > 0) ||
+                    BackgroundDownloadRunner.hasActiveTasks()
+                if (!hasReceiver) {
+                    val needPromote = synchronized(stateLock) {
+                        val needed = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
+                        pendingForegroundStart = false
+                        pendingForegroundStartAtMs = 0L
+                        isServiceRunning = false
+                        shouldStopAfterForeground = false
+                        needed
+                    }
+                    if (needPromote) {
+                        ensureChannel(this)
+                        val dummy = buildNotification(
+                            context = this,
+                            title = "Downloads unavailable",
+                            progress = 0,
+                            activeCount = 1,
+                            speedText = "",
+                            paused = true,
+                            waitingReason = "Open app to resume",
+                            failed = false
+                        )
+                        promoteForegroundCompat(dummy)
+                        stopForegroundCompat()
+                    }
+                    releaseLocks()
+                    runCatching {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        nm?.cancel(NOTIFICATION_ID)
+                    }
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 _commands.tryEmit(DownloadNotificationCommand.RESUME_ALL)
                 val resumePlan = synchronized(stateLock) {
                     val needPromotePending = !isServiceRunning
@@ -165,7 +199,7 @@ class DownloadForegroundService : Service() {
                     shouldStopAfterForeground = false
                     parallelCcActiveCount = 0
                     parallelCcLabel = ""
-                    val needed = pendingForegroundStart && !isServiceRunning
+                    val needed = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
                     pendingForegroundStart = false
                     pendingForegroundStartAtMs = 0L
                     isServiceRunning = false
@@ -764,7 +798,8 @@ class DownloadForegroundService : Service() {
             if (reason.isNullOrBlank()) return false
             return reason.startsWith("Waiting for internet", ignoreCase = true) ||
                 reason.startsWith("Waiting for Wi-Fi", ignoreCase = true) ||
-                reason.startsWith("Waiting for network", ignoreCase = true)
+                reason.startsWith("Waiting for network", ignoreCase = true) ||
+                reason.startsWith("Offline-Only", ignoreCase = true)
         }
 
         private fun ensureChannel(context: Context) {
@@ -789,7 +824,10 @@ class DownloadForegroundService : Service() {
                 this.action = action
             }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            return if (action == ACTION_CMD_RESUME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val needsFgs = action == ACTION_CMD_RESUME ||
+                action == ACTION_CMD_PAUSE ||
+                action == ACTION_CMD_CANCEL
+            return if (needsFgs && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 PendingIntent.getForegroundService(context, reqCode, intent, flags)
             } else {
                 PendingIntent.getService(context, reqCode, intent, flags)
@@ -858,7 +896,7 @@ class DownloadForegroundService : Service() {
                 .setSmallIcon(R.drawable.ic_stat_aurastream)
                 .setContentTitle(title)
                 .setContentText(statusLine)
-                .setOngoing(!paused && !failed)
+                .setOngoing(!paused && !failed && !isNetworkWaitReason(waitingReason))
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

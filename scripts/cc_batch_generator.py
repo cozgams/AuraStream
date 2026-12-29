@@ -133,7 +133,10 @@ LOCAL_VTT_RE = re.compile(r"^([1-9][0-9]{0,11})(?:_ep|_)([1-9][0-9]{0,4})(?:_en)
 TAG_RE = re.compile(r"</?[a-zA-Z][^>]{0,28}>|\{\\[^}]{1,80}\}")
 SPACE_RE = re.compile(r"\s+")
 EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
-CJK_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
+CJK_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]")
+FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]"
+)
 
 WHISPER_HALLUCINATION_PHRASES = {
     "thank you for watching",
@@ -164,9 +167,14 @@ WHISPER_HALLUCINATION_REGEXES = [
         r"don'?t forget to like.*subscribe|like,\s*subscribe,?\s*(and\s*)?share|subscribe to (my|the|our) channel",
         re.IGNORECASE,
     ),
-    re.compile(r"^(thank you|thanks)( very much)?\s+for watching[.!~,\s]*$", re.IGNORECASE),
+    re.compile(r"^(thank you|thanks)( very much)?\s+for\s+watching[.!~,\s]*$", re.IGNORECASE),
+    re.compile(r"(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching\b", re.IGNORECASE),
     re.compile(
-        r"(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching\b.*(?:next\s+video|next\s+time|until\s+the\s+end|subscribe|like)",
+        r"^(?:good\s*bye,?\s*)?see\s+you\s+(?:in\s+the\s+)?next\s+(?:video|episode)[.!~,\s]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"welcome\s+back\s+to\s+my\s+channel|be\s+sure\s+to\s+subscribe|thanks?\s+for\s+subscribing",
         re.IGNORECASE,
     ),
     re.compile(
@@ -174,21 +182,38 @@ WHISPER_HALLUCINATION_REGEXES = [
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:english\s+)?(?:subtitles?|captions?|translations?)\s+(?:and\s+timing\s+)?(?:by|brought\s+to\s+you|provided\s+by|courtesy|are\s+available\s+in)\b",
+        r"(?:english\s+)?(?:subtitles?|captions?|translations?)\s+(?:and\s+(?:subtitles?|timing)\s+)?(?:by|brought\s+to\s+you|provided\s+by|courtesy|are\s+available\s+in)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:translated|transcribed|subtitled|timing|synced?)(?:\s+and\s+\w+)?\s+by\b",
+        r"(?:translated|transcribed|subtitled|captioned|timing|synced?)(?:\s+and\s+\w+)?\s+by\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:viki(?:\.com)?|amara\.org|figaro\s+cuisine|hua\s+chenyu|cdramabase|tomb\s+riders\s+team|king'?s\s+beloved\s+volunteer|xiaozhanlovejianguo|nougat1005|mbc\s+news|kbs\s+news|sbs\s+news)\b",
+        r"(?:please\s+)?do\s+not\s+(?:re-?upload|repost|redistribute)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:natural,\s+idiomatic\s+)?english\s+(?:closed\s+captions?|subtitles?)(?:\s+for\b.*)?$",
+        r"\b(?:viki(?:\.com)?|amara\.org|figaro\s+cuisine|hua\s+chenyu|cdramabase|tomb\s+riders\s+team|king'?s\s+beloved\s+volunteer|xiaozhanlovejianguo|nougat1005|shilomo\s+media|mbc\s+news|kbs\s+news|sbs\s+news)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"please\s+follow\s+my\s+patreon|send\s+an\s+e-?mail\s+to\s+amazon\.com",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:natural,?\s*idiomatic\s*)?(?:english\s*)?(?:closed\s*)?captions?\s+for\s+(?:modern\s+)?(?:mandarin\s+)?short\s+drama\s+dialogue",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:natural,\s+idiomatic\s+)?english\s+(?:closed\s+)?(?:captions?|subtitles?|subs?)(?:\s+for\b.*)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bsoso\d+\b|latest\s+(?:free\s+transfer\s+)?address\s+of\s+huangguo|huangguo\s*(?:short\s*(?:drama|tv)|短剧)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^(?:\d+[.,:;!?\s]*)+$"),
     re.compile(r"^translator'?s\s+note[.!:\s]*$", re.IGNORECASE),
 ]
 
@@ -346,13 +371,14 @@ def align_translated_segment(seg) -> List[Tuple[int, int, str, Optional[float]]]
             gap = float(w.start) - float(prev_w.end)
             prev_txt = str(prev_w.word or "").rstrip()
             w_raw = str(w.word or "")
+            cur_len = sum(len(str(x.word or "")) for x in cur)
             if (
-                gap >= 1.1
-                and len(cur) >= 3
+                len(cur) >= 3
                 and bool(prev_txt)
                 and prev_txt.endswith(sent_punct)
                 and bool(w_raw)
                 and w_raw[0].isspace()
+                and (gap >= 1.1 or cur_len >= 160)
             ):
                 groups.append(cur)
                 cur = []
@@ -388,16 +414,79 @@ def align_translated_segment(seg) -> List[Tuple[int, int, str, Optional[float]]]
     return out
 
 
+def split_long_cue(
+    start_ms: int,
+    end_ms: int,
+    text: str,
+    max_chars: int = 160,
+) -> List[Tuple[int, int, str]]:
+    """Split overly long cues cleanly at sentence/clause/word boundaries with proportional timing."""
+    s = SPACE_RE.sub(" ", str(text or "")).strip()
+    if not s or len(s) <= max_chars or end_ms <= start_ms:
+        return [(start_ms, end_ms, s)] if s else []
+
+    parts: List[str] = []
+
+    def _split_rec(chunk: str) -> None:
+        chunk = chunk.strip()
+        if not chunk:
+            return
+        if len(chunk) <= max_chars:
+            parts.append(chunk)
+            return
+        mid = len(chunk) // 2
+        best_cut: Optional[int] = None
+        for pat in (r"[.!?]\s+", r"[,;:]\s+", r"\s+"):
+            candidates = [m.end() for m in re.finditer(pat, chunk)]
+            viable = [c for c in candidates if 15 <= c <= len(chunk) - 15]
+            if not viable and pat == r"\s+":
+                viable = [c for c in candidates if 1 <= c < len(chunk)]
+            if viable:
+                best_cut = min(viable, key=lambda c: abs(c - mid))
+                break
+        if best_cut is None:
+            best_cut = max_chars
+        left = chunk[:best_cut].strip()
+        right = chunk[best_cut:].strip()
+        if not left or not right:
+            parts.append(chunk)
+            return
+        _split_rec(left)
+        _split_rec(right)
+
+    _split_rec(s)
+    if len(parts) <= 1:
+        return [(start_ms, end_ms, s)]
+
+    total_chars = sum(max(1, len(p)) for p in parts)
+    total_dur = max(len(parts), end_ms - start_ms)
+    out: List[Tuple[int, int, str]] = []
+    cur_start = int(start_ms)
+    consumed_chars = 0
+    for idx, p in enumerate(parts):
+        consumed_chars += max(1, len(p))
+        if idx == len(parts) - 1:
+            cur_end = max(cur_start + 1, int(end_ms))
+        else:
+            raw_end = int(start_ms) + int(round(total_dur * (consumed_chars / total_chars)))
+            min_end = cur_start + (350 if total_dur >= len(parts) * 350 else 1)
+            max_end = int(end_ms) - (len(parts) - 1 - idx) * (350 if total_dur >= len(parts) * 350 else 1)
+            cur_end = max(min_end, min(raw_end, max_end)) if max_end >= min_end else max(cur_start + 1, raw_end)
+        out.append((cur_start, cur_end, p))
+        cur_start = cur_end
+    return out
+
+
 def clean_bilingual_cjk_and_repeats(text: str) -> str:
     t = clean_text(text)
     if not t:
         return ""
-    if CJK_RE.search(t):
-        cjk_chars = len(CJK_RE.findall(t))
+    if FOREIGN_SCRIPT_RE.search(t):
+        foreign_chars = len(FOREIGN_SCRIPT_RE.findall(t))
         ascii_letters = len(re.findall(r"[A-Za-z]", t))
-        if ascii_letters < 4 or cjk_chars >= ascii_letters * 1.2:
+        if ascii_letters < 4 or foreign_chars >= ascii_letters * 1.2:
             return ""
-        t = CJK_RE.sub(" ", t)
+        t = FOREIGN_SCRIPT_RE.sub(" ", t)
         t = FULLWIDTH_CJK_PUNCT_RE.sub(" ", t)
         t = re.sub(r"\s+([,.;:!?])", r"\1", t)
         t = re.sub(r"([,.;:!?])\s*([,.;:!?])+", r"\1", t)
@@ -442,7 +531,10 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
             start_clamped = max(start_clamped, end_clamped - max_allowed_ms)
         if end_clamped <= start_clamped:
             continue
-        cleaned.append((start_clamped, end_clamped, t))
+        for sp_st, sp_en, sp_txt in split_long_cue(start_clamped, end_clamped, t, max_chars=160):
+            if not sp_txt or sp_en <= sp_st or is_likely_hallucination(sp_txt, no_speech_prob):
+                continue
+            cleaned.append((sp_st, sp_en, sp_txt))
     cleaned.sort(key=lambda c: (c[0], c[1]))
 
     out: List[Tuple[int, int, str]] = []
@@ -1710,6 +1802,7 @@ def sync_remote_vtts_to_local(
     admin_base: str,
     public_base: str,
     token: str,
+    exclude_ids: Optional[Set[str]] = None,
 ) -> Tuple[int, int]:
     synced = 0
     failed = 0
@@ -1718,6 +1811,8 @@ def sync_remote_vtts_to_local(
     except Exception as exc:
         print(f"[WARN] Could not list R2 IDs for pack sync: {exc}")
         return 0, 1
+    if exclude_ids:
+        remote_ids -= exclude_ids
     local_ids = scan_local_existing_ids(out_dir)
     missing_ids = sorted(remote_ids - local_ids)
 
@@ -1767,11 +1862,14 @@ def build_and_upload_pack(
     uploaded_series_hashes: Optional[Dict[int, str]] = None,
     dirty_series_ids: Optional[Set[int]] = None,
     skip_global_sync: bool = False,
+    exclude_ids: Optional[Set[str]] = None,
 ) -> None:
     pack_dir.mkdir(parents=True, exist_ok=True)
     sync_failed = 0
     if upload_r2 and token and not skip_global_sync:
-        _, sync_failed = sync_remote_vtts_to_local(out_dir, admin_base, public_base, token)
+        _, sync_failed = sync_remote_vtts_to_local(
+            out_dir, admin_base, public_base, token, exclude_ids=exclude_ids
+        )
     zip_path = pack_dir / PACK_FILENAME
     index_path = pack_dir / "index.json"
     manifest_path = pack_dir / "manifest.json"
@@ -1790,6 +1888,9 @@ def build_and_upload_pack(
             continue
         vid = int(m.group(1))
         ep_num = int(m.group(2))
+        doc_id = f"{vid}_{ep_num}"
+        if exclude_ids and doc_id in exclude_ids:
+            continue
         if skip_global_sync and dirty_series_ids is not None and vid not in dirty_series_ids:
             continue
         vtt_text = vtt_file.read_text(encoding="utf-8", errors="replace")
@@ -1799,7 +1900,7 @@ def build_and_upload_pack(
         # Deduplicate {vid}_{ep}.vtt vs {vid}_ep{ep}_en.vtt keeping canonical _ep{ep}_en.vtt when present
         if key_tuple not in seen_doc_files or "_ep" in vtt_file.name.lower():
             seen_doc_files[key_tuple] = vtt_file
-        ids.append(f"{vid}_{ep_num}")
+        ids.append(doc_id)
         series_episodes.setdefault(vid, {})[ep_num] = vtt_text
 
     # When sharded workers skip full R2 VTT sync, preserve any pre-existing episodes in dirty series from R2 JSON
@@ -1833,17 +1934,7 @@ def build_and_upload_pack(
                 zf.write(vtt_file, arcname=vtt_file.name)
         zip_size = zip_path.stat().st_size if zip_path.exists() else 0
         will_upload_zip = bool(upload_r2 and token and sync_failed == 0 and 22 <= zip_size <= 95 * 1024 * 1024)
-        index_obj = {
-            "updatedAt": now_iso,
-            "totalEpisodes": len(ids),
-            "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
-            "packBytes": zip_size if (not upload_r2 or will_upload_zip) else 0,
-            "ids": ids,
-        }
-        index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
-        index_path.write_bytes(index_bytes)
-    else:
-        index_bytes = b""
+    index_bytes = b""
 
     failed_series_uploads: Set[int] = set(series_fetch_failed)
     uploaded_series_this_run: Set[int] = set()
@@ -1906,9 +1997,9 @@ def build_and_upload_pack(
         if series_uploaded > 0:
             print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
 
-    # When performing a full global sync, include all valid series in manifest.json;
-    # when sharded (skip_global_sync=True), include only verified uploaded dirty series so server merges safely.
-    include_all_global = (not upload_r2) or (not skip_global_sync and sync_failed == 0)
+    # When performing a full global sync with no shard filter, include all valid series in manifest.json;
+    # otherwise include only verified uploaded dirty series so other shards' unbundled episodes are not advertised early.
+    include_all_global = (not upload_r2) or (not skip_global_sync and sync_failed == 0 and dirty_series_ids is None)
     manifest_series = {
         str(vid): sorted(eps.keys())
         for vid, eps in sorted(series_episodes.items())
@@ -1940,6 +2031,7 @@ def build_and_upload_pack(
             f"{len(manifest_bytes)} bytes incremental manifest)"
         )
 
+    zip_uploaded_ok = False
     if upload_r2 and token:
         if not skip_global_sync and will_upload_zip:
             try:
@@ -1956,11 +2048,24 @@ def build_and_upload_pack(
                 )
                 with urllib.request.urlopen(req, timeout=180) as resp:
                     print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
+                    zip_uploaded_ok = True
             except Exception as exc:
                 print(f"[WARN] ZIP upload skipped/failed (continuing to index/manifest): {exc}")
         elif not skip_global_sync and zip_size > 95 * 1024 * 1024:
             print(f"[WARN] ZIP size ({zip_size} bytes) exceeds 95 MB Worker cap; skipping monolithic ZIP upload")
 
+    if not skip_global_sync:
+        index_obj = {
+            "updatedAt": now_iso,
+            "totalEpisodes": len(ids),
+            "packUrl": f"{public_base}/cc/packs/{PACK_FILENAME}",
+            "packBytes": zip_size if (not upload_r2 or zip_uploaded_ok) else 0,
+            "ids": ids,
+        }
+        index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
+        index_path.write_bytes(index_bytes)
+
+    if upload_r2 and token:
         abort_incomplete_global = (not skip_global_sync and sync_failed > 0 and dirty_series_ids is None)
         meta_routes = [] if abort_incomplete_global else [("cc-manifest", manifest_bytes, "manifest.json")]
         if not skip_global_sync and index_bytes and sync_failed == 0:
@@ -2126,6 +2231,9 @@ def main() -> None:
     parser.add_argument("--max-minutes", type=float, default=0.0, help="0 = unlimited wall-clock cap before graceful flush")
     parser.add_argument("--max-eps-per-drama", type=int, default=0, help="0 = all episodes per drama")
     parser.add_argument("--series-id", default="", help="Optional comma-separated drama IDs to process first/only")
+    parser.add_argument("--episode-ids-file", default="", help="Optional newline-separated videoId_epNum file to target exclusively")
+    parser.add_argument("--min-cues-map-json", default="", help="Optional JSON map {docId: existingCleanCueCount}; skip upload unless new cues > existing")
+    parser.add_argument("--confirm-empty-out", default="", help="Optional file path to append docIds confirmed empty after transcription")
     parser.add_argument("--start-rank", type=int, default=0, help="Skip top N dramas in hot order")
     parser.add_argument("--min-hot", type=int, default=0)
     parser.add_argument("--pack-every", type=int, default=25)
@@ -2213,7 +2321,52 @@ def main() -> None:
     base = find_working_base()
     print(f"[INIT] upstream={base}")
 
-    if args.series_id.strip():
+    worker_count = max(1, int(args.worker_count or 1))
+    worker_index = int(args.worker_index or 0)
+    if worker_index < 0 or worker_index >= worker_count:
+        raise SystemExit(f"Invalid --worker-index {worker_index} for --worker-count {worker_count} (must be 0..{worker_count - 1}).")
+
+    min_cues_map: Dict[str, int] = {}
+    if args.min_cues_map_json.strip():
+        min_map_path = Path(args.min_cues_map_json.strip())
+        if min_map_path.is_file():
+            loaded_map = json.loads(min_map_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_map, dict):
+                min_cues_map = {str(k).strip(): int(v) for k, v in loaded_map.items() if DOC_ID_RE.match(str(k).strip())}
+            print(f"[INIT] loaded min_cues_map entries={len(min_cues_map)}")
+
+    confirm_empty_path = Path(args.confirm_empty_out.strip()) if args.confirm_empty_out.strip() else None
+    confirm_empty_lock = threading.Lock()
+
+    if args.episode_ids_file.strip():
+        ep_file = Path(args.episode_ids_file.strip())
+        if not ep_file.is_file():
+            raise SystemExit(f"--episode-ids-file not found: {ep_file}")
+        all_ep_ids: List[str] = []
+        seen_ep_ids: Set[str] = set()
+        for raw_ln in ep_file.read_text(encoding="utf-8").splitlines():
+            cand = raw_ln.strip().split()[0] if raw_ln.strip() else ""
+            if DOC_ID_RE.match(cand) and cand not in seen_ep_ids:
+                seen_ep_ids.add(cand)
+                all_ep_ids.append(cand)
+        if worker_count > 1:
+            all_ep_ids = [eid for i, eid in enumerate(all_ep_ids) if (i % worker_count) == worker_index]
+        grouped_eps: Dict[int, List[int]] = {}
+        for eid in all_ep_ids:
+            vid_s, ep_s = eid.split("_", 1)
+            grouped_eps.setdefault(int(vid_s), []).append(int(ep_s))
+        dramas = [
+            {
+                "id": vid,
+                "hot": 0,
+                "episode_count": max(eps),
+                "ep_nums": sorted(set(eps)),
+                "title": f"target_{vid}",
+            }
+            for vid, eps in sorted(grouped_eps.items())
+        ]
+        print(f"[INIT] targeted_episodes={len(all_ep_ids)} targeted_dramas={len(dramas)}")
+    elif args.series_id.strip():
         dramas = []
         for raw_id in args.series_id.split(","):
             raw_id = raw_id.strip()
@@ -2243,13 +2396,9 @@ def main() -> None:
             dramas = dramas[args.start_rank :]
 
     started_at = time.time()
-    worker_count = max(1, int(args.worker_count or 1))
-    worker_index = int(args.worker_index or 0)
-    if worker_index < 0 or worker_index >= worker_count:
-        raise SystemExit(f"Invalid --worker-index {worker_index} for --worker-count {worker_count} (must be 0..{worker_count - 1}).")
     skip_global_sync = worker_count > 1 and worker_index > 0
     worker_id = (args.worker_id or "").strip() or f"w{worker_index}of{worker_count}-{os.getpid()}-{int(started_at) % 100000}"
-    if worker_count > 1 and not args.series_id.strip():
+    if worker_count > 1 and not args.series_id.strip() and not args.episode_ids_file.strip():
         dramas = [d for d in dramas if (int(d["id"]) % worker_count) == worker_index]
     print(f"[INIT] dramas_queued={len(dramas)}")
 
@@ -2312,36 +2461,65 @@ def main() -> None:
                 "beam_size": 5,
                 "condition_on_previous_text": False,
             }
+            def _segs_to_raw_cues(s_list, info_obj):
+                l_code = (getattr(info_obj, "language", "") or "").lower()
+                l_name = LANG_MAP.get(l_code, l_code[:24].capitalize() or "Unknown")
+                if whisper_task == "transcribe" and nllb_bundle is not None and l_code != "en":
+                    is_cjk_lang = l_code in ("zh", "yue", "ja")
+                    phrase_cues: List[Tuple[int, int, str, Optional[float]]] = []
+                    for s in s_list:
+                        for st_ms, en_ms, txt, nsp in split_segment_by_words(s, is_cjk=is_cjk_lang):
+                            if not is_likely_hallucination(txt, nsp):
+                                phrase_cues.append((st_ms, en_ms, txt, nsp))
+                    translated = translate_lines_nllb(
+                        nllb_bundle, [c[2] for c in phrase_cues], l_code, device
+                    )
+                    return l_code, l_name, [
+                        (st_ms, en_ms, tr_txt, None)
+                        for (st_ms, en_ms, _, _), tr_txt in zip(phrase_cues, translated)
+                    ]
+                out_raw = []
+                for s in s_list:
+                    out_raw.extend(align_translated_segment(s))
+                return l_code, l_name, out_raw
+
             segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
             seg_list = list(segments_iter)
-            lang_code = (getattr(info, "language", "") or "").lower()
-            lang_name = LANG_MAP.get(lang_code, lang_code[:24].capitalize() or "Unknown")
-
-            if whisper_task == "transcribe" and nllb_bundle is not None and lang_code != "en":
-                is_cjk = lang_code in ("zh", "yue", "ja")
-                phrase_cues: List[Tuple[int, int, str, Optional[float]]] = []
-                for s in seg_list:
-                    for st_ms, en_ms, txt, nsp in split_segment_by_words(s, is_cjk=is_cjk):
-                        if not is_likely_hallucination(txt, nsp):
-                            phrase_cues.append((st_ms, en_ms, txt, nsp))
-                translated = translate_lines_nllb(
-                    nllb_bundle, [c[2] for c in phrase_cues], lang_code, device
-                )
-                raw_cues = [
-                    (st_ms, en_ms, tr_txt, None)
-                    for (st_ms, en_ms, _, _), tr_txt in zip(phrase_cues, translated)
-                ]
-            else:
-                raw_cues = []
-                for s in seg_list:
-                    raw_cues.extend(align_translated_segment(s))
-
+            lang_code, lang_name, raw_cues = _segs_to_raw_cues(seg_list, info)
             cues = sanitize_cues(raw_cues)
+
+            # Retry once with explicit Chinese hint + temperature fallback when task='translate' leaks heavy CJK.
+            raw_cjk_chars = sum(len(FOREIGN_SCRIPT_RE.findall(str(getattr(s, "text", "") or ""))) for s in seg_list)
+            if whisper_task == "translate" and raw_cjk_chars >= 15 and (not cues or len(cues) < len(raw_cues) * 0.75):
+                retry_kwargs = {
+                    **transcribe_kwargs,
+                    "language": "zh",
+                    "temperature": (0.0, 0.2, 0.4),
+                }
+                r_iter, r_info = model.transcribe(audio_pcm, **retry_kwargs)
+                r_segs = list(r_iter)
+                r_lang_code, r_lang_name, r_raw = _segs_to_raw_cues(r_segs, r_info)
+                r_cues = sanitize_cues(r_raw)
+                if len(r_cues) > len(cues):
+                    lang_code, lang_name, raw_cues, cues = r_lang_code, r_lang_name, r_raw, r_cues
+                    print(f"[RETRY_ZH] {doc_id} recovered cues={len(cues)} (raw_cjk={raw_cjk_chars})")
+
             if not cues:
+                if confirm_empty_path is not None:
+                    with confirm_empty_lock:
+                        confirm_empty_path.parent.mkdir(parents=True, exist_ok=True)
+                        with confirm_empty_path.open("a", encoding="utf-8") as ef:
+                            ef.write(f"{doc_id}\n")
                 if claimed_here:
                     release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
                 print(f"[EMPTY] {doc_id} (drama {d_idx}/{total_dramas_queued})")
                 return False
+
+            if doc_id in min_cues_map and len(cues) <= min_cues_map[doc_id]:
+                if claimed_here:
+                    release_r2_episode(args.r2_admin_base, token, doc_id, worker_id)
+                print(f"[KEEP_EXISTING] {doc_id} new_cues={len(cues)} existing={min_cues_map[doc_id]}")
+                return True
 
             vtt = format_webvtt(lang_name, cues)
             vtt_bytes = vtt.encode("utf-8")

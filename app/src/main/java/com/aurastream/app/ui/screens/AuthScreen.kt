@@ -136,6 +136,8 @@ fun AuthScreen(
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var savedAccounts by remember { mutableStateOf<List<LocalSession>>(emptyList()) }
     var pendingPasskeyEmail by remember { mutableStateOf<String?>(null) }
+    var pendingResetLockVerify by remember { mutableStateOf(false) }
+    var pendingResetAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingRemoveAccount by remember { mutableStateOf<LocalSession?>(null) }
     val latestOnLocalSessionStarted by rememberUpdatedState(onLocalSessionStarted)
 
@@ -170,6 +172,18 @@ fun AuthScreen(
     val legacyPasskeyLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val wasResetVerify = pendingResetLockVerify
+        val resetAction = pendingResetAction
+        pendingResetLockVerify = false
+        pendingResetAction = null
+        if (wasResetVerify) {
+            if (result.resultCode == Activity.RESULT_OK) {
+                resetAction?.invoke()
+            } else {
+                errorMessage = "Phone lock confirmation was canceled."
+            }
+            return@rememberLauncherForActivityResult
+        }
         val targetEmail = pendingPasskeyEmail
         pendingPasskeyEmail = null
         if (result.resultCode == Activity.RESULT_OK && !targetEmail.isNullOrBlank()) {
@@ -317,8 +331,12 @@ fun AuthScreen(
                 subtitle = "Confirm phone lock or biometric before resetting local password",
                 allowAppPinFallback = false,
                 onLegacyCredentialIntent = { credIntent: Intent ->
+                    pendingResetLockVerify = true
+                    pendingResetAction = { runSubmittedAuth() }
                     runCatching { legacyPasskeyLauncher.launch(credIntent) }
                         .onFailure {
+                            pendingResetLockVerify = false
+                            pendingResetAction = null
                             errorMessage = "Unable to open device lock confirmation."
                         }
                 },

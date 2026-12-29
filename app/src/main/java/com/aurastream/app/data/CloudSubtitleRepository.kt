@@ -389,15 +389,21 @@ object CloudSubtitleRepository {
         return fetchR2TextUrl(R2_CC_MANIFEST_URL, MAX_MANIFEST_BYTES)
     }
 
-    private suspend fun fetchSeriesBundleJson(videoId: Int): String? {
+    private data class R2FetchResult(val body: String?, val isDefinitiveMiss: Boolean)
+
+    private suspend fun fetchSeriesBundleJson(videoId: Int): R2FetchResult {
         testR2SeriesDownloaderOverride?.let { override ->
-            return override(videoId)
+            val res = override(videoId)
+            return R2FetchResult(res, isDefinitiveMiss = res == null)
         }
-        if (isRunningUnderUnitTest()) return null
-        return fetchR2TextUrl("$R2_CC_SERIES_BASE_URL/$videoId.json", MAX_SERIES_BUNDLE_BYTES)
+        if (isRunningUnderUnitTest()) return R2FetchResult(null, isDefinitiveMiss = false)
+        return fetchR2TextUrlResult("$R2_CC_SERIES_BASE_URL/$videoId.json", MAX_SERIES_BUNDLE_BYTES)
     }
 
-    private suspend fun fetchR2TextUrl(url: String, maxChars: Int): String? {
+    private suspend fun fetchR2TextUrl(url: String, maxChars: Int): String? =
+        fetchR2TextUrlResult(url, maxChars).body
+
+    private suspend fun fetchR2TextUrlResult(url: String, maxChars: Int): R2FetchResult {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
@@ -409,9 +415,14 @@ object CloudSubtitleRepository {
         }
         return try {
             call.execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
+                if (resp.code == 404) return@use R2FetchResult(null, isDefinitiveMiss = true)
+                if (!resp.isSuccessful) return@use R2FetchResult(null, isDefinitiveMiss = false)
                 val body = resp.body?.string().orEmpty()
-                if (body.isBlank() || body.length > maxChars) null else body
+                if (body.isBlank() || body.length > maxChars) {
+                    R2FetchResult(null, isDefinitiveMiss = false)
+                } else {
+                    R2FetchResult(body, isDefinitiveMiss = false)
+                }
             }
         } catch (ce: CancellationException) {
             call.cancel()
@@ -451,18 +462,21 @@ object CloudSubtitleRepository {
         }
         var hydratedCount = 0
         try {
-            val rawJson = try {
+            val fetchRes = try {
                 fetchSeriesBundleJson(videoId)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 Log.d(TAG, "R2 series bundle fetch skipped for $videoId: ${e.message}")
-                null
+                R2FetchResult(null, isDefinitiveMiss = false)
             }
+            val rawJson = fetchRes.body
+            var parsedBundle = false
             if (!rawJson.isNullOrBlank()) {
                 val root = runCatching { JSONObject(rawJson) }.getOrNull()
                 val episodesObj = root?.optJSONObject("episodes")
                 if (episodesObj != null) {
+                    parsedBundle = true
                     val discoveredEps = LinkedHashSet<Int>(episodesObj.length())
                     val keys = episodesObj.keys()
                     while (keys.hasNext()) {
@@ -501,7 +515,10 @@ object CloudSubtitleRepository {
                     }
                 }
             }
-            fetchedSeriesInSession.add(videoId)
+            // Only mark fetched in session on valid bundle parse or definitive HTTP 404 (never transient errors).
+            if (parsedBundle || fetchRes.isDefinitiveMiss) {
+                fetchedSeriesInSession.add(videoId)
+            }
             hydratedCount
         } finally {
             inFlightSeriesJobs.remove(videoId, candidate)
@@ -524,56 +541,60 @@ object CloudSubtitleRepository {
         if (!isCloudCcEnabledForCurrentEdition()) return@withContext null
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return@withContext null
 
-        if (manifestLoaded.get() && seriesCatalog[videoId]?.contains(epNum) != true) {
-            return@withContext null
+        if (manifestLoaded.get() && System.currentTimeMillis() - manifestFetchedAtMs >= MANIFEST_TTL_MS) {
+            ensureManifestLoadedAsync(context)
         }
+        val listedInManifest = !manifestLoaded.get() || seriesCatalog[videoId]?.contains(epNum) == true
 
-        // Path 1A: One-shot Per-Series R2 JSON bundle (hydrates all episodes of the drama)
-        if ((testR2SeriesDownloaderOverride != null ||
-                (testR2DownloaderOverride == null && (!manifestLoaded.get() || hasSeriesInManifest(videoId)))) &&
-            !fetchedSeriesInSession.contains(videoId)
-        ) {
-            val hydrated = try {
-                prefetchSeriesIfPersonal(context, videoId) { vid, ep ->
-                    if (vid == videoId && ep == epNum) offlineEpisodeDir else null
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                0
-            }
-            if (hydrated > 0 &&
-                !VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir) &&
-                (!manifestLoaded.get() || seriesCatalog[videoId]?.contains(epNum) == true)
+        if (listedInManifest) {
+            // Path 1A: One-shot Per-Series R2 JSON bundle (hydrates all episodes of the drama)
+            if ((testR2SeriesDownloaderOverride != null ||
+                    (testR2DownloaderOverride == null && (!manifestLoaded.get() || hasSeriesInManifest(videoId)))) &&
+                !fetchedSeriesInSession.contains(videoId)
             ) {
-                val loaded = VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
-                if (loaded != null && loaded.cues.isNotEmpty() && loaded.sourceLabel != "Imported") {
-                    return@withContext loaded.copy(sourceLabel = "Cloud CC")
+                val hydrated = try {
+                    prefetchSeriesIfPersonal(context, videoId) { vid, ep ->
+                        if (vid == videoId && ep == epNum) offlineEpisodeDir else null
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    0
+                }
+                if (hydrated > 0 &&
+                    !VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir) &&
+                    VoiceSubtitleEngine.readLocalSubtitleSourceNote(context, videoId, epNum, offlineEpisodeDir) ==
+                    VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+                ) {
+                    val loaded = VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
+                    if (loaded != null && loaded.cues.isNotEmpty() && loaded.sourceLabel != "Imported") {
+                        return@withContext loaded.copy(sourceLabel = "Cloud CC")
+                    }
                 }
             }
-        }
 
-        // Path 1B: Direct single-episode R2 CDN .vtt
-        if (testR2DownloaderOverride != null || !isRunningUnderUnitTest()) {
-            val r2Vtt = try {
-                fetchFromR2(docId)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                Log.d(TAG, "R2 Cloud CC lookup skipped for $docId: ${e.message}")
-                null
-            }
-            if (!r2Vtt.isNullOrBlank()) {
-                val track = persistDownloadedVtt(
-                    context = context,
-                    docId = docId,
-                    videoId = videoId,
-                    epNum = epNum,
-                    rawVtt = r2Vtt,
-                    languageHint = "",
-                    offlineEpisodeDir = offlineEpisodeDir
-                )
-                if (track != null) return@withContext track
+            // Path 1B: Direct single-episode R2 CDN .vtt
+            if (testR2DownloaderOverride != null || !isRunningUnderUnitTest()) {
+                val r2Vtt = try {
+                    fetchFromR2(docId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.d(TAG, "R2 Cloud CC lookup skipped for $docId: ${e.message}")
+                    null
+                }
+                if (!r2Vtt.isNullOrBlank()) {
+                    val track = persistDownloadedVtt(
+                        context = context,
+                        docId = docId,
+                        videoId = videoId,
+                        epNum = epNum,
+                        rawVtt = r2Vtt,
+                        languageHint = "",
+                        offlineEpisodeDir = offlineEpisodeDir
+                    )
+                    if (track != null) return@withContext track
+                }
             }
         }
 

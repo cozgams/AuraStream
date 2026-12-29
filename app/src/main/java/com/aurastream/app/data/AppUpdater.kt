@@ -747,14 +747,7 @@ object AppUpdater {
         }
         if (websiteProbe.sawValidJson) {
             val remoteVer = websiteProbe.latestVersionName
-            if (isPublicEdition) {
-                // Public Edition manifest on aurastream-app-store.pages.dev / R2 is authoritative.
-                return@withContext Result.success(null)
-            }
-            if (!remoteVer.isNullOrBlank()) {
-                if (!isNewerVersion(remoteVer, currentVersion)) {
-                    return@withContext Result.success(null)
-                }
+            if (!isPublicEdition && !remoteVer.isNullOrBlank() && isNewerVersion(remoteVer, currentVersion)) {
                 val directPersonal = resolveDirectVersionUpdate(
                     remoteVersionName = remoteVer,
                     currentVersion = currentVersion,
@@ -766,6 +759,7 @@ object AppUpdater {
                     return@withContext Result.success(directPersonal)
                 }
             }
+            // If Cloudflare website/R2 manifest lags behind currentVersion, fall through to GitHub Releases.
         }
 
         // 2. GitHub Web redirect lookup (bypasses api.github.com's 60 req/hr REST limit completely).

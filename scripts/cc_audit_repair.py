@@ -153,6 +153,8 @@ def analyze_vtt(doc_id: str, vtt_text: str) -> dict:
     lang, cues, struct_errors = parse_vtt_full(vtt_text)
     halluc_cues = 0
     cjk_cues = 0
+    non_latin_cues = 0
+    mega_cues = 0
     intra_repeat_cues = 0
     has_emoji = False
     max_consec = 0
@@ -171,6 +173,10 @@ def analyze_vtt(doc_id: str, vtt_text: str) -> dict:
             halluc_cues += 1
         if CJK_RE.search(txt):
             cjk_cues += 1
+        if NON_LATIN_RE.search(txt):
+            non_latin_cues += 1
+        if len(txt) > 180:
+            mega_cues += 1
         if INTRA_REPEAT_AUDIT_RE.search(txt):
             intra_repeat_cues += 1
         if EMOJI_RE.search(txt):
@@ -206,6 +212,8 @@ def analyze_vtt(doc_id: str, vtt_text: str) -> dict:
         "cleaned_cues": len(cleaned_cues),
         "halluc_cues": halluc_cues,
         "cjk_cues": cjk_cues,
+        "non_latin_cues": non_latin_cues,
+        "mega_cues": mega_cues,
         "intra_repeat_cues": intra_repeat_cues,
         "max_consec_repeat": max_consec,
         "quality_changed": quality_changed,
@@ -246,20 +254,48 @@ def main() -> int:
     parser.add_argument("--repair", action="store_true", help="Upload cleaned VTTs and update affected series bundles.")
     parser.add_argument("--audit-only", action="store_true", help="Read-only audit (default when --repair not set).")
     parser.add_argument("--sync-pack", action="store_true", help="Rebuild and upload full ZIP/index/manifest from R2.")
+    parser.add_argument("--delete-ids-file", default="", help="Optional newline-separated docIds file to delete from R2 via /admin/cc-delete.")
     parser.add_argument("--report-json", default="/tmp/cc_audit_report.json")
     parser.add_argument("--workers", type=int, default=24)
     args = parser.parse_args()
 
     do_repair = bool(args.repair and not args.audit_only)
     token = (args.r2_token or "").strip()
-    if (do_repair or args.sync_pack) and not token:
-        print("[ERR] --repair and --sync-pack require CC_UPLOAD_TOKEN env var or --r2-token.", file=sys.stderr)
+    if (do_repair or args.sync_pack or args.delete_ids_file.strip()) and not token:
+        print("[ERR] --repair, --sync-pack, and --delete-ids-file require CC_UPLOAD_TOKEN env var or --r2-token.", file=sys.stderr)
         return 2
+
+    admin_base = args.r2_admin_base.rstrip("/")
+    if args.delete_ids_file.strip():
+        del_path = Path(args.delete_ids_file.strip())
+        if not del_path.is_file():
+            print(f"[ERR] --delete-ids-file not found: {del_path}", file=sys.stderr)
+            return 2
+        del_ids = sorted({
+            ln.strip().split()[0]
+            for ln in del_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and DOC_ID_RE.match(ln.strip().split()[0])
+        })
+        if not del_ids:
+            print("[DELETE] No valid docIds found in file.")
+            return 0
+        total_deleted = 0
+        all_ok = True
+        for i in range(0, len(del_ids), 100):
+            chunk = del_ids[i : i + 100]
+            resp = http_post_json(f"{admin_base}/admin/cc-delete", {"docIds": chunk}, token=token, timeout=120)
+            ok = bool(resp.get("ok"))
+            total_deleted += int(resp.get("deleted") or 0)
+            if not ok:
+                all_ok = False
+            print(f"[DELETE_BATCH] {i // 100 + 1}: ok={ok} deleted={resp.get('deleted')} failedSeries={len(resp.get('failedSeries') or [])}")
+        print(f"[DELETE_DONE] requested={len(del_ids)} deleted={total_deleted} ok={all_ok}")
+        if not do_repair and not args.sync_pack:
+            return 0 if all_ok else 1
 
     ts = int(time.time())
     t0 = time.time()
     public_base = args.r2_public_base.rstrip("/")
-    admin_base = args.r2_admin_base.rstrip("/")
 
     manifest = json.loads(http_get_bytes(f"{public_base}/cc/manifest.json?t={ts}"))
     index_data = json.loads(http_get_bytes(f"{public_base}/cc/index.json?t={ts}"))
@@ -330,6 +366,10 @@ def main() -> int:
             counts["with_hallucination_cues"] += 1
         if r["cjk_cues"] > 0:
             counts["with_cjk_cues"] += 1
+        if r["non_latin_cues"] > 0:
+            counts["with_non_latin_cues"] += 1
+        if r["mega_cues"] > 0:
+            counts["with_mega_cues"] += 1
         if r["intra_repeat_cues"] > 0:
             counts["with_intra_cue_repeat"] += 1
         if r["max_consec_repeat"] >= 4:
@@ -477,11 +517,18 @@ def main() -> int:
 
     # 5. Optional full ZIP/index/manifest rebuild (works standalone with --sync-pack or after --repair)
     if args.sync_pack:
+        rejected_ids: Set[str] = (
+            set(unsalvageable_pure_hallucination)
+            | set(heavy_untranslated_cjk_ids)
+            | set(unsalvageable_other)
+        )
         with tempfile.TemporaryDirectory(prefix="aurastream_repair_pack_") as tmp_dir:
             out_dir = Path(tmp_dir) / "vtts"
             pack_dir = Path(tmp_dir) / "pack"
             out_dir.mkdir(parents=True, exist_ok=True)
             for doc_id, vtt_txt in vtts.items():
+                if doc_id in rejected_ids:
+                    continue
                 vid_str, ep_str = doc_id.split("_", 1)
                 (out_dir / f"{vid_str}_ep{ep_str}_en.vtt").write_text(vtt_txt, encoding="utf-8")
             build_and_upload_pack(
@@ -493,6 +540,7 @@ def main() -> int:
                 token=token,
                 dirty_series_ids=dirty_for_pack if do_repair else None,
                 skip_global_sync=False,
+                exclude_ids=rejected_ids if rejected_ids else None,
             )
 
     report_path = Path(args.report_json)

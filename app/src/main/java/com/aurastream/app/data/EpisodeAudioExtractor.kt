@@ -1163,6 +1163,7 @@ object EpisodeAudioExtractor {
         val initMapCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
         val tempDir = File(context.applicationContext.cacheDir, AUDIO_TMP_DIR_NAME).apply { mkdirs() }
         var emitted = 0
+        var nextEmittedChunkIdx = 0
         var carriedAudioPid = -1
         var carriedAudioStreamType = 0x0F
         // Anchor MPEG-TS PTS timeline to segment 0's earliest PES PTS (reset cleanly on discontinuity)
@@ -1302,12 +1303,12 @@ object EpisodeAudioExtractor {
                     onExtractionIncomplete?.invoke("Skipped invalid HLS audio chunk in window $windowIdx", windowIdx)
                     return
                 }
-                val emittedIdx = if (subChunkCounter == 0) windowIdx else (windows.size + emitted)
+                val emittedIdx = nextEmittedChunkIdx++
                 subChunkCounter++
                 onChunkReady(
                     ExtractedAudioChunk(
                         index = emittedIdx,
-                        totalChunks = maxOf(windows.size, emitted + 1),
+                        totalChunks = maxOf(windows.size, nextEmittedChunkIdx),
                         offsetMs = effectiveStartMs,
                         durationMs = effectiveDurationMs,
                         mimeType = finalPair.second,
@@ -1392,12 +1393,12 @@ object EpisodeAudioExtractor {
                             else -> null
                         }
                         if (finalPair != null) {
-                            val emittedIdx = if (subChunkCounter == 0) windowIdx else (windows.size + emitted)
+                            val emittedIdx = nextEmittedChunkIdx++
                             subChunkCounter++
                             onChunkReady(
                                 ExtractedAudioChunk(
                                     index = emittedIdx,
-                                    totalChunks = maxOf(windows.size, emitted + 1),
+                                    totalChunks = maxOf(windows.size, nextEmittedChunkIdx),
                                     offsetMs = windowStartMs,
                                     durationMs = windowDurationMs,
                                     mimeType = finalPair.second,
