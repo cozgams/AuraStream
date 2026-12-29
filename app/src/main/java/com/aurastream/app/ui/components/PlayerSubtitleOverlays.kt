@@ -353,6 +353,7 @@ fun InteractiveSubtitleOverlay(
                                                     lastTapUpMs = 0L
                                                     if (!gestureEngaged) {
                                                         gestureEngaged = true
+                                                        draftY = rawY
                                                         isTransforming = true
                                                         showTransformHud = true
                                                         resetFlashActive = false

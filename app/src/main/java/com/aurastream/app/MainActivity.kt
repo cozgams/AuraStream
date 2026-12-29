@@ -393,7 +393,12 @@ fun AuraStreamRoot() {
                         }
                     }
                 )
-                LaunchedEffect(currentLocal.accountKey, currentLocal.mode) {
+                val vmUiStateForOffline = vm.uiState.collectAsState()
+                val isOfflineOnly by remember(vmUiStateForOffline) {
+                    derivedStateOf { vmUiStateForOffline.value.offlineOnlyMode }
+                }
+                LaunchedEffect(currentLocal.accountKey, currentLocal.mode, isOfflineOnly) {
+                    if (isOfflineOnly) return@LaunchedEffect
                     if (currentLocal.mode == AuthMode.GOOGLE) {
                         val currentFbUser = runCatching { FirebaseAuth.getInstance().currentUser }
                             .getOrNull()

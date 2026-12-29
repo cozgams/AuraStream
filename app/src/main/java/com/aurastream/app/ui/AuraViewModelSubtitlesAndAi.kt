@@ -369,10 +369,13 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             _uiState.update { st ->
                 st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, memTrack, 24))
             }
+            val hasLocalCuratedOnline = offlineDir != null &&
+                VoiceSubtitleEngine.readSubtitleFileSourceNote(
+                    VoiceSubtitleEngine.onlineSubtitleFileReadOnly(appCtx, videoId, epNum)
+                ) == VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
             val needsCuratedUpgrade = VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
                 CloudSubtitleRepository.shouldUpgradeLocalToCuratedR2(appCtx, videoId, epNum, offlineDir) &&
-                !_uiState.value.offlineOnlyMode &&
-                repository.isNetworkAvailable()
+                (hasLocalCuratedOnline || (!_uiState.value.offlineOnlyMode && repository.isNetworkAvailable()))
             if (!needsCuratedUpgrade) {
                 scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
                 return
@@ -480,7 +483,8 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                         }
                     }
                     if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
-                        effectiveTrack === cachedTrack
+                        effectiveTrack === cachedTrack &&
+                        !_uiState.value.offlineOnlyMode
                     ) {
                         CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                             context = appCtx,
@@ -514,12 +518,16 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     return@launch
                 }
             }
-            if (!repository.isNetworkAvailable()) {
+            if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) {
                 val offlineErr = EpisodeSubtitleTrack(
                     videoId = videoId,
                     epNum = epNum,
                     isGenerating = false,
-                    errorMessage = "Connect to internet to generate English CC for this episode."
+                    errorMessage = if (_uiState.value.offlineOnlyMode) {
+                        "Disable Offline-Only Mode to generate English CC for this episode."
+                    } else {
+                        "Connect to internet to generate English CC for this episode."
+                    }
                 )
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
@@ -719,7 +727,7 @@ internal fun AuraViewModel.prefetchSubtitleFromLocalOrCloudImpl(
                         return@launch
                     }
                 }
-                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null && !_uiState.value.offlineOnlyMode) {
                     CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                         context = appCtx,
                         videoId = videoId,
@@ -811,7 +819,7 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 offlineEpisodeDir = nextOfflineDir
             )
             if (alreadyCached != null && alreadyCached.cues.isNotEmpty()) {
-                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null && !_uiState.value.offlineOnlyMode) {
                     CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                         context = appCtx,
                         videoId = targetVideoId,

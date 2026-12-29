@@ -293,6 +293,7 @@ object BackgroundDownloadRunner {
         val ctx = appContext ?: return
         val repo = AuraRepository(ctx, accountKey = activeAccountKey)
         if (!repo.hasEnoughStorageForDownload()) {
+            DownloadForegroundService.detachIfIdle(ctx)
             syncNotification(force = true)
             return
         }

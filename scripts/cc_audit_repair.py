@@ -522,6 +522,10 @@ def main() -> int:
             | set(heavy_untranslated_cjk_ids)
             | set(unsalvageable_other)
         )
+        if rejected_ids and token:
+            print(
+                f"[WARN] {len(rejected_ids)} rejected ID(s) excluded from ZIP pack; run --delete-ids-file first so R2 index.json/manifest.json/packBytes stay aligned."
+            )
         with tempfile.TemporaryDirectory(prefix="aurastream_repair_pack_") as tmp_dir:
             out_dir = Path(tmp_dir) / "vtts"
             pack_dir = Path(tmp_dir) / "pack"
@@ -538,7 +542,7 @@ def main() -> int:
                 admin_base=admin_base,
                 public_base=public_base,
                 token=token,
-                dirty_series_ids=dirty_for_pack if do_repair else None,
+                dirty_series_ids=(dirty_for_pack if (do_repair and dirty_for_pack) else None),
                 skip_global_sync=False,
                 exclude_ids=rejected_ids if rejected_ids else None,
             )

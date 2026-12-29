@@ -214,6 +214,20 @@ WHISPER_HALLUCINATION_REGEXES = [
         re.IGNORECASE,
     ),
     re.compile(r"^(?:\d+[.,:;!?\s]*)+$"),
+    re.compile(
+        r"\b(?:hddj50|91crdji|g4g6gskins|gskins|g-sync|g-synth|huangguoai|huangguoi|huangguo)\.com\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\byoyo\s+english\s+channel\s+youtube\b", re.IGNORECASE),
+    re.compile(
+        r"(?:if\s+you\s+enjoy(?:ed)?\s+it,?\s*)?please\s+subscribe(?:\s+and\s+like\s+it|\s+if\s+you\s+enjoy\s+the\s+content)[.!~,\s]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"why\s+don'?t\s+you\s+like\s+it\s+and\s+subscribe\s+to\s+it", re.IGNORECASE),
+    re.compile(
+        r"those\s+who\s+haven'?t\s+clicked\s+the\s+subscribe\s+button|please\s+click\s+the\s+subscribe\s+button",
+        re.IGNORECASE,
+    ),
     re.compile(r"^translator'?s\s+note[.!:\s]*$", re.IGNORECASE),
 ]
 
@@ -1089,7 +1103,7 @@ def iter_prioritized_dramas(
     token: str,
     stop_event: threading.Event,
 ) -> Iterator[dict]:
-    if args.priority_mode == "hot-all" or args.series_id.strip():
+    if args.priority_mode == "hot-all" or args.series_id.strip() or args.episode_ids_file.strip():
         for d in dramas:
             yield d
         return

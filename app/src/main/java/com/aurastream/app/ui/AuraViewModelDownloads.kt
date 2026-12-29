@@ -1471,6 +1471,7 @@ internal fun AuraViewModel.batchDownloadEpisodesImpl(
 internal fun AuraViewModel.resumeQueueFromNotificationImpl() {
     if (!repository.hasEnoughStorageForDownload()) {
         val freeText = api.formatBytes(repository.availableStorageBytes())
+        repository.appContext?.let { com.aurastream.app.data.DownloadForegroundService.detachIfIdle(it) }
         showToast("Storage full ($freeText free) · Free up space before resuming")
         return
     }

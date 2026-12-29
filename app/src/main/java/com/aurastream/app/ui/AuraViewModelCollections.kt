@@ -153,6 +153,22 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         prebufferJob?.cancel()
         fullCacheJob?.cancel()
         nextEpisodeCcPreGenJob?.cancel()
+        cloudSyncInitJob?.cancel()
+        cloudSyncInitJob = null
+        cloudSettingsJob?.cancel()
+        cloudSettingsJob = null
+        cloudApiKeysJob?.cancel()
+        cloudApiKeysJob = null
+        cloudSettingsUploadJob?.cancel()
+        cloudSettingsUploadJob = null
+        cloudLibraryJob?.cancel()
+        cloudLibraryJob = null
+        cloudLibraryUploadJob?.cancel()
+        cloudLibraryUploadJob = null
+        localCcBackfillJob?.cancel()
+        localCcBackfillJob = null
+        cloudSyncRepo = null
+        com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
         val jobsToCancel = synchronized(downloadSchedulerLock) {
             downloadJobs.values.toList().also { downloadJobs.clear() }
@@ -174,7 +190,11 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
                     }
                 }
             }
-            state.copy(offlineOnlyMode = true, activeDownloads = updatedDownloads)
+            state.copy(
+                offlineOnlyMode = true,
+                isCloudSyncActive = false,
+                activeDownloads = updatedDownloads
+            )
         }
         syncBackgroundServiceNotification(_uiState.value)
     } else {
@@ -201,6 +221,10 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
                 repository.isNetworkAvailable()
             ) {
                 com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoadedAsync(appCtx)
+            }
+            val uid = activeFirebaseUid
+            if (authMode == com.aurastream.app.data.AuthMode.GOOGLE && !uid.isNullOrBlank()) {
+                startCloudSyncIfAuthenticated(appCtx, uid)
             }
         }
         scheduleDownloadWorkers()

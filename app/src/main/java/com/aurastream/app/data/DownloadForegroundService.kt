@@ -109,16 +109,31 @@ class DownloadForegroundService : Service() {
                         failed = false
                     )
                     val promoted = promoteForegroundCompat(activeNotif)
-                    synchronized(stateLock) {
+                    val keepFgsForCc = synchronized(stateLock) {
                         pendingForegroundStart = false
                         pendingForegroundStartAtMs = 0L
                         isServiceRunning = promoted
                         if (!promoted) {
                             lastForegroundStartFailureMs = monotonicNowMs()
                         }
+                        parallelCcActiveCount > 0
                     }
                     if (!promoted) {
                         releaseLocks()
+                        stopSelf(startId)
+                    } else if (!keepFgsForCc) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+                        } else {
+                            stopForegroundCompat()
+                        }
+                        runCatching {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            nm?.notify(NOTIFICATION_ID, activeNotif)
+                        }
+                        synchronized(stateLock) {
+                            isServiceRunning = false
+                        }
                         stopSelf(startId)
                     }
                 }
@@ -177,16 +192,31 @@ class DownloadForegroundService : Service() {
                         failed = false
                     )
                     val promoted = promoteForegroundCompat(activeNotif)
-                    synchronized(stateLock) {
+                    val keepFgsForCc = synchronized(stateLock) {
                         pendingForegroundStart = false
                         pendingForegroundStartAtMs = 0L
                         isServiceRunning = promoted
                         if (!promoted) {
                             lastForegroundStartFailureMs = monotonicNowMs()
                         }
+                        parallelCcActiveCount > 0
                     }
                     if (!promoted) {
                         releaseLocks()
+                        stopSelf(startId)
+                    } else if (!keepFgsForCc) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+                        } else {
+                            stopForegroundCompat()
+                        }
+                        runCatching {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            nm?.notify(NOTIFICATION_ID, activeNotif)
+                        }
+                        synchronized(stateLock) {
+                            isServiceRunning = false
+                        }
                         stopSelf(startId)
                     }
                 }
@@ -649,6 +679,14 @@ class DownloadForegroundService : Service() {
         private fun monotonicNowMs(): Long =
             ((System.nanoTime() - MONOTONIC_ORIGIN_NS) / 1_000_000L).coerceAtLeast(0L) + 1L
 
+        fun detachIfIdle(context: Context) {
+            val snap = synchronized(stateLock) {
+                if (!isServiceRunning || parallelCcActiveCount > 0) return
+                HashMap(lastActiveDownloadsSnapshot)
+            }
+            sync(context, snap)
+        }
+
         fun clearForegroundStartCooldown() {
             synchronized(stateLock) {
                 lastForegroundStartFailureMs = 0L
@@ -1101,7 +1139,7 @@ class DownloadForegroundService : Service() {
                         intentSyncGeneration = syncGeneration
                         syncMode = when {
                             isServiceRunning -> {
-                                if (stateChanged || needsWakeLockRefresh) {
+                                if (stateChanged || needsWakeLockRefresh || !holdLocksNow) {
                                     if (holdLocksNow) lastLockRefreshSyncMs = now
                                     2
                                 } else {

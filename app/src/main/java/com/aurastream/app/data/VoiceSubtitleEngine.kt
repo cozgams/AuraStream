@@ -834,6 +834,7 @@ object VoiceSubtitleEngine {
         return runCatching {
             offlineEpisodeDir.mkdirs()
             onlineFile.copyTo(offlineFile, overwrite = true)
+            evictFromMemory(videoId, epNum)
             true
         }.getOrDefault(false)
     }

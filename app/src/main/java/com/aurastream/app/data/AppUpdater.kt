@@ -655,7 +655,8 @@ object AppUpdater {
         currentVersion: String,
         isPublicEdition: Boolean,
         releaseNotes: String = "",
-        publishedAt: String = ""
+        publishedAt: String = "",
+        preferGitHubOnly: Boolean = false
     ): AppUpdateInfo? {
         val cleanRemote = normalizeVersion(remoteVersionName)
         if (cleanRemote.isBlank() || !isNewerVersion(cleanRemote, currentVersion)) return null
@@ -664,7 +665,7 @@ object AppUpdater {
         } else {
             "AuraStream_v${cleanRemote}_personal_release.apk"
         }
-        val candidateUrls = if (isPublicEdition) {
+        val candidateUrls = if (isPublicEdition && !preferGitHubOnly) {
             listOf(
                 OFFICIAL_WEBSITE_APK_URL,
                 CLOUDFLARE_R2_FALLBACK_APK_URL,
@@ -771,7 +772,8 @@ object AppUpdater {
             val directUpdate = resolveDirectVersionUpdate(
                 remoteVersionName = redirectedTag,
                 currentVersion = currentVersion,
-                isPublicEdition = isPublicEdition
+                isPublicEdition = isPublicEdition,
+                preferGitHubOnly = websiteProbe.sawValidJson
             )
             if (directUpdate != null) {
                 return@withContext Result.success(directUpdate)

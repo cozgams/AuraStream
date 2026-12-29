@@ -509,7 +509,7 @@ internal fun DramaPlayerPage(
                     val nextIndex = currentFallback + 1
                     val currentUrl = streams.getOrNull(currentFallback)
                     val currentlyOffline = currentUrl?.startsWith("file://") == true
-                    if (currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
+                    if (currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         // Offline file failed while online: invalidate broken local verification and fall back cleanly to online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
                         lastPreparedUrl = null
@@ -519,14 +519,14 @@ internal fun DramaPlayerPage(
                     } else if (nextIndex < streams.size) {
                         lastPreparedUrl = null
                         fallbackIndex = nextIndex
-                    } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
+                    } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         autoRefreshedToken = true
                         autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
                         lastPreparedUrl = null
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
-                    } else if (autoPlayerRetryCount < 2 && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
+                    } else if (autoPlayerRetryCount < 2 && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         autoPlayerRetryCount++
                         isBuffering = true
                         pendingAutoPlayerRetry = true
@@ -608,7 +608,7 @@ internal fun DramaPlayerPage(
             val hasNextAdvance = !pageState.loopSingleEpisode && (
                 stopOneEpActive ||
                     hasOfflineFolderNext ||
-                    (!isOfflineOnlyFeed && viewModel.isNetworkAvailable() && epNum < totalEpisodes) ||
+                    (!isOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed() && epNum < totalEpisodes) ||
                     (!isOfflineOnlyFeed && nextOfflineEp != null)
                 )
             runCatching {

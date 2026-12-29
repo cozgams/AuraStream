@@ -97,6 +97,7 @@ internal fun AuraViewModel.attachFirebaseUidIfNeededImpl(uid: String) {
     if (cleanUid.isEmpty() || authMode != AuthMode.GOOGLE) return
     if (activeFirebaseUid == cleanUid && _uiState.value.isCloudSyncActive) return
     activeFirebaseUid = cleanUid
+    if (_uiState.value.offlineOnlyMode) return
     val appCtx = repository.appContext ?: return
     startCloudSyncIfAuthenticated(appCtx, cleanUid)
 }

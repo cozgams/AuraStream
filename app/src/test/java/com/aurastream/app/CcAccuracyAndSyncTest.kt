@@ -5913,5 +5913,75 @@ class CcAccuracyAndSyncTest {
         controller.startCommand(0, 1)
         assertTrue(org.robolectric.Shadows.shadowOf(controller.get()).isStoppedBySelf)
     }
+
+    @Test
+    fun v314_offlineCuratedCopyEvictsMemoryCache_andOfflineOnlyGuardsCloudAndPauseStopsFgs() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val offlineDir = File(ctx.cacheDir, "offline_v314_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            // Bug 2: copyCachedSubtitleToOfflineDir must evict stale memory entry
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.onlineSubtitleFile(ctx, 3401, 1),
+                "English",
+                listOf(SubtitleCue(0L, 1000L, "Curated promoted line.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+            )
+            VoiceSubtitleEngine.saveSubtitlesToFile(
+                VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                "Mandarin",
+                listOf(SubtitleCue(0L, 1000L, "Old offline device line.")),
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            val staleLoaded = VoiceSubtitleEngine.loadCachedSubtitles(ctx, 3401, 1, offlineDir)
+            assertEquals(listOf("Old offline device line."), staleLoaded?.cues?.map { it.text })
+            assertTrue(
+                VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                    ctx, 3401, 1, offlineDir, overwriteNonManual = true
+                )
+            )
+            val promotedLoaded = VoiceSubtitleEngine.loadCachedSubtitles(ctx, 3401, 1, offlineDir)
+            assertEquals(listOf("Curated promoted line."), promotedLoaded?.cues?.map { it.text })
+
+            // Bug 5: ACTION_CMD_PAUSE detaches and stops FGS when parallelCcActiveCount == 0
+            val activeItem = com.aurastream.app.data.ActiveDownload(
+                key = "9402:1",
+                videoId = 9402,
+                epNum = 1,
+                title = "Pause Detach Test",
+                cover = "",
+                progressPercent = 15,
+                speedBytesPerSec = 1024L,
+                totalBytes = 10_000L,
+                downloadedBytes = 1_500L
+            )
+            com.aurastream.app.data.DownloadForegroundService.sync(ctx, mapOf(activeItem.key to activeItem))
+            val pauseIntent = android.content.Intent(ctx, com.aurastream.app.data.DownloadForegroundService::class.java).apply {
+                action = "com.aurastream.app.action.DOWNLOAD_CMD_PAUSE"
+            }
+            val controller = org.robolectric.Robolectric.buildService(
+                com.aurastream.app.data.DownloadForegroundService::class.java,
+                pauseIntent
+            ).create()
+            controller.startCommand(0, 1)
+            assertTrue(
+                "ACTION_CMD_PAUSE must stop FGS when no parallel CC tasks are running",
+                org.robolectric.Shadows.shadowOf(controller.get()).isStoppedBySelf
+            )
+            com.aurastream.app.data.DownloadForegroundService.sync(ctx, emptyMap())
+
+            // Bug 3 & Bug 8: Offline-Only Mode cancels cloud sync and blocks live CC generation
+            val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v314_offline_guard_test")
+            val vm = com.aurastream.app.ui.AuraViewModel(repo)
+            vm.setOfflineOnlyMode(true)
+            assertTrue(vm.uiState.value.offlineOnlyMode)
+            assertFalse(vm.uiState.value.isCloudSyncActive)
+            assertFalse(vm.isOnlineRequestsAllowed())
+        } finally {
+            offlineDir.deleteRecursively()
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+        }
+    }
 }
 
