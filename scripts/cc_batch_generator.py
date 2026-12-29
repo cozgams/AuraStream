@@ -1287,7 +1287,7 @@ def _build_ffmpeg_wav_cmd(
         "-i",
         media_url,
         "-t",
-        "1800",
+        "7200",
         "-vn",
         "-ac",
         "1",
@@ -1498,7 +1498,7 @@ def _extract_wav_parallel_hls(
                 "-i",
                 local_m3u8,
                 "-t",
-                "1800",
+                "7200",
                 "-vn",
                 "-ac",
                 "1",
@@ -1511,7 +1511,7 @@ def _extract_wav_parallel_hls(
                 wav_path,
             ],
             check=True,
-            timeout=60,
+            timeout=120,
         )
     return os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096
 
@@ -2263,6 +2263,7 @@ def main() -> None:
     parser.add_argument("--worker-id", default="", help="Optional unique worker identifier for R2 lease claims")
     parser.add_argument("--pack-interval-sec", type=int, default=600, help="Periodic R2 manifest/series/ZIP flush interval in seconds (0=off)")
     parser.add_argument("--no-claim-r2", action="store_true", help="Disable R2 episode lease claims before transcription")
+    parser.add_argument("--vad-windowed", action="store_true", help="Chunk audio along natural Silero VAD pauses (<=28s windows) with vad_filter=False and longest-window language detection.")
     parser.add_argument("--upload-r2", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--sync-series-only", action="store_true", help="Sync existing R2 VTTs into per-series JSON bundles, manifest.json, and ZIP without running GPU inference")
@@ -2497,26 +2498,115 @@ def main() -> None:
                     out_raw.extend(align_translated_segment(s))
                 return l_code, l_name, out_raw
 
-            segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
-            seg_list = list(segments_iter)
-            lang_code, lang_name, raw_cues = _segs_to_raw_cues(seg_list, info)
-            cues = sanitize_cues(raw_cues)
+            def _transcribe_vad_windowed(pcm_arr):
+                from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-            # Retry once with explicit Chinese hint + temperature fallback when task='translate' leaks heavy CJK.
-            raw_cjk_chars = sum(len(FOREIGN_SCRIPT_RE.findall(str(getattr(s, "text", "") or ""))) for s in seg_list)
-            if whisper_task == "translate" and raw_cjk_chars >= 15 and (not cues or len(cues) < len(raw_cues) * 0.75):
-                retry_kwargs = {
-                    **transcribe_kwargs,
-                    "language": "zh",
+                vad_opts = VadOptions(
+                    threshold=0.22,
+                    min_speech_duration_ms=150,
+                    min_silence_duration_ms=300,
+                    speech_pad_ms=250,
+                )
+                vad_segs = get_speech_timestamps(pcm_arr, vad_opts, sampling_rate=16000)
+                if not vad_segs:
+                    return "zh", "Mandarin", [], 0
+                windows: List[List[int]] = []
+                max_win_samples = 28 * 16000
+                max_gap_samples = 4 * 16000
+                for vs in vad_segs:
+                    st_i, en_i = int(vs["start"]), int(vs["end"])
+                    if windows and (en_i - windows[-1][0]) <= max_win_samples and (st_i - windows[-1][1]) <= max_gap_samples:
+                        windows[-1][1] = en_i
+                    else:
+                        windows.append([st_i, en_i])
+
+                longest_wst, longest_wen = max(windows, key=lambda w: w[1] - w[0])
+                longest_slice = pcm_arr[longest_wst:min(longest_wen, longest_wst + 30 * 16000)]
+                detected_lang = "zh"
+                detected_prob = 0.0
+                if hasattr(model, "detect_language"):
+                    try:
+                        dl_res = model.detect_language(longest_slice)
+                        if isinstance(dl_res, tuple) and len(dl_res) >= 2:
+                            cand_lang = str(dl_res[0] or "").lower()
+                            detected_prob = float(dl_res[1] or 0.0)
+                            if cand_lang in ("zh", "ja", "ko", "en") and detected_prob >= 0.65:
+                                detected_lang = cand_lang
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        _, d_info = model.transcribe(
+                            longest_slice,
+                            task=whisper_task,
+                            vad_filter=False,
+                            beam_size=1,
+                            without_timestamps=True,
+                        )
+                        cand_lang = str(getattr(d_info, "language", "") or "").lower()
+                        detected_prob = float(getattr(d_info, "language_probability", 0.0) or 0.0)
+                        if cand_lang in ("zh", "ja", "ko", "en") and detected_prob >= 0.65:
+                            detected_lang = cand_lang
+                    except Exception:
+                        pass
+
+                win_kwargs = {
+                    "task": whisper_task,
+                    "language": detected_lang,
+                    "word_timestamps": True,
+                    "vad_filter": False,
+                    "no_speech_threshold": 0.95,
+                    "log_prob_threshold": -2.0,
+                    "compression_ratio_threshold": 2.8,
+                    "beam_size": 5,
                     "temperature": (0.0, 0.2, 0.4),
+                    "condition_on_previous_text": False,
                 }
-                r_iter, r_info = model.transcribe(audio_pcm, **retry_kwargs)
-                r_segs = list(r_iter)
-                r_lang_code, r_lang_name, r_raw = _segs_to_raw_cues(r_segs, r_info)
-                r_cues = sanitize_cues(r_raw)
-                if len(r_cues) > len(cues):
-                    lang_code, lang_name, raw_cues, cues = r_lang_code, r_lang_name, r_raw, r_cues
-                    print(f"[RETRY_ZH] {doc_id} recovered cues={len(cues)} (raw_cjk={raw_cjk_chars})")
+                all_raw: List[Tuple[int, int, str, Optional[float]]] = []
+                total_raw_cjk = 0
+                for wst, wen in windows:
+                    chunk = pcm_arr[wst:wen]
+                    off_ms = int(round(wst / 16.0))
+                    w_iter, w_info = model.transcribe(chunk, **win_kwargs)
+                    w_segs = list(w_iter)
+                    w_cjk = sum(len(FOREIGN_SCRIPT_RE.findall(str(getattr(s, "text", "") or ""))) for s in w_segs)
+                    if whisper_task == "translate" and detected_lang != "zh" and w_cjk >= 15:
+                        r_iter, r_info = model.transcribe(chunk, **{**win_kwargs, "language": "zh"})
+                        r_segs = list(r_iter)
+                        r_cjk = sum(len(FOREIGN_SCRIPT_RE.findall(str(getattr(s, "text", "") or ""))) for s in r_segs)
+                        if r_cjk < w_cjk:
+                            w_segs, w_info, w_cjk = r_segs, r_info, r_cjk
+                    total_raw_cjk += w_cjk
+                    _, _, chunk_raw = _segs_to_raw_cues(w_segs, w_info)
+                    for a_ms, b_ms, txt, nsp in chunk_raw:
+                        all_raw.append((a_ms + off_ms, b_ms + off_ms, txt, nsp))
+                l_name_out = LANG_MAP.get(detected_lang, detected_lang[:24].capitalize() or "Unknown")
+                return detected_lang, l_name_out, all_raw, total_raw_cjk
+
+            if args.vad_windowed:
+                lang_code, lang_name, raw_cues, raw_cjk_chars = _transcribe_vad_windowed(audio_pcm)
+                cues = sanitize_cues(raw_cues)
+            else:
+                segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
+                seg_list = list(segments_iter)
+                lang_code, lang_name, raw_cues = _segs_to_raw_cues(seg_list, info)
+                cues = sanitize_cues(raw_cues)
+
+                # Retry once with explicit Chinese hint + temperature fallback when task='translate' leaks heavy CJK.
+                raw_cjk_chars = sum(len(FOREIGN_SCRIPT_RE.findall(str(getattr(s, "text", "") or ""))) for s in seg_list)
+                if whisper_task == "translate" and raw_cjk_chars >= 15 and (not cues or len(cues) < len(raw_cues) * 0.75):
+                    retry_kwargs = {
+                        **transcribe_kwargs,
+                        "language": "zh",
+                        "temperature": (0.0, 0.2, 0.4),
+                    }
+                    r_iter, r_info = model.transcribe(audio_pcm, **retry_kwargs)
+                    r_segs = list(r_iter)
+                    r_lang_code, r_lang_name, r_raw = _segs_to_raw_cues(r_segs, r_info)
+                    r_cues = sanitize_cues(r_raw)
+                    if len(r_cues) > len(cues):
+                        lang_code, lang_name, raw_cues, cues = r_lang_code, r_lang_name, r_raw, r_cues
+                        print(f"[RETRY_ZH] {doc_id} recovered cues={len(cues)} (raw_cjk={raw_cjk_chars})")
 
             if not cues:
                 if confirm_empty_path is not None:

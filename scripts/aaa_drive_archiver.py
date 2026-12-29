@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""Lossless HLS-to-MP4 archiver for the AuraStream catalog into Google Drive (AAA/).
+
+Folder layout under --drive-root (default: /content/drive/MyDrive/AAA):
+  _index/catalog.json
+  _index/upload_manifest.jsonl
+  _index/aurastream-cc-pack-all.zip
+  00001-05000/
+    [00012] Series Title/
+      meta.json
+      cover.jpg
+      E01.mp4
+      E01.en.vtt
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import urljoin, urlparse
+import zipfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import cc_batch_generator as cbg  # noqa: E402
+
+DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive/AAA"
+DEFAULT_CC_PACK_URL = f"{cbg.DEFAULT_R2_PUBLIC_BASE}/cc/packs/{cbg.PACK_FILENAME}"
+DEFAULT_MANIFEST_URL = f"{cbg.DEFAULT_R2_PUBLIC_BASE}/cc/manifest.json"
+VTT_NAME_RE = re.compile(r"(?:.*/)?(\d+)_ep(\d+)_en\.vtt$")
+VTT_ALT_RE = re.compile(r"(?:.*/)?(\d+_\d+)\.vtt$")
+SERIES_DIR_PREFIX_RE = re.compile(r"^\[(\d+)\]\s+")
+BAD_NAME_CHARS_RE = re.compile(r'[/\\:*?"<>|\r\n\t]+')
+WS_RE = re.compile(r"\s+")
+MIN_VALID_MP4_BYTES = 20_000
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _today_utc() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def resolve_ffprobe_bin() -> str:
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    ffmpeg_bin = cbg.resolve_ffmpeg_bin()
+    if ffmpeg_bin:
+        cand = Path(ffmpeg_bin).with_name("ffprobe")
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def bucket_name(vid: int) -> str:
+    b0 = ((max(1, vid) - 1) // 5000) * 5000 + 1
+    return f"{b0:05d}-{b0 + 4999:05d}"
+
+
+def sanitize_title(raw: str, vid: int) -> str:
+    cleaned = BAD_NAME_CHARS_RE.sub(" ", str(raw or ""))
+    cleaned = WS_RE.sub(" ", cleaned).strip(" .")
+    if len(cleaned) > 70:
+        cleaned = cleaned[:70].rstrip(" .")
+    return cleaned or f"Series_{vid}"
+
+
+def get_or_create_series_dir(drive_root: Path, vid: int, title: str, create: bool = True) -> Optional[Path]:
+    bucket_dir = drive_root / bucket_name(vid)
+    prefix = f"[{vid:05d}] "
+    if bucket_dir.is_dir():
+        for child in bucket_dir.iterdir():
+            if child.is_dir() and child.name.startswith(prefix):
+                return child
+    if not create:
+        return None
+    bucket_dir.mkdir(parents=True, exist_ok=True)
+    target = bucket_dir / f"[{vid:05d}] {sanitize_title(title, vid)}"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def probe_mp4_duration(path: Path, ffprobe_bin: str) -> float:
+    if not path.is_file() or path.stat().st_size <= MIN_VALID_MP4_BYTES:
+        return 0.0
+    if not ffprobe_bin:
+        return -1.0
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        ).strip()
+        dur = float(out)
+        return dur if dur > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.part.{os.getpid()}.{threading.get_ident()}")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_bytes(data: bytes, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.part.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_text(text: str, dst: Path) -> None:
+    atomic_write_bytes(text.encode("utf-8"), dst)
+
+
+def download_cc_pack_if_needed(drive_root: Path, zip_path_arg: str) -> Path:
+    index_dir = drive_root / "_index"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    drive_zip = index_dir / cbg.PACK_FILENAME
+    if zip_path_arg.strip():
+        cand = Path(zip_path_arg.strip())
+        if cand.is_file() and cand.stat().st_size > 1000:
+            if cand.resolve() != drive_zip.resolve():
+                atomic_copy_file(cand, drive_zip)
+            return cand
+    tmp_zip = Path(tempfile.gettempdir()) / cbg.PACK_FILENAME
+    print(f"[CC] Downloading latest pack from {DEFAULT_CC_PACK_URL} ...")
+    raw = cbg._fetch_binary(DEFAULT_CC_PACK_URL, timeout=180)
+    if len(raw) < 1000:
+        raise RuntimeError(f"Downloaded CC pack too small ({len(raw)} bytes)")
+    atomic_write_bytes(raw, tmp_zip)
+    atomic_copy_file(tmp_zip, drive_zip)
+    print(f"[CC] Saved pack ({len(raw):,} bytes) -> {drive_zip}")
+    return tmp_zip
+
+
+def load_zip_vtts(zip_path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for name in zf.namelist():
+            if not name.endswith(".vtt"):
+                continue
+            m = VTT_NAME_RE.match(name)
+            if m:
+                did = f"{m.group(1)}_{m.group(2)}"
+            else:
+                m2 = VTT_ALT_RE.match(name)
+                if not m2:
+                    continue
+                did = m2.group(1)
+            out[did] = zf.read(name).decode("utf-8", errors="replace")
+    return out
+
+
+def fetch_r2_manifest_series() -> Dict[int, List[int]]:
+    out: Dict[int, List[int]] = {}
+    try:
+        raw = cbg._fetch_binary(f"{DEFAULT_MANIFEST_URL}?t={int(time.time())}", timeout=30)
+        obj = json.loads(raw.decode("utf-8"))
+        for sid_s, eps in (obj.get("series") or {}).items():
+            if str(sid_s).isdigit():
+                out[int(sid_s)] = sorted({int(e) for e in eps if str(e).isdigit() and int(e) > 0})
+    except Exception as exc:
+        print(f"[WARN] Could not fetch R2 manifest.json: {exc}")
+    return out
+
+
+def crawl_full_catalog(base: str, r2_manifest: Dict[int, List[int]]) -> List[dict]:
+    by_id: Dict[int, dict] = {}
+    cur_base = base
+    base_candidates = [cur_base] + [b for b in cbg.UPSTREAM_BASES if b != cur_base]
+    for page in range(1, 250):
+        payload = None
+        last_exc: Optional[Exception] = None
+        for b_cand in [cur_base] + [b for b in base_candidates if b != cur_base]:
+            for attempt in range(3):
+                try:
+                    payload = cbg.http_json(f"{b_cand}/api/videos?page={page}&size=100", timeout=20)
+                    cur_base = b_cand
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    time.sleep(1.0 * (attempt + 1))
+            if payload is not None:
+                break
+        if payload is None:
+            print(f"[CATALOG] page {page} failed across upstream hosts: {last_exc}")
+            break
+        data = payload.get("data") or {}
+        items = data.get("items") or []
+        if not items:
+            break
+        for item in items:
+            try:
+                vid = int(item.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if vid <= 0:
+                continue
+            hot = int(item.get("hot") or 0)
+            ep_count = int(item.get("episode_count") or 0)
+            if ep_count <= 0:
+                continue
+            cover_raw = (
+                item.get("cover")
+                or item.get("cover_url")
+                or item.get("poster")
+                or item.get("image")
+                or item.get("thumb")
+                or ""
+            )
+            cover_url = cbg._resolve_media_url(str(cover_raw), cur_base) if cover_raw else ""
+            prev = by_id.get(vid)
+            if prev is None or hot > int(prev.get("hot") or 0):
+                by_id[vid] = {
+                    "id": vid,
+                    "hot": hot,
+                    "episode_count": ep_count,
+                    "title": str(item.get("title") or ""),
+                    "cover_url": cover_url,
+                }
+        total = int(data.get("total") or 0)
+        if not data.get("has_more") and total > 0 and len(by_id) >= total:
+            break
+
+    # Merge any series or extra episode numbers known to R2 manifest.json
+    for vid, m_eps in r2_manifest.items():
+        if not m_eps:
+            continue
+        max_ep = max(m_eps)
+        if vid not in by_id:
+            by_id[vid] = {
+                "id": vid,
+                "hot": 0,
+                "episode_count": max_ep,
+                "title": f"Series_{vid}",
+                "cover_url": "",
+                "episodes": m_eps,
+            }
+        else:
+            merged_eps = sorted(set(range(1, int(by_id[vid]["episode_count"]) + 1)) | set(m_eps))
+            by_id[vid]["episodes"] = merged_eps
+            by_id[vid]["episode_count"] = max(int(by_id[vid]["episode_count"]), max_ep)
+
+    for info in by_id.values():
+        if "episodes" not in info:
+            info["episodes"] = list(range(1, int(info["episode_count"]) + 1))
+
+    return sorted(by_id.values(), key=lambda d: (-int(d.get("hot") or 0), int(d["id"])))
+
+
+def load_manifest_records(manifest_path: Path) -> Tuple[Dict[str, dict], int]:
+    ok_by_doc: Dict[str, dict] = {}
+    today = _today_utc()
+    today_bytes = 0
+    if not manifest_path.is_file():
+        return ok_by_doc, today_bytes
+    with manifest_path.open("r", encoding="utf-8") as fp:
+        for ln in fp:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("status") == "ok" and isinstance(rec.get("doc_id"), str):
+                did = rec["doc_id"]
+                ok_by_doc[did] = rec
+                if str(rec.get("ts") or "").startswith(today):
+                    today_bytes += int(rec.get("bytes") or 0)
+    return ok_by_doc, today_bytes
+
+
+def remux_hls_parallel_to_mp4(
+    media_url: str,
+    out_mp4: Path,
+    work_dir: Path,
+    headers: Optional[Dict[str, str]] = None,
+    max_workers: int = 8,
+) -> bool:
+    if ".m3u8" not in media_url.lower():
+        return False
+    playlist_url = media_url
+    playlist_text = ""
+    for _ in range(3):
+        raw_bytes, final_url = cbg._fetch_binary_with_url(playlist_url, headers=headers, timeout=15)
+        playlist_url = final_url
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        if "#EXTM3U" not in raw:
+            return False
+        if "#EXT-X-STREAM-INF" in raw:
+            next_uri, ok = cbg._select_hls_variant_uri(raw)
+            if not ok or not next_uri:
+                return False
+            playlist_url = urljoin(playlist_url, next_uri)
+            continue
+        playlist_text = raw
+        break
+
+    if not playlist_text or "SAMPLE-AES" in playlist_text or "#EXT-X-BYTERANGE" in playlist_text:
+        return False
+    if any(ln.strip().startswith("#EXT-X-MAP:") and "BYTERANGE=" in ln.upper() for ln in playlist_text.splitlines()):
+        return False
+
+    dl_dir = work_dir / "hls"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    tasks: Dict[str, str] = {}
+    out_lines: List[str] = []
+    seg_idx = 0
+    key_idx = 0
+    for raw_ln in playlist_text.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if s.startswith("#EXT-X-KEY:") or s.startswith("#EXT-X-MAP:"):
+            m_uri = re.search(r'URI="([^"]+)"', s)
+            if m_uri:
+                orig_uri = m_uri.group(1)
+                if not orig_uri.lower().startswith("data:"):
+                    abs_uri = urljoin(playlist_url, orig_uri)
+                    ext = os.path.splitext(urlparse(abs_uri).path)[1] or ".bin"
+                    if len(ext) > 8:
+                        ext = ".bin"
+                    fname = f"k_{key_idx}{ext}"
+                    key_idx += 1
+                    tasks[fname] = abs_uri
+                    s = s.replace(f'URI="{orig_uri}"', f'URI="{fname}"', 1)
+            out_lines.append(s)
+        elif s.startswith("#"):
+            out_lines.append(s)
+        else:
+            seg_url = urljoin(playlist_url, s)
+            ext = os.path.splitext(urlparse(seg_url).path)[1] or ".ts"
+            if len(ext) > 8:
+                ext = ".ts"
+            fname = f"s_{seg_idx:05d}{ext}"
+            seg_idx += 1
+            tasks[fname] = seg_url
+            out_lines.append(fname)
+
+    if seg_idx == 0:
+        return False
+
+    workers = min(max_workers, max(2, len(tasks)))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    aborted = False
+    try:
+        fut_map = {
+            pool.submit(cbg._fetch_binary, seg_url, headers, 15): dl_dir / fname
+            for fname, seg_url in tasks.items()
+        }
+        for fut in as_completed(fut_map):
+            dest = fut_map[fut]
+            dest.write_bytes(fut.result())
+    except Exception:
+        aborted = True
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not aborted:
+            pool.shutdown(wait=True)
+
+    local_m3u8 = dl_dir / "local.m3u8"
+    local_m3u8.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+    ffmpeg_bin = cbg.resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise FileNotFoundError("ffmpeg binary not found")
+
+    base_cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-allowed_extensions",
+        "ALL",
+        "-protocol_whitelist",
+        "file,crypto,data",
+        "-i",
+        str(local_m3u8),
+        "-map",
+        "0:v:0?",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+    ]
+    for extra in (["-bsf:a", "aac_adtstoasc"], []):
+        if out_mp4.exists():
+            out_mp4.unlink()
+        res = subprocess.run(
+            base_cmd + extra + ["-movflags", "+faststart", str(out_mp4)],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        if res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > MIN_VALID_MP4_BYTES:
+            return True
+    return False
+
+
+def remux_direct_to_mp4(
+    media_url: str,
+    out_mp4: Path,
+    headers: Optional[Dict[str, str]] = None,
+) -> bool:
+    ffmpeg_bin = cbg.resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise FileNotFoundError("ffmpeg binary not found")
+    hdr_args: List[str] = []
+    if headers:
+        blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k and v)
+        if blob:
+            hdr_args = ["-headers", blob]
+    for extra in (["-bsf:a", "aac_adtstoasc"], []):
+        if out_mp4.exists():
+            out_mp4.unlink()
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-user_agent",
+            cbg.USER_AGENT,
+            "-rw_timeout",
+            "10000000",
+            *hdr_args,
+            "-i",
+            media_url,
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c",
+            "copy",
+            *extra,
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
+        if res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > MIN_VALID_MP4_BYTES:
+            return True
+    return False
+
+
+def sync_vtts_only(drive_root: Path, vtts: Dict[str, str]) -> int:
+    updated = 0
+    matched_series = 0
+    for bucket in sorted(drive_root.iterdir()):
+        if not bucket.is_dir() or bucket.name.startswith("_"):
+            continue
+        for sdir in sorted(bucket.iterdir()):
+            if not sdir.is_dir():
+                continue
+            m = SERIES_DIR_PREFIX_RE.match(sdir.name)
+            if not m:
+                continue
+            vid = int(m.group(1))
+            matched_series += 1
+            for mp4 in sorted(sdir.glob("E*.mp4")):
+                em = re.match(r"^E(\d+)\.mp4$", mp4.name)
+                if not em:
+                    continue
+                ep = int(em.group(1))
+                doc_id = f"{vid}_{ep}"
+                vtt_txt = vtts.get(doc_id)
+                if not vtt_txt:
+                    continue
+                dst = sdir / f"E{ep:02d}.en.vtt"
+                new_bytes = vtt_txt.encode("utf-8")
+                if dst.is_file() and dst.read_bytes() == new_bytes:
+                    continue
+                atomic_write_bytes(new_bytes, dst)
+                updated += 1
+    print(f"[SYNC_VTTS] scanned_series={matched_series} updated_vtts={updated}")
+    return 0
+
+
+def ensure_series_meta_and_cover(
+    sdir: Path,
+    series_info: dict,
+    drive_write_sem: threading.Semaphore,
+    series_init_done: Set[int],
+    series_init_lock: threading.Lock,
+) -> None:
+    vid = int(series_info["id"])
+    with series_init_lock:
+        if vid in series_init_done:
+            return
+        series_init_done.add(vid)
+    meta_path = sdir / "meta.json"
+    if not meta_path.is_file():
+        meta_bytes = json.dumps(series_info, ensure_ascii=False, indent=2).encode("utf-8")
+        with drive_write_sem:
+            atomic_write_bytes(meta_bytes, meta_path)
+    cover_url = str(series_info.get("cover_url") or "").strip()
+    cover_path = sdir / "cover.jpg"
+    if cover_url and not cover_path.is_file():
+        try:
+            img_bytes = cbg._fetch_binary(cover_url, timeout=15)
+            if len(img_bytes) > 1000:
+                with drive_write_sem:
+                    atomic_write_bytes(img_bytes, cover_path)
+        except Exception:
+            pass
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    parser = argparse.ArgumentParser(description="Archive AuraStream catalog videos and VTTs neatly into Google Drive (AAA/).")
+    parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
+    parser.add_argument("--zip-path", default="")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--drive-write-concurrency", type=int, default=2)
+    parser.add_argument("--max-gb-per-run", type=float, default=680.0)
+    parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
+    parser.add_argument("--series-id", default="", help="Optional comma-separated series IDs")
+    parser.add_argument("--sync-vtts-only", action="store_true")
+    args = parser.parse_args()
+
+    drive_root = Path(args.drive_root)
+    index_dir = drive_root / "_index"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = index_dir / "upload_manifest.jsonl"
+    catalog_path = index_dir / "catalog.json"
+
+    zip_path = download_cc_pack_if_needed(drive_root, args.zip_path)
+    vtts = load_zip_vtts(zip_path)
+    print(f"[INIT] drive_root={drive_root} loaded_vtts={len(vtts)}")
+
+    if args.sync_vtts_only:
+        return sync_vtts_only(drive_root, vtts)
+
+    ffmpeg_bin = cbg.resolve_ffmpeg_bin()
+    ffprobe_bin = resolve_ffprobe_bin()
+    if not ffmpeg_bin:
+        print("[ERR] ffmpeg not found", file=sys.stderr)
+        return 2
+    print(f"[INIT] ffmpeg={ffmpeg_bin} ffprobe={ffprobe_bin or 'missing'}")
+
+    base = cbg.find_working_base()
+    r2_manifest = fetch_r2_manifest_series()
+    catalog = crawl_full_catalog(base, r2_manifest)
+    atomic_write_text(json.dumps(catalog, ensure_ascii=False, indent=2), catalog_path)
+    print(f"[CATALOG] base={base} series={len(catalog)} r2_manifest_series={len(r2_manifest)}")
+
+    filter_sids: Optional[Set[int]] = None
+    if args.series_id.strip():
+        filter_sids = {int(x.strip()) for x in args.series_id.split(",") if x.strip().isdigit()}
+
+    ok_by_doc, today_bytes = load_manifest_records(manifest_path)
+    max_bytes_today = int(max(0.0, args.max_gb_per_run) * (1024 ** 3))
+    print(
+        f"[INIT] manifest_ok={len(ok_by_doc)} gb_today={today_bytes / (1024 ** 3):.2f}/{args.max_gb_per_run:.1f}GB"
+    )
+
+    series_by_id: Dict[int, dict] = {int(s["id"]): s for s in catalog}
+    work_items: List[Tuple[int, int, str]] = []
+    skipped_existing = 0
+    for s in catalog:
+        vid = int(s["id"])
+        if filter_sids is not None and vid not in filter_sids:
+            continue
+        title = str(s.get("title") or "")
+        for ep in s.get("episodes") or []:
+            doc_id = f"{vid}_{ep}"
+            if doc_id in ok_by_doc:
+                skipped_existing += 1
+                continue
+            existing_sdir = get_or_create_series_dir(drive_root, vid, title, create=False)
+            if existing_sdir is not None:
+                mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
+                if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
+                    sz = mp4_cand.stat().st_size
+                    rec = {
+                        "doc_id": doc_id,
+                        "series_id": vid,
+                        "ep_num": ep,
+                        "mp4_rel": str(mp4_cand.relative_to(drive_root)),
+                        "vtt_rel": "",
+                        "bytes": sz,
+                        "sha256": "",
+                        "dur_sec": 0.0,
+                        "status": "ok",
+                        "ts": _now_iso(),
+                        "adopted_existing": True,
+                    }
+                    with manifest_path.open("a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    ok_by_doc[doc_id] = rec
+                    skipped_existing += 1
+                    continue
+            work_items.append((vid, ep, doc_id))
+
+    if args.max_episodes > 0:
+        work_items = work_items[: args.max_episodes]
+    print(f"[QUEUE] skipped_existing={skipped_existing} todo={len(work_items)}")
+    if not work_items:
+        print("[DONE] Nothing left to archive.")
+        return 0
+    if max_bytes_today > 0 and today_bytes >= max_bytes_today:
+        print(f"[QUOTA] Daily cap already reached ({today_bytes / (1024 ** 3):.2f} GB >= {args.max_gb_per_run:.1f} GB). Exiting cleanly.")
+        return 0
+
+    work_root = Path(tempfile.gettempdir()) / "aaa_work"
+    work_root.mkdir(parents=True, exist_ok=True)
+    drive_write_sem = threading.Semaphore(max(1, args.drive_write_concurrency))
+    state_lock = threading.Lock()
+    series_init_lock = threading.Lock()
+    series_init_done: Set[int] = set()
+    stop_event = threading.Event()
+
+    uploaded_count = 0
+    error_count = 0
+    run_bytes = 0
+    t_start = time.time()
+
+    def _archive_one(item: Tuple[int, int, str]) -> dict:
+        nonlocal today_bytes, run_bytes
+        if stop_event.is_set():
+            return {"status": "stopped", "doc_id": item[2]}
+        vid, ep, doc_id = item
+        s_info = series_by_id[vid]
+        ep_dir = work_root / doc_id
+        try:
+            cands, hdrs = cbg.resolve_stream_candidates(base, vid, ep)
+            if not cands:
+                return {"status": "error", "doc_id": doc_id, "err": "no_stream_candidates"}
+            ordered = cbg._order_candidates_distinct_hosts(cands)[:3]
+
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            out_mp4 = ep_dir / f"E{ep:02d}.mp4"
+            remux_ok = False
+            last_err = "remux_failed"
+            for cand_url in ordered:
+                try:
+                    shutil.rmtree(ep_dir / "hls", ignore_errors=True)
+                    if out_mp4.exists():
+                        out_mp4.unlink()
+                    if ".m3u8" in cand_url.lower():
+                        try:
+                            if remux_hls_parallel_to_mp4(cand_url, out_mp4, ep_dir, headers=hdrs):
+                                remux_ok = True
+                                break
+                        except Exception as exc:
+                            last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
+                    if remux_direct_to_mp4(cand_url, out_mp4, headers=hdrs):
+                        remux_ok = True
+                        break
+                    last_err = "ffmpeg_direct_failed"
+                except Exception as exc:
+                    last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
+
+            if not remux_ok or not out_mp4.is_file():
+                return {"status": "error", "doc_id": doc_id, "err": last_err}
+
+            sz = out_mp4.stat().st_size
+            dur = probe_mp4_duration(out_mp4, ffprobe_bin)
+            if sz <= MIN_VALID_MP4_BYTES or dur == 0.0:
+                return {"status": "error", "doc_id": doc_id, "err": f"invalid_mp4 bytes={sz} dur={dur}"}
+            digest = sha256_file(out_mp4)
+
+            sdir = get_or_create_series_dir(drive_root, vid, str(s_info.get("title") or ""), create=True)
+            assert sdir is not None
+            ensure_series_meta_and_cover(sdir, s_info, drive_write_sem, series_init_done, series_init_lock)
+
+            dst_mp4 = sdir / f"E{ep:02d}.mp4"
+            dst_vtt = sdir / f"E{ep:02d}.en.vtt"
+            vtt_txt = vtts.get(doc_id, "")
+            with drive_write_sem:
+                atomic_copy_file(out_mp4, dst_mp4)
+                if vtt_txt:
+                    atomic_write_text(vtt_txt, dst_vtt)
+
+            rec = {
+                "doc_id": doc_id,
+                "series_id": vid,
+                "ep_num": ep,
+                "mp4_rel": str(dst_mp4.relative_to(drive_root)),
+                "vtt_rel": str(dst_vtt.relative_to(drive_root)) if vtt_txt else "",
+                "bytes": sz,
+                "sha256": digest,
+                "dur_sec": round(max(0.0, dur), 2),
+                "status": "ok",
+                "ts": _now_iso(),
+            }
+            with state_lock:
+                today_bytes += sz
+                run_bytes += sz
+                if max_bytes_today > 0 and today_bytes >= max_bytes_today:
+                    stop_event.set()
+            return rec
+        except Exception as exc:
+            return {"status": "error", "doc_id": doc_id, "err": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        finally:
+            shutil.rmtree(ep_dir, ignore_errors=True)
+
+    with manifest_path.open("a", encoding="utf-8") as mf:
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futs = [pool.submit(_archive_one, item) for item in work_items]
+            processed = 0
+            for fut in as_completed(futs):
+                rec = fut.result()
+                st = rec.get("status")
+                if st == "stopped":
+                    continue
+                processed += 1
+                if st == "ok":
+                    uploaded_count += 1
+                    with state_lock:
+                        mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        mf.flush()
+                else:
+                    error_count += 1
+                    print(f"[ERR] {rec.get('doc_id')}: {rec.get('err')}")
+                if processed % 10 == 0 or processed == len(work_items) or stop_event.is_set():
+                    elapsed = max(0.001, time.time() - t_start)
+                    mb_rate = (run_bytes / (1024 * 1024)) / elapsed
+                    print(
+                        f"[PROG] {uploaded_count}/{len(work_items)} skipped={skipped_existing} err={error_count} "
+                        f"gb_today={today_bytes / (1024 ** 3):.2f}/{args.max_gb_per_run:.1f}GB rate={mb_rate:.2f}MB/s"
+                    )
+
+    try:
+        if work_root.is_dir() and not any(work_root.iterdir()):
+            work_root.rmdir()
+    except OSError:
+        pass
+
+    print(
+        f"[DONE] uploaded={uploaded_count} skipped={skipped_existing} err={error_count} "
+        f"run_gb={run_bytes / (1024 ** 3):.2f} gb_today={today_bytes / (1024 ** 3):.2f} "
+        f"quota_hit={stop_event.is_set()}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
