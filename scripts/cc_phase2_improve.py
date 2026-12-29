@@ -615,11 +615,14 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
                 elif mode == "regen":
                     old_vtt = fetch_live_r2_vtt(public_base, doc_id)
 
-                if args.upload_r2 and not args.no_claim_r2:
-                    if not cbg.claim_r2_episode(admin_base, token, doc_id, worker_id):
-                        counts["LEASE_BUSY"] += 1
-                        continue
-                    claimed = True
+                if args.upload_r2 and not args.no_claim_r2 and mode == "new":
+                    ok_claim, claim_reason = cbg.claim_r2_episode(admin_base, token, doc_id, worker_id)
+                    if not ok_claim:
+                        if claim_reason != "exists":
+                            counts["LEASE_BUSY"] += 1
+                            continue
+                    else:
+                        claimed = True
 
                 audio, err = extract_episode_audio(base, doc_id)
                 if audio is None:
