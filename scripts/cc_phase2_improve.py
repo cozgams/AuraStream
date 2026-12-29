@@ -530,6 +530,10 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
         print(f"[ERR] --targets-json not found: {targets_path}", file=sys.stderr)
         return 2
     all_targets = json.loads(targets_path.read_text(encoding="utf-8"))
+    if args.mode_filter != "all":
+        all_targets = [
+            t for t in all_targets if str(t.get("mode") or "regen") == args.mode_filter
+        ]
     if args.episode_ids_file.strip():
         wanted = {
             ln.strip().split()[0]
@@ -598,6 +602,11 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
         for idx, item in enumerate(todo, start=1):
             if stop_event.is_set():
                 break
+            if args.max_minutes > 0 and (time.time() - t_start) >= args.max_minutes * 60:
+                print(
+                    f"[TIMEOUT] Reached max_minutes={args.max_minutes}; flushing pending R2 updates."
+                )
+                break
             doc_id = item["doc_id"]
             mode = str(item.get("mode") or "regen")
             t0 = time.time()
@@ -618,11 +627,9 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
                 if args.upload_r2 and not args.no_claim_r2 and mode == "new":
                     ok_claim, claim_reason = cbg.claim_r2_episode(admin_base, token, doc_id, worker_id)
                     if not ok_claim:
-                        if claim_reason != "exists":
-                            counts["LEASE_BUSY"] += 1
-                            continue
-                    else:
-                        claimed = True
+                        counts["ALREADY_EXISTS" if claim_reason == "exists" else "LEASE_BUSY"] += 1
+                        continue
+                    claimed = True
 
                 audio, err = extract_episode_audio(base, doc_id)
                 if audio is None:
@@ -756,6 +763,8 @@ def main() -> int:
     parser.add_argument("--out-jsonl", default="/tmp/phase2_out.jsonl")
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--shard-count", type=int, default=1)
+    parser.add_argument("--mode-filter", choices=["all", "regen", "new"], default="all")
+    parser.add_argument("--max-minutes", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--flush-every", type=int, default=10)
     parser.add_argument("--mode", choices=["large-v3-translate", "medium-translate"], default="large-v3-translate")

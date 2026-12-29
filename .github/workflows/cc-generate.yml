@@ -3,6 +3,14 @@ name: AuraStream CC Batch Generator
 on:
   workflow_dispatch:
     inputs:
+      task:
+        description: CC workflow task
+        required: false
+        default: "generate-missing"
+        type: choice
+        options:
+          - generate-missing
+          - phase2-improve
       max_minutes:
         description: Max runtime in minutes per shard before graceful flush (<=320)
         required: false
@@ -19,6 +27,14 @@ on:
         description: Max episodes per runner (0 = unlimited until timeout)
         required: false
         default: "0"
+      shard_offset:
+        description: Starting shard index offset for phase2-improve
+        required: false
+        default: "0"
+      shard_total:
+        description: Total shard count for phase2-improve
+        required: false
+        default: "6"
 
 permissions:
   contents: read
@@ -69,42 +85,77 @@ jobs:
           restore-keys: |
             hf-whisper-${{ runner.os }}-
 
-      - name: Run CC Batch Generator
+      - name: Run CC Worker
         env:
           CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
+          INPUT_TASK: ${{ inputs.task || 'generate-missing' }}
           INPUT_MODE: ${{ inputs.mode || 'medium-translate' }}
           INPUT_MAX_EPISODES: ${{ inputs.max_episodes || '0' }}
           INPUT_MAX_MINUTES: ${{ inputs.max_minutes || '300' }}
+          INPUT_SHARD_OFFSET: ${{ inputs.shard_offset || '0' }}
+          INPUT_SHARD_TOTAL: ${{ inputs.shard_total || '6' }}
           MATRIX_SHARD: ${{ matrix.shard }}
           RUN_ID: ${{ github.run_id }}
         run: |
+          case "$INPUT_TASK" in
+            generate-missing|phase2-improve) ;;
+            *) echo "ERROR: Invalid task: $INPUT_TASK" >&2; exit 1 ;;
+          esac
           case "$INPUT_MODE" in
             medium-translate|large-v3-translate) ;;
             *) echo "ERROR: Invalid mode: $INPUT_MODE" >&2; exit 1 ;;
           esac
           [[ "$INPUT_MAX_EPISODES" =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid max_episodes" >&2; exit 1; }
           [[ "$INPUT_MAX_MINUTES" =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid max_minutes" >&2; exit 1; }
-          python scripts/cc_batch_generator.py \
-            --mode "$INPUT_MODE" \
-            --device cpu \
-            --compute-type int8 \
-            --priority-mode missing-first \
-            --probe-workers 2 \
-            --worker-index "$MATRIX_SHARD" \
-            --worker-count 6 \
-            --max-episodes "$INPUT_MAX_EPISODES" \
-            --max-minutes "$INPUT_MAX_MINUTES" \
-            --pack-every 25 \
-            --pack-interval-sec 600 \
-            --upload-r2 \
-            --worker-id "gha-${RUN_ID}-s${MATRIX_SHARD}" \
-            --out-dir /tmp/aurastream_vtt \
-            --pack-dir /tmp/aurastream_pack
+          [[ "$INPUT_SHARD_OFFSET" =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid shard_offset" >&2; exit 1; }
+          [[ "$INPUT_SHARD_TOTAL" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid shard_total" >&2; exit 1; }
+          if [ "$INPUT_TASK" = "phase2-improve" ]; then
+            SHARD_IDX=$((MATRIX_SHARD + INPUT_SHARD_OFFSET))
+            python scripts/cc_phase2_improve.py \
+              --targets-json tools/phase2_targets.json \
+              --mode-filter regen \
+              --mode "$INPUT_MODE" \
+              --device cpu \
+              --compute-type int8 \
+              --shard-index "$SHARD_IDX" \
+              --shard-count "$INPUT_SHARD_TOTAL" \
+              --max-minutes "$INPUT_MAX_MINUTES" \
+              --flush-every 10 \
+              --upload-r2 \
+              --worker-id "gha-p2-${RUN_ID}-s${SHARD_IDX}" \
+              --out-jsonl "/tmp/phase2_s${SHARD_IDX}.jsonl"
+          else
+            python scripts/cc_batch_generator.py \
+              --mode "$INPUT_MODE" \
+              --device cpu \
+              --compute-type int8 \
+              --priority-mode missing-first \
+              --probe-workers 2 \
+              --worker-index "$MATRIX_SHARD" \
+              --worker-count 6 \
+              --max-episodes "$INPUT_MAX_EPISODES" \
+              --max-minutes "$INPUT_MAX_MINUTES" \
+              --pack-every 25 \
+              --pack-interval-sec 600 \
+              --upload-r2 \
+              --worker-id "gha-${RUN_ID}-s${MATRIX_SHARD}" \
+              --out-dir /tmp/aurastream_vtt \
+              --pack-dir /tmp/aurastream_pack
+          fi
+
+      - name: Upload Phase 2 JSONL artifact
+        if: always() && inputs.task == 'phase2-improve'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-jsonl-shard-${{ matrix.shard }}
+          path: /tmp/phase2_s*.jsonl
+          retention-days: 7
+          if-no-files-found: ignore
 
   sync-pack:
     name: Sync Global R2 Manifest & ZIP Pack
     needs: generate-cc
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.task != 'phase2-improve' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
