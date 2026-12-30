@@ -399,12 +399,6 @@ object BackgroundDownloadRunner {
             for (item in candidates) {
                 val job = launchWorkerLocked(ctx, repo, item)
                 workerJobs[item.key] = job
-                toStart.add(item to job)
-            }
-        }
-
-        if (toStart.isNotEmpty()) {
-            toStart.forEach { (item, _) ->
                 activeItems[item.key]?.let { cur ->
                     activeItems[item.key] = cur.copy(
                         isActivelyDownloading = true,
@@ -413,7 +407,11 @@ object BackgroundDownloadRunner {
                         waitingReason = null
                     )
                 }
+                toStart.add(item to job)
             }
+        }
+
+        if (toStart.isNotEmpty()) {
             syncNotification(force = true)
             toStart.forEach { (_, job) -> job.start() }
         }
@@ -616,7 +614,7 @@ object BackgroundDownloadRunner {
             persistQueueStateBlocking(completedEpisode = completed)
             // Run permanent local thumbnail extraction AND parallel offline English CC generation
             // completely off the download worker slot so the next queued episode starts immediately.
-            val persisted = runCatching { repo.loadVaultState(verifyOfflineFiles = false) }.getOrNull()
+            val persisted = runCatching { repo.loadVaultState(verifyOfflineFiles = false, applyApiConfig = false) }.getOrNull()
             val offlineOnly = persisted?.offlineOnlyMode == true
             val effectiveWifiOnly = persisted?.wifiOnlyDownload ?: wifiOnly
             val isOnline = runCatching {

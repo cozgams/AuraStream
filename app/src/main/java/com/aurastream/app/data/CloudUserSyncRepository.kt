@@ -466,11 +466,9 @@ class CloudUserSyncRepository(
                 )
                 val updateMap = mapOf(
                     "label" to label,
-                    "provider" to provider,
                     "encryptedPayload" to encrypted,
                     "maskedPreview" to masked,
                     "enabled" to key.enabled,
-                    "addedAtMs" to addedMs,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
 

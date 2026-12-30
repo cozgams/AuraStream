@@ -623,9 +623,9 @@ object OfflineMediaPipeline {
                 val networkUp = repo.isNetworkAvailable()
                 if (networkUp &&
                     CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
-                    !BuiltInSubtitleDetector.isForceOverridden(task.videoId, task.epNum)
+                    !BuiltInSubtitleDetector.isForceOverridden(appCtx, task.videoId, task.epNum)
                 ) {
-                    val cloudTrack = runCatching {
+                    val cloudTrack = runSuspendCatching {
                         CloudSubtitleRepository.tryDownloadIfPersonal(
                             context = appCtx,
                             videoId = task.videoId,

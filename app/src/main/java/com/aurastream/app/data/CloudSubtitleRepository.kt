@@ -345,6 +345,15 @@ object CloudSubtitleRepository {
                     prefs.edit { putLong(KEY_MANIFEST_FETCHED_AT, fetchedNow) }
                 }
                 result = true
+            } else if (!manifestLoaded.get() && manifestFile.exists() && manifestFile.isFile) {
+                val staleJson = runCatching { manifestFile.readText(Charsets.UTF_8) }.getOrNull()
+                if (!staleJson.isNullOrBlank() && applyManifestJson(staleJson)) {
+                    manifestFetchedAtMs = diskFetchedAt
+                    manifestLoaded.set(true)
+                    result = true
+                } else {
+                    result = false
+                }
             } else {
                 result = manifestLoaded.get()
             }
@@ -540,6 +549,9 @@ object CloudSubtitleRepository {
     ): EpisodeSubtitleTrack? = withContext(Dispatchers.IO) {
         if (!isCloudCcEnabledForCurrentEdition()) return@withContext null
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return@withContext null
+        if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir)) {
+            return@withContext null
+        }
 
         if (manifestLoaded.get() && System.currentTimeMillis() - manifestFetchedAtMs >= MANIFEST_TTL_MS) {
             ensureManifestLoadedAsync(context)
@@ -721,19 +733,22 @@ object CloudSubtitleRepository {
         if (cues.isEmpty()) return null
 
         val lang = sanitizeSharedLanguage(languageHint.ifBlank { rawLang })
+        val isVerifiedV2 = normalizedVtt.lineSequence().take(10).any { it.trim() == "NOTE VerifiedV2: 1" }
         val onlineFile = VoiceSubtitleEngine.onlineSubtitleFile(context, videoId, epNum)
         VoiceSubtitleEngine.saveSubtitlesToFile(
             file = onlineFile,
             detectedLanguage = lang,
             cues = cues,
-            sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+            sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED,
+            verifiedV2 = isVerifiedV2
         )
         val savedOffline = if (offlineEpisodeDir != null) {
             VoiceSubtitleEngine.saveSubtitlesToFile(
                 file = VoiceSubtitleEngine.offlineSubtitleFile(offlineEpisodeDir),
                 detectedLanguage = lang,
                 cues = cues,
-                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+                sourceNote = VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED,
+                verifiedV2 = isVerifiedV2
             )
         } else {
             false

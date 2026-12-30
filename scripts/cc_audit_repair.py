@@ -31,6 +31,7 @@ from cc_batch_generator import (
     DEFAULT_R2_PUBLIC_BASE,
     DOC_ID_RE,
     EMOJI_RE,
+    INTRA_CUE_REPEAT_RE,
     MAX_VTT_BYTES,
     build_and_upload_pack,
     clean_bilingual_cjk_and_repeats,
@@ -47,9 +48,7 @@ TIME_RE = re.compile(
 NON_LATIN_RE = re.compile(
     r"[\u0400-\u04ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\uf900-\ufaff]"
 )
-INTRA_REPEAT_AUDIT_RE = re.compile(
-    r"(\b[\w']+(?:\s+[\w']+){0,3}\b)(?:[,.!?\s]+\1){3,}", re.IGNORECASE
-)
+INTRA_REPEAT_AUDIT_RE = INTRA_CUE_REPEAT_RE
 
 
 def _to_ms(h: Optional[str], m: str, s: str, ms: str) -> int:
@@ -201,6 +200,26 @@ def analyze_vtt(doc_id: str, vtt_text: str) -> dict:
                 if o_st != c_st or o_en != c_en or o_txt != c_txt:
                     quality_changed = True
                     break
+    cleaned_vtt = format_webvtt(lang, cleaned_cues) if cleaned_cues else ""
+    if cleaned_vtt:
+        header_lines = vtt_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").splitlines()[:10]
+        has_verified_v2 = False
+        for hln in header_lines:
+            hs = hln.strip()
+            if "-->" in hs:
+                break
+            if hs == "NOTE VerifiedV2: 1":
+                has_verified_v2 = True
+                break
+        if has_verified_v2 and "NOTE VerifiedV2: 1" not in cleaned_vtt.splitlines()[:10]:
+            out_lines = cleaned_vtt.splitlines()
+            insert_at = 1
+            for hi, hln in enumerate(out_lines[:6]):
+                if hln.strip().lower().startswith("note language:"):
+                    insert_at = hi + 1
+                    break
+            out_lines.insert(insert_at, "NOTE VerifiedV2: 1")
+            cleaned_vtt = "\n".join(out_lines) + ("\n" if cleaned_vtt.endswith("\n") else "")
     return {
         "doc_id": doc_id,
         "lang": lang,
@@ -217,7 +236,7 @@ def analyze_vtt(doc_id: str, vtt_text: str) -> dict:
         "intra_repeat_cues": intra_repeat_cues,
         "max_consec_repeat": max_consec,
         "quality_changed": quality_changed,
-        "cleaned_vtt": format_webvtt(lang, cleaned_cues) if cleaned_cues else "",
+        "cleaned_vtt": cleaned_vtt,
     }
 
 
@@ -326,6 +345,8 @@ def main() -> int:
                 continue
             for ep_k, vtt_val in eps.items():
                 doc_id = f"{sid}_{ep_k}"
+                if r2_vtt_ids and doc_id not in r2_vtt_ids:
+                    continue
                 if DOC_ID_RE.match(doc_id) and isinstance(vtt_val, str):
                     vtts[doc_id] = vtt_val
 
@@ -424,20 +445,28 @@ def main() -> int:
         # 1. Upload cleaned VTTs for all salvageable episodes (batches of 50)
         pending_items: List[dict] = []
         series_updates: Dict[int, Dict[str, str]] = defaultdict(dict)
+        repaired_ok_ids: Set[str] = set()
         for r in salvageable:
             doc_id = r["doc_id"]
             vtt_clean = r["cleaned_vtt"]
             pending_items.append({"docId": doc_id, "vtt": vtt_clean, "claimedHere": False})
-            vid_str, ep_str = doc_id.split("_", 1)
-            series_updates[int(vid_str)][ep_str] = vtt_clean
-            vtts[doc_id] = vtt_clean
 
         for i in range(0, len(pending_items), 50):
             chunk = list(pending_items[i : i + 50])
             res = upload_vtt_batch_tolerant(admin_base, token, chunk, worker_id="cc-audit-repair")
             repaired_uploaded += int(res.get("uploaded") or 0)
             repaired_dropped += int(res.get("dropped") or 0)
+            repaired_ok_ids.update(res.get("uploaded_ids") or [])
             print(f"[REPAIR_BATCH] {i // 50 + 1}: {res}")
+
+        for r in salvageable:
+            doc_id = r["doc_id"]
+            if doc_id not in repaired_ok_ids:
+                continue
+            vtt_clean = r["cleaned_vtt"]
+            vid_str, ep_str = doc_id.split("_", 1)
+            series_updates[int(vid_str)][ep_str] = vtt_clean
+            vtts[doc_id] = vtt_clean
 
         # 2. Only promote valid, non-empty in_r2_not_manifest episodes into series bundles & manifest/index
         additive_series_map: Dict[str, List[int]] = defaultdict(list)

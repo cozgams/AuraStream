@@ -108,6 +108,14 @@ object AppUpdater {
 
     private fun client(timeoutSeconds: Long = 35L): OkHttpClient = AuraApiClient.buildHttpClient(timeoutSeconds)
 
+    private fun downloadApkClient(): OkHttpClient =
+        AuraApiClient.buildHttpClient(60L)
+            .newBuilder()
+            .connectTimeout(30L, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60L, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(0L, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
     internal data class SelectedApkAsset(
         val name: String,
         val downloadUrl: String,
@@ -954,7 +962,7 @@ object AppUpdater {
 
             while (attempt < maxAttemptsPerUrl) {
                 currentCoroutineContext().ensureActive()
-                val downloadClient = client(60L)
+                val downloadClient = downloadApkClient()
                 var existingBytes = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
                 val activePartSig = "$activeDownloadUrl|${update.sizeBytes}|$expectedSha"
                 if (existingBytes == 0L && !tempMetaFile.exists()) {

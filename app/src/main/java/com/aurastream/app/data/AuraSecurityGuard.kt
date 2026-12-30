@@ -315,19 +315,32 @@ object AuraSecurityGuard {
                 info.signatures?.mapNotNull { it?.toByteArray() }.orEmpty()
             }
             if (certBytesList.isEmpty()) {
-                // Allow empty cert list only in Robolectric / JVM unit test environments
-                Build.FINGERPRINT.equals("robolectric", ignoreCase = true) || Build.FINGERPRINT.isNullOrBlank()
+                // Allow empty cert list only in debug Robolectric / JVM unit test environments
+                BuildConfig.DEBUG && Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
             } else {
                 val allowedFingerprints = buildSet {
                     add(AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
-                    add(LEGACY_AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
+                    if (BuildConfig.DEBUG) {
+                        add(LEGACY_AUTHORIZED_CERT_SHA256.lowercase(Locale.US))
+                    }
                     val customSha256 = BuildConfig.RELEASE_CERT_SHA256.trim().lowercase(Locale.US)
                     if (customSha256.length == 64) {
                         add(customSha256)
                     }
                 }
-                certBytesList.any { bytes ->
-                    sha256Hex(bytes).lowercase(Locale.US) in allowedFingerprints
+                val hasMultiSigners = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    runCatching {
+                        pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+                            .signingInfo?.hasMultipleSigners() == true
+                    }.getOrDefault(false)
+                if (hasMultiSigners) {
+                    certBytesList.all { bytes ->
+                        sha256Hex(bytes).lowercase(Locale.US) in allowedFingerprints
+                    }
+                } else {
+                    certBytesList.any { bytes ->
+                        sha256Hex(bytes).lowercase(Locale.US) in allowedFingerprints
+                    }
                 }
             }
         }.getOrDefault(Build.FINGERPRINT.equals("robolectric", ignoreCase = true))

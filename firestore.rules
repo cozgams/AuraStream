@@ -8,14 +8,14 @@ service cloud.firestore {
     // Collection: shared_subtitles
     // Document ID: {videoId}_{epNum} matching ^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$
     // Fields:
-    //   - videoId: int (required, immutable, > 0, matches docId prefix)
-    //   - epNum: int (required, immutable, > 0, matches docId suffix)
+    //   - videoId: int (required, immutable, 1..2147483647, matches docId prefix)
+    //   - epNum: int (required, immutable, 1..5000, matches docId suffix)
     //   - detectedLanguage: string (required, 1..64 chars, non-blank after trim)
-    //   - vtt: string (required, 1..120000 bytes, WebVTT header ^WEBVTT([ \t\r\n][\s\S]*)?$)
+    //   - vtt: string (required, 1..120000 bytes, WebVTT header with cue arrow ^WEBVTT([ \t\r\n][\s\S]*-->[\s\S]+)$)
     //   - cueCount: int (required, 1..2000)
     //   - createdBy: string (required, immutable, 1..128 chars, == request.auth.uid on create)
     //   - createdAt: timestamp (required, immutable, <= request.time)
-    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt on create, >= existing updatedAt on update)
     //
     // Collection: users
     // Document ID: {userId} (Firebase Auth UID)
@@ -51,7 +51,7 @@ service cloud.firestore {
     //   - videoScaleMode: string (required, enum: SHORTS|FILL|FIT)
     //   - onboardingCompleted: bool (required)
     //   - createdAt: timestamp (required, immutable, <= request.time)
-    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt on create, >= existing updatedAt on update)
     //
     // Subcollection: users/{userId}/api_keys
     // Document ID: {keyId} matching ^[a-zA-Z0-9_-]{1,128}$
@@ -59,13 +59,13 @@ service cloud.firestore {
     //   - userId: string (required, immutable, == userId)
     //   - label: string (required, 0..40 chars)
     //   - provider: string (required, immutable, enum: GEMINI|GROQ)
-    //   - encryptedPayload: string (required, 1..2048 chars, prefix cv1:)
+    //   - encryptedPayload: string (required, 1..2048 chars, ^cv1:[A-Za-z0-9+/]+={0,2}$)
     //   - maskedPreview: string (required, 1..64 chars)
-    //   - keyFingerprint: string (required, immutable, 1..64 chars)
+    //   - keyFingerprint: string (required, immutable, 1..64 chars, non-blank after trim)
     //   - enabled: bool (required)
     //   - addedAtMs: int (required, immutable, >= 0)
     //   - createdAt: timestamp (required, immutable, <= request.time)
-    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt on create, >= existing updatedAt on update)
     //
     // Subcollection: users/{userId}/library
     // Document ID: main
@@ -80,7 +80,7 @@ service cloud.firestore {
     //   - collectionsJson: string (required, 0..40000 bytes)
     //   - libraryUpdatedAtMs: int (required, >= 0)
     //   - createdAt: timestamp (required, immutable, <= request.time)
-    //   - updatedAt: timestamp (required, <= request.time, >= createdAt)
+    //   - updatedAt: timestamp (required, <= request.time, >= createdAt on create, >= existing updatedAt on update)
     //
     // ===============================================================
 
@@ -97,11 +97,14 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return isAuthenticated();
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         !('sign_in_provider' in request.auth.token.firebase) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
     }
 
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -248,9 +251,10 @@ service cloud.firestore {
       isBoundedString(incoming().label, 40) &&
       incoming().provider in ['GEMINI', 'GROQ'] &&
       isNonEmptyString(incoming().encryptedPayload, 2048) &&
-      incoming().encryptedPayload.matches('^cv1:[\\s\\S]+$') &&
+      incoming().encryptedPayload.matches('^cv1:[A-Za-z0-9+/]+={0,2}$') &&
       isNonEmptyString(incoming().maskedPreview, 64) &&
       isNonEmptyString(incoming().keyFingerprint, 64) &&
+      incoming().keyFingerprint.trim().size() > 0 &&
       incoming().enabled is bool &&
       incoming().addedAtMs is int && incoming().addedAtMs >= 0 &&
       isValidTimestamp(incoming().createdAt) &&
@@ -304,13 +308,13 @@ service cloud.firestore {
         'cueCount', 'createdBy', 'createdAt', 'updatedAt'
       ]) &&
       isValidSharedSubtitleId(subId) &&
-      incoming().videoId is int && incoming().videoId > 0 &&
-      incoming().epNum is int && incoming().epNum > 0 &&
+      incoming().videoId is int && incoming().videoId > 0 && incoming().videoId <= 2147483647 &&
+      incoming().epNum is int && incoming().epNum > 0 && incoming().epNum <= 5000 &&
       string(incoming().videoId) + '_' + string(incoming().epNum) == subId &&
       isNonEmptyString(incoming().detectedLanguage, 64) &&
       incoming().detectedLanguage.trim().size() > 0 &&
       isNonEmptyString(incoming().vtt, 120000) &&
-      incoming().vtt.matches('^WEBVTT([ \\t\\r\\n][\\s\\S]*)?$') &&
+      incoming().vtt.matches('^WEBVTT([ \\t\\r\\n][\\s\\S]*-->[\\s\\S]+)$') &&
       incoming().cueCount is int && incoming().cueCount >= 1 && incoming().cueCount <= 2000 &&
       isNonEmptyString(incoming().createdBy, 128) &&
       isValidTimestamp(incoming().createdAt) &&
@@ -337,7 +341,7 @@ service cloud.firestore {
         incoming().videoId == existing().videoId &&
         incoming().epNum == existing().epNum &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt >= existing().createdAt &&
+        incoming().updatedAt >= existing().updatedAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'detectedLanguage', 'vtt', 'cueCount', 'updatedAt'
         ]);
@@ -347,7 +351,8 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read: if isOwner(userId);
+      allow get: if isOwner(userId);
+      allow list: if false;
       allow create: if isOwner(userId) &&
         isValidUserSyncProfile(userId) &&
         incoming().updatedAt >= incoming().createdAt;
@@ -356,7 +361,7 @@ service cloud.firestore {
         areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt >= existing().createdAt &&
+        incoming().updatedAt >= existing().updatedAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'email', 'displayName', 'routingMode',
           'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
@@ -389,7 +394,7 @@ service cloud.firestore {
           incoming().provider == existing().provider &&
           incoming().addedAtMs == existing().addedAtMs &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt >= existing().createdAt &&
+          incoming().updatedAt >= existing().updatedAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'label', 'encryptedPayload',
             'maskedPreview', 'enabled', 'updatedAt'
@@ -398,7 +403,8 @@ service cloud.firestore {
       }
 
       match /library/{docId} {
-        allow read: if isOwner(userId) && docId == 'main';
+        allow get: if isOwner(userId) && docId == 'main';
+        allow list: if false;
         allow create: if isOwner(userId) &&
           docId == 'main' &&
           isValidUserLibrary(userId) &&
@@ -409,7 +415,7 @@ service cloud.firestore {
           areImmutableFieldsUnchanged(['userId', 'createdAt']) &&
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt >= existing().createdAt &&
+          incoming().updatedAt >= existing().updatedAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'likes', 'favs', 'watchLater', 'follows',
             'historyJson', 'remindersJson', 'collectionsJson',

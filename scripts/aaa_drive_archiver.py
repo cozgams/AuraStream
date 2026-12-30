@@ -251,6 +251,10 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
     return renamed
 
 
+_SERIES_DIR_LOCK = threading.Lock()
+_SERIES_DIR_CACHE: Dict[Tuple[str, int], Path] = {}
+
+
 def get_or_create_series_dir(
     drive_root: Path,
     vid: int,
@@ -258,18 +262,25 @@ def get_or_create_series_dir(
     title_en: str = "",
     create: bool = True,
 ) -> Optional[Path]:
-    bucket_dir = drive_root / bucket_name(vid)
-    prefix = f"[{vid:05d}] "
-    if bucket_dir.is_dir():
-        for child in bucket_dir.iterdir():
-            if child.is_dir() and child.name.startswith(prefix):
-                return child
-    if not create:
-        return None
-    bucket_dir.mkdir(parents=True, exist_ok=True)
-    target = bucket_dir / format_series_folder_name(vid, title, title_en)
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+    cache_key = (str(drive_root), vid)
+    with _SERIES_DIR_LOCK:
+        cached = _SERIES_DIR_CACHE.get(cache_key)
+        if cached is not None and cached.is_dir():
+            return cached
+        bucket_dir = drive_root / bucket_name(vid)
+        prefix = f"[{vid:05d}] "
+        if bucket_dir.is_dir():
+            for child in bucket_dir.iterdir():
+                if child.is_dir() and child.name.startswith(prefix):
+                    _SERIES_DIR_CACHE[cache_key] = child
+                    return child
+        if not create:
+            return None
+        bucket_dir.mkdir(parents=True, exist_ok=True)
+        target = bucket_dir / format_series_folder_name(vid, title, title_en)
+        target.mkdir(parents=True, exist_ok=True)
+        _SERIES_DIR_CACHE[cache_key] = target
+        return target
 
 
 def sha256_file(path: Path) -> str:
@@ -295,16 +306,20 @@ def probe_mp4_duration(path: Path, ffprobe_bin: str) -> float:
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration",
+                "stream=codec_type:format=duration",
                 "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                "json",
                 str(path),
             ],
             stderr=subprocess.STDOUT,
             text=True,
             timeout=30,
-        ).strip()
-        dur = float(out)
+        )
+        info = json.loads(out)
+        streams = info.get("streams") or []
+        if not any(s.get("codec_type") == "video" for s in streams):
+            return 0.0
+        dur = float((info.get("format") or {}).get("duration") or 0.0)
         return dur if dur > 0 else 0.0
     except Exception:
         return 0.0
@@ -353,8 +368,9 @@ def download_cc_pack_if_needed(drive_root: Path, zip_path_arg: str) -> Path:
                 atomic_copy_file(cand, drive_zip)
             return cand
     tmp_zip = Path(tempfile.gettempdir()) / cbg.PACK_FILENAME
-    print(f"[CC] Downloading latest pack from {DEFAULT_CC_PACK_URL} ...")
-    raw = cbg._fetch_binary(DEFAULT_CC_PACK_URL, timeout=180)
+    pack_url = f"{DEFAULT_CC_PACK_URL}?t={int(time.time())}"
+    print(f"[CC] Downloading latest pack from {pack_url} ...")
+    raw = cbg._fetch_binary(pack_url, timeout=180)
     if len(raw) < 1000:
         raise RuntimeError(f"Downloaded CC pack too small ({len(raw)} bytes)")
     atomic_write_bytes(raw, tmp_zip)
@@ -496,9 +512,29 @@ def load_manifest_records(manifest_path: Path) -> Tuple[Dict[str, dict], int]:
             if rec.get("status") == "ok" and isinstance(rec.get("doc_id"), str):
                 did = rec["doc_id"]
                 ok_by_doc[did] = rec
-                if str(rec.get("ts") or "").startswith(today):
+                if str(rec.get("ts") or "").startswith(today) and not rec.get("adopted_existing"):
                     today_bytes += int(rec.get("bytes") or 0)
     return ok_by_doc, today_bytes
+
+
+def _select_best_video_hls_variant(master_text: str) -> Tuple[Optional[str], bool]:
+    """Select the highest-bandwidth video variant; return (None, False) for demuxed audio tracks."""
+    lines = [ln.strip() for ln in master_text.splitlines() if ln.strip()]
+    if any(ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln.upper() for ln in lines):
+        return None, False
+    best_bw = -1
+    best_uri: Optional[str] = None
+    pending_bw: Optional[int] = None
+    for ln in lines:
+        if ln.startswith("#EXT-X-STREAM-INF"):
+            m_bw = re.search(r"BANDWIDTH=(\d+)", ln, re.IGNORECASE)
+            pending_bw = int(m_bw.group(1)) if m_bw else 0
+        elif not ln.startswith("#") and pending_bw is not None:
+            if pending_bw > best_bw or best_uri is None:
+                best_bw = pending_bw
+                best_uri = ln
+            pending_bw = None
+    return (best_uri, best_uri is not None)
 
 
 def remux_hls_parallel_to_mp4(
@@ -519,7 +555,7 @@ def remux_hls_parallel_to_mp4(
         if "#EXTM3U" not in raw:
             return False
         if "#EXT-X-STREAM-INF" in raw:
-            next_uri, ok = cbg._select_hls_variant_uri(raw)
+            next_uri, ok = _select_best_video_hls_variant(raw)
             if not ok or not next_uri:
                 return False
             playlist_url = urljoin(playlist_url, next_uri)
@@ -610,7 +646,7 @@ def remux_hls_parallel_to_mp4(
         "-i",
         str(local_m3u8),
         "-map",
-        "0:v:0?",
+        "0:v:0",
         "-map",
         "0:a:0?",
         "-c",
@@ -660,7 +696,7 @@ def remux_direct_to_mp4(
             "-i",
             media_url,
             "-map",
-            "0:v:0?",
+            "0:v:0",
             "-map",
             "0:a:0?",
             "-c",

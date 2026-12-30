@@ -119,35 +119,51 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         }
     }
     enforceStorageGuard()
-    val client = downloadHttpClient()
     val isLowRamDevice = DeviceMemoryProfile.current().isLowRamDevice
     val readBufSize = resolveDownloadReadBufferBytes(isLowRamDevice, wifiTurboMode)
     val writeBufSize = resolveDownloadWriteBufferBytes(isLowRamDevice, wifiTurboMode)
 
     suspend fun <T> executeCancellable(req: Request, block: suspend (okhttp3.Response) -> T): T {
         currentCoroutineContext().ensureActive()
-        val call = client.newCall(req)
-        val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
-            cont.invokeOnCancellation {
-                call.cancel()
-            }
-            call.enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                    if (cont.isActive) {
-                        cont.resumeWith(Result.failure(e))
-                    }
-                }
-
-                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
-                    if (cont.isActive) {
-                        cont.resume(response) { _, value, _ ->
-                            runCatching { value.close() }
+        val (call, response) = run {
+            var attempt = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val activeCall = downloadHttpClient().newCall(req)
+                try {
+                    val resp = suspendCancellableCoroutine<okhttp3.Response> { cont ->
+                        cont.invokeOnCancellation {
+                            activeCall.cancel()
                         }
-                    } else {
-                        runCatching { response.close() }
+                        activeCall.enqueue(object : okhttp3.Callback {
+                            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                                if (cont.isActive) {
+                                    cont.resumeWith(Result.failure(e))
+                                }
+                            }
+
+                            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                                if (cont.isActive) {
+                                    cont.resume(response) { _, value, _ ->
+                                        runCatching { value.close() }
+                                    }
+                                } else {
+                                    runCatching { response.close() }
+                                }
+                            }
+                        })
                     }
+                    return@run activeCall to resp
+                } catch (re: java.util.concurrent.RejectedExecutionException) {
+                    if (attempt == 0) {
+                        attempt++
+                        continue
+                    }
+                    throw java.io.IOException("HTTP dispatcher retired during download", re)
                 }
-            })
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("Unreachable")
         }
         val finished = AtomicBoolean(false)
         val callerJob = currentCoroutineContext()[Job]
@@ -1410,6 +1426,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     val cleanedMapLine = trimmed
                         .replace(match.value, """URI="${mapFile.name}"""")
                         .replace(byteRangeAttrRegex, "")
+                        .replace(Regex("""#EXT-X-MAP:\s*,""", RegexOption.IGNORE_CASE), "#EXT-X-MAP:")
                     rewrittenLines.add(cleanedMapLine)
                     continue
                 }

@@ -572,7 +572,8 @@ fun CcLayoutEditorScreen(
                             try {
                                 do {
                                     val event = awaitPointerEvent()
-                                    if (isResizingCc || event.changes.any { it.isConsumed }) {
+                                    if (isResizingCc) break
+                                    if (event.changes.any { it.isConsumed }) {
                                         if (!gestureEngaged) break
                                     }
                                     val pressedCount = event.changes.count { it.pressed }
@@ -696,6 +697,7 @@ fun CcLayoutEditorScreen(
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
+                            .padding(end = 18.dp, bottom = 18.dp)
                             .drawBehind {
                                 val stroke = 1.dp.toPx()
                                 val bracket = 11.dp.toPx().coerceAtMost(size.minDimension * 0.45f)
@@ -729,45 +731,49 @@ fun CcLayoutEditorScreen(
                         )
                     }
 
-                    // One-thumb bottom-right corner resize handle (48.dp interactive touch target)
+                    // One-thumb bottom-right corner resize handle kept inside measured bounds (48.dp touch target)
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .offset(x = 18.dp, y = 18.dp)
                             .size(48.dp)
                             .pointerInput(config) {
-                                var startScale = 1f
-                                var accumulatedDeltaPx = 0f
-                                var wasAtDefault = false
-                                detectDragGestures(
-                                    onDragStart = {
-                                        isResizingCc = true
-                                        startScale = latestActiveDraft.scale
-                                        accumulatedDeltaPx = 0f
-                                        wasAtDefault = abs(startScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.008f
-                                    },
-                                    onDragEnd = {
-                                        isResizingCc = false
-                                        history = history.commit(latestActiveDraft)
-                                    },
-                                    onDragCancel = {
-                                        isResizingCc = false
-                                        history = history.commit(latestActiveDraft)
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        change.consume()
-                                        accumulatedDeltaPx += (dragAmount.x + dragAmount.y) * 0.5f
-                                        val deltaScale = accumulatedDeltaPx / 220f
-                                        val raw = VoiceSubtitleEngine.clampCcTextScale(startScale + deltaScale)
-                                        val (snapped, atDefault) = VoiceSubtitleEngine.snapCcScaleWithDetent(raw)
-                                        if (atDefault && !wasAtDefault) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    isResizingCc = true
+                                    val startScale = latestActiveDraft.scale
+                                    var accumulatedDeltaPx = 0f
+                                    var wasAtDefault = abs(startScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.008f
+                                    var prevPos = down.position
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                ?: event.changes.firstOrNull()
+                                                ?: break
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                break
+                                            }
+                                            val delta = change.position - prevPos
+                                            prevPos = change.position
+                                            change.consume()
+                                            accumulatedDeltaPx += (delta.x + delta.y) * 0.5f
+                                            val deltaScale = accumulatedDeltaPx / 220f
+                                            val raw = VoiceSubtitleEngine.clampCcTextScale(startScale + deltaScale)
+                                            val (snapped, atDefault) = VoiceSubtitleEngine.snapCcScaleWithDetent(raw)
+                                            if (atDefault && !wasAtDefault) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            wasAtDefault = atDefault
+                                            activeDraft = latestActiveDraft.copy(scale = snapped)
                                         }
-                                        wasAtDefault = atDefault
-                                        activeDraft = latestActiveDraft.copy(scale = snapped)
+                                    } finally {
+                                        isResizingCc = false
+                                        history = history.commit(latestActiveDraft)
                                     }
-                                )
+                                }
                             }
                             .testTag("cc_editor_resize_handle")
                     ) {

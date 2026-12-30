@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.305",
-  "version": "0.1.305",
-  "name": "AuraStream v0.1.305",
+  "tag_name": "v0.1.315",
+  "version": "0.1.315",
+  "name": "AuraStream v0.1.315",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.305 fixes updater cross-edition APK matching, Android 7->8+ App Lock PIN SHA-1 migration, offline .m3u8 probe bypass, FGS CC/timeout lifecycle races, Translator cache merge order, Public Edition player mirror UI gating, offline spinner handling, Downloads CC sync feedback, CC Layout Editor gesture conflicts, Ranking/Search loading & offline guards, Auth concurrency, and Colab CPU probe/flush hardening.",
+  "notes": "AuraStream v0.1.315 fixes AuraStreamRoot ViewModel launch crash, background vault mirror-reset & playback cancellation, VoiceSubtitleEngine TimeoutCancellationException retry/failover handling, DownloadForegroundService background Resume teardown, PiP ON_STOP/ON_START lifecycle & forced-ad PiP sheet gating, CC Layout Editor resize handle & portrait WYSIWYG alignment, AppUpdater whole-file callTimeout, bulk ZIP import SharedPreferences ANR, CC cache v4 VerifiedV2 refresh preserving manual imports, OkHttp retired-client handling & #EXT-X-MAP BYTERANGE parsing, Firestore rules & CloudUserSyncRepository immutable-field update fix, R8 data-layer obfuscation, and CC pipeline/Drive archiver reliability.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.305_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.305/AuraStream_v0.1.305_personal_release.apk",
-      "size": 22378321,
-      "sha256": "bb4be8750bf1a59fc590c0d0d7bcc44303d5b5beb9a32f4d5a6b7fb0b769161f"
+      "name": "AuraStream_v0.1.315_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.315/AuraStream_v0.1.315_personal_release.apk",
+      "size": 22231969,
+      "sha256": "9094815a9f8cda2f0241b0fbb36b0f3636f2d799a16c0e12d89980b7d0ab35ba"
     },
     {
-      "name": "AuraStream_v0.1.305_public_ads_release.apk",
+      "name": "AuraStream_v0.1.315_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22378433,
-      "sha256": "fdbfc2215c9c847f0c39cbb33dfd4b56f2c64ac65a4fa444fe52d616a4a81ba3"
+      "size": 22244957,
+      "sha256": "d0f03febc568ea0e53b6d31d66cf234d5acc44b500a82fdd739d0c91ac2e9029"
     }
   ]
 }

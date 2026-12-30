@@ -124,6 +124,34 @@ object BuiltInSubtitleDetector {
     fun isForceOverridden(videoId: Int, epNum: Int): Boolean =
         keyFor(videoId, epNum) in userForceOverrides
 
+    fun isForceOverridden(context: Context, videoId: Int, epNum: Int): Boolean =
+        isForceOverriddenInStorage(context, keyFor(videoId, epNum))
+
+    /**
+     * Clears any cached VERDICT_HAS_CC entries in a single SharedPreferences edit batch
+     * (used by bulk ZIP import so thousands of entries never enqueue per-item XML flushes).
+     */
+    fun clearBatchHasBuiltInVerdicts(context: Context, pairs: Collection<Pair<Int, Int>>): Int {
+        if (pairs.isEmpty()) return 0
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val keysToClear = ArrayList<String>()
+        for ((vid, ep) in pairs) {
+            val k = keyFor(vid, ep)
+            if (prefs.getInt(KEY_PREFIX + k, 0) == VERDICT_HAS_CC) {
+                keysToClear.add(k)
+            }
+        }
+        if (keysToClear.isEmpty()) return 0
+        keysToClear.forEach { memoryVerdicts.remove(it) }
+        runCatching {
+            prefs.edit {
+                keysToClear.forEach { k -> putInt(KEY_PREFIX + k, VERDICT_NO_CC) }
+            }
+        }
+        return keysToClear.size
+    }
+
     fun markVerdict(context: Context, videoId: Int, epNum: Int, hasBuiltInCc: Boolean) {
         val k = keyFor(videoId, epNum)
         if (hasBuiltInCc && isForceOverriddenInStorage(context, k)) return

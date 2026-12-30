@@ -1147,13 +1147,12 @@ fun AuraForcedAdBreakOverlay(
     // Block hardware Back bypass until the forced break reaches 0s
     BackHandler(enabled = true) { }
 
-    // Countdown ticks only while visibly on-screen (foreground OR floating Picture-in-Picture);
-    // pauses if the user hides the app completely in the background without PiP.
+    // Countdown ticks only while visibly on-screen (STARTED covers both foreground and visible floating PiP;
+    // pauses automatically on ON_STOP when PiP is dismissed, screen turns off, or app is hidden).
     LaunchedEffect(state.sessionId) {
         while (true) {
             delay(1_000L)
-            val isVisiblyOnScreen = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
-                latestIsInPip
+            val isVisiblyOnScreen = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             if (!isVisiblyOnScreen || AuraAdsManager.isExternalAdLaunchActive) continue
             val completed = AuraAdsManager.tickForcedAdBreak(state.sessionId)
             if (completed) break

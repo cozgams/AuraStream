@@ -4589,7 +4589,7 @@ class CcAccuracyAndSyncTest {
             assertTrue("108s HLS episode must split into >= 5 tight chunks (got ${hlsChunkCount.get()})", hlsChunkCount.get() >= 5)
 
             // 5. Cache schema v3 clears old v2 online VTTs
-            assertEquals(3, VoiceSubtitleEngine.CURRENT_CC_CACHE_SCHEMA_VERSION)
+            assertEquals(4, VoiceSubtitleEngine.CURRENT_CC_CACHE_SCHEMA_VERSION)
             VoiceSubtitleEngine.resetForTesting()
             VoiceSubtitleEngine.clearOnlineCache(ctx)
             ctx.getSharedPreferences("aura_cc_cache_meta", Context.MODE_PRIVATE).edit().clear().commit()

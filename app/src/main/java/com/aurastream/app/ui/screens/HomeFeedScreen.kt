@@ -650,6 +650,7 @@ fun HomeFeedScreen(
     val isPlaybackBlocked = isAppLocked || isPausedByForcedAd
     val latestIsAppLocked by rememberUpdatedState(isPlaybackBlocked)
     val latestCurrentPlayKey by rememberUpdatedState(currentPlayKey)
+    var isActivityStarted by remember { mutableStateOf(true) }
     var isLifecycleActive by remember { mutableStateOf(true) }
     var stoppedForCodecHygiene by remember { mutableStateOf(false) }
     var resumePosAfterStopMs by remember { mutableLongStateOf(0L) }
@@ -658,7 +659,7 @@ fun HomeFeedScreen(
         resumePosAfterStopMs = 0L
         resumeKeyAfterStop = null
     }
-    val isHostForeground = isLifecycleActive || (isInPipMode && !isPlaybackBlocked)
+    val isHostForeground = isActivityStarted && (isLifecycleActive || (isInPipMode && !isPlaybackBlocked))
     val latestIsHostForeground by rememberUpdatedState(isHostForeground)
 
     fun suspendPlayerCodecsForBackground(releaseCodecs: Boolean) {
@@ -737,14 +738,22 @@ fun HomeFeedScreen(
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    isActivityStarted = false
+                    isLifecycleActive = false
+                    // Release hardware MediaCodec decoders cleanly when backgrounded or when PiP is closed/screen turns off
+                    // so Android's MediaResourceManager never forcibly reclaims idle codecs.
+                    suspendPlayerCodecsForBackground(releaseCodecs = true)
+                }
+                Lifecycle.Event.ON_START -> {
+                    isActivityStarted = true
                     val inPipNow = hostMainActivity?.isInPictureInPictureMode == true ||
                         com.aurastream.app.data.AuraAdsManager.isInPipModeFlow.value
-                    isLifecycleActive = false
-                    // Release hardware MediaCodec decoders cleanly when backgrounded outside PiP
-                    // so Android's MediaResourceManager never forcibly reclaims idle codecs.
-                    suspendPlayerCodecsForBackground(releaseCodecs = !inPipNow || latestIsAppLocked)
+                    if (inPipNow && !latestIsAppLocked) {
+                        resumePlayerCodecsIfNeeded()
+                    }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    isActivityStarted = true
                     isLifecycleActive = true
                     if (!latestIsAppLocked) {
                         resumePlayerCodecsIfNeeded()
@@ -1660,8 +1669,12 @@ fun HomeFeedScreen(
                         val chooser = Intent.createChooser(sendIntent, "Share Drama").apply {
                             if (liveActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
+                        com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                         runCatching { launchCtx.startActivity(chooser) }
-                            .onFailure { viewModel.showToast("No share app available") }
+                            .onFailure {
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                viewModel.showToast("No share app available")
+                            }
                     },
                     uiState = uiState,
                     viewModel = viewModel,

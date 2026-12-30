@@ -282,4 +282,74 @@ class AuditRegressionTests {
         assertEquals(com.aurastream.app.data.AuraApiClient.DEFAULT_BASE, com.aurastream.app.data.AuraApiClient.currentBase)
         assertNull(com.aurastream.app.data.AuraApiClient.lastNetworkError)
     }
+
+    @Test
+    fun v315Audit_updateVaultStateAtomicDoesNotRevertMirrorOrResetBase() {
+        val prefs = AuraPlatformFeatureTests.InMemorySharedPreferences()
+        val repo = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = prefs,
+            mediaDirOverride = null,
+            accountKey = "v315_mirror"
+        )
+        repo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                customBaseLineUrl = "https://saved-primary.example.com"
+            )
+        )
+        val prevBase = com.aurastream.app.data.AuraApiClient.currentBase
+        try {
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = "https://failed-over.example.com"
+            val updated = repo.updateVaultStateAtomic { cur ->
+                cur.copy(ccEnabled = !cur.ccEnabled)
+            }
+            assertEquals("https://saved-primary.example.com", updated.customBaseLineUrl)
+            assertEquals(
+                "https://failed-over.example.com",
+                com.aurastream.app.data.AuraApiClient.currentBase
+            )
+        } finally {
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = prevBase
+        }
+    }
+
+    @Test
+    fun v315Audit_extXMapByterangeBeforeUriStripsLeadingComma() {
+        val byteRangeAttrRegex = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val raw = """#EXT-X-MAP:BYTERANGE="720@0",URI="init.mp4""""
+        val uriMatch = Regex("""URI=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(raw)!!
+        val cleaned = raw
+            .replace(uriMatch.value, """URI="init_0.mp4"""")
+            .replace(byteRangeAttrRegex, "")
+            .replace(Regex("""#EXT-X-MAP:\s*,""", RegexOption.IGNORE_CASE), "#EXT-X-MAP:")
+        assertEquals("""#EXT-X-MAP:URI="init_0.mp4"""", cleaned)
+    }
+
+    @Test
+    fun v315Audit_defaultCcPosYMatchesPortraitWysiwygAndSchemaV4() {
+        assertEquals(0.68f, com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, 0.0001f)
+        assertEquals(4, com.aurastream.app.data.VoiceSubtitleEngine.CURRENT_CC_CACHE_SCHEMA_VERSION)
+    }
+
+    @Test
+    fun v315Audit_formatWebVttPreservesVerifiedV2Header() {
+        val cues = listOf(
+            com.aurastream.app.data.SubtitleCue(
+                startMs = 1_000L,
+                endMs = 2_500L,
+                text = "Hello world."
+            )
+        )
+        val vtt = com.aurastream.app.data.VoiceSubtitleEngine.formatWebVtt(
+            detectedLanguage = "Mandarin",
+            cues = cues,
+            sourceNote = com.aurastream.app.data.VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED,
+            verifiedV2 = true
+        )
+        assertTrue(vtt.contains("NOTE EngineVersion: 4"))
+        assertTrue(vtt.contains("NOTE VerifiedV2: 1"))
+        val (_, parsed) = com.aurastream.app.data.VoiceSubtitleEngine.parseLocalCachedWebVtt(vtt)
+        assertEquals(1, parsed.size)
+        assertEquals("Hello world.", parsed[0].text)
+    }
 }

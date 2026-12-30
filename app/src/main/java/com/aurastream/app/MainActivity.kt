@@ -350,13 +350,23 @@ fun AuraStreamRoot() {
         currentLocal != null -> {
             key(currentLocal.accountKey) {
                 val latestLocal by rememberUpdatedState(currentLocal)
+                val appContext = context.applicationContext
+                val parentOwner = LocalViewModelStoreOwner.current
                 val sessionStore = remember(currentLocal.accountKey) { ViewModelStore() }
                 DisposableEffect(currentLocal.accountKey) {
                     onDispose { sessionStore.clear() }
                 }
-                val sessionOwner = remember(sessionStore) {
-                    object : ViewModelStoreOwner {
+                val sessionOwner = remember(sessionStore, parentOwner) {
+                    object : ViewModelStoreOwner, androidx.lifecycle.HasDefaultViewModelProviderFactory {
                         override val viewModelStore: ViewModelStore = sessionStore
+                        override val defaultViewModelProviderFactory: androidx.lifecycle.ViewModelProvider.Factory
+                            get() = (parentOwner as? androidx.lifecycle.HasDefaultViewModelProviderFactory)
+                                ?.defaultViewModelProviderFactory
+                                ?: androidx.lifecycle.ViewModelProvider.NewInstanceFactory()
+                        override val defaultViewModelCreationExtras: androidx.lifecycle.viewmodel.CreationExtras
+                            get() = (parentOwner as? androidx.lifecycle.HasDefaultViewModelProviderFactory)
+                                ?.defaultViewModelCreationExtras
+                                ?: androidx.lifecycle.viewmodel.CreationExtras.Empty
                     }
                 }
                 CompositionLocalProvider(LocalViewModelStoreOwner provides sessionOwner) {
@@ -364,9 +374,6 @@ fun AuraStreamRoot() {
                         key = currentLocal.accountKey,
                         factory = viewModelFactory {
                             initializer {
-                                val app = checkNotNull(this[APPLICATION_KEY]) {
-                                    "APPLICATION_KEY missing from CreationExtras"
-                                }
                                 val activeFirebaseUid = if (latestLocal.mode == AuthMode.GOOGLE) {
                                     runCatching { FirebaseAuth.getInstance().currentUser }
                                         .getOrNull()
@@ -378,7 +385,7 @@ fun AuraStreamRoot() {
                                 }
                                 AuraViewModel(
                                     repository = AuraRepository(
-                                        app.applicationContext,
+                                        appContext,
                                         accountKey = latestLocal.accountKey
                                     ),
                                     authMode = latestLocal.mode,
@@ -600,9 +607,7 @@ fun AuraStreamApp(
                     viewModel.onAppEnteringBackground(isInPipMode = pipActiveNow)
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    if (hostActivity?.isInPictureInPictureMode != true && AuraAdsManager.isInPipModeFlow.value) {
-                        AuraAdsManager.setPipModeState(false)
-                    }
+                    AuraAdsManager.setPipModeState(false)
                     // ON_STOP only fires once the activity is completely off-screen (including after dismissing PiP).
                     // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab, auth sheet, or Custom Tab key setup.
                     if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !ExternalKeySetupTracker.isFlowActive()) {
@@ -611,12 +616,16 @@ fun AuraStreamApp(
                     }
                 }
                 Lifecycle.Event.ON_START -> {
+                    val pipResumingNow = hostActivity?.isInPictureInPictureMode == true
+                    if (pipResumingNow) {
+                        AuraAdsManager.setPipModeState(true)
+                    }
                     viewModel.onAppReturnedToForeground()
                     val returnedFromExternalKeySetup = ExternalKeySetupTracker.consumeIfActive()
                     val lockedNow = if (!latestIsExternalAuthActive &&
                         !AuraAdsManager.isExternalAdLaunchActive &&
                         !returnedFromExternalKeySetup &&
-                        appLockManager.shouldLockOnForegroundResume(isInPip = pipActiveNow)
+                        appLockManager.shouldLockOnForegroundResume(isInPip = pipResumingNow)
                     ) {
                         isAppLocked = true
                         lockSessionNonce++
@@ -624,7 +633,7 @@ fun AuraStreamApp(
                     } else {
                         latestIsAppLocked
                     }
-                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipActiveNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !returnedFromExternalKeySetup) {
+                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipResumingNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !returnedFromExternalKeySetup) {
                         AuraAdsManager.onAppForegroundResume(
                             activity = hostActivity,
                             isAppLocked = false
@@ -765,15 +774,12 @@ fun AuraStreamApp(
         ) {
             val externalOverlayActive = isExternalAuthActive || isGoogleSignInActive || isExternalAdLaunchActive
             hostActivity?.isExternalAuthOrSignInActive = isExternalAuthActive || isGoogleSignInActive
-            hostActivity?.syncPipParams(
-                (isOverVideo || activeForcedAd != null) &&
-                    uiState.pictureInPictureEnabled &&
-                    !isAppLocked &&
-                    !isMandatoryPublicApiKeyGate &&
-                    !uiState.showApiKeyOnboardingSheet &&
-                    !isOverlaySheetOpen &&
-                    !externalOverlayActive
-            )
+            val canPipNow = uiState.pictureInPictureEnabled &&
+                !isAppLocked &&
+                !isMandatoryPublicApiKeyGate &&
+                !externalOverlayActive &&
+                (activeForcedAd != null || (isOverVideo && !uiState.showApiKeyOnboardingSheet && !isOverlaySheetOpen))
+            hostActivity?.syncPipParams(canPipNow)
         }
         DisposableEffect(hostActivity) {
             onDispose {

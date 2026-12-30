@@ -35,6 +35,7 @@ internal fun installPlatformAppCheckProvider(
         }
     }.getOrDefault("").trim()
     if (siteKey.isEmpty()) {
+        recordAppCheckInitError("Missing recaptcha_site_key")
         Log.e(TAG, "recaptcha_site_key resource string is missing or blank.")
         return false
     }

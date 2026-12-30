@@ -2073,9 +2073,15 @@ internal fun MoreControlsSheet(
                     }
                     Surface(
                         onClick = {
-                            subtitleImportLauncher.launch(
-                                arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")
-                            )
+                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                            runCatching {
+                                subtitleImportLauncher.launch(
+                                    arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")
+                                )
+                            }.onFailure {
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                viewModel.showToast("No file picker available on this device")
+                            }
                         },
                         shape = RoundedCornerShape(12.dp),
                         color = auraColors.surface2,

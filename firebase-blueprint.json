@@ -8,7 +8,7 @@
         "uid": { "type": "string", "description": "Firebase Auth UID of the owner." },
         "email": { "type": "string", "description": "User email address." },
         "displayName": { "type": "string", "description": "User display name." },
-        "routingMode": { "type": "string", "enum": ["AUTO", "API_KEYS_FIRST", "FIREBASE_FIRST"] },
+        "routingMode": { "type": "string", "enum": ["AUTO", "CLOUDFLARE_FIRST", "API_KEYS_FIRST", "FIREBASE_FIRST"] },
         "ccEnabled": { "type": "boolean" },
         "ccTextSize": { "type": "string", "enum": ["SMALL", "MEDIUM", "LARGE"] },
         "ccStyle": { "type": "string", "enum": ["STUDIO", "CINEMA", "HIGH_CONTRAST"] },

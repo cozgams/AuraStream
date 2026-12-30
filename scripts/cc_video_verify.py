@@ -35,7 +35,7 @@ from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: E402
 import numpy as np  # noqa: E402
 
 TIME_RE = re.compile(
-    r"^(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})\.(\d{3})"
+    r"^(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})"
 )
 VTT_NAME_RE = re.compile(r"(?:.*/)?(\d+)_ep(\d+)_en\.vtt$")
 VTT_ALT_RE = re.compile(r"(?:.*/)?(\d+_\d+)\.vtt$")
@@ -62,8 +62,8 @@ VAD_OPTS = VadOptions(
 DILATE_KERNEL_31 = np.ones(31, dtype=np.float32)
 
 
-def _to_sec(h: str, m: str, s: str, ms: str) -> float:
-    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+def _to_sec(h: Optional[str], m: str, s: str, ms: str) -> float:
+    return int(h or 0) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
 
 
 def parse_vtt_metrics(vtt_text: str) -> Tuple[str, List[Tuple[float, float, str]], int, float, float, float]:

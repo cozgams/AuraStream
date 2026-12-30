@@ -119,6 +119,7 @@ jobs:
               --compute-type int8 \
               --shard-index "$SHARD_IDX" \
               --shard-count "$INPUT_SHARD_TOTAL" \
+              --limit "$INPUT_MAX_EPISODES" \
               --max-minutes "$INPUT_MAX_MINUTES" \
               --flush-every 10 \
               --upload-r2 \

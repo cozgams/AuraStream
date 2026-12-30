@@ -226,7 +226,7 @@ fun InteractiveSubtitleOverlay(
         }
 
         val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
-        val effectiveDefaultPosY = if (isPortraitWithMetadata) latestDefaultPosY.coerceAtMost(0.68f) else latestDefaultPosY
+        val effectiveDefaultPosY = latestDefaultPosY
         val latestEffectiveDefaultPosY by rememberUpdatedState(effectiveDefaultPosY)
 
         // Whisper-thin magnetic snap guides visible strictly while dragging or pinching
@@ -252,12 +252,11 @@ fun InteractiveSubtitleOverlay(
         }
 
         if (!effectiveCaptionText.isNullOrBlank()) {
-            val isAtDefaultY = !isTransforming && abs(displayY - latestDefaultPosY) < 0.002f
             val resolvedX = if (isStatusOnly && !isTransforming && !cleanViewMode) 0.44f else displayX
-            val resolvedY = when {
-                isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f -> 0.60f
-                !isStatusOnly && isPortraitWithMetadata && isAtDefaultY -> effectiveDefaultPosY
-                else -> displayY
+            val resolvedY = if (isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f) {
+                0.60f
+            } else {
+                displayY
             }
             val latestResolvedY by rememberUpdatedState(resolvedY)
             val currentAlignment = BiasAlignment(

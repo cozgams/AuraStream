@@ -27,7 +27,8 @@ private var lastAppCheckError: String? = null
  */
 fun configureAppCheck(context: Context, intent: Intent?) {
     val appCtx = context.applicationContext ?: context
-    val hasExplicitDebugToken = !intent?.getStringExtra(DEBUG_TOKEN_EXTRA).isNullOrEmpty()
+    val hasExplicitDebugToken = com.aurastream.app.BuildConfig.DEBUG &&
+        !intent?.getStringExtra(DEBUG_TOKEN_EXTRA).isNullOrEmpty()
     if (appCheckInstalled.get() && !hasExplicitDebugToken) {
         return
     }

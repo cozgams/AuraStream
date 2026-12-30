@@ -380,7 +380,10 @@ class AuraRepository internal constructor(
         }.getOrDefault(WifiLinkMetrics(turboLockHeld = turboLockHeld))
     }
 
-    fun loadVaultState(verifyOfflineFiles: Boolean = true): PersistedVaultState = synchronized(vaultProcessLock) {
+    fun loadVaultState(
+        verifyOfflineFiles: Boolean = true,
+        applyApiConfig: Boolean = true
+    ): PersistedVaultState = synchronized(vaultProcessLock) {
         val scopedRaw = prefs.getString(scopedKey, null)
         val backupRaw = prefs.getString(backupKey, null)
         val migratingLegacy = scopedRaw.isNullOrBlank() && backupRaw.isNullOrBlank() && scopedKey != "vault_json_v3"
@@ -394,16 +397,6 @@ class AuraRepository internal constructor(
         for ((raw, recoveredFromBackup) in candidates) {
             try {
                 val parsed = json.decodeFromString<PersistedVaultState>(raw)
-                api.preferHevc = parsed.preferHevc
-                api.strictSecurity = parsed.strictSecurity
-                api.autoLineFailover = parsed.autoLine
-                if (api.wifiTurboMode != parsed.wifiTurboMode) {
-                    api.setWifiTurboEnabled(parsed.wifiTurboMode)
-                }
-                val loadedProxyMode = runCatching { ProxyMode.valueOf(parsed.proxyMode) }.getOrDefault(ProxyMode.SYSTEM)
-                if (api.proxyMode != loadedProxyMode || api.customProxyUrl != parsed.customProxyUrl.trim()) {
-                    api.setProxyConfig(loadedProxyMode, parsed.customProxyUrl)
-                }
                 val decodedBase = AuraSecurityGuard.decodeNodeAliasFromStorage(parsed.customBaseLineUrl).trim()
                 val targetBase = if (decodedBase.startsWith("https://", ignoreCase = true) ||
                     decodedBase.startsWith("http://", ignoreCase = true)
@@ -412,8 +405,20 @@ class AuraRepository internal constructor(
                 } else {
                     AuraApiClient.DEFAULT_BASE_URL
                 }
-                if (api.currentBase != targetBase) {
-                    api.baseLineUrl = targetBase
+                if (applyApiConfig) {
+                    api.preferHevc = parsed.preferHevc
+                    api.strictSecurity = parsed.strictSecurity
+                    api.autoLineFailover = parsed.autoLine
+                    if (api.wifiTurboMode != parsed.wifiTurboMode) {
+                        api.setWifiTurboEnabled(parsed.wifiTurboMode)
+                    }
+                    val loadedProxyMode = runCatching { ProxyMode.valueOf(parsed.proxyMode) }.getOrDefault(ProxyMode.SYSTEM)
+                    if (api.proxyMode != loadedProxyMode || api.customProxyUrl != parsed.customProxyUrl.trim()) {
+                        api.setProxyConfig(loadedProxyMode, parsed.customProxyUrl)
+                    }
+                    if (api.currentBase != targetBase) {
+                        api.baseLineUrl = targetBase
+                    }
                 }
                 val validOffline = if (verifyOfflineFiles) {
                     parsed.offlineEpisodes.filter { ep ->
@@ -492,7 +497,7 @@ class AuraRepository internal constructor(
         commitNow: Boolean = false,
         transform: (PersistedVaultState) -> PersistedVaultState
     ): PersistedVaultState = synchronized(vaultProcessLock) {
-        val current = loadVaultState(verifyOfflineFiles = verifyOfflineFiles)
+        val current = loadVaultState(verifyOfflineFiles = verifyOfflineFiles, applyApiConfig = false)
         val updated = transform(current)
         if (updated != current) {
             saveVaultState(updated, commitNow = commitNow)
@@ -510,7 +515,7 @@ class AuraRepository internal constructor(
         ).firstNotNullOfOrNull { raw ->
             runCatching { json.decodeFromString<PersistedVaultState>(raw) }.getOrNull()
         } ?: return null
-        val target = loadVaultState()
+        val target = loadVaultState(applyApiConfig = false)
         val mergedHistory = (target.history + source.history)
             .sortedByDescending { it.at }
             .distinctBy { it.id }

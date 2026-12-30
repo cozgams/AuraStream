@@ -117,6 +117,8 @@ def shift_and_clamp_cues(
     out: List[Tuple[int, int, str]] = []
     prev_end = 0
     for st, en, txt in cues:
+        if en + shift_ms <= 40:
+            continue
         n_st = max(0, st + shift_ms)
         n_en = min(dur_ms, en + shift_ms)
         if n_st < prev_end:
@@ -152,6 +154,12 @@ def vtt_passes_content_audit(doc_id: str, vtt_text: str) -> Tuple[bool, str]:
         return False, f"halluc:{r['halluc_cues']}"
     if r["cjk_cues"] > 0 or r["non_latin_cues"] > 0:
         return False, f"foreign:cjk={r['cjk_cues']},nl={r['non_latin_cues']}"
+    if r["intra_repeat_cues"] > 0:
+        return False, f"intra_repeat:{r['intra_repeat_cues']}"
+    if r["mega_cues"] > 0:
+        return False, f"mega_cues:{r['mega_cues']}"
+    if r["max_consec_repeat"] >= 4:
+        return False, f"consec_repeat:{r['max_consec_repeat']}"
     if r["cleaned_cues"] <= 0:
         return False, "empty_after_clean"
     return True, "ok"
@@ -209,25 +217,47 @@ def flush_r2_updates(
     pending_batch: List[dict],
     series_updates: Dict[int, Dict[str, str]],
     new_ids: Set[str],
-) -> None:
+) -> Tuple[Set[str], Set[str]]:
     if not pending_batch:
-        return
-    # Copy metadata before upload_vtt_batch_tolerant clears pending_batch
+        return set(), set()
+    all_ids = {x["docId"] for x in pending_batch if x.get("docId")}
     res = cbg.upload_vtt_batch_tolerant(admin_base, token, pending_batch, worker_id)
     print(f"[R2_BATCH] {res}")
+    uploaded_ok: Set[str] = set(res.get("uploaded_ids") or [])
+    failed_ids: Set[str] = set(res.get("failed_ids") or (all_ids - uploaded_ok))
+
+    def _post_with_retry(url: str, payload: dict) -> dict:
+        body = json.dumps(payload).encode("utf-8")
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                return cbg.http_json(
+                    url,
+                    method="POST",
+                    body=body,
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                    timeout=60,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+        raise last_exc if last_exc is not None else RuntimeError(f"POST failed: {url}")
 
     ok_manifest_map: Dict[str, List[int]] = defaultdict(list)
     ok_new_ids: List[str] = []
     for vid in sorted(series_updates.keys()):
-        ep_map = series_updates[vid]
+        ep_map = {
+            ep_s: vtt_txt
+            for ep_s, vtt_txt in series_updates[vid].items()
+            if f"{vid}_{ep_s}" in uploaded_ok
+        }
+        if not ep_map:
+            continue
         try:
-            body = json.dumps({"v": 2, "videoId": vid, "engineVersion": 3, "episodes": ep_map}).encode("utf-8")
-            resp = cbg.http_json(
+            resp = _post_with_retry(
                 f"{admin_base}/admin/cc-series/{vid}",
-                method="POST",
-                body=body,
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                timeout=60,
+                {"v": 2, "videoId": vid, "engineVersion": 3, "episodes": ep_map},
             )
             if resp.get("ok"):
                 for ep_s in ep_map.keys():
@@ -243,19 +273,13 @@ def flush_r2_updates(
     if ok_new_ids:
         now_iso = _now_iso()
         try:
-            cbg.http_json(
+            _post_with_retry(
                 f"{admin_base}/admin/cc-manifest",
-                method="POST",
-                body=json.dumps({"v": 2, "series": {k: sorted(set(v)) for k, v in ok_manifest_map.items()}}).encode("utf-8"),
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                timeout=60,
+                {"v": 2, "series": {k: sorted(set(v)) for k, v in ok_manifest_map.items()}},
             )
-            cbg.http_json(
+            _post_with_retry(
                 f"{admin_base}/admin/cc-index",
-                method="POST",
-                body=json.dumps({"updatedAt": now_iso, "ids": sorted(set(ok_new_ids))}).encode("utf-8"),
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                timeout=60,
+                {"updatedAt": now_iso, "ids": sorted(set(ok_new_ids))},
             )
             print(f"[R2_META] additive synced new_ids={len(ok_new_ids)}")
         except Exception as exc:
@@ -263,6 +287,7 @@ def flush_r2_updates(
 
     series_updates.clear()
     new_ids.clear()
+    return uploaded_ok, failed_ids
 
 
 def run_apply_sync_fixes(args: argparse.Namespace, token: str) -> int:
@@ -517,7 +542,7 @@ def load_done_ids(out_jsonl: Path) -> Set[str]:
             continue
         try:
             obj = json.loads(s)
-            if isinstance(obj.get("doc_id"), str):
+            if isinstance(obj.get("doc_id"), str) and obj.get("action") not in {"ERROR", "STREAM_ERROR", "UPLOAD_FAILED"}:
                 done.add(obj["doc_id"])
         except json.JSONDecodeError:
             continue
@@ -530,10 +555,6 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
         print(f"[ERR] --targets-json not found: {targets_path}", file=sys.stderr)
         return 2
     all_targets = json.loads(targets_path.read_text(encoding="utf-8"))
-    if args.mode_filter != "all":
-        all_targets = [
-            t for t in all_targets if str(t.get("mode") or "regen") == args.mode_filter
-        ]
     if args.episode_ids_file.strip():
         wanted = {
             ln.strip().split()[0]
@@ -542,8 +563,13 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
         }
         all_targets = [t for t in all_targets if t["doc_id"] in wanted]
         missing_w = wanted - {t["doc_id"] for t in all_targets}
-        for d in sorted(missing_w):
-            all_targets.append({"doc_id": d, "mode": "regen", "old_flags": []})
+        if args.mode_filter in ("all", "regen"):
+            for d in sorted(missing_w):
+                all_targets.append({"doc_id": d, "mode": "regen", "old_flags": []})
+    if args.mode_filter != "all":
+        all_targets = [
+            t for t in all_targets if str(t.get("mode") or "regen") == args.mode_filter
+        ]
 
     shard_targets = [t for i, t in enumerate(all_targets) if i % args.shard_count == args.shard_index]
     out_jsonl = Path(args.out_jsonl)
@@ -593,157 +619,182 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
             pass
 
     pending_batch: List[dict] = []
+    pending_logs: Dict[str, dict] = {}
     series_updates: Dict[int, Dict[str, str]] = defaultdict(dict)
     new_ids_pending: Set[str] = set()
     counts: Dict[str, int] = defaultdict(int)
     t_start = time.time()
 
     with out_jsonl.open("a", encoding="utf-8") as log_fp:
-        for idx, item in enumerate(todo, start=1):
-            if stop_event.is_set():
-                break
-            if args.max_minutes > 0 and (time.time() - t_start) >= args.max_minutes * 60:
-                print(
-                    f"[TIMEOUT] Reached max_minutes={args.max_minutes}; flushing pending R2 updates."
-                )
-                break
-            doc_id = item["doc_id"]
-            mode = str(item.get("mode") or "regen")
-            t0 = time.time()
-            claimed = False
-            try:
-                old_vtt = ""
-                if not args.force:
-                    old_vtt = fetch_live_r2_vtt(public_base, doc_id)
-                    if VERIFIED_TAG in old_vtt:
-                        rec_log = {"doc_id": doc_id, "action": "ALREADY_VERIFIED_V2", "elapsed_sec": round(time.time() - t0, 2)}
-                        log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
-                        log_fp.flush()
-                        counts["ALREADY_VERIFIED_V2"] += 1
-                        continue
-                elif mode == "regen":
-                    old_vtt = fetch_live_r2_vtt(public_base, doc_id)
-
-                if args.upload_r2 and not args.no_claim_r2 and mode == "new":
-                    ok_claim, claim_reason = cbg.claim_r2_episode(admin_base, token, doc_id, worker_id)
-                    if not ok_claim:
-                        counts["ALREADY_EXISTS" if claim_reason == "exists" else "LEASE_BUSY"] += 1
-                        continue
-                    claimed = True
-
-                audio, err = extract_episode_audio(base, doc_id)
-                if audio is None:
-                    counts["STREAM_ERROR"] += 1
-                    log_fp.write(json.dumps({"doc_id": doc_id, "action": "STREAM_ERROR", "err": err, "elapsed_sec": round(time.time() - t0, 2)}) + "\n")
-                    log_fp.flush()
-                    print(f"[ERR] {doc_id}: {err}")
-                    continue
-
-                old_rec = None
-                old_score = -9999.0
-                if mode == "regen" and old_vtt:
-                    old_rec = ccv.compute_alignment_record(doc_id, old_vtt, audio, vad_lock)
-                    old_score = quality_score(old_rec)
-                    if old_rec["status"] == "PASS" and not args.force:
-                        counts["ALREADY_PASS"] += 1
-                        rec_log = {
-                            "doc_id": doc_id,
-                            "action": "ALREADY_PASS",
-                            "old_cov": old_rec["speech_cov"],
-                            "old_uncov": old_rec["uncov_speech_sec"],
-                            "old_status": old_rec["status"],
-                            "elapsed_sec": round(time.time() - t0, 2),
-                        }
-                        log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
-                        log_fp.flush()
-                        continue
-
-                lang_name, new_vtt, new_rec, new_cue_count = transcribe_pass1_and_gapfill(
-                    model, doc_id, audio, vad_lock, whisper_task="translate"
-                )
-                new_score = quality_score(new_rec) if new_cue_count > 0 else -9999.0
-
-                accept = False
-                action = "KEPT_EXISTING"
-                audit_reason = "ok"
-
-                if new_cue_count <= 0:
-                    action = "CONFIRMED_EMPTY" if mode == "new" else "KEPT_EXISTING_EMPTY_NEW"
+        def _flush_and_log() -> None:
+            if not pending_batch:
+                return
+            uploaded_ok, failed_ids = flush_r2_updates(
+                admin_base, token, worker_id, pending_batch, series_updates, new_ids_pending
+            )
+            for did, rec_l in list(pending_logs.items()):
+                if did in uploaded_ok:
+                    counts[rec_l["action"]] += 1
+                    log_fp.write(json.dumps(rec_l, ensure_ascii=False) + "\n")
                 else:
-                    audit_ok, audit_reason = vtt_passes_content_audit(doc_id, new_vtt)
-                    if not audit_ok:
-                        action = f"REJECT_AUDIT"
-                    elif len(new_vtt.encode("utf-8")) > cbg.MAX_VTT_BYTES:
-                        action = "REJECT_SIZE"
-                    elif mode == "new" or not old_rec:
-                        accept = True
-                        action = "UPLOADED_NEW"
-                    else:
-                        old_flags = set(old_rec.get("flags") or [])
-                        new_flags = set(new_rec.get("flags") or [])
-                        old_sev = len(old_flags & ccv.SEVERE_FLAGS)
-                        new_sev = len(new_flags & ccv.SEVERE_FLAGS)
-                        if (
-                            new_score > old_score + 1.0
-                            or float(new_rec.get("speech_cov", 0.0)) > float(old_rec.get("speech_cov", 0.0)) + 0.02
-                            or new_sev < old_sev
-                            or "WRONG_LANG_TAG" in old_flags
-                            or "DURATION_OVERFLOW_SEVERE" in old_flags
-                        ):
-                            accept = True
-                            action = "IMPROVED"
-                        else:
-                            action = "KEPT_EXISTING"
+                    counts["UPLOAD_FAILED"] += 1
+                    log_fp.write(json.dumps({"doc_id": did, "action": "UPLOAD_FAILED"}) + "\n")
+            pending_logs.clear()
+            log_fp.flush()
 
-                if accept:
-                    if args.upload_r2:
+        try:
+            for idx, item in enumerate(todo, start=1):
+                if stop_event.is_set():
+                    break
+                if args.max_minutes > 0 and (time.time() - t_start) >= args.max_minutes * 60:
+                    print(
+                        f"[TIMEOUT] Reached max_minutes={args.max_minutes}; flushing pending R2 updates."
+                    )
+                    break
+                doc_id = item["doc_id"]
+                mode = str(item.get("mode") or "regen")
+                t0 = time.time()
+                claimed = False
+                try:
+                    old_vtt = ""
+                    if not args.force:
+                        old_vtt = fetch_live_r2_vtt(public_base, doc_id)
+                        if VERIFIED_TAG in old_vtt:
+                            rec_log = {"doc_id": doc_id, "action": "ALREADY_VERIFIED_V2", "elapsed_sec": round(time.time() - t0, 2)}
+                            log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
+                            log_fp.flush()
+                            counts["ALREADY_VERIFIED_V2"] += 1
+                            continue
+                    elif mode == "regen":
+                        old_vtt = fetch_live_r2_vtt(public_base, doc_id)
+
+                    if args.upload_r2 and not args.no_claim_r2 and mode == "new":
+                        ok_claim, claim_reason = cbg.claim_r2_episode(admin_base, token, doc_id, worker_id)
+                        if not ok_claim:
+                            counts["ALREADY_EXISTS" if claim_reason == "exists" else "LEASE_BUSY"] += 1
+                            continue
+                        claimed = True
+
+                    audio, err = extract_episode_audio(base, doc_id)
+                    if audio is None:
+                        counts["STREAM_ERROR"] += 1
+                        log_fp.write(json.dumps({"doc_id": doc_id, "action": "STREAM_ERROR", "err": err, "elapsed_sec": round(time.time() - t0, 2)}) + "\n")
+                        log_fp.flush()
+                        print(f"[ERR] {doc_id}: {err}")
+                        continue
+
+                    old_rec = None
+                    old_score = -9999.0
+                    if mode == "regen" and old_vtt:
+                        old_rec = ccv.compute_alignment_record(doc_id, old_vtt, audio, vad_lock)
+                        old_score = quality_score(old_rec)
+                        if old_rec["status"] == "PASS" and not args.force:
+                            counts["ALREADY_PASS"] += 1
+                            rec_log = {
+                                "doc_id": doc_id,
+                                "action": "ALREADY_PASS",
+                                "old_cov": old_rec["speech_cov"],
+                                "old_uncov": old_rec["uncov_speech_sec"],
+                                "old_status": old_rec["status"],
+                                "elapsed_sec": round(time.time() - t0, 2),
+                            }
+                            log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
+                            log_fp.flush()
+                            continue
+
+                    lang_name, new_vtt, new_rec, new_cue_count = transcribe_pass1_and_gapfill(
+                        model, doc_id, audio, vad_lock, whisper_task="translate"
+                    )
+                    new_score = quality_score(new_rec) if new_cue_count > 0 else -9999.0
+
+                    accept = False
+                    action = "KEPT_EXISTING"
+                    audit_reason = "ok"
+
+                    if new_cue_count <= 0:
+                        action = "CONFIRMED_EMPTY" if mode == "new" else "KEPT_EXISTING_EMPTY_NEW"
+                    else:
+                        audit_ok, audit_reason = vtt_passes_content_audit(doc_id, new_vtt)
+                        if not audit_ok:
+                            action = f"REJECT_AUDIT"
+                        elif len(new_vtt.encode("utf-8")) > cbg.MAX_VTT_BYTES:
+                            action = "REJECT_SIZE"
+                        elif mode == "new" or not old_rec:
+                            accept = True
+                            action = "UPLOADED_NEW"
+                        else:
+                            old_flags = set(old_rec.get("flags") or [])
+                            new_flags = set(new_rec.get("flags") or [])
+                            old_sev = len(old_flags & ccv.SEVERE_FLAGS)
+                            new_sev = len(new_flags & ccv.SEVERE_FLAGS)
+                            if (
+                                new_score > old_score + 1.0
+                                or float(new_rec.get("speech_cov", 0.0)) > float(old_rec.get("speech_cov", 0.0)) + 0.02
+                                or new_sev < old_sev
+                                or ("WRONG_LANG_TAG" in old_flags and "WRONG_LANG_TAG" not in new_flags and new_sev <= old_sev)
+                                or ("DURATION_OVERFLOW_SEVERE" in old_flags and "DURATION_OVERFLOW_SEVERE" not in new_flags and new_sev <= old_sev)
+                            ):
+                                accept = True
+                                action = "IMPROVED"
+                            else:
+                                action = "KEPT_EXISTING"
+
+                    rec_log = {
+                        "doc_id": doc_id,
+                        "mode": mode,
+                        "action": action,
+                        "audit": audit_reason,
+                        "lang": lang_name,
+                        "old_cov": old_rec.get("speech_cov") if old_rec else None,
+                        "new_cov": new_rec.get("speech_cov"),
+                        "old_uncov": old_rec.get("uncov_speech_sec") if old_rec else None,
+                        "new_uncov": new_rec.get("uncov_speech_sec"),
+                        "old_status": old_rec.get("status") if old_rec else None,
+                        "new_status": new_rec.get("status"),
+                        "old_cues": old_rec.get("vtt_cues") if old_rec else 0,
+                        "new_cues": new_cue_count,
+                        "elapsed_sec": round(time.time() - t0, 2),
+                    }
+                    if accept and args.upload_r2:
                         vid_s, ep_s = doc_id.split("_", 1)
                         pending_batch.append({"docId": doc_id, "vtt": new_vtt, "claimedHere": claimed})
+                        pending_logs[doc_id] = rec_log
                         series_updates[int(vid_s)][ep_s] = new_vtt
-                        if mode == "new":
+                        if mode == "new" or not old_rec:
                             new_ids_pending.add(doc_id)
-                        claimed = False  # upload_vtt_batch_tolerant releases on upload
+                        claimed = False  # upload_vtt_batch_tolerant releases on upload/failure
                         if len(pending_batch) >= args.flush_every:
-                            flush_r2_updates(admin_base, token, worker_id, pending_batch, series_updates, new_ids_pending)
-                counts[action] += 1
+                            _flush_and_log()
+                    else:
+                        counts[action] += 1
+                        log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
+                        log_fp.flush()
+                    print(
+                        f"[IMP] {idx}/{len(todo)} {doc_id} {action} "
+                        f"cov:{rec_log['old_cov']}->{rec_log['new_cov']} "
+                        f"uncov:{rec_log['old_uncov']}->{rec_log['new_uncov']} "
+                        f"cues:{rec_log['old_cues']}->{rec_log['new_cues']} "
+                        f"status:{rec_log['old_status']}->{rec_log['new_status']} "
+                        f"t={rec_log['elapsed_sec']}s"
+                    )
+                except Exception as exc:
+                    counts["ERROR"] += 1
+                    print(f"[ERR] {doc_id}: {type(exc).__name__}: {exc}")
+                    log_fp.write(json.dumps({"doc_id": doc_id, "action": "ERROR", "err": str(exc)[:180]}) + "\n")
+                    log_fp.flush()
+                finally:
+                    if claimed and args.upload_r2:
+                        cbg.release_r2_episode(admin_base, token, doc_id, worker_id)
 
-                rec_log = {
-                    "doc_id": doc_id,
-                    "mode": mode,
-                    "action": action,
-                    "audit": audit_reason,
-                    "lang": lang_name,
-                    "old_cov": old_rec.get("speech_cov") if old_rec else None,
-                    "new_cov": new_rec.get("speech_cov"),
-                    "old_uncov": old_rec.get("uncov_speech_sec") if old_rec else None,
-                    "new_uncov": new_rec.get("uncov_speech_sec"),
-                    "old_status": old_rec.get("status") if old_rec else None,
-                    "new_status": new_rec.get("status"),
-                    "old_cues": old_rec.get("vtt_cues") if old_rec else 0,
-                    "new_cues": new_cue_count,
-                    "elapsed_sec": round(time.time() - t0, 2),
-                }
-                log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
-                log_fp.flush()
-                print(
-                    f"[IMP] {idx}/{len(todo)} {doc_id} {action} "
-                    f"cov:{rec_log['old_cov']}->{rec_log['new_cov']} "
-                    f"uncov:{rec_log['old_uncov']}->{rec_log['new_uncov']} "
-                    f"cues:{rec_log['old_cues']}->{rec_log['new_cues']} "
-                    f"status:{rec_log['old_status']}->{rec_log['new_status']} "
-                    f"t={rec_log['elapsed_sec']}s"
-                )
-            except Exception as exc:
-                counts["ERROR"] += 1
-                print(f"[ERR] {doc_id}: {type(exc).__name__}: {exc}")
-                log_fp.write(json.dumps({"doc_id": doc_id, "action": "ERROR", "err": str(exc)[:180]}) + "\n")
-                log_fp.flush()
-            finally:
-                if claimed and args.upload_r2:
-                    cbg.release_r2_episode(admin_base, token, doc_id, worker_id)
-
-    if args.upload_r2 and pending_batch:
-        flush_r2_updates(admin_base, token, worker_id, pending_batch, series_updates, new_ids_pending)
+        except BaseException:
+            if args.upload_r2 and pending_batch:
+                try:
+                    _flush_and_log()
+                except Exception:
+                    pass
+            raise
+        if args.upload_r2 and pending_batch:
+            _flush_and_log()
 
     print(f"[DONE] elapsed={time.time()-t_start:.1f}s counts={dict(counts)}")
     return 0

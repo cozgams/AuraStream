@@ -657,7 +657,7 @@ def launch_studio(
         if not re.match(r"^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$", doc_id):
             inspect_out.value = "<div style='color:#F87171;font-family:monospace;font-size:12px;'>Enter format videoId_epNum (e.g. 2833_1).</div>"
             return
-        vtt = _http_get_text(f"{PUBLIC_R2_BASE}/cc/{doc_id}.vtt")
+        vtt = _http_get_text(f"{PUBLIC_R2_BASE}/cc/{doc_id}.vtt?t={int(time.time())}")
         if not vtt:
             inspect_out.value = f"<div style='color:#FBBF24;font-family:monospace;font-size:12px;'>cc/{html.escape(doc_id)}.vtt not found in R2 yet.</div>"
             return

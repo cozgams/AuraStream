@@ -26,8 +26,12 @@
 }
 -dontwarn kotlinx.serialization.**
 
-# App data models serialized via kotlinx.serialization
--keep class com.aurastream.app.data.** { *; }
+# App data models serialized via kotlinx.serialization & enums (keep @Keep rules above intact; do NOT blanket-keep security/crypto classes)
+-keep @kotlinx.serialization.Serializable class com.aurastream.app.data.** { *; }
+-keepclassmembers enum com.aurastream.app.data.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

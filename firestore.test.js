@@ -617,5 +617,151 @@ test("hardened rules enforce shared_subtitles VTT/language/timestamps, profile e
   );
 });
 
+test("hardened rules reject anonymous auth, users/library listing, cue-less or out-of-range shared_subtitles, updatedAt rollbacks, and malformed api_keys", async () => {
+  const anonDb = testEnv
+    .authenticatedContext("anon_uid_01", {
+      firebase: { sign_in_provider: "anonymous" },
+    })
+    .firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+  const keyRef = profileRef.collection("api_keys").doc("key_rollback_01");
+  const libRef = profileRef.collection("library").doc("main");
+  const subRef = aliceDb.collection("shared_subtitles").doc("54321_3");
+
+  // Anonymous sign_in_provider denied across all 4 collections
+  await assertFails(anonDb.collection("shared_subtitles").doc("54321_3").get());
+  await assertFails(
+    anonDb
+      .collection("shared_subtitles")
+      .doc("54321_3")
+      .set(validSharedSubtitle("anon_uid_01", 54321, 3))
+  );
+  await assertFails(
+    anonDb.collection("users").doc("anon_uid_01").set(validUserProfile("anon_uid_01"))
+  );
+  await assertFails(
+    anonDb
+      .collection("users")
+      .doc("anon_uid_01")
+      .collection("api_keys")
+      .doc("k1")
+      .set(validApiKey("anon_uid_01"))
+  );
+  await assertFails(
+    anonDb
+      .collection("users")
+      .doc("anon_uid_01")
+      .collection("library")
+      .doc("main")
+      .set(validUserLibrary("anon_uid_01"))
+  );
+
+  // Explicit list denied on users and library collections even for owner
+  await assertFails(aliceDb.collection("users").get());
+  await assertFails(profileRef.collection("library").get());
+
+  // shared_subtitles: cue-less WEBVTT payloads rejected
+  await assertFails(subRef.set({ ...validSharedSubtitle(ALICE_UID, 54321, 3), vtt: "WEBVTT" }));
+  await assertFails(
+    subRef.set({ ...validSharedSubtitle(ALICE_UID, 54321, 3), vtt: "WEBVTT\nNOTE header only\n" })
+  );
+  await assertFails(
+    subRef.set({ ...validSharedSubtitle(ALICE_UID, 54321, 3), vtt: "WEBVTT\n00:00:00.000 -->" })
+  );
+
+  // shared_subtitles: videoId > 2147483647 and epNum > 5000 rejected
+  await assertFails(
+    aliceDb
+      .collection("shared_subtitles")
+      .doc("2147483648_1")
+      .set(validSharedSubtitle(ALICE_UID, 2147483648, 1))
+  );
+  await assertFails(
+    aliceDb
+      .collection("shared_subtitles")
+      .doc("12345_5001")
+      .set(validSharedSubtitle(ALICE_UID, 12345, 5001))
+  );
+
+  // api_keys: non-Base64 encryptedPayload and blank keyFingerprint rejected; padded Base64 allowed
+  await assertFails(
+    profileRef
+      .collection("api_keys")
+      .doc("key_bad_b64_1")
+      .set({ ...validApiKey(ALICE_UID), encryptedPayload: "cv1:not base64!!" })
+  );
+  await assertFails(
+    profileRef
+      .collection("api_keys")
+      .doc("key_bad_b64_2")
+      .set({ ...validApiKey(ALICE_UID), encryptedPayload: "cv1:abc_def-ghi" })
+  );
+  await assertFails(
+    profileRef
+      .collection("api_keys")
+      .doc("key_bad_b64_3")
+      .set({ ...validApiKey(ALICE_UID), encryptedPayload: "cv1:====" })
+  );
+  await assertFails(
+    profileRef
+      .collection("api_keys")
+      .doc("key_blank_fp_1")
+      .set({ ...validApiKey(ALICE_UID), keyFingerprint: "   " })
+  );
+  await assertFails(
+    profileRef
+      .collection("api_keys")
+      .doc("key_blank_fp_2")
+      .set({ ...validApiKey(ALICE_UID), keyFingerprint: "" })
+  );
+  await assertSucceeds(
+    keyRef.set({ ...validApiKey(ALICE_UID), encryptedPayload: "cv1:YWJj+ZGVm/w==" })
+  );
+
+  // updatedAt rollback (< existing().updatedAt, even when > createdAt) rejected across all 4 collections
+  const tCreate = new Date(Date.now() - 10000);
+  const tForward = new Date(Date.now() - 2000);
+  const tRollback = new Date(Date.now() - 5000);
+
+  // 1) shared_subtitles
+  await assertSucceeds(subRef.set(validSharedSubtitle(ALICE_UID, 54321, 3, tCreate)));
+  await assertSucceeds(
+    subRef.update({ detectedLanguage: "English", updatedAt: tForward })
+  );
+  await assertFails(
+    subRef.update({ detectedLanguage: "Japanese", updatedAt: tRollback })
+  );
+
+  // 2) users
+  await assertSucceeds(
+    profileRef.set({
+      ...validUserProfile(ALICE_UID, tCreate),
+      routingMode: "CLOUDFLARE_FIRST",
+    })
+  );
+  await assertSucceeds(profileRef.update({ ccPosX: 0.3, updatedAt: tForward }));
+  await assertFails(profileRef.update({ ccPosX: 0.4, updatedAt: tRollback }));
+
+  // 3) api_keys (re-create with explicit tCreate to test deterministic rollback window)
+  const keyRollbackRef = profileRef.collection("api_keys").doc("key_rollback_02");
+  await assertSucceeds(keyRollbackRef.set(validApiKey(ALICE_UID, tCreate)));
+  await assertSucceeds(
+    keyRollbackRef.update({ label: "Newer", updatedAt: tForward })
+  );
+  await assertFails(
+    keyRollbackRef.update({ label: "Older", updatedAt: tRollback })
+  );
+
+  // 4) library
+  await assertSucceeds(libRef.set(validUserLibrary(ALICE_UID, tCreate)));
+  await assertSucceeds(
+    libRef.update({ libraryUpdatedAtMs: 1734500001000, updatedAt: tForward })
+  );
+  await assertFails(
+    libRef.update({ libraryUpdatedAtMs: 1734500002000, updatedAt: tRollback })
+  );
+});
+
 
 

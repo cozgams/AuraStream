@@ -237,7 +237,7 @@ PURE_FILLER_REPEAT_RE = re.compile(
     re.IGNORECASE,
 )
 INTRA_CUE_REPEAT_RE = re.compile(
-    r"(\b[\w']+(?:\s+[\w']+){0,3}\b)(?:[,.!?\s]+\1){3,}",
+    r"(\b[\w']+(?:\s+[\w']+){0,3}?\b)(?:[,.!?\s]+\1){3,}",
     re.IGNORECASE,
 )
 
@@ -513,14 +513,21 @@ def clean_bilingual_cjk_and_repeats(text: str) -> str:
     if PURE_FILLER_REPEAT_RE.match(t):
         return ""
     if INTRA_CUE_REPEAT_RE.search(t):
+        fillers = {"ah", "oh", "uh", "um", "hmm", "mm", "ha", "eh", "aah", "ooh"}
         def _collapse_repeat(m: re.Match) -> str:
             phrase = m.group(1)
             full = m.group(0)
             sep = "," if "," in full else ""
-            if phrase.lower() in {"ah", "oh", "uh", "um", "hmm", "mm", "ha", "eh"}:
+            if all(w in fillers for w in phrase.lower().split()):
                 return ""
             return f"{phrase}{sep} {phrase}" if sep else f"{phrase} {phrase}"
-        t = INTRA_CUE_REPEAT_RE.sub(_collapse_repeat, t)
+        for _ in range(6):
+            if not INTRA_CUE_REPEAT_RE.search(t):
+                break
+            nxt = INTRA_CUE_REPEAT_RE.sub(_collapse_repeat, t)
+            if nxt == t:
+                break
+            t = nxt
         t = re.sub(r"\s+([,.;:!?])", r"\1", t)
         t = SPACE_RE.sub(" ", t).strip(" ,;:-–—")
         if not t or len(re.findall(r"[A-Za-z]", t)) < 2:
@@ -1771,9 +1778,11 @@ def upload_vtt_batch(admin_base: str, token: str, items: List[dict]) -> dict:
         chunk_failed = int(resp_obj.get("failed") or 0)
         total_uploaded += chunk_uploaded
         total_skipped += chunk_skipped
-        if chunk_failed > 0 or resp_obj.get("ok") is False:
+        if chunk_failed > 0 or chunk_skipped > 0 or resp_obj.get("ok") is False:
             del items[:idx]
-            raise RuntimeError(f"Batch upload partial failure (failed={chunk_failed}, uploaded={chunk_uploaded})")
+            raise RuntimeError(
+                f"Batch upload partial failure (failed={chunk_failed}, skipped={chunk_skipped}, uploaded={chunk_uploaded})"
+            )
         idx += len(chunk)
     items.clear()
     return {"ok": True, "uploaded": total_uploaded, "skipped": total_skipped}
@@ -1787,28 +1796,48 @@ def upload_vtt_batch_tolerant(
 ) -> dict:
     """Upload queued items; isolate bad single items on partial failures without wedging future batches."""
     if not pending_items:
-        return {"ok": True, "uploaded": 0, "skipped": 0, "dropped": 0}
-    payload_list = [{"docId": x["docId"], "vtt": x["vtt"]} for x in pending_items]
+        return {"ok": True, "uploaded": 0, "skipped": 0, "dropped": 0, "uploaded_ids": [], "failed_ids": []}
+    snapshot = list(pending_items)
+    payload_list = [{"docId": x["docId"], "vtt": x["vtt"]} for x in snapshot]
     try:
         res = upload_vtt_batch(admin_base, token, payload_list)
         pending_items.clear()
-        return {**res, "dropped": 0}
+        return {
+            **res,
+            "dropped": 0,
+            "uploaded_ids": [x["docId"] for x in snapshot if x.get("docId")],
+            "failed_ids": [],
+        }
     except Exception:
         total_uploaded = 0
         total_skipped = 0
         dropped = 0
-        for item in list(pending_items):
+        uploaded_ids: List[str] = []
+        failed_ids: List[str] = []
+        for item in snapshot:
+            did = item.get("docId")
             try:
-                one = upload_vtt_batch(admin_base, token, [{"docId": item["docId"], "vtt": item["vtt"]}])
+                one = upload_vtt_batch(admin_base, token, [{"docId": did, "vtt": item["vtt"]}])
                 total_uploaded += int(one.get("uploaded") or 0)
                 total_skipped += int(one.get("skipped") or 0)
+                if did:
+                    uploaded_ids.append(did)
             except Exception as item_exc:
                 dropped += 1
-                print(f"[WARN] Dropping failed upload {item.get('docId')}: {item_exc}")
-                if item.get("claimedHere") and item.get("docId"):
-                    release_r2_episode(admin_base, token, item["docId"], worker_id)
+                if did:
+                    failed_ids.append(did)
+                print(f"[WARN] Dropping failed upload {did}: {item_exc}")
+                if item.get("claimedHere") and did:
+                    release_r2_episode(admin_base, token, did, worker_id)
         pending_items.clear()
-        return {"ok": dropped == 0, "uploaded": total_uploaded, "skipped": total_skipped, "dropped": dropped}
+        return {
+            "ok": dropped == 0,
+            "uploaded": total_uploaded,
+            "skipped": total_skipped,
+            "dropped": dropped,
+            "uploaded_ids": uploaded_ids,
+            "failed_ids": failed_ids,
+        }
 
 
 def sync_remote_vtts_to_local(
@@ -1830,12 +1859,14 @@ def sync_remote_vtts_to_local(
     local_ids = scan_local_existing_ids(out_dir)
     missing_ids = sorted(remote_ids - local_ids)
 
+    sync_ts = int(time.time())
+
     def _download_one(doc_id: str) -> bool:
         parts = doc_id.split("_", 1)
         if len(parts) != 2:
             return False
         vid, ep = parts
-        url = f"{public_base.rstrip('/')}/cc/{doc_id}.vtt"
+        url = f"{public_base.rstrip('/')}/cc/{doc_id}.vtt?t={sync_ts}"
         for attempt in range(3):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -2156,7 +2187,12 @@ def detect_device(requested: str) -> str:
 
         return "cuda" if torch.cuda.is_available() else "cpu"
     except Exception:
-        return "cpu"
+        try:
+            import ctranslate2
+
+            return "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except Exception:
+            return "cpu"
 
 
 def _preload_cuda12_libs() -> None:

@@ -192,32 +192,19 @@ class DownloadForegroundService : Service() {
                         failed = false
                     )
                     val promoted = promoteForegroundCompat(activeNotif)
-                    val keepFgsForCc = synchronized(stateLock) {
+                    synchronized(stateLock) {
                         pendingForegroundStart = false
                         pendingForegroundStartAtMs = 0L
                         isServiceRunning = promoted
                         if (!promoted) {
                             lastForegroundStartFailureMs = monotonicNowMs()
                         }
-                        parallelCcActiveCount > 0
                     }
                     if (!promoted) {
                         releaseLocks()
                         stopSelf(startId)
-                    } else if (!keepFgsForCc) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
-                        } else {
-                            stopForegroundCompat()
-                        }
-                        runCatching {
-                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                            nm?.notify(NOTIFICATION_ID, activeNotif)
-                        }
-                        synchronized(stateLock) {
-                            isServiceRunning = false
-                        }
-                        stopSelf(startId)
+                    } else {
+                        acquireLocks(needWifiLock = true)
                     }
                 }
                 return START_NOT_STICKY

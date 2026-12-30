@@ -2030,10 +2030,13 @@ fun ProfileScreen(
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable(enabled = !isPickingPhoto) {
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                                 runCatching {
                                     photoPickerLauncher.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                     )
+                                }.onFailure {
+                                    com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                                 }
                             }
                             .testTag("avatar_sheet_preview"),
@@ -2055,10 +2058,13 @@ fun ProfileScreen(
                     ) {
                         FilledTonalButton(
                             onClick = {
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                                 runCatching {
                                     photoPickerLauncher.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                     )
+                                }.onFailure {
+                                    com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                                 }
                             },
                             enabled = !isPickingPhoto,
