@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -407,7 +408,7 @@ fun AppLockOverlay(
                 }
 
                 Text(
-                    text = "This App Created by AAA. All rights reserved.",
+                    text = stringResource(R.string.brand_attribution),
                     style = MaterialTheme.typography.labelSmall,
                     color = auraColors.textMuted,
                     textAlign = TextAlign.Center

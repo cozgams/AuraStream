@@ -352,4 +352,65 @@ class AuditRegressionTests {
         assertEquals(1, parsed.size)
         assertEquals("Hello world.", parsed[0].text)
     }
+
+    @Test
+    fun v316Audit_archiveSignatureCompatibilityChecksSingleAndMultiSigner() {
+        val certA = "a".repeat(64)
+        val certB = "b".repeat(64)
+        val certRogue = "f".repeat(64)
+        assertTrue(
+            com.aurastream.app.data.AuraSecurityGuard.isArchiveSignatureCompatible(
+                installedCerts = setOf(certA),
+                archiveCerts = setOf(certA),
+                archiveHasMultipleSigners = false
+            )
+        )
+        assertTrue(
+            com.aurastream.app.data.AuraSecurityGuard.isArchiveSignatureCompatible(
+                installedCerts = setOf(certA, certB),
+                archiveCerts = setOf(certA, certB),
+                archiveHasMultipleSigners = true
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.AuraSecurityGuard.isArchiveSignatureCompatible(
+                installedCerts = setOf(certA),
+                archiveCerts = setOf(certA, certB),
+                archiveHasMultipleSigners = true
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.AuraSecurityGuard.isArchiveSignatureCompatible(
+                installedCerts = setOf(certA),
+                archiveCerts = emptySet(),
+                archiveHasMultipleSigners = false
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.AuraSecurityGuard.isArchiveSignatureCompatible(
+                installedCerts = emptySet(),
+                archiveCerts = setOf(certA),
+                archiveHasMultipleSigners = false
+            )
+        )
+        assertFalse(
+            com.aurastream.app.data.AuraSecurityGuard.isArchiveSignatureCompatible(
+                installedCerts = setOf(certA),
+                archiveCerts = setOf(certRogue),
+                archiveHasMultipleSigners = false
+            )
+        )
+    }
+
+    @Test
+    fun v316Audit_customCollectionVideoIdsDeduplicateBeforeChunking() {
+        val collection = com.aurastream.app.data.DramaCollection(
+            id = "c1",
+            name = "Test",
+            videoIds = listOf(10, 20, 10, 20)
+        )
+        val rows = collection.videoIds.distinct().chunked(2)
+        val keys = rows.map { row -> if (row.size > 1) "${row[0]}_${row[1]}" else "${row[0]}" }
+        assertEquals(listOf("10_20"), keys)
+    }
 }

@@ -122,11 +122,7 @@ class DownloadForegroundService : Service() {
                         releaseLocks()
                         stopSelf(startId)
                     } else if (!keepFgsForCc) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
-                        } else {
-                            stopForegroundCompat()
-                        }
+                        runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
                         runCatching {
                             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                             nm?.notify(NOTIFICATION_ID, activeNotif)
@@ -424,11 +420,7 @@ class DownloadForegroundService : Service() {
                     } else {
                         releaseLocks()
                         // Detach non-ongoing paused/failed/waiting notification and stop FGS to save dataSync quota.
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
-                        } else {
-                            stopForegroundCompat()
-                        }
+                        runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
                         runCatching {
                             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                             nm?.notify(NOTIFICATION_ID, effectivePlan.first)

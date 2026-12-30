@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.315",
-  "version": "0.1.315",
-  "name": "AuraStream v0.1.315",
+  "tag_name": "v0.1.316",
+  "version": "0.1.316",
+  "name": "AuraStream v0.1.316",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.315 fixes AuraStreamRoot ViewModel launch crash, background vault mirror-reset & playback cancellation, VoiceSubtitleEngine TimeoutCancellationException retry/failover handling, DownloadForegroundService background Resume teardown, PiP ON_STOP/ON_START lifecycle & forced-ad PiP sheet gating, CC Layout Editor resize handle & portrait WYSIWYG alignment, AppUpdater whole-file callTimeout, bulk ZIP import SharedPreferences ANR, CC cache v4 VerifiedV2 refresh preserving manual imports, OkHttp retired-client handling & #EXT-X-MAP BYTERANGE parsing, Firestore rules & CloudUserSyncRepository immutable-field update fix, R8 data-layer obfuscation, and CC pipeline/Drive archiver reliability.",
+  "notes": "AuraStream v0.1.316 fixes VoiceSubtitleEngine TimeoutCancellationException cache poisoning and missing checkpoint metadata, hardens BuiltInSubtitleDetector batch clearing and persisted force-override checks, deduplicates custom collection cards before LazyColumn chunking, enforces signing certificate matching in AppUpdater APK verification, aligns the CC Layout Editor caption frame and coordinate readout, expands HTTPS-only network security config and cloud-backup encryption guards, removes obsolete SDK_INT branches in DownloadForegroundService, and uses brand_attribution string resources in AuthScreen and AppLockOverlay.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.315_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.315/AuraStream_v0.1.315_personal_release.apk",
-      "size": 22231969,
-      "sha256": "9094815a9f8cda2f0241b0fbb36b0f3636f2d799a16c0e12d89980b7d0ab35ba"
+      "name": "AuraStream_v0.1.316_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.316/AuraStream_v0.1.316_personal_release.apk",
+      "size": 22234797,
+      "sha256": "400c1f52b81dd795f87025127ccbf81636126497ca23ac4aec890834151b30af"
     },
     {
-      "name": "AuraStream_v0.1.315_public_ads_release.apk",
+      "name": "AuraStream_v0.1.316_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22244957,
-      "sha256": "d0f03febc568ea0e53b6d31d66cf234d5acc44b500a82fdd739d0c91ac2e9029"
+      "size": 22245309,
+      "sha256": "49fc048564577f21686320869d10e156a41bc5d7180ff10757dd7f98cbb36a3c"
     }
   ]
 }

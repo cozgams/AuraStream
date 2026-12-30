@@ -138,12 +138,12 @@ object BuiltInSubtitleDetector {
         val keysToClear = ArrayList<String>()
         for ((vid, ep) in pairs) {
             val k = keyFor(vid, ep)
-            if (prefs.getInt(KEY_PREFIX + k, 0) == VERDICT_HAS_CC) {
+            if (memoryVerdicts[k] == true || prefs.getInt(KEY_PREFIX + k, 0) == VERDICT_HAS_CC) {
                 keysToClear.add(k)
             }
         }
         if (keysToClear.isEmpty()) return 0
-        keysToClear.forEach { memoryVerdicts.remove(it) }
+        keysToClear.forEach { putMemoryVerdict(it, false) }
         runCatching {
             prefs.edit {
                 keysToClear.forEach { k -> putInt(KEY_PREFIX + k, VERDICT_NO_CC) }
@@ -431,7 +431,7 @@ object BuiltInSubtitleDetector {
         offlineEpisodeDir: File? = null
     ): Boolean? = withContext(Dispatchers.IO) {
         val k = keyFor(videoId, epNum)
-        if (k in userForceOverrides) return@withContext false
+        if (isForceOverriddenInStorage(context, k)) return@withContext false
 
         getCachedVerdict(context, videoId, epNum)?.let { return@withContext it }
 
@@ -530,6 +530,11 @@ object BuiltInSubtitleDetector {
             return@withContext detected
         }
         return@withContext null
+    }
+
+    internal fun clearMemoryCachesForTesting() {
+        memoryVerdicts.clear()
+        userForceOverrides.clear()
     }
 
     internal fun resetForTesting(context: Context? = null) {

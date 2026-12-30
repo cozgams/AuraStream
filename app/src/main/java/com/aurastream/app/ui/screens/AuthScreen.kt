@@ -1065,7 +1065,7 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "This App Created by AAA. All rights reserved.",
+                text = stringResource(R.string.brand_attribution),
                 style = MaterialTheme.typography.labelSmall,
                 color = auraColors.textMuted,
                 textAlign = TextAlign.Center

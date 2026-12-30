@@ -1,18 +1,18 @@
-AuraStream Android Release Package - v0.1.315 (versionCode 415)
+AuraStream Android Release Package - v0.1.316 (versionCode 416)
 This App Created by AAA. All rights reserved.
 
 Release Artifacts:
-1. AuraStream_v0.1.315_personal_release.apk
+1. AuraStream_v0.1.316_personal_release.apk
    - Application ID: com.aurastream.app
-   - Size: 22,231,969 bytes
-   - SHA-256: 9094815a9f8cda2f0241b0fbb36b0f3636f2d799a16c0e12d89980b7d0ab35ba
-   - Download: https://github.com/cozgams/AuraStream/releases/download/v0.1.315/AuraStream_v0.1.315_personal_release.apk
+   - Size: 22,234,797 bytes
+   - SHA-256: 400c1f52b81dd795f87025127ccbf81636126497ca23ac4aec890834151b30af
+   - Download: https://github.com/cozgams/AuraStream/releases/download/v0.1.316/AuraStream_v0.1.316_personal_release.apk
 
-2. AuraStream_v0.1.315_public_ads_release.apk
+2. AuraStream_v0.1.316_public_ads_release.apk
    - Application ID: com.aurastream.publicapp
-   - Size: 22,244,957 bytes
-   - SHA-256: d0f03febc568ea0e53b6d31d66cf234d5acc44b500a82fdd739d0c91ac2e9029
-   - Download (GitHub): https://github.com/cozgams/AuraStream/releases/download/v0.1.315/AuraStream_v0.1.315_public_ads_release.apk
+   - Size: 22,245,309 bytes
+   - SHA-256: 49fc048564577f21686320869d10e156a41bc5d7180ff10757dd7f98cbb36a3c
+   - Download (GitHub): https://github.com/cozgams/AuraStream/releases/download/v0.1.316/AuraStream_v0.1.316_public_ads_release.apk
    - Download (R2): https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
 Release Signing Certificate SHA-256:

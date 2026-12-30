@@ -517,6 +517,42 @@ fun CcLayoutEditorScreen(
                 }
             }
 
+            val pct = (activeDraft.scale * 100f).roundToInt()
+            val posXPct = (draftX * 100f).roundToInt()
+            val posYPct = (draftY * 100f).roundToInt()
+            val profileTag = if (activeOrientation == CcOrientationProfile.PORTRAIT) "P" else "L"
+            // Auto-hide coordinate badge overlaid cleanly below toolbar so caption box never jumps vertically
+            AnimatedVisibility(
+                visible = isInteractingWithCc,
+                enter = fadeIn(tween(110)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 56.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xE0070B14))
+                        .border(
+                            0.8.dp,
+                            if (snappedCenterX || isInteractingWithCc) auraColors.accent.copy(alpha = 0.9f)
+                            else Color.White.copy(alpha = 0.28f),
+                            RoundedCornerShape(50)
+                        )
+                        .padding(horizontal = 9.dp, vertical = 2.5.dp)
+                ) {
+                    Text(
+                        text = "$profileTag  $pct%  X:$posXPct  Y:$posYPct",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (snappedCenterX || isInteractingWithCc) auraColors.accent else Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+
             val currentAlignment = BiasAlignment(
                 horizontalBias = (draftX * 2f - 1f).coerceIn(-1f, 1f),
                 verticalBias = (draftY * 2f - 1f).coerceIn(-1f, 1f)
@@ -651,39 +687,6 @@ fun CcLayoutEditorScreen(
                     .onSizeChanged { cueBoxSize = it }
                     .testTag("cc_editor_draggable_box")
             ) {
-                val pct = (activeDraft.scale * 100f).roundToInt()
-                val posXPct = (draftX * 100f).roundToInt()
-                val posYPct = (draftY * 100f).roundToInt()
-                val profileTag = if (activeOrientation == CcOrientationProfile.PORTRAIT) "P" else "L"
-                // Auto-hide coordinate badge when idle so users can judge real readability cleanly
-                AnimatedVisibility(
-                    visible = isInteractingWithCc,
-                    enter = fadeIn(tween(110)),
-                    exit = fadeOut(tween(180))
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(Color(0xE0070B14))
-                            .border(
-                                0.8.dp,
-                                if (snappedCenterX || isInteractingWithCc) auraColors.accent.copy(alpha = 0.9f)
-                                else Color.White.copy(alpha = 0.28f),
-                                RoundedCornerShape(50)
-                            )
-                            .padding(horizontal = 9.dp, vertical = 2.5.dp)
-                    ) {
-                        Text(
-                            text = "$profileTag  $pct%  X:$posXPct  Y:$posYPct",
-                            fontFamily = JetBrainsMono,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (snappedCenterX || isInteractingWithCc) auraColors.accent else Color.White,
-                            maxLines = 1
-                        )
-                    }
-                }
-
                 val activePreviewText = remember(useLiveEpisodeText, liveEpisodeCues, videoPositionMs, selectedSample) {
                     if (useLiveEpisodeText && liveEpisodeCues.isNotEmpty()) {
                         liveEpisodeCues.firstOrNull { videoPositionMs in it.startMs..it.endMs }?.text
@@ -697,7 +700,7 @@ fun CcLayoutEditorScreen(
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
-                            .padding(end = 18.dp, bottom = 18.dp)
+                            .padding(18.dp)
                             .drawBehind {
                                 val stroke = 1.dp.toPx()
                                 val bracket = 11.dp.toPx().coerceAtMost(size.minDimension * 0.45f)

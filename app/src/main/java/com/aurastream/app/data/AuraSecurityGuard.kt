@@ -346,6 +346,73 @@ object AuraSecurityGuard {
         }.getOrDefault(Build.FINGERPRINT.equals("robolectric", ignoreCase = true))
     }
 
+    internal fun isArchiveSignatureCompatible(
+        installedCerts: Set<String>,
+        archiveCerts: Set<String>,
+        archiveHasMultipleSigners: Boolean
+    ): Boolean {
+        if (installedCerts.isEmpty() || archiveCerts.isEmpty()) return false
+        return if (archiveHasMultipleSigners) {
+            archiveCerts == installedCerts
+        } else {
+            archiveCerts.any { it in installedCerts }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSigningCertSha256s(info: android.content.pm.PackageInfo?): Pair<Set<String>, Boolean> {
+        if (info == null) return emptySet<String>() to false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo
+            val certs = signingInfo?.apkContentsSigners
+                ?.mapNotNull { it?.toByteArray() }
+                ?.map { sha256Hex(it).lowercase(Locale.US) }
+                ?.toSet()
+                .orEmpty()
+            certs to (signingInfo?.hasMultipleSigners() == true)
+        } else {
+            val certs = info.signatures
+                ?.mapNotNull { it?.toByteArray() }
+                ?.map { sha256Hex(it).lowercase(Locale.US) }
+                ?.toSet()
+                .orEmpty()
+            certs to false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun verifyArchiveSigningMatchesInstalled(context: Context, apkFile: File): Boolean {
+        val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        return runCatching {
+            val pm = context.packageManager
+            val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            }
+            val (installedCerts, _) = extractSigningCertSha256s(installedInfo)
+            if (installedCerts.isEmpty()) {
+                return@runCatching isRobolectric
+            }
+            val archiveInfo = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    pm.getPackageArchiveInfo(
+                        apkFile.absolutePath,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                    )
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+                else -> {
+                    pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES)
+                }
+            }
+            val (archiveCerts, archiveHasMulti) = extractSigningCertSha256s(archiveInfo)
+            isArchiveSignatureCompatible(installedCerts, archiveCerts, archiveHasMulti)
+        }.getOrDefault(isRobolectric)
+    }
+
     internal fun isDebuggerAttached(context: Context): Boolean {
         val debuggableFlag = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (debuggableFlag || Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {

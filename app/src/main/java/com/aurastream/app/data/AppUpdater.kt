@@ -521,7 +521,8 @@ object AppUpdater {
         }.getOrNull()
         // If PackageManager returned archive metadata, require exact packageName match so
         // Personal Edition never installs Public Edition (or vice versa).
-        return archivePkg.isNullOrEmpty() || archivePkg == expectedPkg
+        if (!(archivePkg.isNullOrEmpty() || archivePkg == expectedPkg)) return false
+        return AuraSecurityGuard.verifyArchiveSigningMatchesInstalled(context, file)
     }
 
     internal tailrec fun findActivity(context: Context?): Activity? = when (context) {

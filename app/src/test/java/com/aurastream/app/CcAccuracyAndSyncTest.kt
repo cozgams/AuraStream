@@ -5983,5 +5983,94 @@ class CcAccuracyAndSyncTest {
             VoiceSubtitleEngine.clearOnlineCache(ctx)
         }
     }
+
+    @Test
+    fun v316Audit_voiceSubtitleTimeoutDoesNotPoisonMemoryCacheAndPreservesCheckpoint() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 99316
+        val epNum = 1
+        VoiceSubtitleEngine.resetForTesting()
+        VoiceSubtitleEngine.clearOnlineCache(ctx)
+        try {
+            val chunk0 = ExtractedAudioChunk(
+                index = 0,
+                totalChunks = 2,
+                offsetMs = 0L,
+                durationMs = 10_000L,
+                mimeType = "audio/wav",
+                bytes = ByteArray(1024) { 1 }
+            )
+            val chunk1 = ExtractedAudioChunk(
+                index = 1,
+                totalChunks = 2,
+                offsetMs = 10_000L,
+                durationMs = 10_000L,
+                mimeType = "audio/wav",
+                bytes = ByteArray(1024) { 2 }
+            )
+            VoiceSubtitleEngine.testAudioChunksOverride = { listOf(chunk0, chunk1) }
+            VoiceSubtitleEngine.testChunkTranscriberOverride = { chunk ->
+                if (chunk.index == 0) {
+                    "Mandarin" to listOf(SubtitleCue(startMs = 500L, endMs = 2_000L, text = "Hello there."))
+                } else {
+                    kotlinx.coroutines.withTimeout(1L) {
+                        delay(500L)
+                    }
+                    "Mandarin" to emptyList()
+                }
+            }
+            val result = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "https://example.com/v316_timeout.mp4"
+            )
+            assertTrue("Expected partial track after chunk timeout", result.isPartial)
+            assertEquals(1, result.completedChunks)
+            assertTrue("Expected missing chunk index 1", result.missingChunkIndices.contains(1))
+            assertEquals(
+                "Partial timeout track must not poison memoryCache",
+                null,
+                VoiceSubtitleEngine.loadCachedSubtitlesFromMemory(videoId, epNum)
+            )
+        } finally {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+        }
+    }
+
+    @Test
+    fun v316Audit_builtInDetectorClearBatchAndPersistedForceOverride() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val vid1 = 99317
+        val ep1 = 1
+        val vid2 = 99318
+        val ep2 = 2
+        com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+        try {
+            com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(ctx, vid1, ep1, true)
+            val cleared = com.aurastream.app.data.BuiltInSubtitleDetector.clearBatchHasBuiltInVerdicts(
+                ctx,
+                listOf(vid1 to ep1)
+            )
+            assertTrue("Expected at least one cleared verdict", cleared >= 1)
+            assertEquals(false, com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(ctx, vid1, ep1))
+
+            com.aurastream.app.data.BuiltInSubtitleDetector.clearVerdictForForceRegenerate(ctx, vid2, ep2)
+            com.aurastream.app.data.BuiltInSubtitleDetector.clearMemoryCachesForTesting()
+            com.aurastream.app.data.BuiltInSubtitleDetector.testDetectorOverride = { _, _, _ -> true }
+            val detected = runBlocking {
+                com.aurastream.app.data.BuiltInSubtitleDetector.detectOrGetCached(
+                    context = ctx,
+                    videoId = vid2,
+                    epNum = ep2,
+                    mediaUrl = "https://example.com/v316_override.mp4"
+                )
+            }
+            assertEquals("Persisted force override must bypass detector after memory clear", false, detected)
+        } finally {
+            com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+        }
+    }
 }
 

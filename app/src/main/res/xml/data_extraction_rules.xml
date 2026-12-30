@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
-    <cloud-backup>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
         <!-- Explicit allowlist keeps backups well under 25 MB and excludes keys/credentials/offline media -->
         <include domain="sharedpref" path="aurastream_state_v3.xml" />
         <include domain="sharedpref" path="aurastream_translation_cache_v1.xml" />

@@ -1461,31 +1461,14 @@ object VoiceSubtitleEngine {
                         throw prodErr
                     }
                 }
-            } catch (ce: CancellationException) {
-                if (ce !is TimeoutCancellationException) {
-                    ownedDeferred?.cancel(ce)
-                    throw ce
-                }
-                currentCoroutineContext().ensureActive()
-                Log.e(TAG, "Episode voice CC pipeline timed out for $key", ce)
-                val errTrack = synchronized(stateLock) {
-                    val cuesNow = snapshotMergedCuesLocked()
-                    val langNow = selectDominantLanguage(languageCounts)
-                    EpisodeSubtitleTrack(
-                        videoId = videoId,
-                        epNum = epNum,
-                        detectedLanguage = langNow,
-                        cues = cuesNow,
-                        isGenerating = false,
-                        isPartial = cuesNow.isNotEmpty(),
-                        errorMessage = formatUserFacingError(ce)
-                    )
-                }
-                putMemoryCache(key, errTrack)
-                ownedDeferred?.complete(errTrack)
-                dispatchInFlightProgress(key, errTrack)
-                return@withContext errTrack
             } catch (t: Throwable) {
+                if (t is CancellationException && t !is TimeoutCancellationException) {
+                    ownedDeferred?.cancel(t)
+                    throw t
+                }
+                if (t is TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
                 Log.e(TAG, "Episode voice CC pipeline failed for $key", t)
                 val errTrack = synchronized(stateLock) {
                     val cuesNow = snapshotMergedCuesLocked()

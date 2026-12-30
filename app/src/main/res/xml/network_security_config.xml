@@ -21,5 +21,10 @@
         <domain includeSubdomains="true">workers.dev</domain>
         <domain includeSubdomains="true">pages.dev</domain>
         <domain includeSubdomains="true">mymemory.translated.net</domain>
+        <domain includeSubdomains="true">recaptcha.net</domain>
+        <domain includeSubdomains="true">firebasestorage.app</domain>
+        <domain includeSubdomains="true">highperformanceformat.com</domain>
+        <domain includeSubdomains="true">auctionr.org</domain>
+        <domain includeSubdomains="true">ardance.org</domain>
     </domain-config>
 </network-security-config>

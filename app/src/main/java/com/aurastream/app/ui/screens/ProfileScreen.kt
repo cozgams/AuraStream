@@ -2637,7 +2637,7 @@ fun ProfileCollectionDetailScreen(
     val customCollectionCards = remember(customCollection, allKnownCards) {
         val col = customCollection ?: return@remember emptyList()
         val byId = allKnownCards.associateBy { it.id }
-        col.videoIds.map { vid ->
+        col.videoIds.distinct().map { vid ->
             byId[vid] ?: VideoCard(id = vid, title = "Drama #$vid", cover = "")
         }
     }
@@ -2806,9 +2806,9 @@ fun ProfileCollectionDetailScreen(
             },
             modifier = Modifier.fillMaxSize()
         ) {
-            val favoriteRows = remember(favoriteCards) { favoriteCards.chunked(2) }
-            val watchLaterRows = remember(watchLaterCards) { watchLaterCards.chunked(2) }
-            val customCollectionRows = remember(customCollectionCards) { customCollectionCards.chunked(2) }
+            val favoriteRows = remember(favoriteCards) { favoriteCards.distinctBy { it.id }.chunked(2) }
+            val watchLaterRows = remember(watchLaterCards) { watchLaterCards.distinctBy { it.id }.chunked(2) }
+            val customCollectionRows = remember(customCollectionCards) { customCollectionCards.distinctBy { it.id }.chunked(2) }
             val dedupedHistory = remember(uiState.history) {
                 val seenTitles = HashSet<String>()
                 uiState.history.distinctBy { it.id }.filter { entry ->
