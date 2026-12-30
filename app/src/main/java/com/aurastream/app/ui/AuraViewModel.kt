@@ -141,6 +141,7 @@ class AuraViewModel(
         val reclaimedBg = BackgroundDownloadRunner.reclaimForViewModel(repository.activeAccountKey)
         val vault = runCatching { repository.loadVaultState(verifyOfflineFiles = false) }
             .getOrElse { com.aurastream.app.data.PersistedVaultState() }
+        HybridDramaTranslator.setOfflinePaused(vault.offlineOnlyMode)
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
@@ -406,9 +407,13 @@ class AuraViewModel(
             runCatching {
                 val regex = Regex("""^(\d+)_ep(\d+)$""")
                 val liveState = _uiState.value
+                val otherAccountKeys = repository.collectOfflineAndPendingKeysAcrossAllAccounts(
+                    excludeCurrentAccount = true
+                )
                 val liveKeys = initialActiveKeys +
                     liveState.offlineEpisodes.map { "${it.videoId}:${it.epNum}" } +
-                    liveState.activeDownloads.keys
+                    liveState.activeDownloads.keys +
+                    otherAccountKeys
                 val nowMs = System.currentTimeMillis()
                 mediaRoot.listFiles()?.forEach { child ->
                     if (child.isDirectory) {
@@ -918,6 +923,25 @@ class AuraViewModel(
         jobsToCancel.forEach { it.cancel() }
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()
+        val activeSubtitleJobs = subtitleJobs.values.toList().also { subtitleJobs.clear() }
+        activeSubtitleJobs.forEach { it.cancel() }
+        subtitleJobUrls.clear()
+        prefetchingSubtitleKeys.clear()
+        batchOfflineCcJob?.cancel()
+        batchOfflineCcJob = null
+        nextEpisodeCcPreGenJob?.cancel()
+        nextEpisodeCcPreGenJob = null
+        prebufferJob?.cancel()
+        prebufferJob = null
+        fullCacheJob?.cancel()
+        fullCacheJob = null
+        appUpdateCheckJob?.cancel()
+        appUpdateCheckJob = null
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        episodeReminderCheckJob?.cancel()
+        episodeReminderCheckJob = null
+        HybridDramaTranslator.setOfflinePaused(false)
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L

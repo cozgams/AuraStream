@@ -185,7 +185,8 @@ internal suspend fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClie
                 val resInfo = "dx150-edge-v1\n$scope\n$site\n$kid\n$sid\nres".toByteArray(Charsets.UTF_8)
                 val reqKey = hkdfSha256(sharedSecret, saltBytes, reqInfo, 32)
                 val resKey = hkdfSha256(sharedSecret, saltBytes, resInfo, 32)
-                val expiresAtSec = obj.optLong("expires_at", (System.currentTimeMillis() / 1000L) + 300L)
+                val rawExpires = obj.optLong("expires_at", 0L)
+                val expiresAtSec = if (rawExpires > 0L) rawExpires else (System.currentTimeMillis() / 1000L) + 300L
                 val expiresMs = if (expiresAtSec > 10_000_000_000L) expiresAtSec else expiresAtSec * 1000L
 
                 Dx150Session(

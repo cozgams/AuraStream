@@ -6072,5 +6072,87 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
         }
     }
+
+    @Test
+    fun v317Audit_offlineOnlyModeCancelsTranslatorAndClearsGeneratingSubtitles() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v317_offline_mode_test")
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+        try {
+            val activeSubJob = kotlinx.coroutines.Job()
+            val activeWakeJob = kotlinx.coroutines.Job()
+            vm.subtitleJobs["88317:1"] = activeSubJob
+            vm.subtitleJobUrls["88317:1"] = "https://example.com/88317.m3u8"
+            vm.prefetchingSubtitleKeys.add("88317:1")
+            vm.retryWakeJobs["88317:1"] = activeWakeJob
+            vm._uiState.value = vm._uiState.value.copy(
+                subtitleTracks = mapOf(
+                    "88317:1" to EpisodeSubtitleTrack(
+                        videoId = 88317,
+                        epNum = 1,
+                        isGenerating = true
+                    )
+                )
+            )
+            vm.setOfflineOnlyMode(true)
+            assertTrue(com.aurastream.app.data.HybridDramaTranslator.offlinePaused)
+            assertTrue(activeSubJob.isCancelled)
+            assertTrue(activeWakeJob.isCancelled)
+            assertTrue(vm.subtitleJobUrls.isEmpty())
+            assertTrue(vm.prefetchingSubtitleKeys.isEmpty())
+            assertFalse(vm.uiState.value.subtitleTracks["88317:1"]?.isGenerating ?: true)
+
+            vm.setOfflineOnlyMode(false)
+            assertFalse(com.aurastream.app.data.HybridDramaTranslator.offlinePaused)
+        } finally {
+            vm.setOfflineOnlyMode(false)
+            com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
+        }
+    }
+
+    @Test
+    fun v317Audit_deleteOfflineEpisodePreservesSharedFolderReferencedByOtherAccount() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repoA = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v317_shared_a")
+        val repoB = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v317_shared_b")
+        val sharedDir = File(repoA.offlineMediaDir(), "88317_ep1").apply { mkdirs() }
+        val epFile = File(sharedDir, "episode.mp4")
+        epFile.writeBytes(ByteArray(2048) { 0x11 })
+        val sharedEp = com.aurastream.app.data.OfflineEpisode(
+            videoId = 88317,
+            epNum = 1,
+            title = "Shared Multi Account Drama",
+            epTitle = "Episode 1",
+            cover = "",
+            videoUrl = "file://${epFile.absolutePath}",
+            sizeBytes = epFile.length()
+        )
+        repoA.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(offlineEpisodes = listOf(sharedEp)),
+            commitNow = true
+        )
+        repoB.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(offlineEpisodes = listOf(sharedEp)),
+            commitNow = true
+        )
+        val vmB = com.aurastream.app.ui.AuraViewModel(repoB)
+        try {
+            vmB.deleteOfflineEpisode(88317, 1, silent = true)
+            delay(350L)
+            assertTrue(
+                "Account B must remove episode from its own vault",
+                vmB.uiState.value.offlineEpisodes.none { it.videoId == 88317 && it.epNum == 1 }
+            )
+            assertTrue(
+                "Shared offline folder must remain on disk while Account A still references it",
+                epFile.exists()
+            )
+        } finally {
+            sharedDir.deleteRecursively()
+            repoA.saveVaultState(com.aurastream.app.data.PersistedVaultState(), commitNow = true)
+            repoB.saveVaultState(com.aurastream.app.data.PersistedVaultState(), commitNow = true)
+        }
+    }
 }
 

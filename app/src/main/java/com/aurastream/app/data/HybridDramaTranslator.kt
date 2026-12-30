@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -103,6 +104,24 @@ object HybridDramaTranslator {
     internal var onlineTranslationEnabled: Boolean = false
 
     @Volatile
+    internal var offlinePaused: Boolean = false
+
+    fun setOfflinePaused(paused: Boolean) {
+        if (offlinePaused == paused) return
+        offlinePaused = paused
+        if (paused) {
+            synchronized(batchSchedulerLock) {
+                scheduledBatchJob?.cancel()
+                scheduledBatchJob = null
+            }
+            pendingQueue.clear()
+        } else {
+            clearCooldown()
+            _translationVersion.value = versionCounter.incrementAndGet()
+        }
+    }
+
+    @Volatile
     private var googleAtCooldownUntilMs: Long = 0L
 
     @Volatile
@@ -184,7 +203,7 @@ object HybridDramaTranslator {
         if (cleanRaw.isEmpty() || !DramaTranslator.containsCjk(cleanRaw)) return
         val cacheKey = buildCacheKey(kind, cleanRaw)
         if (cache.containsKey(cacheKey)) return
-        if (testBatchTranslatorOverride == null && !onlineTranslationEnabled) return
+        if (testBatchTranslatorOverride == null && (!onlineTranslationEnabled || offlinePaused)) return
 
         val now = System.currentTimeMillis()
         val cooldownUntil = failedCooldownUntilMs[cacheKey]
@@ -388,6 +407,7 @@ object HybridDramaTranslator {
         inFlightFallbacks.clear()
         clearCooldown()
         onlineTranslationEnabled = false
+        offlinePaused = false
         testBatchTranslatorOverride = null
         testSearchExpanderOverride = null
         prefs?.edit(commit = true) { clear() }
@@ -433,7 +453,7 @@ object HybridDramaTranslator {
                         if (resetGeneration.get() == gen) {
                             scheduledBatchJob = null
                             if (completedNormally && pendingQueue.isNotEmpty() &&
-                                (testBatchTranslatorOverride != null || onlineTranslationEnabled)
+                                (testBatchTranslatorOverride != null || (onlineTranslationEnabled && !offlinePaused))
                             ) {
                                 scheduleBatchFlush()
                             }
@@ -446,7 +466,7 @@ object HybridDramaTranslator {
 
     private suspend fun processPendingBatches(gen: Long = resetGeneration.get()) {
         val override = testBatchTranslatorOverride
-        if (override == null && !onlineTranslationEnabled) {
+        if (override == null && (!onlineTranslationEnabled || offlinePaused)) {
             pendingQueue.clear()
             return
         }
@@ -529,7 +549,7 @@ object HybridDramaTranslator {
         }
     }
 
-    private fun translateBatchOnline(batch: List<PendingEntry>): Map<String, String> {
+    private suspend fun translateBatchOnline(batch: List<PendingEntry>): Map<String, String> {
         if (batch.isEmpty()) return emptyMap()
         val now = System.currentTimeMillis()
         val results = linkedMapOf<String, String>()
@@ -571,7 +591,7 @@ object HybridDramaTranslator {
         return results
     }
 
-    private fun translateViaGoogleBatch(
+    private suspend fun translateViaGoogleBatch(
         endpointUrl: String,
         userAgent: String,
         batch: List<PendingEntry>,
@@ -610,23 +630,27 @@ object HybridDramaTranslator {
         return mapped
     }
 
-    private fun executeGoogleTranslatePost(
+    private suspend fun executeGoogleTranslatePost(
         endpointUrl: String,
         userAgent: String,
         sourceText: String,
         onRateLimited: () -> Unit
     ): String? {
-        return runCatching {
-            val body = FormBody.Builder()
-                .add("q", sourceText)
-                .build()
-            val req = Request.Builder()
-                .url(endpointUrl)
-                .header("User-Agent", userAgent)
-                .header("Accept", "application/json, text/plain, */*")
-                .post(body)
-                .build()
-            translatorHttpClient().newCall(req).execute().use { resp ->
+        val body = FormBody.Builder()
+            .add("q", sourceText)
+            .build()
+        val req = Request.Builder()
+            .url(endpointUrl)
+            .header("User-Agent", userAgent)
+            .header("Accept", "application/json, text/plain, */*")
+            .post(body)
+            .build()
+        val call = translatorHttpClient().newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use { resp ->
                 if (resp.code == 429 || resp.code == 403 || resp.code == 503) {
                     onRateLimited()
                     return null
@@ -636,7 +660,14 @@ object HybridDramaTranslator {
                 if (rawBody.isEmpty()) return null
                 parseGoogleTranslateJson(rawBody)
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            cancelHandle?.dispose()
+        }
     }
 
     internal fun parseGoogleTranslateJson(rawJson: String): String? {
@@ -666,20 +697,24 @@ object HybridDramaTranslator {
 
     private val FLEXIBLE_BATCH_SEP_REGEX = Regex("""<<<\s*AURA[\s_]*SEP\s*>>>""", RegexOption.IGNORE_CASE)
 
-    private fun translateViaMyMemory(rawText: String): String? {
+    private suspend fun translateViaMyMemory(rawText: String): String? {
         val chunks = chunkTextForMyMemory(rawText)
         if (chunks.isEmpty()) return null
         val translatedChunks = ArrayList<String>(chunks.size)
         for (chunk in chunks) {
             val encoded = URLEncoder.encode(chunk, "UTF-8")
             val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=zh-CN|en"
-            val result = runCatching {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", AuraApiClient.USER_AGENT)
-                    .get()
-                    .build()
-                translatorHttpClient().newCall(req).execute().use { resp ->
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", AuraApiClient.USER_AGENT)
+                .get()
+                .build()
+            val call = translatorHttpClient().newCall(req)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            val result = try {
+                call.execute().use { resp ->
                     if (resp.code == 429 || resp.code == 403) {
                         myMemoryCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS
                         return null
@@ -689,7 +724,14 @@ object HybridDramaTranslator {
                     if (rawBody.isEmpty()) return null
                     parseMyMemoryJson(rawBody)
                 }
-            }.getOrNull() ?: return null
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (_: Exception) {
+                null
+            } finally {
+                cancelHandle?.dispose()
+            } ?: return null
             if (result.equals("__QUOTA_EXCEEDED__")) {
                 myMemoryCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS
                 return null

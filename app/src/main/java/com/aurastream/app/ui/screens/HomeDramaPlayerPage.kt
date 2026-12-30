@@ -465,7 +465,7 @@ internal fun DramaPlayerPage(
                                 latestOnAdvanceToNextSeries?.invoke()
                             }
                         } else {
-                            val onlineNow = viewModel.isNetworkAvailable()
+                            val onlineNow = viewModel.isOnlineRequestsAllowed()
                             val offlineNext = latestNextOfflineEp
                             val targetNextEp = when {
                                 latestIsContextFeed && latestIsPlayingOfflineFile && offlineNext != null -> offlineNext
@@ -600,7 +600,8 @@ internal fun DramaPlayerPage(
         pageState.stopAfterOneEp,
         pageState.loopSingleEpisode,
         isContextFeed,
-        isOfflineOnlyFeed
+        isOfflineOnlyFeed,
+        pageState.offlineOnlyMode
     ) {
         if (exoPlayer != null && isActivePage) {
             val stopOneEpActive = pageState.stopAfterOneEp && !isContextFeed && nextFeedVideo != null
@@ -720,6 +721,20 @@ internal fun DramaPlayerPage(
             val isLocalFile = streamUrlNow.startsWith("file://")
             if (!isLocalFile) {
                 delay(45)
+                val curUriAfterDelay = runCatching {
+                    exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+                }.getOrNull()
+                if (lastPreparedUrl == streamUrlNow &&
+                    curUriAfterDelay == expectedMediaUri &&
+                    runCatching { exoPlayer.playbackState != Player.STATE_IDLE }.getOrDefault(false)
+                ) {
+                    runCatching {
+                        exoPlayer.volume = videoVolume
+                        exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeedNow)
+                        exoPlayer.playWhenReady = shouldPlayNow
+                    }
+                    return@LaunchedEffect
+                }
             }
 
             isBuffering = !isLocalFile
@@ -1052,7 +1067,7 @@ internal fun DramaPlayerPage(
                 if (nextIndex < latestCandidateStreams.size) {
                     lastPreparedUrl = null
                     fallbackIndex = nextIndex
-                } else if (!autoRefreshedToken) {
+                } else if (!autoRefreshedToken && viewModel.isOnlineRequestsAllowed()) {
                     autoRefreshedToken = true
                     lastPreparedUrl = null
                     fallbackIndex = 0
@@ -1450,7 +1465,7 @@ internal fun DramaPlayerPage(
         LaunchedEffect(firstFrameRendered, isActivePage, isPagerSettled, video.id, epNum, activeTextureViewRef, pageState.ccEnabled) {
             val tv = activeTextureViewRef
             if (firstFrameRendered && isActivePage && isPagerSettled && pageState.ccEnabled && tv != null && !isInPreviewOrRobolectric) {
-                if (com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(video.id, epNum)) return@LaunchedEffect
+                if (com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(context, video.id, epNum)) return@LaunchedEffect
                 if (com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) != null) return@LaunchedEffect
                 val initialTrack = latestSubtitleTrackForOcr
                 if (initialTrack != null && initialTrack.cues.isNotEmpty() && !initialTrack.isGenerating) return@LaunchedEffect
@@ -1623,8 +1638,8 @@ internal fun DramaPlayerPage(
                 },
                 onReset = { container ->
                     val holder = container.tag as? VideoTextureHolder
-                    if (holder != null && holder.attachedPlayer === exoPlayer) {
-                        runCatching { exoPlayer.clearVideoTextureView(holder.textureView) }
+                    if (holder != null && holder.attachedPlayer != null) {
+                        runCatching { holder.attachedPlayer?.clearVideoTextureView(holder.textureView) }
                         holder.attachedPlayer = null
                     }
                     if (activeTextureViewRef === holder?.textureView) {
@@ -1634,8 +1649,8 @@ internal fun DramaPlayerPage(
                 },
                 onRelease = { container ->
                     val holder = container.tag as? VideoTextureHolder
-                    if (holder != null && holder.attachedPlayer === exoPlayer) {
-                        runCatching { exoPlayer.clearVideoTextureView(holder.textureView) }
+                    if (holder != null && holder.attachedPlayer != null) {
+                        runCatching { holder.attachedPlayer?.clearVideoTextureView(holder.textureView) }
                         holder.attachedPlayer = null
                     }
                     if (activeTextureViewRef === holder?.textureView) {

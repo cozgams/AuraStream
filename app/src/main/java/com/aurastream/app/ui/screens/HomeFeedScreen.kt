@@ -186,7 +186,8 @@ internal data class DramaPlayerPageState(
     val subtitleTrack: EpisodeSubtitleTrack? = null,
     val isFullyCached: Boolean = false,
     val isAppLocked: Boolean = false,
-    val isHostForeground: Boolean = true
+    val isHostForeground: Boolean = true,
+    val offlineOnlyMode: Boolean = false
 )
 
 @Stable
@@ -971,7 +972,8 @@ fun HomeFeedScreen(
                 pageSubtitleTrack,
                 pageIsFullyCached,
                 isPlaybackBlocked,
-                isHostForeground
+                isHostForeground,
+                uiState.offlineOnlyMode
             ) {
                 DramaPlayerPageState(
                     detail = pageDetail,
@@ -1000,7 +1002,8 @@ fun HomeFeedScreen(
                     subtitleTrack = pageSubtitleTrack,
                     isFullyCached = pageIsFullyCached,
                     isAppLocked = isPlaybackBlocked,
-                    isHostForeground = isHostForeground
+                    isHostForeground = isHostForeground,
+                    offlineOnlyMode = uiState.offlineOnlyMode
                 )
             }
             val hasNextOfflinePage = isOfflineOnlyFeed && pageIndex + 1 < feedItems.size

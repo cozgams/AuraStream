@@ -1173,8 +1173,8 @@ fun DownloadsStudioScreen(
                             val displayCover = matchingCard.cover.ifBlank {
                                 epList.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
                             }
-                            LaunchedEffect(videoId, displayCover, displayTitle) {
-                                if ((displayCover.isBlank() || isGenericFolderTitle(displayTitle)) && viewModel.isNetworkAvailable()) {
+                            LaunchedEffect(videoId, displayCover, displayTitle, uiState.offlineOnlyMode) {
+                                if ((displayCover.isBlank() || isGenericFolderTitle(displayTitle)) && viewModel.isOnlineRequestsAllowed()) {
                                     viewModel.ensureVideoCoverMetadata(videoId)
                                 }
                             }
@@ -1858,8 +1858,8 @@ fun DownloadsStudioScreen(
                                 knownMeta?.cover,
                                 detailMeta?.cover
                             ).firstOrNull { !it.isNullOrBlank() }.orEmpty()
-                            LaunchedEffect(item.videoId, bestCover, bestTitle) {
-                                if ((bestCover.isBlank() || isGenericFolderTitle(bestTitle)) && viewModel.isNetworkAvailable()) {
+                            LaunchedEffect(item.videoId, bestCover, bestTitle, uiState.offlineOnlyMode) {
+                                if ((bestCover.isBlank() || isGenericFolderTitle(bestTitle)) && viewModel.isOnlineRequestsAllowed()) {
                                     viewModel.ensureVideoCoverMetadata(item.videoId)
                                 }
                             }

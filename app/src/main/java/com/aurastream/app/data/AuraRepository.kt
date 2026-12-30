@@ -505,6 +505,39 @@ class AuraRepository internal constructor(
         updated
     }
 
+    fun collectOfflineAndPendingKeysAcrossAllAccounts(
+        excludeCurrentAccount: Boolean = false
+    ): Set<String> = synchronized(vaultProcessLock) {
+        val keys = LinkedHashSet<String>()
+        for ((prefKey, value) in prefs.all.entries) {
+            if (!prefKey.startsWith("vault_json_v3") || prefKey.endsWith("_backup")) continue
+            if (excludeCurrentAccount && prefKey == scopedKey) continue
+            val raw = value as? String ?: continue
+            val parsed = runCatching {
+                json.decodeFromString<PersistedVaultState>(raw)
+            }.getOrNull() ?: continue
+            parsed.offlineEpisodes.forEach { ep ->
+                keys.add("${ep.videoId}:${ep.epNum}")
+            }
+            parsed.pendingDownloads.forEach { task ->
+                keys.add("${task.videoId}:${task.epNum}")
+            }
+        }
+        keys
+    }
+
+    fun isEpisodeReferencedByOtherAccounts(videoId: Int, epNum: Int): Boolean =
+        "$videoId:$epNum" in collectOfflineAndPendingKeysAcrossAllAccounts(excludeCurrentAccount = true)
+
+    fun isSeriesReferencedByOtherAccounts(videoId: Int): Boolean {
+        val prefix = "$videoId:"
+        return collectOfflineAndPendingKeysAcrossAllAccounts(excludeCurrentAccount = true)
+            .any { it.startsWith(prefix) }
+    }
+
+    fun hasAnyOtherAccountOfflineEpisodes(): Boolean =
+        collectOfflineAndPendingKeysAcrossAllAccounts(excludeCurrentAccount = true).isNotEmpty()
+
     fun mergeFromAccount(sourceAccountKey: String): PersistedVaultState? = synchronized(vaultProcessLock) {
         if (sourceAccountKey.isBlank() || sourceAccountKey == accountKey) return null
         val sourcePrimaryKeyName = if (sourceAccountKey == "default") "vault_json_v3" else "vault_json_v3_$sourceAccountKey"

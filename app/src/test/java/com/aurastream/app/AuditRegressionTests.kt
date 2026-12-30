@@ -413,4 +413,81 @@ class AuditRegressionTests {
         val keys = rows.map { row -> if (row.size > 1) "${row[0]}_${row[1]}" else "${row[0]}" }
         assertEquals(listOf("10_20"), keys)
     }
+
+    @Test
+    fun v317Audit_multiAccountOfflineMediaReferencesProtectOtherAccounts() {
+        val prefs = AuraPlatformFeatureTests.InMemorySharedPreferences()
+        val repoA = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = prefs,
+            mediaDirOverride = null,
+            accountKey = "account_a"
+        )
+        val repoB = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = prefs,
+            mediaDirOverride = null,
+            accountKey = "account_b"
+        )
+        repoA.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                offlineEpisodes = listOf(
+                    com.aurastream.app.data.OfflineEpisode(
+                        videoId = 88001,
+                        epNum = 1,
+                        title = "Shared Drama",
+                        epTitle = "Episode 1",
+                        cover = "",
+                        videoUrl = "file:///tmp/88001_ep1/episode.mp4",
+                        sizeBytes = 4096L
+                    )
+                ),
+                pendingDownloads = listOf(
+                    com.aurastream.app.data.PendingDownloadTask(
+                        videoId = 88002,
+                        epNum = 3,
+                        title = "Pending Drama",
+                        cover = ""
+                    )
+                )
+            ),
+            commitNow = true
+        )
+        repoB.saveVaultState(com.aurastream.app.data.PersistedVaultState(), commitNow = true)
+
+        val otherKeysForB = repoB.collectOfflineAndPendingKeysAcrossAllAccounts(excludeCurrentAccount = true)
+        assertTrue(otherKeysForB.contains("88001:1"))
+        assertTrue(otherKeysForB.contains("88002:3"))
+        assertTrue(repoB.isEpisodeReferencedByOtherAccounts(88001, 1))
+        assertTrue(repoB.isEpisodeReferencedByOtherAccounts(88002, 3))
+        assertFalse(repoB.isEpisodeReferencedByOtherAccounts(99999, 1))
+        assertTrue(repoB.isSeriesReferencedByOtherAccounts(88001))
+        assertTrue(repoB.hasAnyOtherAccountOfflineEpisodes())
+        assertFalse(repoA.isEpisodeReferencedByOtherAccounts(88001, 1))
+    }
+
+    @Test
+    fun v317Audit_hybridTranslatorOfflinePausedBlocksAndResumes() {
+        com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
+        try {
+            com.aurastream.app.data.HybridDramaTranslator.onlineTranslationEnabled = true
+            com.aurastream.app.data.HybridDramaTranslator.setOfflinePaused(true)
+            assertTrue(com.aurastream.app.data.HybridDramaTranslator.offlinePaused)
+            com.aurastream.app.data.HybridDramaTranslator.enqueue(
+                kind = com.aurastream.app.data.TranslationFieldKind.TITLE,
+                rawText = "霸道总裁爱上我",
+                fallbackText = "Drama"
+            )
+            assertFalse(
+                com.aurastream.app.data.HybridDramaTranslator.isPendingOrInFlight(
+                    com.aurastream.app.data.TranslationFieldKind.TITLE,
+                    "霸道总裁爱上我"
+                )
+            )
+            com.aurastream.app.data.HybridDramaTranslator.setOfflinePaused(false)
+            assertFalse(com.aurastream.app.data.HybridDramaTranslator.offlinePaused)
+        } finally {
+            com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
+        }
+    }
 }

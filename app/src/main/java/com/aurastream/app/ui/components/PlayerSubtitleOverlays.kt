@@ -251,6 +251,29 @@ fun InteractiveSubtitleOverlay(
             }
         }
 
+        // Auto-fading live numeric badge overlaid at top center so drag/pinch never shifts caption height
+        AnimatedVisibility(
+            visible = showTransformHud && !isStatusOnly && !effectiveCaptionText.isNullOrBlank(),
+            enter = fadeIn(tween(110)),
+            exit = fadeOut(tween(240)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 56.dp)
+        ) {
+            val pct = (displayScale * 100f).roundToInt()
+            val hudText = when {
+                resetFlashActive -> "Reset · 100%"
+                snappedCenterX && snappedDefaultY -> "$pct% · Default"
+                snappedCenterX -> "$pct% · Center"
+                else -> "$pct% · Pinch / Drag"
+            }
+            SurfacePillHud(
+                text = hudText,
+                accentBorder = snappedCenterX || resetFlashActive,
+                accentColor = auraColors.accent
+            )
+        }
+
         if (!effectiveCaptionText.isNullOrBlank()) {
             val resolvedX = if (isStatusOnly && !isTransforming && !cleanViewMode) 0.44f else displayX
             val resolvedY = if (isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f) {
@@ -429,26 +452,6 @@ fun InteractiveSubtitleOverlay(
                     )
                     .onSizeChanged { cueBoxSize = it }
             ) {
-                // Auto-fading live numeric badge strictly during drag/pinch or tap feedback
-                AnimatedVisibility(
-                    visible = showTransformHud && !isStatusOnly,
-                    enter = fadeIn(tween(110)),
-                    exit = fadeOut(tween(240))
-                ) {
-                    val pct = (displayScale * 100f).roundToInt()
-                    val hudText = when {
-                        resetFlashActive -> "Reset · 100%"
-                        snappedCenterX && snappedDefaultY -> "$pct% · Default"
-                        snappedCenterX -> "$pct% · Center"
-                        else -> "$pct% · Pinch / Drag"
-                    }
-                    SurfacePillHud(
-                        text = hudText,
-                        accentBorder = snappedCenterX || resetFlashActive,
-                        accentColor = auraColors.accent
-                    )
-                }
-
                 // Invisible grab margin so even compact 65% captions are effortless to pinch with 2 fingers
                 Box(
                     modifier = Modifier

@@ -100,7 +100,9 @@ internal fun AuraViewModel.deleteOfflineEpisodesImpl(keys: Set<Pair<Int, Int>>) 
             cancelledCcJobs.forEach { it.join() }
         }
         keys.forEach { (videoId, epNum) ->
-            if (!isEpisodeActiveOrSavedImpl(videoId, epNum)) {
+            if (!isEpisodeActiveOrSavedImpl(videoId, epNum) &&
+                !repository.isEpisodeReferencedByOtherAccounts(videoId, epNum)
+            ) {
                 runCatching { File(baseDir, "${videoId}_ep${epNum}").deleteRecursively() }
             }
         }
@@ -577,6 +579,7 @@ internal fun AuraViewModel.scheduleDownloadWorkersImpl() {
         if (availableSlots <= 0) return
 
         val state = _uiState.value
+        if (state.offlineOnlyMode) return
         val now = monotonicClockMs()
         val picks = pickNextRunnableDownloadsLockedImpl(state, availableSlots, now)
         if (picks.isEmpty()) return
@@ -1646,7 +1649,9 @@ internal fun AuraViewModel.cancelActiveDownloadImpl(key: String) {
                     _uiState.value.offlineEpisodes.any {
                         it.videoId == activeItem.videoId && it.epNum == activeItem.epNum
                     }
-                if (!stillActiveOrSaved) {
+                if (!stillActiveOrSaved &&
+                    !repository.isEpisodeReferencedByOtherAccounts(activeItem.videoId, activeItem.epNum)
+                ) {
                     runCatching { targetDir.deleteRecursively() }
                 }
             }
@@ -1689,7 +1694,9 @@ internal fun AuraViewModel.cancelAllActiveDownloadsImpl() {
                 _uiState.value.offlineEpisodes.any {
                     it.videoId == item.videoId && it.epNum == item.epNum
                 }
-            if (!stillActiveOrSaved) {
+            if (!stillActiveOrSaved &&
+                !repository.isEpisodeReferencedByOtherAccounts(item.videoId, item.epNum)
+            ) {
                 runCatching {
                     File(baseDir, "${item.videoId}_ep${item.epNum}").deleteRecursively()
                 }
@@ -1745,7 +1752,9 @@ internal fun AuraViewModel.deleteOfflineEpisodeImpl(videoId: Int, epNum: Int, si
         withTimeoutOrNull(800L) {
             cancelledCcJobs.forEach { it.join() }
         }
-        if (!isEpisodeActiveOrSavedImpl(videoId, epNum)) {
+        if (!isEpisodeActiveOrSavedImpl(videoId, epNum) &&
+            !repository.isEpisodeReferencedByOtherAccounts(videoId, epNum)
+        ) {
             runCatching { targetDir.deleteRecursively() }
         }
         if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
@@ -1801,11 +1810,15 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
             cancelledCcJobs.forEach { it.join() }
         }
         toDeleteEps.forEach { epNum ->
-            if (!isEpisodeActiveOrSavedImpl(videoId, epNum)) {
+            if (!isEpisodeActiveOrSavedImpl(videoId, epNum) &&
+                !repository.isEpisodeReferencedByOtherAccounts(videoId, epNum)
+            ) {
                 runCatching { File(baseDir, "${videoId}_ep$epNum").deleteRecursively() }
             }
         }
-        OfflineMediaPipeline.deleteSeriesCover(baseDir, videoId)
+        if (!repository.isSeriesReferencedByOtherAccounts(videoId)) {
+            OfflineMediaPipeline.deleteSeriesCover(baseDir, videoId)
+        }
         if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
     }
     syncBackgroundServiceNotification(_uiState.value)
@@ -1860,18 +1873,27 @@ internal fun AuraViewModel.clearAllOfflineDownloadsImpl() {
             activeBatchCcJob?.join()
             cancelledCcJobs.forEach { it.join() }
         }
+        val otherAccountKeys = repository.collectOfflineAndPendingKeysAcrossAllAccounts(
+            excludeCurrentAccount = true
+        )
         runCatching {
             baseDir.listFiles()?.forEach { entry ->
+                if (entry.isDirectory && entry.name == "covers") return@forEach
                 val parts = entry.name.split("_ep")
                 val vId = parts.getOrNull(0)?.toIntOrNull()
                 val epNum = parts.getOrNull(1)?.toIntOrNull()
-                val preserve = vId != null && epNum != null && isEpisodeActiveOrSavedImpl(vId, epNum)
+                val preserve = vId != null && epNum != null && (
+                    isEpisodeActiveOrSavedImpl(vId, epNum) ||
+                        "$vId:$epNum" in otherAccountKeys
+                    )
                 if (!preserve) {
                     runCatching { entry.deleteRecursively() }
                 }
             }
         }
-        OfflineMediaPipeline.clearAllCovers(baseDir)
+        if (otherAccountKeys.isEmpty()) {
+            OfflineMediaPipeline.clearAllCovers(baseDir)
+        }
         if (appCtx != null) computeAndPublishCacheBreakdown(appCtx)
     }
     syncBackgroundServiceNotification(_uiState.value)

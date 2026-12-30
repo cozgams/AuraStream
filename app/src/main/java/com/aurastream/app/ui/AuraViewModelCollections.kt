@@ -167,6 +167,21 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         cloudLibraryUploadJob = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
+        batchOfflineCcJob?.cancel()
+        batchOfflineCcJob = null
+        appUpdateCheckJob?.cancel()
+        appUpdateCheckJob = null
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        episodeReminderCheckJob?.cancel()
+        episodeReminderCheckJob = null
+        val activeSubtitleJobs = subtitleJobs.values.toList().also { subtitleJobs.clear() }
+        activeSubtitleJobs.forEach { it.cancel() }
+        subtitleJobUrls.clear()
+        prefetchingSubtitleKeys.clear()
+        retryWakeJobs.values.forEach { it.cancel() }
+        retryWakeJobs.clear()
+        HybridDramaTranslator.setOfflinePaused(true)
         cloudSyncRepo = null
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
@@ -190,14 +205,23 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
                     }
                 }
             }
+            val updatedSubtitles = if (state.subtitleTracks.values.any { it.isGenerating }) {
+                state.subtitleTracks.mapValues { (_, track) ->
+                    if (track.isGenerating) track.copy(isGenerating = false) else track
+                }
+            } else {
+                state.subtitleTracks
+            }
             state.copy(
                 offlineOnlyMode = true,
                 isCloudSyncActive = false,
-                activeDownloads = updatedDownloads
+                activeDownloads = updatedDownloads,
+                subtitleTracks = updatedSubtitles
             )
         }
         syncBackgroundServiceNotification(_uiState.value)
     } else {
+        HybridDramaTranslator.setOfflinePaused(false)
         _uiState.update { state ->
             val updatedDownloads = if (state.activeDownloads.isEmpty()) {
                 state.activeDownloads
@@ -305,7 +329,7 @@ internal fun AuraViewModel.startOfflineBingeFeedImpl(): Boolean {
             if (st.verifiedOfflineKeys.isNotEmpty()) {
                 st.verifiedOfflineKeys.contains(ep.videoId to ep.epNum)
             } else {
-                ep.videoUrl.isNotBlank()
+                com.aurastream.app.data.AuraRepository.isOfflineMediaPlayable(ep.videoUrl)
             }
         }
         .distinctBy { it.videoId to it.epNum }
