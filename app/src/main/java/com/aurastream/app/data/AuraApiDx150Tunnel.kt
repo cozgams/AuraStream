@@ -158,7 +158,7 @@ internal suspend fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClie
 
             executeCancellable(client.newCall(req)) { resp ->
                 if (!resp.isSuccessful) return@executeCancellable null
-                val raw = resp.body?.string()?.trim().orEmpty()
+                val raw = resp.body?.readUtf8Bounded(4L * 1024L * 1024L)?.trim().orEmpty()
                 if (!raw.startsWith("{")) return@executeCancellable null
                 val root = JSONObject(raw)
                 val obj = root.optJSONObject("data") ?: root
@@ -211,10 +211,15 @@ internal suspend fun AuraApiClient.tryDx150Call(
     base: String,
     method: String,
     path: String,
-    bodyJson: JSONObject?
+    bodyJson: JSONObject?,
+    transportFailedOut: BooleanArray? = null,
+    allowFreshRetry: Boolean = true
 ): Any? {
+    val cachedBefore = dxSessions[base]
     val session = getOrEstablishDx150Session(client, base) ?: return null
-    return try {
+    val reusedSession = cachedBefore === session
+    var shouldRetryFresh = false
+    val result = try {
         val seq = session.seq.getAndIncrement()
         val ts = System.currentTimeMillis() / 1000L
         val innerPayload = JSONObject().apply {
@@ -257,19 +262,26 @@ internal suspend fun AuraApiClient.tryDx150Call(
             if (!resp.isSuccessful) {
                 if (resp.code != 429 && (resp.code >= 500 || resp.code in 400..499)) {
                     dxSessions.remove(base, session)
+                    if (reusedSession && allowFreshRetry && (resp.code == 401 || resp.code == 403 || resp.code >= 500)) {
+                        shouldRetryFresh = true
+                    }
                 }
                 return@executeCancellable null
             }
-            val raw = resp.body?.string()?.trim().orEmpty()
+            val raw = resp.body?.readUtf8Bounded(4L * 1024L * 1024L)?.trim().orEmpty()
             if (!raw.startsWith("{")) {
                 dxSessions.remove(base, session)
+                if (reusedSession && allowFreshRetry) shouldRetryFresh = true
                 return@executeCancellable null
             }
             val respObj = JSONObject(raw)
             val ctStr = respObj.optString("ciphertext", "")
             if (ctStr.isBlank()) {
                 val parsed = parseEnvelopeData(raw)
-                if (parsed == null) dxSessions.remove(base, session)
+                if (parsed == null) {
+                    dxSessions.remove(base, session)
+                    if (reusedSession && allowFreshRetry) shouldRetryFresh = true
+                }
                 return@executeCancellable parsed
             }
             val ivField = respObj.optString("iv", "")
@@ -279,6 +291,7 @@ internal suspend fun AuraApiClient.tryDx150Call(
             } else {
                 if (ctBytes.size <= 12) {
                     dxSessions.remove(base, session)
+                    if (reusedSession && allowFreshRetry) shouldRetryFresh = true
                     return@executeCancellable null
                 }
                 ctBytes.copyOfRange(0, 12) to ctBytes.copyOfRange(12, ctBytes.size)
@@ -287,15 +300,28 @@ internal suspend fun AuraApiClient.tryDx150Call(
             dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(session.resKey, "AES"), GCMParameterSpec(128, resIv))
             val plain = String(dec.doFinal(resCipher), Charsets.UTF_8)
             val parsed = parseEnvelopeData(plain)
-            if (parsed == null) dxSessions.remove(base, session)
+            if (parsed == null) {
+                dxSessions.remove(base, session)
+                if (reusedSession && allowFreshRetry) shouldRetryFresh = true
+            }
             parsed
         }
     } catch (ce: CancellationException) {
         throw ce
-    } catch (_: Exception) {
+    } catch (e: Exception) {
         dxSessions.remove(base, session)
+        if (isTransportTimeoutOrConnectError(e)) {
+            if (transportFailedOut != null && transportFailedOut.isNotEmpty()) transportFailedOut[0] = true
+        } else if (reusedSession && allowFreshRetry) {
+            shouldRetryFresh = true
+        }
         null
     }
+    if (result != null) return result
+    if (shouldRetryFresh) {
+        return tryDx150Call(client, base, method, path, bodyJson, transportFailedOut, allowFreshRetry = false)
+    }
+    return null
 }
 
 internal suspend fun AuraApiClient.tryEdgeEnvelopeCall(
@@ -304,7 +330,8 @@ internal suspend fun AuraApiClient.tryEdgeEnvelopeCall(
     method: String,
     path: String,
     bodyJson: JSONObject?,
-    httpStatusOut: IntArray? = null
+    httpStatusOut: IntArray? = null,
+    transportFailedOut: BooleanArray? = null
 ): Any? {
     return try {
         val encodedBody = if (bodyJson != null) {
@@ -331,12 +358,15 @@ internal suspend fun AuraApiClient.tryEdgeEnvelopeCall(
                 }
                 return@executeCancellable null
             }
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body?.readUtf8Bounded(4L * 1024L * 1024L).orEmpty()
             parseEnvelopeData(text)
         }
     } catch (ce: CancellationException) {
         throw ce
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (transportFailedOut != null && transportFailedOut.isNotEmpty() && isTransportTimeoutOrConnectError(e)) {
+            transportFailedOut[0] = true
+        }
         null
     }
 }
@@ -347,7 +377,8 @@ internal suspend fun AuraApiClient.tryDirectCall(
     method: String,
     path: String,
     bodyJson: JSONObject?,
-    httpStatusOut: IntArray? = null
+    httpStatusOut: IntArray? = null,
+    transportFailedOut: BooleanArray? = null
 ): Any? {
     return try {
         val reqBuilder = Request.Builder()
@@ -369,12 +400,15 @@ internal suspend fun AuraApiClient.tryDirectCall(
                 }
                 return@executeCancellable null
             }
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body?.readUtf8Bounded(4L * 1024L * 1024L).orEmpty()
             parseEnvelopeData(text)
         }
     } catch (ce: CancellationException) {
         throw ce
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (transportFailedOut != null && transportFailedOut.isNotEmpty() && isTransportTimeoutOrConnectError(e)) {
+            transportFailedOut[0] = true
+        }
         null
     }
 }

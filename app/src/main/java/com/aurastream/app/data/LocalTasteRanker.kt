@@ -51,6 +51,13 @@ object LocalTasteRanker {
         return weights
     }
 
+    private val GENERIC_AUTHOR_NAMES = setOf(
+        "creator",
+        "unknown",
+        "aurastream studio",
+        "short drama"
+    )
+
     internal fun computeAuthorAffinities(
         favIds: Set<Int>,
         likeIds: Set<Int>,
@@ -61,7 +68,7 @@ object LocalTasteRanker {
         val weights = mutableMapOf<String, Double>()
         fun addAuthor(author: Author?, delta: Double) {
             val norm = author?.name?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (norm.isNotEmpty()) {
+            if (norm.isNotEmpty() && norm !in GENERIC_AUTHOR_NAMES) {
                 weights[norm] = (weights[norm] ?: 0.0) + delta
             }
         }
@@ -113,7 +120,11 @@ object LocalTasteRanker {
                 0.0
             }
             val authorKey = card.author?.name?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            val authorScore = if (authorKey.isNotEmpty()) (authorAffinities[authorKey] ?: 0.0) / maxAuthorAffinity else 0.0
+            val authorScore = if (authorKey.isNotEmpty() && authorKey !in GENERIC_AUTHOR_NAMES) {
+                (authorAffinities[authorKey] ?: 0.0) / maxAuthorAffinity
+            } else {
+                0.0
+            }
             val savedUnwatchedBonus = if (card.id in watchLaterIds && card.id !in recentlyWatchedIds) 0.45 else 0.0
             val remindedOngoingBonus = if (card.id in remindedVideoIds && !card.isFinished) 0.50 else 0.0
             val freshnessBonus = if (card.id !in recentlyWatchedIds) 0.55 else -0.35

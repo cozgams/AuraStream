@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,8 +88,8 @@ fun ApiKeyManagerSheet(
     val windowInfo = LocalWindowInfo.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var labelInput by remember { mutableStateOf("") }
-    var rawKeysInput by remember { mutableStateOf("") }
+    var labelInput by rememberSaveable { mutableStateOf("") }
+    var rawKeysInput by rememberSaveable { mutableStateOf("") }
     var showRawInput by remember { mutableStateOf(false) }
     var renamingEntry by remember { mutableStateOf<ApiKeyEntry?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -188,6 +189,7 @@ fun ApiKeyManagerSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 26.dp)
                 .testTag("apikey_manager_sheet"),

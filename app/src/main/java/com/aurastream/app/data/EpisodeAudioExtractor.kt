@@ -97,8 +97,7 @@ object EpisodeAudioExtractor {
     private const val TAG = "EpisodeAudioExtractor"
     // Serialize background MediaCodec audio decoding so concurrent CC/backfill jobs never stack
     // hardware or software codec instances alongside ExoPlayer's live video/audio decoders.
-    private val audioCodecLock = Any()
-    private val directCodecMutex = Mutex()
+    private val audioCodecMutex = Mutex()
 
     /**
      * Masks raw extractor flags so MediaMuxer only ever receives valid sample flags
@@ -1197,16 +1196,41 @@ object EpisodeAudioExtractor {
                     }
                 }
             }
-            // Fetch all segments in this window concurrently (up to 5 in parallel) while preserving exact order
-            val fetchedSegments: List<Pair<HlsMediaSegment, ByteArray?>> = if (window.size <= 1) {
-                window.map { seg -> seg to readAssetWithRetry(seg.uri) }
+            // Fetch all segments in this window concurrently (up to 5 in parallel) while preserving exact order.
+            // Demux MPEG-TS audio inside each async worker so 15-60 MB of raw video TS bytes never accumulate on heap.
+            val fallbackPidSnapshot = carriedAudioPid
+            val fallbackStreamTypeSnapshot = carriedAudioStreamType
+            val fetchedSegments: List<Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?>> = if (window.size <= 1) {
+                window.map { seg ->
+                    val bytes = readAssetWithRetry(seg.uri)
+                    if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
+                        val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
+                        if (demuxed.bytes.isNotEmpty()) {
+                            Triple(seg, null, demuxed)
+                        } else {
+                            Triple(seg, bytes, null)
+                        }
+                    } else {
+                        Triple(seg, bytes, null)
+                    }
+                }
             } else {
                 val gate = Semaphore(permits = 5)
                 coroutineScope {
                     window.map { seg ->
                         async(Dispatchers.IO) {
                             gate.withPermit {
-                                seg to readAssetWithRetry(seg.uri)
+                                val bytes = readAssetWithRetry(seg.uri)
+                                if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
+                                    val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
+                                    if (demuxed.bytes.isNotEmpty()) {
+                                        Triple(seg, null, demuxed)
+                                    } else {
+                                        Triple(seg, bytes, null)
+                                    }
+                                } else {
+                                    Triple(seg, bytes, null)
+                                }
                             }
                         }
                     }.awaitAll()
@@ -1418,7 +1442,7 @@ object EpisodeAudioExtractor {
                 }
             }
 
-            for ((seg, rawFetched) in fetchedSegments) {
+            for ((seg, rawFetched, preDemuxedTs) in fetchedSegments) {
                 if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
                 if (seg.hasDiscontinuity) {
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {
@@ -1429,8 +1453,7 @@ object EpisodeAudioExtractor {
                     tsPtsOriginMs = -1L
                     tsTimelineAnchorMs = seg.startMs
                 }
-                var raw = rawFetched
-                if (raw == null) {
+                if (rawFetched == null && preDemuxedTs == null) {
                     // Missing mid-window segment: flush contiguous audio gathered so far before the gap
                     // so subsequent segments start a fresh chunk anchored at their exact seg.startMs
                     // instead of concatenating across the gap and shifting all later captions early.
@@ -1442,23 +1465,26 @@ object EpisodeAudioExtractor {
                     }
                     continue
                 }
-                val decrypted = resolveDecryptedHlsSegmentBytes(
-                    rawBytes = raw,
-                    keyUri = seg.keyUri,
-                    keyBytes = seg.keyUri?.let { keyCache[it] },
-                    ivHex = seg.keyIvHex,
-                    sequenceNumber = seg.sequenceNumber
-                )
-                if (decrypted == null) {
-                    onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} decryption failed", windowIdx)
-                    if (!fmp4FallbackNeeded && aacOut.size() > 0) {
-                        flushContiguousAacRun()
-                    } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
-                        flushContiguousFmp4Run()
+                var raw = rawFetched ?: ByteArray(0)
+                if (preDemuxedTs == null) {
+                    val decrypted = resolveDecryptedHlsSegmentBytes(
+                        rawBytes = raw,
+                        keyUri = seg.keyUri,
+                        keyBytes = seg.keyUri?.let { keyCache[it] },
+                        ivHex = seg.keyIvHex,
+                        sequenceNumber = seg.sequenceNumber
+                    )
+                    if (decrypted == null) {
+                        onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} decryption failed", windowIdx)
+                        if (!fmp4FallbackNeeded && aacOut.size() > 0) {
+                            flushContiguousAacRun()
+                        } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
+                            flushContiguousFmp4Run()
+                        }
+                        continue
                     }
-                    continue
+                    raw = decrypted
                 }
-                raw = decrypted
                 if (fmp4FallbackNeeded) {
                     if (fmp4FirstStartMs < 0L) fmp4FirstStartMs = seg.startMs
                     if (fmp4InitMapUri.isNullOrBlank() && !seg.initMapUri.isNullOrBlank()) {
@@ -1468,8 +1494,8 @@ object EpisodeAudioExtractor {
                     fmp4RawSegments?.add(raw)
                     continue
                 }
-                if (isMpegTsPacketStream(raw)) {
-                    val demuxed = extractAudioFromMpegTs(
+                if (preDemuxedTs != null || isMpegTsPacketStream(raw)) {
+                    val demuxed = preDemuxedTs ?: extractAudioFromMpegTs(
                         tsBytes = raw,
                         fallbackAudioPid = carriedAudioPid,
                         fallbackStreamType = carriedAudioStreamType
@@ -2411,13 +2437,13 @@ object EpisodeAudioExtractor {
         }.map { it.name }
     }
 
-    private fun decodeExtractorTrackToWav(
+    private suspend fun decodeExtractorTrackToWav(
         extractor: MediaExtractor,
         audioFormat: MediaFormat,
         audioTrackIndex: Int,
         maxEndTimeUs: Long = Long.MAX_VALUE
-    ): ByteArray? = synchronized(audioCodecLock) {
-        val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@synchronized null
+    ): ByteArray? = audioCodecMutex.withLock {
+        val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withLock null
         val sanitizedFormat = buildSanitizedDecoderFormat(audioFormat, mime)
         val orderedCodecs = orderAudioDecoderCandidates(findAudioDecoderNames(mime))
         val attempts = buildList {
@@ -2453,7 +2479,7 @@ object EpisodeAudioExtractor {
                 var inputDone = false
                 var outputDone = false
                 var idleRetries = 0
-                while (!outputDone && idleRetries < 250 && !Thread.currentThread().isInterrupted) {
+                while (!outputDone && idleRetries < 250 && !Thread.currentThread().isInterrupted && currentCoroutineContext().isActive) {
                     var madeProgress = false
                     if (!inputDone) {
                         val inIdx = decoder.dequeueInputBuffer(10_000L)
@@ -2515,7 +2541,7 @@ object EpisodeAudioExtractor {
                     if (madeProgress) idleRetries = 0 else idleRetries++
                 }
                 val wav = downsampler.toWavBytes()
-                if (wav != null) return@synchronized wav
+                if (wav != null) return@withLock wav
             } catch (_: Throwable) {
                 // Try next software/sanitized decoder candidate cleanly
             } finally {
@@ -2528,10 +2554,10 @@ object EpisodeAudioExtractor {
         null
     }
 
-    private fun decodeRawAdtsBytesToWav16kMono(adtsInput: ByteArray): ByteArray? = synchronized(audioCodecLock) {
+    private suspend fun decodeRawAdtsBytesToWav16kMono(adtsInput: ByteArray): ByteArray? = audioCodecMutex.withLock {
         val clean = sanitizeAdtsFrames(adtsInput)
-        if (clean.frameCount < 2 || clean.bytes.size < 64) return@synchronized null
-        val srIdx = ADTS_SAMPLE_RATES.indexOf(clean.sampleRateHz).takeIf { it >= 0 } ?: return@synchronized null
+        if (clean.frameCount < 2 || clean.bytes.size < 64) return@withLock null
+        val srIdx = ADTS_SAMPLE_RATES.indexOf(clean.sampleRateHz).takeIf { it >= 0 } ?: return@withLock null
         val format = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_AAC,
             clean.sampleRateHz,
@@ -2572,7 +2598,7 @@ object EpisodeAudioExtractor {
                 var outputDone = false
                 var idleRetries = 0
                 val data = clean.bytes
-                while (!outputDone && idleRetries < 250 && !Thread.currentThread().isInterrupted) {
+                while (!outputDone && idleRetries < 250 && !Thread.currentThread().isInterrupted && currentCoroutineContext().isActive) {
                     var madeProgress = false
                     if (!inputDone) {
                         val inIdx = decoder.dequeueInputBuffer(10_000L)
@@ -2636,7 +2662,7 @@ object EpisodeAudioExtractor {
                     if (madeProgress) idleRetries = 0 else idleRetries++
                 }
                 val wav = downsampler.toWavBytes()
-                if (wav != null) return@synchronized wav
+                if (wav != null) return@withLock wav
             } catch (_: Throwable) {
                 // Try next decoder candidate
             } finally {
@@ -2667,7 +2693,7 @@ object EpisodeAudioExtractor {
         estimatedChunks: Int,
         onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
-    ): Mp4ExtractionResult = directCodecMutex.withLock {
+    ): Mp4ExtractionResult = audioCodecMutex.withLock {
         val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withLock Mp4ExtractionResult(0, false, 0L, 0L)
         val sanitizedFormat = buildSanitizedDecoderFormat(audioFormat, mime)
         var decoder: MediaCodec? = null
@@ -2842,7 +2868,7 @@ object EpisodeAudioExtractor {
      * (`audio/wav`) payload via MediaExtractor + MediaCodec, falling back to sanitized formats,
      * alternate codec implementations, and direct ADTS AAC frame feeding when needed.
      */
-    internal fun decodeMediaFileToWav16kMono(
+    internal suspend fun decodeMediaFileToWav16kMono(
         context: Context,
         mediaFile: File,
         hintMimeType: String = "audio/mp4"
@@ -3125,7 +3151,7 @@ object EpisodeAudioExtractor {
      * using MediaExtractor + MediaCodec. Used automatically as recovery whenever container
      * validation fails or Gemini reports "Unable to process input: empty, corrupted, or malformed".
      */
-    internal fun transcodeAudioChunkToWav16kMono(
+    internal suspend fun transcodeAudioChunkToWav16kMono(
         context: Context,
         inputBytes: ByteArray,
         inputMimeType: String

@@ -1295,13 +1295,18 @@ internal fun AuraViewModel.startSleepTimerImpl(minutes: Int) {
     showToast("Sleep timer set for $minutes min")
     sleepTimerJob = viewModelScope.launch {
         var remaining = totalSec
+        var lastEmittedMinute = (remaining + 59) / 60
         while (remaining > 0) {
             currentCoroutineContext().ensureActive()
             delay(1000)
             currentCoroutineContext().ensureActive()
             val leftNano = (deadlineNano - System.nanoTime()).coerceAtLeast(0L)
             remaining = ((leftNano + 999_999_999L) / 1_000_000_000L).toInt().coerceAtMost(remaining - 1).coerceAtLeast(0)
-            _uiState.update { it.copy(sleepTimerRemainingSec = remaining) }
+            val displayedMinute = (remaining + 59) / 60
+            if (remaining == 0 || displayedMinute != lastEmittedMinute) {
+                lastEmittedMinute = displayedMinute
+                _uiState.update { it.copy(sleepTimerRemainingSec = remaining) }
+            }
         }
         currentCoroutineContext().ensureActive()
         _uiState.update {

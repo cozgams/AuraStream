@@ -328,14 +328,14 @@ object GeminiApiKeyPool {
         encodeDefaults = true
     }
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(65, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    private val httpClient: OkHttpClient
+        get() = AuraApiClient.getDerivedHttpClient("gemini_pool") {
+            connectTimeout(12, TimeUnit.SECONDS)
+            readTimeout(65, TimeUnit.SECONDS)
+            writeTimeout(30, TimeUnit.SECONDS)
+            callTimeout(75, TimeUnit.SECONDS)
+            retryOnConnectionFailure(true)
+        }
 
     private val stateLock = Any()
     private val initialized = AtomicBoolean(false)
@@ -2429,7 +2429,7 @@ object GeminiApiKeyPool {
         }
         try {
             call.execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
+                val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 if (!resp.isSuccessful) {
                     return RestCallResult(
@@ -2531,7 +2531,7 @@ object GeminiApiKeyPool {
         }
         try {
             call.execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
+                val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 if (!resp.isSuccessful) {
                     return RestCallResult(
@@ -2670,7 +2670,7 @@ object GeminiApiKeyPool {
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val errStr = resp.body?.string().orEmpty()
+                    val errStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                     return RestCallResult(
                         httpCode = resp.code,
                         responseText = "",

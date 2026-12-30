@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -66,6 +67,7 @@ import com.aurastream.app.ui.components.DecryptingCoverImage
 import com.aurastream.app.ui.components.formatDurationSec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
 
@@ -343,6 +345,10 @@ internal fun DramaPlayerPage(
     val latestEffectiveSpeed by rememberUpdatedState(if (isHolding2x) 2.0f else pageState.playbackSpeed)
 
     val latestActiveStreamUrl by rememberUpdatedState(activeStreamUrl)
+    val activeExpectedMediaUri = remember(activeStreamUrl) {
+        resolveExpectedMediaUri(activeStreamUrl)
+    }
+    val latestActiveExpectedMediaUri by rememberUpdatedState(activeExpectedMediaUri)
 
     // Keep Player.Listener registered cleanly across 1Hz timeline ticks so onRenderedFirstFrame() is never dropped
     DisposableEffect(exoPlayer, isActivePage, video.id, epNum, bridge) {
@@ -350,7 +356,7 @@ internal fun DramaPlayerPage(
             onDispose { }
         } else {
             fun isPreparedForActiveStream(): Boolean {
-                val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
+                val expectedUri = latestActiveExpectedMediaUri
                 if (expectedUri.isNullOrBlank()) return false
                 val curUri = runCatching {
                     exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -643,7 +649,7 @@ internal fun DramaPlayerPage(
         epNum
     ) {
         val activeBundle = playerBundle
-        val expectedMediaUri = resolveExpectedMediaUri(activeStreamUrl)
+        val expectedMediaUri = activeExpectedMediaUri
         if (exoPlayer != null && isActivePage) {
             val loadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -904,11 +910,11 @@ internal fun DramaPlayerPage(
         }
     }
 
-    LaunchedEffect(isPlaying, pageState.isHostForeground, pageState.isAppLocked, isActivePage, exoPlayer, activeStreamUrl) {
+    LaunchedEffect(isPlaying, pageState.isHostForeground, pageState.isAppLocked, isActivePage, exoPlayer, activeExpectedMediaUri) {
         if (exoPlayer != null && isActivePage) {
             runCatching {
                 val loadedUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
-                val expectedUri = resolveExpectedMediaUri(activeStreamUrl)
+                val expectedUri = activeExpectedMediaUri
                 if (!shouldPlayPlayerNow(isPlaying, pageState.isHostForeground, pageState.isAppLocked)) {
                     exoPlayer.playWhenReady = false
                 } else if (!expectedUri.isNullOrBlank() && loadedUri == expectedUri) {
@@ -978,18 +984,17 @@ internal fun DramaPlayerPage(
     LaunchedEffect(isActivePage, pageState.isHostForeground, pageState.isAppLocked, video.id, epNum, exoPlayer, bridge) {
         var lastPersistedSec = -1
         while (isActivePage && pageState.isHostForeground && !pageState.isAppLocked && exoPlayer != null) {
-            val pollDelayMs = when {
-                !isPlaying && latestHighFreqCcSync -> 220L
-                !isPlaying -> 700L
-                latestHighFreqCcSync -> 35L
-                else -> 500L
+            if (!bridge.isPlayingState.value) {
+                androidx.compose.runtime.snapshotFlow { bridge.isPlayingState.value }.first { it }
+                continue
             }
+            val pollDelayMs = if (latestHighFreqCcSync) 35L else 500L
             delay(pollDelayMs)
             val playbackState = runCatching { exoPlayer.playbackState }.getOrDefault(Player.STATE_IDLE)
             if (!shouldPollPlayerTimeline(isActivePage, pageState.isHostForeground, pageState.isAppLocked, playbackState)) {
                 continue
             }
-            val expectedUri = resolveExpectedMediaUri(latestActiveStreamUrl)
+            val expectedUri = latestActiveExpectedMediaUri
             val currentLoadedUri = runCatching {
                 exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
             }.getOrNull()
@@ -1466,8 +1471,11 @@ internal fun DramaPlayerPage(
         LaunchedEffect(firstFrameRendered, isActivePage, isPagerSettled, video.id, epNum, activeTextureViewRef, pageState.ccEnabled) {
             val tv = activeTextureViewRef
             if (firstFrameRendered && isActivePage && isPagerSettled && pageState.ccEnabled && tv != null && !isInPreviewOrRobolectric) {
-                if (com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(context, video.id, epNum)) return@LaunchedEffect
-                if (com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) != null) return@LaunchedEffect
+                val skipOcr = withContext(Dispatchers.IO) {
+                    com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(context, video.id, epNum) ||
+                        com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) != null
+                }
+                if (skipOcr) return@LaunchedEffect
                 val initialTrack = latestSubtitleTrackForOcr
                 if (initialTrack != null && initialTrack.cues.isNotEmpty() && !initialTrack.isGenerating) return@LaunchedEffect
 
@@ -1510,7 +1518,7 @@ internal fun DramaPlayerPage(
                     lastSampledPosMs = curPosMs
                     intervalIdx++
                     val fullFrame = runCatching {
-                        val targetW = tv.width.coerceAtMost(720)
+                        val targetW = tv.width.coerceAtMost(480)
                         val targetH = ((tv.height.toFloat() / tv.width.toFloat()) * targetW).toInt().coerceAtLeast(64)
                         tv.getBitmap(targetW, targetH)
                     }.getOrNull() ?: continue
@@ -1543,10 +1551,13 @@ internal fun DramaPlayerPage(
                 }
                 val finalTrack = latestSubtitleTrackForOcr
                 if (samplesTaken >= 6 &&
-                    (finalTrack == null || finalTrack.cues.isEmpty()) &&
-                    com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) == null
+                    (finalTrack == null || finalTrack.cues.isEmpty())
                 ) {
-                    com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(context, video.id, epNum, hasBuiltInCc = false)
+                    withContext(Dispatchers.IO) {
+                        if (com.aurastream.app.data.BuiltInSubtitleDetector.getCachedVerdict(context, video.id, epNum) == null) {
+                            com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(context, video.id, epNum, hasBuiltInCc = false)
+                        }
+                    }
                 }
             }
         }
@@ -1597,14 +1608,7 @@ internal fun DramaPlayerPage(
                         val w = right - left
                         val h = bottom - top
                         if (w > 0 && h > 0 && v is TextureView) {
-                            applyVideoTextureTransform(
-                                textureView = v,
-                                viewWidth = w,
-                                viewHeight = h,
-                                rawVideoAspectRatio = holder.videoAspectRatio,
-                                scaleMode = holder.scaleMode,
-                                bakedLetterboxZoom = holder.bakedLetterboxZoom
-                            )
+                            holder.applyTransformIfNeeded(w, h)
                         }
                     }
                     container.addView(textureView)
@@ -1624,13 +1628,9 @@ internal fun DramaPlayerPage(
                     holder.videoAspectRatio = videoAspectRatio
                     holder.scaleMode = videoScaleMode
                     holder.bakedLetterboxZoom = bakedLetterboxZoom
-                    applyVideoTextureTransform(
-                        textureView = textureView,
+                    holder.applyTransformIfNeeded(
                         viewWidth = textureView.width.takeIf { it > 0 } ?: container.width,
-                        viewHeight = textureView.height.takeIf { it > 0 } ?: container.height,
-                        rawVideoAspectRatio = videoAspectRatio,
-                        scaleMode = videoScaleMode,
-                        bakedLetterboxZoom = bakedLetterboxZoom
+                        viewHeight = textureView.height.takeIf { it > 0 } ?: container.height
                     )
                     val shouldKeepScreenOn = isActivePage && shouldPlayPlayerNow(isPlaying, pageState.isHostForeground, pageState.isAppLocked)
                     if (container.keepScreenOn != shouldKeepScreenOn) {

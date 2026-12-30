@@ -43,6 +43,7 @@ import com.aurastream.app.data.RankItem
 import com.aurastream.app.data.VideoCard
 import java.util.Locale
 import com.aurastream.app.ui.AuraUiState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.AuraBannerAd
@@ -68,7 +69,7 @@ fun SearchScreen(
     viewModel: AuraViewModel
 ) {
     val auraColors = LocalAuraColors.current
-    val translationVersion by com.aurastream.app.data.HybridDramaTranslator.translationVersion.collectAsState()
+    val translationVersion by com.aurastream.app.data.HybridDramaTranslator.translationVersion.collectAsStateWithLifecycle()
     LaunchedEffect(uiState.searchPostResults) {
         if (uiState.searchPostResults.isNotEmpty()) {
             viewModel.ensureCommunityPostsTranslated(uiState.searchPostResults)

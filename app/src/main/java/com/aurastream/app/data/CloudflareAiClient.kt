@@ -68,20 +68,18 @@ internal object CloudflareAiClient {
             "rate limit" in lower
     }
 
-    private val httpClient: OkHttpClient by lazy {
-        AuraApiClient.buildHttpClient(timeoutSec = 60L)
-            .newBuilder()
-            .dispatcher(okhttp3.Dispatcher().apply {
+    private val httpClient: OkHttpClient
+        get() = AuraApiClient.getDerivedHttpClient("cloudflare_ai") {
+            dispatcher(okhttp3.Dispatcher().apply {
                 maxRequests = 8
                 maxRequestsPerHost = 4
             })
-            .pingInterval(0L, TimeUnit.SECONDS)
-            .connectTimeout(15L, TimeUnit.SECONDS)
-            .writeTimeout(30L, TimeUnit.SECONDS)
-            .readTimeout(60L, TimeUnit.SECONDS)
-            .callTimeout(70L, TimeUnit.SECONDS)
-            .build()
-    }
+            pingInterval(0L, TimeUnit.SECONDS)
+            connectTimeout(15L, TimeUnit.SECONDS)
+            writeTimeout(30L, TimeUnit.SECONDS)
+            readTimeout(60L, TimeUnit.SECONDS)
+            callTimeout(70L, TimeUnit.SECONDS)
+        }
 
     /**
      * Transcribes and translates [chunk] into English subtitle JSON (`{"detectedLanguage":...,"cues":[...]}`)
@@ -157,7 +155,7 @@ internal object CloudflareAiClient {
             }
             try {
                 call.execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty().trim()
+                    val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty().trim()
                     if (resp.isSuccessful && bodyStr.isNotEmpty()) {
                         return bodyStr
                     }

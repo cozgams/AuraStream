@@ -23,10 +23,11 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -182,8 +183,75 @@ fun ProfileScreen(
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var showAccountSheet by remember { mutableStateOf(false) }
+    var showAccountSheet by rememberSaveable { mutableStateOf(false) }
+    val accountDraftKey = uiState.accountEmail ?: uiState.authMode.name
+    var draftAccountSeedKey by rememberSaveable { mutableStateOf("") }
+    var nickname by rememberSaveable { mutableStateOf("") }
+    var bioText by rememberSaveable { mutableStateOf("") }
+    var selectedAvatar by rememberSaveable { mutableStateOf("") }
+    var selectedAvatarColor by rememberSaveable { mutableStateOf("") }
+    var isPickingPhoto by remember { mutableStateOf(false) }
+    var isSigningOut by remember { mutableStateOf(false) }
+    var isAccountSheetActive by remember { mutableStateOf(false) }
     var onAvatarUriPicked by remember { mutableStateOf<((android.net.Uri) -> Unit)?>(null) }
+
+    val resetAccountDraftsToCurrent: () -> Unit = {
+        val currentName = uiState.userProfile?.nickname.orEmpty()
+        val initialBio = uiState.userProfile?.desc?.trim()
+            ?.takeIf { !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true) }
+            .orEmpty()
+        val initialAvatar = uiState.userProfile?.avatar?.trim().orEmpty()
+            .ifBlank { ProfileAvatarPreset.STUDIO.id }
+        val initialColor = ProfileAvatarColorPreset.fromHex(uiState.userProfile?.avatarColor).hex
+        draftAccountSeedKey = accountDraftKey
+        nickname = currentName
+        bioText = initialBio
+        selectedAvatar = initialAvatar
+        selectedAvatarColor = initialColor
+    }
+
+    LaunchedEffect(showAccountSheet, accountDraftKey) {
+        if (showAccountSheet && draftAccountSeedKey != accountDraftKey) {
+            resetAccountDraftsToCurrent()
+        }
+    }
+
+    DisposableEffect(showAccountSheet, accountDraftKey) {
+        isAccountSheetActive = showAccountSheet
+        if (showAccountSheet) {
+            val preserveSpec = uiState.userProfile?.avatar?.trim().orEmpty()
+                .ifBlank { ProfileAvatarPreset.STUDIO.id }
+            onAvatarUriPicked = { pickedUri ->
+                isPickingPhoto = true
+                scope.launch {
+                    val savedPath = savePickedAvatarToLocalFile(
+                        context = context,
+                        sourceUri = pickedUri,
+                        accountKey = accountDraftKey,
+                        preserveAvatarSpec = preserveSpec
+                    )
+                    if (!isAccountSheetActive) {
+                        if (savedPath != null && savedPath != preserveSpec) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                pruneUnusedAvatarFiles(context, accountDraftKey, keepAvatarSpec = preserveSpec)
+                            }
+                        }
+                    } else if (savedPath != null) {
+                        selectedAvatar = savedPath
+                    } else {
+                        viewModel.showToast("Could not load selected photo")
+                    }
+                    isPickingPhoto = false
+                }
+            }
+        } else {
+            onAvatarUriPicked = null
+        }
+        onDispose {
+            isAccountSheetActive = false
+            onAvatarUriPicked = null
+        }
+    }
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { pickedUri ->
@@ -479,29 +547,38 @@ fun ProfileScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .drawBehind {
+                                .drawWithCache {
                                     val haloColor = avatarPalette.ringColors.getOrElse(1) { auraColors.accent }
                                     val glowRadius = size.width * 0.42f
-                                    if (glowRadius > 0f) {
-                                        drawCircle(
-                                            brush = Brush.radialGradient(
-                                                colors = listOf(
-                                                    haloColor.copy(alpha = if (auraColors.isDark) 0.22f else 0.12f),
-                                                    Color.Transparent
-                                                ),
-                                                center = Offset(58.dp.toPx(), 54.dp.toPx()),
-                                                radius = glowRadius
+                                    val centerOffset = Offset(58.dp.toPx(), 54.dp.toPx())
+                                    val brush = if (glowRadius > 0f) {
+                                        Brush.radialGradient(
+                                            colors = listOf(
+                                                haloColor.copy(alpha = if (auraColors.isDark) 0.22f else 0.12f),
+                                                Color.Transparent
                                             ),
-                                            radius = glowRadius,
-                                            center = Offset(58.dp.toPx(), 54.dp.toPx())
+                                            center = centerOffset,
+                                            radius = glowRadius
                                         )
+                                    } else null
+                                    onDrawBehind {
+                                        if (brush != null && glowRadius > 0f) {
+                                            drawCircle(
+                                                brush = brush,
+                                                radius = glowRadius,
+                                                center = centerOffset
+                                            )
+                                        }
                                     }
                                 }
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { showAccountSheet = true }
+                                    .clickable {
+                                        resetAccountDraftsToCurrent()
+                                        showAccountSheet = true
+                                    }
                                     .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 10.dp)
                                     .testTag("open_login_button"),
                                 verticalAlignment = Alignment.CenterVertically
@@ -825,9 +902,15 @@ fun ProfileScreen(
                     val vaultGradientColors = if (hasOnlyFailed) {
                         listOf(Color(0xFF9F1239), Color(0xFF4C0519))
                     } else if (auraColors.isDark) {
-                        listOf(Color(0xFF1E293B), Color(0xFF0F172A))
+                        listOf(
+                            androidx.compose.ui.graphics.lerp(auraColors.accent, Color(0xFF0B1220), 0.72f),
+                            Color(0xFF0B1220)
+                        )
                     } else {
-                        listOf(Color(0xFF1E3A8A), Color(0xFF0F172A))
+                        listOf(
+                            androidx.compose.ui.graphics.lerp(auraColors.accent, Color(0xFF0B1220), 0.45f),
+                            Color(0xFF0F172A)
+                        )
                     }
                     val vaultBorder = if (hasOnlyFailed) {
                         Color(0xFFFDA4AF).copy(alpha = 0.28f)
@@ -875,18 +958,24 @@ fun ProfileScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(vaultBgBrush)
-                                .drawBehind {
+                                .drawWithCache {
                                     val glowRadius = size.width * 0.55f
-                                    if (glowRadius > 0f) {
-                                        drawCircle(
-                                            brush = Brush.radialGradient(
-                                                colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
-                                                center = Offset(size.width * 0.88f, size.height * 0.15f),
-                                                radius = glowRadius
-                                            ),
-                                            radius = glowRadius,
-                                            center = Offset(size.width * 0.88f, size.height * 0.15f)
+                                    val centerOffset = Offset(size.width * 0.88f, size.height * 0.15f)
+                                    val brush = if (glowRadius > 0f) {
+                                        Brush.radialGradient(
+                                            colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                                            center = centerOffset,
+                                            radius = glowRadius
                                         )
+                                    } else null
+                                    onDrawBehind {
+                                        if (brush != null && glowRadius > 0f) {
+                                            drawCircle(
+                                                brush = brush,
+                                                radius = glowRadius,
+                                                center = centerOffset
+                                            )
+                                        }
                                     }
                                 }
                                 .padding(horizontal = 16.dp, vertical = 15.dp),
@@ -1854,53 +1943,9 @@ fun ProfileScreen(
     // Polished Phone-First Account & Profile Bottom Sheet
     if (showAccountSheet && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
         val currentName = uiState.userProfile?.nickname.orEmpty()
-        val initialBioText = uiState.userProfile?.desc?.trim()
-            ?.takeIf { !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true) }
-            .orEmpty()
         val initialAvatarSpec = uiState.userProfile?.avatar?.trim().orEmpty()
             .ifBlank { ProfileAvatarPreset.STUDIO.id }
-        val initialAvatarColor = ProfileAvatarColorPreset.fromHex(uiState.userProfile?.avatarColor).hex
-
-        val accountKey = uiState.accountEmail ?: uiState.authMode.name
-        var nickname by remember(showAccountSheet, accountKey) { mutableStateOf(currentName) }
-        var bioText by remember(showAccountSheet, accountKey) { mutableStateOf(initialBioText) }
-        var selectedAvatar by remember(showAccountSheet, accountKey) { mutableStateOf(initialAvatarSpec) }
-        var selectedAvatarColor by remember(showAccountSheet, accountKey) { mutableStateOf(initialAvatarColor) }
-        var isPickingPhoto by remember(showAccountSheet, accountKey) { mutableStateOf(false) }
-        var isSigningOut by remember(showAccountSheet, accountKey) { mutableStateOf(false) }
-        var isAccountSheetActive by remember(showAccountSheet, accountKey) { mutableStateOf(true) }
-
-        DisposableEffect(showAccountSheet, uiState.accountEmail, uiState.authMode) {
-            isAccountSheetActive = true
-            onAvatarUriPicked = { pickedUri ->
-                isPickingPhoto = true
-                scope.launch {
-                    val savedPath = savePickedAvatarToLocalFile(
-                        context = context,
-                        sourceUri = pickedUri,
-                        accountKey = accountKey,
-                        preserveAvatarSpec = initialAvatarSpec
-                    )
-                    if (!isAccountSheetActive) {
-                        if (savedPath != null && savedPath != initialAvatarSpec) {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                pruneUnusedAvatarFiles(context, accountKey, keepAvatarSpec = initialAvatarSpec)
-                            }
-                        }
-                    } else if (savedPath != null) {
-                        selectedAvatar = savedPath
-                    } else {
-                        viewModel.showToast("Could not load selected photo")
-                    }
-                    isPickingPhoto = false
-                }
-            }
-            onDispose {
-                isAccountSheetActive = false
-                onAvatarUriPicked = null
-            }
-        }
-
+        val accountKey = accountDraftKey
         val dialogDisplayName = nickname.trim().ifBlank {
             currentName.ifBlank { uiState.authMode.label }
         }
@@ -1913,6 +1958,7 @@ fun ProfileScreen(
                             pruneUnusedAvatarFiles(context, accountKey, keepAvatarSpec = initialAvatarSpec)
                         }
                     }
+                    draftAccountSeedKey = ""
                     showAccountSheet = false
                 }
             },
@@ -2005,22 +2051,28 @@ fun ProfileScreen(
                         .clip(RoundedCornerShape(20.dp))
                         .background(auraColors.surface2)
                         .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(20.dp))
-                        .drawBehind {
+                        .drawWithCache {
                             val halo = activeColorPreset.ringColors.getOrElse(1) { auraColors.accent }
                             val glowRadius = size.width * 0.45f
-                            if (glowRadius > 0f) {
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = listOf(
-                                            halo.copy(alpha = if (auraColors.isDark) 0.24f else 0.14f),
-                                            Color.Transparent
-                                        ),
-                                        center = Offset(size.width / 2f, 62.dp.toPx()),
-                                        radius = glowRadius
+                            val centerOffset = Offset(size.width / 2f, 62.dp.toPx())
+                            val brush = if (glowRadius > 0f) {
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        halo.copy(alpha = if (auraColors.isDark) 0.24f else 0.14f),
+                                        Color.Transparent
                                     ),
-                                    radius = glowRadius,
-                                    center = Offset(size.width / 2f, 62.dp.toPx())
+                                    center = centerOffset,
+                                    radius = glowRadius
                                 )
+                            } else null
+                            onDrawBehind {
+                                if (brush != null && glowRadius > 0f) {
+                                    drawCircle(
+                                        brush = brush,
+                                        radius = glowRadius,
+                                        center = centerOffset
+                                    )
+                                }
                             }
                         }
                         .padding(horizontal = 16.dp, vertical = 18.dp),
@@ -2340,6 +2392,7 @@ fun ProfileScreen(
                             scope.launch {
                                 onSignOutSession()
                                 isSigningOut = false
+                                draftAccountSeedKey = ""
                                 showAccountSheet = false
                             }
                         },
@@ -2378,6 +2431,7 @@ fun ProfileScreen(
                             scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                                 pruneUnusedAvatarFiles(context, accountKey, keepAvatarSpec = committedAvatar)
                             }
+                            draftAccountSeedKey = ""
                             showAccountSheet = false
                         },
                         shape = RoundedCornerShape(14.dp),
@@ -3221,6 +3275,9 @@ fun ProfileCollectionDetailScreen(
         }
         AlertDialog(
             onDismissRequest = { confirmClearSection = null },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
             title = { Text(titleText) },
             text = { Text(bodyText) },
             confirmButton = {

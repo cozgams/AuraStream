@@ -176,8 +176,11 @@ object BackgroundDownloadRunner {
         val collectorToCancel: Job?
         val netObserverToCancel: Job?
         val reclaimed: ReclaimedDownloadState?
+        val switchedFromOtherAccount: Boolean
         synchronized(stateLock) {
             val pendingCompleted = pendingCompletedByAccount[accountKey]?.toList().orEmpty()
+            switchedFromOtherAccount = activeAccountKey != accountKey &&
+                (activeItems.isNotEmpty() || workerJobs.isNotEmpty())
             if (activeAccountKey != accountKey && activeItems.isEmpty() && workerJobs.isEmpty() && pendingCompleted.isEmpty()) {
                 return null
             }
@@ -214,6 +217,9 @@ object BackgroundDownloadRunner {
         collectorToCancel?.cancel()
         netObserverToCancel?.cancel()
         jobsToCancel.forEach { it.cancel() }
+        if (switchedFromOtherAccount) {
+            appContext?.let { DownloadForegroundService.sync(it, emptyMap()) }
+        }
         return reclaimed
     }
 
@@ -476,8 +482,6 @@ object BackgroundDownloadRunner {
             DownloadQuality.STANDARD -> "Standard HD"
             DownloadQuality.AUTO -> if (AuraApiClient.preferHevc) "Auto (HEVC)" else "Auto HD"
         }
-        val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
         try {
             if (!repo.hasEnoughStorageForDownload()) {
                 throw StorageFullException(
@@ -643,7 +647,9 @@ object BackgroundDownloadRunner {
 
             val finalUri = "file://${savedFile.absolutePath}"
             if (!AuraRepository.isOfflineMediaPlayable(finalUri)) {
-                runCatching { targetDir.deleteRecursively() }
+                if (!repo.isEpisodeReferencedByOtherAccounts(item.videoId, item.epNum)) {
+                    runCatching { targetDir.deleteRecursively() }
+                }
                 throw IllegalStateException("Downloaded episode file failed verification")
             }
 
@@ -778,9 +784,6 @@ object BackgroundDownloadRunner {
                 }
             }
         } finally {
-            if (prevPriority != null) {
-                runCatching { Process.setThreadPriority(prevPriority) }
-            }
             val stillOwnerEpoch = synchronized(stateLock) {
                 if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
                 runnerEpoch.get() == workerEpoch
@@ -811,7 +814,7 @@ object BackgroundDownloadRunner {
                 if (finishedCtx != null) {
                     runCatching {
                         val repo = AuraRepository(finishedCtx, accountKey = finishedAccount)
-                        val persisted = repo.loadVaultState(verifyOfflineFiles = false)
+                        val persisted = repo.loadVaultState(verifyOfflineFiles = false, applyApiConfig = false)
                         val missingCc = persisted.offlineEpisodes.filter { !it.hasOfflineSubtitles }
                         if (missingCc.isNotEmpty() && !persisted.offlineOnlyMode) {
                             repo.refreshNetworkStatusNow()

@@ -56,6 +56,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -515,6 +520,11 @@ fun AuraCinemaStartupPreloader(
                                 .height(48.dp)
                                 .widthIn(min = 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
+                                .semantics {
+                                    role = Role.Tab
+                                    selected = active
+                                    contentDescription = "Tip ${idx + 1} of ${STARTUP_GUIDANCE_TIPS.size}"
+                                }
                                 .clickable { tipIndex = idx }
                                 .padding(horizontal = 4.dp),
                             contentAlignment = Alignment.Center

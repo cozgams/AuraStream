@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -244,6 +247,7 @@ fun DownloadsStudioScreen(
                         .thenBy { it.videoId }
                         .thenBy { it.epNum }
                 )
+                .distinctBy { it.key }
         } else {
             emptyList()
         }
@@ -600,7 +604,11 @@ fun DownloadsStudioScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(12.dp))
-                                        .clickable { viewModel.toggleOfflineOnlyMode() }
+                                        .toggleable(
+                                            value = uiState.offlineOnlyMode,
+                                            role = androidx.compose.ui.semantics.Role.Switch,
+                                            onValueChange = { viewModel.setOfflineOnlyMode(it) }
+                                        )
                                         .padding(vertical = 2.dp)
                                         .testTag("downloads_offline_only_toggle"),
                                     verticalAlignment = Alignment.CenterVertically
@@ -642,7 +650,7 @@ fun DownloadsStudioScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Switch(
                                         checked = uiState.offlineOnlyMode,
-                                        onCheckedChange = { viewModel.setOfflineOnlyMode(it) }
+                                        onCheckedChange = null
                                     )
                                 }
 
@@ -1203,6 +1211,12 @@ fun DownloadsStudioScreen(
                             val isExpanded = !collapsedSeries.contains(videoId)
                             val downloadingCount = downloadingCountByVideo[videoId] ?: 0
                             var showFolderMenu by remember(videoId) { mutableStateOf(false) }
+                            val suppressModalsForFolderMenu = com.aurastream.app.ui.components.LocalSuppressModalOverlays.current
+                            LaunchedEffect(suppressModalsForFolderMenu) {
+                                if (suppressModalsForFolderMenu && showFolderMenu) {
+                                    showFolderMenu = false
+                                }
+                            }
 
                             val openSeriesAtEpisode: (Int) -> Unit = { targetEp ->
                                 viewModel.openOfflineFolderFeed(matchingCard, sortedEps, targetEp)
@@ -1844,7 +1858,7 @@ fun DownloadsStudioScreen(
                             }
                         }
 
-                        items(activeList.distinctBy { it.key }, key = { it.key }) { item ->
+                        items(activeList, key = { it.key }) { item ->
                             val knownMeta = uiState.knownVideos[item.videoId]
                             val detailMeta = uiState.detailCache[item.videoId]
                             val bestTitle = sequenceOf(
@@ -1908,6 +1922,9 @@ fun DownloadsStudioScreen(
     deleteEpisodeConfirm?.let { epItem ->
         AlertDialog(
             onDismissRequest = { deleteEpisodeConfirm = null },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
             title = { Text(stringResource(R.string.downloads_delete_episode_title, epItem.epNum)) },
             text = {
                 Text(stringResource(R.string.downloads_delete_episode_message, epItem.epNum, formatBytes(epItem.sizeBytes)))
@@ -2069,13 +2086,14 @@ fun DownloadsStudioScreen(
                         }
                     }
 
+                    val dedupedFolderEps = remember(folderEps) { folderEps.distinctBy { it.epNum } }
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 320.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(folderEps.distinctBy { it.epNum }, key = { it.epNum }) { ep ->
+                        items(dedupedFolderEps, key = { it.epNum }) { ep ->
                             val isChecked = selectedEpNums.contains(ep.epNum)
                             val isWatched = watchedEpNums.contains(ep.epNum)
                             val isResume = seriesHistory?.ep == ep.epNum && !isWatched
@@ -2089,17 +2107,19 @@ fun DownloadsStudioScreen(
                                         color = if (isChecked) auraColors.accent else Color.Transparent,
                                         shape = RoundedCornerShape(14.dp)
                                     )
-                                    .clickable {
-                                        selectedEpNums = if (isChecked) selectedEpNums - ep.epNum else selectedEpNums + ep.epNum
-                                    }
+                                    .toggleable(
+                                        value = isChecked,
+                                        role = androidx.compose.ui.semantics.Role.Checkbox,
+                                        onValueChange = { checked ->
+                                            selectedEpNums = if (checked) selectedEpNums + ep.epNum else selectedEpNums - ep.epNum
+                                        }
+                                    )
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
                                     checked = isChecked,
-                                    onCheckedChange = { checked ->
-                                        selectedEpNums = if (checked) selectedEpNums + ep.epNum else selectedEpNums - ep.epNum
-                                    }
+                                    onCheckedChange = null
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(
@@ -2227,6 +2247,9 @@ fun DownloadsStudioScreen(
     deleteSeriesConfirm?.let { (videoId, seriesTitle) ->
         AlertDialog(
             onDismissRequest = { deleteSeriesConfirm = null },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
             title = { Text(stringResource(R.string.downloads_delete_series_title)) },
             text = { Text(stringResource(R.string.downloads_delete_series_message, seriesTitle)) },
             confirmButton = {
@@ -2262,6 +2285,7 @@ fun DownloadsStudioScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -2486,7 +2510,7 @@ private fun LiveDownloadBanner(
                         else -> Icons.Default.Downloading
                     },
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = if (!onlyFailed && isQueuePaused) auraColors.onWarning else Color.White,
                     modifier = Modifier.size(19.dp)
                 )
             }
@@ -2588,7 +2612,7 @@ private fun SegmentedDownloadPill(
                 else -> auraColors.surface3.copy(alpha = 0.65f)
             }
             val badgeFg = when {
-                indicatorColor != null && selected -> Color.White
+                indicatorColor != null && selected -> if (indicatorColor == auraColors.warning) auraColors.onWarning else Color.White
                 indicatorColor != null -> indicatorColor
                 selected -> auraColors.accent
                 else -> auraColors.textSecondary

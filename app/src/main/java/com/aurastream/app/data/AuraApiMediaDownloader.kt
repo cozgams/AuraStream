@@ -43,7 +43,9 @@ import java.util.concurrent.atomic.AtomicLong
 private val HLS_DOWNLOAD_URI_ATTR_REGEX = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
 private val HLS_DOWNLOAD_BYTERANGE_ATTR_REGEX = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private val HLS_DOWNLOAD_BANDWIDTH_REGEX = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
-private val episodeDirMutexes = ConcurrentHashMap<String, Mutex>()
+private val episodeDirMutexStripes: Array<Mutex> = Array(32) { Mutex() }
+private fun episodeDirMutexFor(dirLockKey: String): Mutex =
+    episodeDirMutexStripes[(dirLockKey.hashCode() and 0x7FFFFFFF) % episodeDirMutexStripes.size]
 private const val MAX_HLS_PLAYLIST_BYTES = 4L * 1024L * 1024L
 
 private fun readBoundedBytes(body: ResponseBody, maxBytes: Long = MAX_HLS_PLAYLIST_BYTES): ByteArray {
@@ -120,11 +122,8 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
 ): Pair<File, Long> = withContext(Dispatchers.IO) {
     val dirLockKey = runCatching { targetDir.canonicalPath }.getOrElse { targetDir.absolutePath }
-    val dirMutex = episodeDirMutexes.getOrPut(dirLockKey) { Mutex() }
+    val dirMutex = episodeDirMutexFor(dirLockKey)
     dirMutex.withLock {
-    val prevThreadPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
-    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
-    try {
     if (!targetDir.exists()) targetDir.mkdirs()
     val storageCheckIntervalBytes = 2L * 1024L * 1024L
     fun enforceStorageGuard(additionalNeededBytes: Long = 0L) {
@@ -1723,10 +1722,5 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     val finalSpeed = (newlyDownloaded.get() / elapsedSec).toLong()
     onProgress(finalBytes, finalBytes, 100, finalSpeed)
     localIndex to finalBytes
-    } finally {
-        if (prevThreadPriority != null) {
-            runCatching { Process.setThreadPriority(prevThreadPriority) }
-        }
-    }
     }
 }

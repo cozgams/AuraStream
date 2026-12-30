@@ -38,6 +38,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -59,10 +60,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,13 +76,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.ViewModelStore
@@ -190,11 +199,13 @@ class MainActivity : FragmentActivity() {
         runCatching { DramaTranslator.init(appCtx) }
         enableEdgeToEdge()
         lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
             runCatching { AuraAdsManager.initialize(appCtx) }
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
             runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
             runCatching { com.aurastream.app.data.AppUpdater.cleanupStaleUpdateApks(appCtx) }
-            runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
             runCatching { com.aurastream.app.data.VoiceSubtitleEngine.warmUpLocalCacheIndexAsync(appCtx) }
         }
         setContent {
@@ -353,17 +364,17 @@ fun AuraStreamRoot() {
     var isGoogleAuthInFlight by remember { mutableStateOf(false) }
     var isSignOutInFlight by remember { mutableStateOf(false) }
     val currentLocal = localSession
+    val parentOwner = LocalViewModelStoreOwner.current
+    val sessionHolder: SessionStoreHolderViewModel = viewModel(
+        viewModelStoreOwner = checkNotNull(parentOwner),
+        key = "aurastream_session_store_holder"
+    )
 
     when {
         currentLocal != null -> {
             key(currentLocal.accountKey) {
                 val latestLocal by rememberUpdatedState(currentLocal)
                 val appContext = context.applicationContext
-                val parentOwner = LocalViewModelStoreOwner.current
-                val sessionHolder: SessionStoreHolderViewModel = viewModel(
-                    viewModelStoreOwner = checkNotNull(parentOwner),
-                    key = "aurastream_session_store_holder"
-                )
                 val sessionStore = remember(sessionHolder, currentLocal.accountKey) {
                     sessionHolder.getOrCreateStore(currentLocal.accountKey)
                 }
@@ -411,7 +422,7 @@ fun AuraStreamRoot() {
                         }
                     }
                 )
-                val vmUiStateForOffline = vm.uiState.collectAsState()
+                val vmUiStateForOffline = vm.uiState.collectAsStateWithLifecycle()
                 val isOfflineOnly by remember(vmUiStateForOffline) {
                     derivedStateOf { vmUiStateForOffline.value.offlineOnlyMode }
                 }
@@ -429,6 +440,8 @@ fun AuraStreamRoot() {
                             if (recovered != null) {
                                 val expectedKey = LocalAccountStore.computeGoogleAccountKey(recovered.uid)
                                 if (expectedKey != currentLocal.accountKey) {
+                                    vm.prepareForSignOut()
+                                    sessionHolder.clearStore()
                                     localSession = accountStore.signInGoogleAccount(
                                         uid = recovered.uid,
                                         email = recovered.email,
@@ -441,6 +454,8 @@ fun AuraStreamRoot() {
                         } else {
                             val expectedKey = LocalAccountStore.computeGoogleAccountKey(fbUid)
                             if (expectedKey != currentLocal.accountKey) {
+                                vm.prepareForSignOut()
+                                sessionHolder.clearStore()
                                 localSession = accountStore.signInGoogleAccount(
                                     uid = fbUid,
                                     email = currentFbUser.email.orEmpty(),
@@ -498,6 +513,7 @@ fun AuraStreamRoot() {
                                                 )
                                             }
                                         }
+                                        sessionHolder.clearStore()
                                         localSession = googleSession
                                     }
                                     is GoogleInteractiveOutcome.Error -> vm.showToast(outcome.message)
@@ -519,6 +535,7 @@ fun AuraStreamRoot() {
                                     GoogleCredentialAuthHelper.signOutGoogleSafely(context)
                                 }
                                 accountStore.clearActiveSession()
+                                sessionHolder.clearStore()
                                 localSession = null
                             } finally {
                                 isSignOutInFlight = false
@@ -530,17 +547,20 @@ fun AuraStreamRoot() {
             }
         }
         else -> {
-            LaunchedEffect(Unit) {
+            val isSystemDark = isSystemInDarkTheme()
+            LaunchedEffect(isSystemDark) {
                 runCatching {
                     val activity = AppUpdater.findActivity(context)
                     (activity as? MainActivity)?.syncPipParams(false)
                     val window = activity?.window
                     if (window != null) {
                         val controller = WindowCompat.getInsetsController(window, window.decorView)
-                        controller.isAppearanceLightStatusBars = true
-                        controller.isAppearanceLightNavigationBars = true
+                        controller.isAppearanceLightStatusBars = !isSystemDark
+                        controller.isAppearanceLightNavigationBars = !isSystemDark
                     }
                 }
+            }
+            LaunchedEffect(Unit) {
                 if (!suppressAutoSignIn) {
                     val autoGoogleIdentity = com.aurastream.app.data.runSuspendCatching {
                         GoogleCredentialAuthHelper.attemptAutoSignIn(context)
@@ -558,7 +578,7 @@ fun AuraStreamRoot() {
                 com.aurastream.app.data.StartupWarmupManager.startWarmupInBackground(context)
             }
             AuraStreamTheme(
-                themePreference = ThemePreference.LIGHT,
+                themePreference = ThemePreference.SYSTEM,
                 accentColor = AccentColor.BLUE
             ) {
                 AuthScreen(
@@ -622,10 +642,13 @@ fun AuraStreamApp(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     AuraAdsManager.setPipModeState(false)
-                    // ON_STOP only fires once the activity is completely off-screen (including after dismissing PiP).
-                    // Do not trigger App Lock or background-return ad timers when leaving strictly for an external ad tab, auth sheet, or Custom Tab key setup.
-                    if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !ExternalKeySetupTracker.isFlowActive()) {
+                    // Always persist background timestamp once off-screen (unless floating in PiP).
+                    // External ad/auth/key-setup grace windows are evaluated in ON_START instead so
+                    // process death during an external flow can never bypass App Lock.
+                    if (!pipActiveNow) {
                         appLockManager.onAppBackgrounded()
+                    }
+                    if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !ExternalKeySetupTracker.isFlowActive()) {
                         AuraAdsManager.onAppBackgrounded()
                     }
                 }
@@ -636,18 +659,20 @@ fun AuraStreamApp(
                     }
                     viewModel.onAppReturnedToForeground()
                     val returnedFromExternalKeySetup = ExternalKeySetupTracker.consumeIfActive()
-                    val lockedNow = if (!latestIsExternalAuthActive &&
-                        !AuraAdsManager.isExternalAdLaunchActive &&
-                        !returnedFromExternalKeySetup &&
-                        appLockManager.shouldLockOnForegroundResume(isInPip = pipResumingNow)
-                    ) {
+                    val suppressLockForExternalFlow = latestIsExternalAuthActive ||
+                        AuraAdsManager.isExternalAdLaunchActive ||
+                        returnedFromExternalKeySetup
+                    val lockedNow = if (suppressLockForExternalFlow) {
+                        appLockManager.resetBackgroundTimer()
+                        latestIsAppLocked
+                    } else if (appLockManager.shouldLockOnForegroundResume(isInPip = pipResumingNow)) {
                         isAppLocked = true
                         lockSessionNonce++
                         true
                     } else {
                         latestIsAppLocked
                     }
-                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipResumingNow && !latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !returnedFromExternalKeySetup) {
+                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipResumingNow && !suppressLockForExternalFlow) {
                         AuraAdsManager.onAppForegroundResume(
                             activity = hostActivity,
                             isAppLocked = false
@@ -705,6 +730,7 @@ fun AuraStreamApp(
                     is SubScreen.TagDetail -> add("sub:tag:${sub.tag.scrollKey()}")
                     is SubScreen.CommunityPosts -> add("sub:community")
                     is SubScreen.PostDetail -> add("sub:post:${sub.post.id}")
+                    is SubScreen.Settings -> add("sub:settings")
                     is SubScreen.Downloads -> add("sub:downloads")
                     is SubScreen.ProfileCollection -> add("sub:collection:${sub.section}")
                     is SubScreen.CreatorProfile -> add("sub:creator:${viewModel.creatorKey(sub.author)}")
@@ -1053,6 +1079,7 @@ fun AuraStreamApp(
                                     contextSessionId = sub.sessionId,
                                     initialIndex = sub.initialIndex,
                                     isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
+                                    hasBottomNavBar = !isWideScreen,
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                     onCleanViewChanged = { clean -> isCleanViewMode = clean },
@@ -1068,6 +1095,7 @@ fun AuraStreamApp(
                                         viewModel = viewModel,
                                         initialIndex = uiState.currentHomeIndex,
                                         isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
+                                        hasBottomNavBar = !isWideScreen,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                         onCleanViewChanged = { clean -> isCleanViewMode = clean },
                                         onPlaybackPipEligibleChanged = { eligible -> isVideoActivelyPlaying = eligible }
@@ -1217,39 +1245,39 @@ fun AuraStreamApp(
 
             val currentForcedAd = activeForcedAd
             if (currentForcedAd != null && !isAppLocked) {
-                if (isInPipMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(10f)
+                ) {
                     AuraForcedAdBreakOverlay(
                         state = currentForcedAd,
-                        isInPipMode = true
+                        isInPipMode = isInPipMode
                     )
-                } else {
-                    Dialog(
-                        onDismissRequest = {},
-                        properties = DialogProperties(
-                            usePlatformDefaultWidth = false,
-                            decorFitsSystemWindows = false,
-                            dismissOnBackPress = false,
-                            dismissOnClickOutside = false
-                        )
-                    ) {
-                        AuraForcedAdBreakOverlay(
-                            state = currentForcedAd,
-                            isInPipMode = false
-                        )
-                    }
                 }
             }
 
             if (isAppLocked) {
                 Dialog(
-                    onDismissRequest = {},
+                    onDismissRequest = { hostActivity?.moveTaskToBack(true) },
                     properties = DialogProperties(
                         usePlatformDefaultWidth = false,
                         decorFitsSystemWindows = false,
-                        dismissOnBackPress = false,
+                        dismissOnBackPress = true,
                         dismissOnClickOutside = false
                     )
                 ) {
+                    val dialogView = LocalView.current
+                    SideEffect {
+                        val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                        if (dialogWindow != null) {
+                            dialogWindow.setDimAmount(0f)
+                            dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                            val controller = WindowCompat.getInsetsController(dialogWindow, dialogWindow.decorView)
+                            controller.isAppearanceLightStatusBars = !auraColors.isDark
+                            controller.isAppearanceLightNavigationBars = !auraColors.isDark
+                        }
+                    }
                     AppLockOverlay(
                         lockManager = appLockManager,
                         lockSessionNonce = lockSessionNonce,
@@ -1285,10 +1313,14 @@ internal class SessionStoreHolderViewModel : ViewModel() {
         return created
     }
 
-    override fun onCleared() {
+    fun clearStore() {
         store?.clear()
         store = null
         activeKey = null
+    }
+
+    override fun onCleared() {
+        clearStore()
         super.onCleared()
     }
 }
@@ -1314,6 +1346,8 @@ private fun NavTabBadgeOverlay(
     downloadCount: Int,
     borderColor: Color
 ) {
+    val auraColors = LocalAuraColors.current
+    val badgeTextColor = if (badgeColor == auraColors.warning) auraColors.onWarning else Color.White
     if (downloadCount > 0) {
         val countLabel = if (downloadCount > 9) "9+" else downloadCount.toString()
         Box(
@@ -1331,7 +1365,7 @@ private fun NavTabBadgeOverlay(
                 fontSize = 8.5.sp,
                 lineHeight = 10.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = Color.White,
+                color = badgeTextColor,
                 maxLines = 1
             )
         }
@@ -1410,6 +1444,10 @@ private fun AuraBottomNavBar(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            .semantics {
+                                role = Role.Tab
+                                this.selected = selected
+                            }
                             .clickable {
                                 if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onSelectTab(item.tab)
@@ -1456,7 +1494,8 @@ private fun AuraBottomNavBar(
                             fontSize = 10.5.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             color = contentTint,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -1545,6 +1584,10 @@ private fun AuraBottomNavBar(
                                 Modifier
                             }
                         )
+                        .semantics {
+                            role = Role.Tab
+                            this.selected = selected
+                        }
                         .clickable {
                             if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelectTab(item.tab)
@@ -1582,7 +1625,8 @@ private fun AuraBottomNavBar(
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = contentTint,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1605,12 +1649,12 @@ private fun AuraWideSidebar(
     val auraColors = LocalAuraColors.current
     val isSearchSelected = !isRankingsActive && activeTab == PrimaryTab.SEARCH
 
+    Row(modifier = Modifier.width(232.dp).fillMaxHeight()) {
     BoxWithConstraints(
         modifier = Modifier
-            .width(232.dp)
+            .weight(1f)
             .fillMaxHeight()
             .background(auraColors.surface1)
-            .border(0.6.dp, auraColors.borderSubtle)
             .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start))
             .statusBarsPadding()
             .navigationBarsPadding()
@@ -1787,6 +1831,8 @@ private fun AuraWideSidebar(
             }
         }
     }
+    VerticalDivider(thickness = 0.6.dp, color = auraColors.borderSubtle)
+    }
 }
 
 @Composable
@@ -1814,6 +1860,10 @@ private fun SidebarNavRow(
                 shape = RoundedCornerShape(12.dp)
             )
             .clickable(onClick = onClick)
+            .semantics {
+                role = Role.Tab
+                this.selected = selected
+            }
             .padding(horizontal = 11.dp, vertical = if (compact) 8.dp else 10.dp)
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically
@@ -1833,6 +1883,7 @@ private fun SidebarNavRow(
             modifier = Modifier.weight(1f)
         )
         if (badgeColor != null) {
+            val badgeTextColor = if (badgeColor == auraColors.warning) auraColors.onWarning else Color.White
             if (badgeCount > 0) {
                 Box(
                     modifier = Modifier
@@ -1846,7 +1897,7 @@ private fun SidebarNavRow(
                         text = if (badgeCount > 99) "99+" else badgeCount.toString(),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White,
+                        color = badgeTextColor,
                         maxLines = 1
                     )
                 }

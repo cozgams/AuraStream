@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +53,7 @@ import com.aurastream.app.ui.SubScreen
 import com.aurastream.app.ui.components.AuraBannerAd
 import com.aurastream.app.ui.components.formatBytes
 import com.aurastream.app.ui.components.formatCountLabel
+import com.aurastream.app.ui.components.rememberPreservedLazyListState
 import com.aurastream.app.ui.theme.JetBrainsMono
 import com.aurastream.app.ui.theme.LocalAuraColors
 
@@ -84,7 +86,10 @@ fun SettingsScreen(
     val lockManager = remember(context) { AppLockManager(context) }
     var lockConfig by remember(lockManager) { mutableStateOf(lockManager.loadConfig()) }
     var phoneSecurity by remember(lockManager) { mutableStateOf(lockManager.sensePhoneSecurityStatus()) }
-    var showPinDialog by remember { mutableStateOf(false) }
+    var showPinDialog by rememberSaveable { mutableStateOf(false) }
+    var pinDraftNew by rememberSaveable { mutableStateOf("") }
+    var pinDraftConfirm by rememberSaveable { mutableStateOf("") }
+    var pinDraftTargetLen by rememberSaveable { mutableIntStateOf(if (lockConfig.pinLength == 6) 6 else 4) }
 
     LaunchedEffect(uiState.appUpdateState.isChecking, uiState.appUpdateState.availableUpdate) {
         if (openDialogAfterManualCheck && !uiState.appUpdateState.isChecking) {
@@ -159,7 +164,9 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
+            val settingsListState = rememberPreservedLazyListState("sub:settings")
             LazyColumn(
+                state = settingsListState,
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 640.dp)
@@ -774,7 +781,8 @@ fun SettingsScreen(
                             )
                         }
 
-                        if (showAdvancedSettings) {
+                        androidx.compose.animation.AnimatedVisibility(visible = showAdvancedSettings) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
                             SettingsDivider()
                             SettingsToggleRow(
                                 icon = Icons.Default.OfflineBolt,
@@ -984,6 +992,7 @@ fun SettingsScreen(
                                 testTag = "clear_api_cache_button",
                                 onAction = { viewModel.clearApiMetadataCache(context) }
                             )
+                            }
                         }
                     }
                 }
@@ -1243,13 +1252,25 @@ fun SettingsScreen(
             lockManager = lockManager,
             hasExistingPin = lockConfig.hasPinConfigured,
             currentPinLength = lockConfig.pinLength,
+            newPin = pinDraftNew,
+            onNewPinChange = { pinDraftNew = it },
+            confirmPin = pinDraftConfirm,
+            onConfirmPinChange = { pinDraftConfirm = it },
+            targetLen = pinDraftTargetLen,
+            onTargetLenChange = { pinDraftTargetLen = it },
             onUpdated = { message ->
                 lockConfig = lockManager.loadConfig()
                 phoneSecurity = lockManager.sensePhoneSecurityStatus()
+                pinDraftNew = ""
+                pinDraftConfirm = ""
                 showPinDialog = false
                 viewModel.showToast(message)
             },
-            onDismiss = { showPinDialog = false }
+            onDismiss = {
+                pinDraftNew = ""
+                pinDraftConfirm = ""
+                showPinDialog = false
+            }
         )
     }
 
@@ -1418,7 +1439,8 @@ private fun SettingsHeroOverviewCard(
 ) {
     val auraColors = LocalAuraColors.current
     val heroBannerBrush = remember(auraColors.accent) {
-        Brush.linearGradient(colors = listOf(auraColors.accent, Color(0xFF0EA5E9)))
+        val deeperEdge = androidx.compose.ui.graphics.lerp(auraColors.accent, Color(0xFF0B1220), 0.28f)
+        Brush.linearGradient(colors = listOf(auraColors.accent, deeperEdge))
     }
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -1653,17 +1675,18 @@ private fun SettingsAppPinDialog(
     lockManager: AppLockManager,
     hasExistingPin: Boolean,
     currentPinLength: Int = 4,
+    newPin: String,
+    onNewPinChange: (String) -> Unit,
+    confirmPin: String,
+    onConfirmPinChange: (String) -> Unit,
+    targetLen: Int,
+    onTargetLenChange: (Int) -> Unit,
     onUpdated: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
     val scope = rememberCoroutineScope()
-    var newPin by remember { mutableStateOf("") }
-    var confirmPin by remember { mutableStateOf("") }
     var pinVisible by remember { mutableStateOf(false) }
-    var targetLen by remember(currentPinLength) {
-        mutableIntStateOf(if (currentPinLength == 6) 6 else 4)
-    }
     var errorText by remember { mutableStateOf<String?>(null) }
     var isBusy by remember { mutableStateOf(false) }
 
@@ -1703,9 +1726,9 @@ private fun SettingsAppPinDialog(
                         val selected = targetLen == len
                         Surface(
                             onClick = {
-                                targetLen = len
-                                newPin = newPin.take(len)
-                                confirmPin = confirmPin.take(len)
+                                onTargetLenChange(len)
+                                onNewPinChange(newPin.take(len))
+                                onConfirmPinChange(confirmPin.take(len))
                                 errorText = null
                             },
                             shape = RoundedCornerShape(9.dp),
@@ -1739,7 +1762,7 @@ private fun SettingsAppPinDialog(
                 OutlinedTextField(
                     value = newPin,
                     onValueChange = { raw ->
-                        newPin = raw.filter { it.isDigit() }.take(targetLen)
+                        onNewPinChange(raw.filter { it.isDigit() }.take(targetLen))
                         errorText = null
                     },
                     label = { Text(stringResource(R.string.pin_new_label, targetLen)) },
@@ -1762,7 +1785,7 @@ private fun SettingsAppPinDialog(
                 OutlinedTextField(
                     value = confirmPin,
                     onValueChange = { raw ->
-                        confirmPin = raw.filter { it.isDigit() }.take(targetLen)
+                        onConfirmPinChange(raw.filter { it.isDigit() }.take(targetLen))
                         errorText = null
                     },
                     label = { Text(stringResource(R.string.pin_confirm_label)) },

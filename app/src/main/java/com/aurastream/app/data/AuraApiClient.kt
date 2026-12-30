@@ -271,16 +271,48 @@ object AuraApiClient {
     @Volatile
     private var sharedDownloadClient: OkHttpClient? = null
     private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
+    private val derivedClients = ConcurrentHashMap<String, OkHttpClient>()
 
     private fun applyProxyConfig(builder: OkHttpClient.Builder): OkHttpClient.Builder {
         when (proxyMode) {
             ProxyMode.OFF -> builder.proxy(Proxy.NO_PROXY)
             ProxyMode.CUSTOM -> {
                 parseProxy(customProxyUrl)?.let { builder.proxy(it) }
+                parseProxyCredentials(customProxyUrl)?.let { (user, pass) ->
+                    val basic = okhttp3.Credentials.basic(user, pass)
+                    builder.proxyAuthenticator { _, response ->
+                        if (response.request.header("Proxy-Authorization") != null) {
+                            null
+                        } else {
+                            response.request.newBuilder()
+                                .header("Proxy-Authorization", basic)
+                                .build()
+                        }
+                    }
+                }
             }
             ProxyMode.SYSTEM -> Unit
         }
         return builder
+    }
+
+    internal fun getDerivedHttpClient(
+        key: String,
+        configure: OkHttpClient.Builder.() -> Unit
+    ): OkHttpClient {
+        val signature = "${proxyMode.name}|$customProxyUrl|$wifiTurboMode|$key"
+        derivedClients[signature]?.let { return it }
+        return synchronized(this) {
+            derivedClients[signature]?.let { return@synchronized it }
+            if (derivedClients.size >= 16) {
+                val oldestKey = derivedClients.keys.firstOrNull()
+                if (oldestKey != null) derivedClients.remove(oldestKey)
+            }
+            sharedBaseClient.newBuilder()
+                .apply(configure)
+                .build()
+                .also { derivedClients[signature] = it }
+        }
     }
 
     private fun createBaseHttpClient(): OkHttpClient {
@@ -464,7 +496,7 @@ object AuraApiClient {
         else -> 128 * 1024
     }
 
-    private fun parseProxy(raw: String): Proxy? {
+    internal fun parseProxy(raw: String): Proxy? {
         if (raw.isBlank()) return null
         return try {
             val normalized = if (raw.contains("://")) raw else "http://$raw"
@@ -476,7 +508,22 @@ object AuraApiClient {
             } else {
                 Proxy.Type.HTTP
             }
-            Proxy(type, InetSocketAddress(host, port))
+            Proxy(type, InetSocketAddress.createUnresolved(host, port))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseProxyCredentials(raw: String): Pair<String, String>? {
+        if (raw.isBlank()) return null
+        return try {
+            val normalized = if (raw.contains("://")) raw else "http://$raw"
+            val userInfo = URI(normalized).rawUserInfo?.takeIf { it.isNotEmpty() } ?: return null
+            val sep = userInfo.indexOf(':')
+            if (sep <= 0) return null
+            val user = java.net.URLDecoder.decode(userInfo.substring(0, sep), "UTF-8")
+            val pass = java.net.URLDecoder.decode(userInfo.substring(sep + 1), "UTF-8")
+            if (user.isEmpty()) null else user to pass
         } catch (_: Exception) {
             null
         }
@@ -572,11 +619,12 @@ object AuraApiClient {
             oldBase = sharedBaseClient
             oldStreaming = sharedStreamingClient
             oldDownload = sharedDownloadClient
-            oldTimeouts = timeoutClients.values.toList()
+            oldTimeouts = timeoutClients.values.toList() + derivedClients.values.toList()
             sharedBaseClient = createBaseHttpClient()
             sharedStreamingClient = null
             sharedDownloadClient = null
             timeoutClients.clear()
+            derivedClients.clear()
         }
         retireOkHttpClients(
             oldBase = oldBase,
@@ -600,11 +648,12 @@ object AuraApiClient {
             oldBase = sharedBaseClient
             oldStreaming = sharedStreamingClient
             oldDownload = sharedDownloadClient
-            oldTimeouts = timeoutClients.values.toList()
+            oldTimeouts = timeoutClients.values.toList() + derivedClients.values.toList()
             sharedBaseClient = createBaseHttpClient()
             sharedStreamingClient = null
             sharedDownloadClient = null
             timeoutClients.clear()
+            derivedClients.clear()
             memoryCache.clear()
             dxSessions.clear()
             hostCooldownUntilMs.clear()
@@ -831,10 +880,11 @@ object AuraApiClient {
 
             var lastErr: String? = null
             var deterministicBadRequest = false
-            suspend fun tryEdgeIfEnabled(base: String, statusOut: IntArray): Any? {
+            suspend fun tryEdgeIfEnabled(base: String, statusOut: IntArray, transportOut: BooleanArray? = null): Any? {
                 if (edgeEnvelopeDisabledHosts.contains(base)) return null
                 val edgeStatus = intArrayOf(0)
-                val edgeRes = tryEdgeEnvelopeCall(client, base, method, path, bodyJson, edgeStatus)
+                val edgeTransport = booleanArrayOf(false)
+                val edgeRes = tryEdgeEnvelopeCall(client, base, method, path, bodyJson, edgeStatus, edgeTransport)
                 if (edgeRes != null) return edgeRes
                 if (edgeStatus[0] == 404 || edgeStatus[0] == 503) {
                     if (edgeEnvelopeDisabledHosts.size >= 64) edgeEnvelopeDisabledHosts.clear()
@@ -843,6 +893,9 @@ object AuraApiClient {
                 if (statusOut[0] == 0 && edgeStatus[0] > 0) {
                     statusOut[0] = edgeStatus[0]
                 }
+                if (transportOut != null && edgeTransport[0]) {
+                    transportOut[0] = true
+                }
                 return null
             }
             suspend fun tryCandidateBase(base: String, totalCandidates: Int): Any? {
@@ -850,25 +903,44 @@ object AuraApiClient {
                 if (lineEpoch.get() != startEpoch) return null
                 try {
                     val lastStatus = intArrayOf(0)
+                    val transportFailed = booleanArrayOf(false)
                     val result = if (preferDx150) {
-                        tryDx150Call(client, base, method, path, bodyJson)
-                            ?: run {
-                                val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus)
-                                if (directRes == null && lastStatus[0] == 400) {
-                                    deterministicBadRequest = true
-                                }
-                                directRes ?: tryEdgeIfEnabled(base, lastStatus)
+                        val dxRes = tryDx150Call(client, base, method, path, bodyJson, transportFailed)
+                        if (dxRes != null) {
+                            dxRes
+                        } else if (transportFailed[0]) {
+                            null
+                        } else {
+                            val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus, transportFailed)
+                            if (directRes == null && lastStatus[0] == 400) {
+                                deterministicBadRequest = true
                             }
+                            if (directRes != null) {
+                                directRes
+                            } else if (transportFailed[0]) {
+                                null
+                            } else {
+                                tryEdgeIfEnabled(base, lastStatus, transportFailed)
+                            }
+                        }
                     } else {
-                        val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus)
+                        val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus, transportFailed)
                         if (directRes != null) {
                             directRes
                         } else if (lastStatus[0] == 400) {
                             deterministicBadRequest = true
                             null
+                        } else if (transportFailed[0]) {
+                            null
                         } else {
-                            tryEdgeIfEnabled(base, lastStatus)
-                                ?: tryDx150Call(client, base, method, path, bodyJson)
+                            val edgeRes = tryEdgeIfEnabled(base, lastStatus, transportFailed)
+                            if (edgeRes != null) {
+                                edgeRes
+                            } else if (transportFailed[0]) {
+                                null
+                            } else {
+                                tryDx150Call(client, base, method, path, bodyJson, transportFailed)
+                            }
                         }
                     }
                     if (result != null) {
@@ -1931,7 +2003,11 @@ object AuraApiClient {
             val httpStatus = probe.status ?: 0
             val httpMs = probe.ms
 
+            val invalidCustomProxy = proxyMode == ProxyMode.CUSTOM &&
+                customProxyUrl.isNotBlank() &&
+                parseProxy(customProxyUrl) == null
             val verdict = when {
+                invalidCustomProxy -> "UNREACHABLE"
                 dnsOk && tcpOk && probe.ok -> "HEALTHY"
                 dnsOk && tcpOk -> "DEGRADED"
                 else -> "UNREACHABLE"
@@ -1943,9 +2019,10 @@ object AuraApiClient {
                 ?.replace(Regex("://[^/@]+@"), "://***@")
                 ?.let { AuraSecurityGuard.maskSecretDomains(it) }
                 ?: "none"
-            val summary = when (verdict) {
-                "HEALTHY" -> "All transport layers healthy ($maskedHost responded in ${httpMs}ms)"
-                "DEGRADED" -> "Host reachable over TCP but API probe returned ${probe.error?.let { AuraSecurityGuard.maskSecretDomains(it) } ?: "HTTP $httpStatus"}"
+            val summary = when {
+                invalidCustomProxy -> "Invalid custom proxy URL configuration ($maskedProxy). Fix or disable Custom Proxy in Settings."
+                verdict == "HEALTHY" -> "All transport layers healthy ($maskedHost responded in ${httpMs}ms)"
+                verdict == "DEGRADED" -> "Host reachable over TCP but API probe returned ${probe.error?.let { AuraSecurityGuard.maskSecretDomains(it) } ?: "HTTP $httpStatus"}"
                 else -> "Cannot reach $maskedHost (${probe.error?.let { AuraSecurityGuard.maskSecretDomains(it) } ?: "DNS/TCP blocked"}). Switch mirror line or configure proxy."
             }
             val advice = "Active Line: $maskedBase | Proxy: ${proxyMode.label} | Strict Security: ${if (strictSecurity) "ON" else "OFF"}"
@@ -1961,7 +2038,7 @@ object AuraApiClient {
                 if (!probe.error.isNullOrBlank()) {
                     appendLine("Probe Error: ${AuraSecurityGuard.maskSecretDomains(probe.error)}")
                 }
-                appendLine("Proxy Mode: ${proxyMode.id} ($maskedProxy)")
+                appendLine("Proxy Mode: ${proxyMode.id} ($maskedProxy)${if (invalidCustomProxy) " [INVALID]" else ""}")
                 appendLine("Strict Security Guard: $strictSecurity")
                 appendLine("Author: This App Created by AAA. All rights reserved.")
             }
@@ -2023,4 +2100,34 @@ fun extractSeasonBaseTitle(title: String): String? {
     val base = trimmed.substring(0, match.range.first).trim().trimEnd(':', '：', '-', '–', '—', '·')
     return base.takeIf { it.length >= 2 }
 }
+
+internal fun okhttp3.ResponseBody.readUtf8Bounded(maxBytes: Long = 2L * 1024L * 1024L): String {
+    val declared = contentLength()
+    if (declared > maxBytes) {
+        throw java.io.IOException("Response body exceeds ${maxBytes / (1024L * 1024L)} MB limit")
+    }
+    val initialCap = if (declared in 1L..maxBytes) declared.toInt() else 16 * 1024
+    val out = java.io.ByteArrayOutputStream(minOf(initialCap, 256 * 1024))
+    val buf = ByteArray(16 * 1024)
+    var total = 0L
+    byteStream().use { ins ->
+        while (true) {
+            val read = ins.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw java.io.IOException("Response body exceeds ${maxBytes / (1024L * 1024L)} MB limit")
+            }
+            out.write(buf, 0, read)
+        }
+    }
+    return out.toString("UTF-8")
+}
+
+internal fun isTransportTimeoutOrConnectError(t: Throwable): Boolean =
+    t is java.net.SocketTimeoutException ||
+        t is java.net.UnknownHostException ||
+        t is java.net.ConnectException ||
+        t is java.net.NoRouteToHostException ||
+        t is java.net.SocketException
 

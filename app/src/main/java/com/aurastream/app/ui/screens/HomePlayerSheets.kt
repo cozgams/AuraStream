@@ -59,9 +59,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Comment
@@ -78,6 +80,7 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -584,7 +587,12 @@ internal fun EpisodesBottomSheet(
                             text = "Now Playing · EP $currentEp / $total",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textPrimary
+                            color = auraColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val canPrev = currentEp > 1
@@ -810,6 +818,7 @@ internal fun EpisodesBottomSheet(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .weight(1f, fill = false)
                             .heightIn(max = 380.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -906,12 +915,18 @@ internal fun CommentsBottomSheet(
     comments: List<CommentItem>,
     onPostComment: (String) -> Unit,
     onToggleLike: (Int) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    draft: String? = null,
+    onDraftChange: ((String) -> Unit)? = null
 ) {
     val auraColors = LocalAuraColors.current
     val translationVersion by HybridDramaTranslator.translationVersion.collectAsStateWithLifecycle()
     val dedupedComments = remember(comments) { comments.distinctBy { it.id } }
-    var draft by remember { mutableStateOf("") }
+    var internalDraft by rememberSaveable(video.id) { mutableStateOf("") }
+    val currentDraft = draft ?: internalDraft
+    val updateDraft: (String) -> Unit = { next ->
+        if (onDraftChange != null) onDraftChange(next) else internalDraft = next
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1045,8 +1060,8 @@ internal fun CommentsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
+                    value = currentDraft,
+                    onValueChange = { updateDraft(it) },
                     placeholder = { Text(stringResource(R.string.comment_placeholder)) },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
@@ -1057,9 +1072,9 @@ internal fun CommentsBottomSheet(
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(
                     onClick = {
-                        if (draft.isNotBlank()) {
-                            onPostComment(draft)
-                            draft = ""
+                        if (currentDraft.isNotBlank()) {
+                            onPostComment(currentDraft)
+                            updateDraft("")
                         }
                     },
                     modifier = Modifier
@@ -1097,16 +1112,22 @@ fun DownloadAndBatchSheet(
     val total = maxOf(video.episodeCount, totalEpisodesOverride, currentEp, 1)
     val initialRange = remember(total) { (1..total).toList() }
 
-    val downloadableEpisodes = remember(initialRange, offlineEpisodes, activeDownloads, video.id) {
+    val savedEpSet = remember(offlineEpisodes, video.id) {
+        offlineEpisodes.asSequence()
+            .filter { it.videoId == video.id }
+            .map { it.epNum }
+            .toHashSet()
+    }
+    val downloadableEpisodes = remember(initialRange, savedEpSet, activeDownloads, video.id) {
         initialRange.filter { ep ->
-            val saved = offlineEpisodes.any { it.videoId == video.id && it.epNum == ep }
+            val saved = savedEpSet.contains(ep)
             val queued = activeDownloads.containsKey("${video.id}:$ep")
             !saved && !queued
         }
     }
     var selectedEpisodes by remember(video.id) {
         val safeCur = currentEp.coerceIn(1, total)
-        val curSaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == safeCur }
+        val curSaved = savedEpSet.contains(safeCur)
         val curQueued = activeDownloads.containsKey("${video.id}:$safeCur")
         mutableStateOf(
             when {
@@ -1137,7 +1158,7 @@ fun DownloadAndBatchSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val safeCurrentEp = currentEp.coerceIn(1, total)
-    val currentSaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == safeCurrentEp }
+    val currentSaved = savedEpSet.contains(safeCurrentEp)
     val currentQueued = activeDownloads.containsKey("${video.id}:$safeCurrentEp")
 
     ModalBottomSheet(
@@ -1282,6 +1303,7 @@ fun DownloadAndBatchSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(bottom = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1363,7 +1385,7 @@ fun DownloadAndBatchSheet(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 items(initialRange, key = { it }) { ep ->
-                    val alreadySaved = offlineEpisodes.any { it.videoId == video.id && it.epNum == ep }
+                    val alreadySaved = savedEpSet.contains(ep)
                     val inProgress = activeDownloads.containsKey("${video.id}:$ep")
                     val chosen = validSelected.contains(ep)
 
@@ -1690,6 +1712,7 @@ internal fun MoreControlsSheet(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(trackBg)
+                            .horizontalScroll(rememberScrollState())
                             .padding(3.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
@@ -1705,7 +1728,7 @@ internal fun MoreControlsSheet(
                                 selected = selected,
                                 monospace = true,
                                 onClick = { viewModel.setPlaybackSpeed(speed) },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.widthIn(min = 52.dp)
                             )
                         }
                     }
@@ -2361,7 +2384,12 @@ internal fun MoreControlsSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .clickable { viewModel.toggleLoopSingleEpisode() },
+                            .toggleable(
+                                value = uiState.loopSingleEpisode,
+                                role = Role.Switch,
+                                onValueChange = { viewModel.setLoopSingleEpisode(it) }
+                            )
+                            .testTag("more_loop_ep_switch"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -2380,8 +2408,7 @@ internal fun MoreControlsSheet(
                         }
                         Switch(
                             checked = uiState.loopSingleEpisode,
-                            onCheckedChange = { viewModel.setLoopSingleEpisode(it) },
-                            modifier = Modifier.testTag("more_loop_ep_switch")
+                            onCheckedChange = null
                         )
                     }
 
@@ -2390,7 +2417,12 @@ internal fun MoreControlsSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .clickable { viewModel.toggleStopAfterOneEp() },
+                            .toggleable(
+                                value = uiState.stopAfterOneEp,
+                                role = Role.Switch,
+                                onValueChange = { viewModel.setStopAfterOneEp(it) }
+                            )
+                            .testTag("more_stop_one_ep_switch"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -2409,8 +2441,7 @@ internal fun MoreControlsSheet(
                         }
                         Switch(
                             checked = uiState.stopAfterOneEp,
-                            onCheckedChange = { viewModel.setStopAfterOneEp(it) },
-                            modifier = Modifier.testTag("more_stop_one_ep_switch")
+                            onCheckedChange = null
                         )
                     }
 
@@ -2419,7 +2450,12 @@ internal fun MoreControlsSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .clickable { viewModel.setPictureInPictureEnabled(!uiState.pictureInPictureEnabled) },
+                            .toggleable(
+                                value = uiState.pictureInPictureEnabled,
+                                role = Role.Switch,
+                                onValueChange = { viewModel.setPictureInPictureEnabled(it) }
+                            )
+                            .testTag("more_pip_switch"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -2438,8 +2474,7 @@ internal fun MoreControlsSheet(
                         }
                         Switch(
                             checked = uiState.pictureInPictureEnabled,
-                            onCheckedChange = { viewModel.setPictureInPictureEnabled(it) },
-                            modifier = Modifier.testTag("more_pip_switch")
+                            onCheckedChange = null
                         )
                     }
 
@@ -2535,7 +2570,7 @@ private fun MoreSegmentedOption(
                 },
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Clip
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

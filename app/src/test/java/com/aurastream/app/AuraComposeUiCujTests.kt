@@ -88,6 +88,7 @@ class AuraComposeUiCujTests {
         val context = ApplicationProvider.getApplicationContext<Context>()
         runCatching { EpisodePrebufferManager.clearCache(context) }
         runCatching { EpisodePrebufferManager.releaseCache() }
+        com.aurastream.app.ui.components.DefaultAuraScrollStateStore.clearAll()
     }
 
     @Test

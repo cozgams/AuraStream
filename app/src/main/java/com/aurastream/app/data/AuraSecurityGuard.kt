@@ -301,14 +301,13 @@ object AuraSecurityGuard {
         return runCatching {
             val pm = context.packageManager
             val pkgName = context.packageName
+            val signingInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo
+            } else {
+                null
+            }
             val certBytesList: List<ByteArray> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val info = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
-                val signingInfo = info.signingInfo
-                val sigs = if (signingInfo != null) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    null
-                }
+                val sigs = signingInfo?.apkContentsSigners
                 sigs?.mapNotNull { it?.toByteArray() }.orEmpty()
             } else {
                 val info = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
@@ -329,10 +328,7 @@ object AuraSecurityGuard {
                     }
                 }
                 val hasMultiSigners = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                    runCatching {
-                        pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
-                            .signingInfo?.hasMultipleSigners() == true
-                    }.getOrDefault(false)
+                    (signingInfo?.hasMultipleSigners() == true)
                 if (hasMultiSigners) {
                     certBytesList.all { bytes ->
                         sha256Hex(bytes).lowercase(Locale.US) in allowedFingerprints

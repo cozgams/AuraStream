@@ -39,6 +39,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -729,6 +734,11 @@ private fun FeaturedHeroCarousel(
                                 .height(48.dp)
                                 .widthIn(min = 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
+                                .semantics {
+                                    role = Role.Tab
+                                    this.selected = selected
+                                    contentDescription = "Slide ${dotIdx + 1} of ${items.size}"
+                                }
                                 .clickable {
                                     coroutineScope.launch {
                                         runCatching { pagerState.animateScrollToPage(dotIdx) }
@@ -1207,7 +1217,8 @@ fun ChannelDetailScreen(
                         selected = selected,
                         borderColor = auraColors.borderSubtle,
                         selectedBorderColor = auraColors.accent
-                    )
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 )
             }
             listOf("all" to "All Status", "finished" to "Completed", "ongoing" to "Ongoing").forEach { (k, label) ->
@@ -1235,7 +1246,8 @@ fun ChannelDetailScreen(
                         selected = selected,
                         borderColor = auraColors.borderSubtle,
                         selectedBorderColor = auraColors.accent
-                    )
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 )
             }
         }

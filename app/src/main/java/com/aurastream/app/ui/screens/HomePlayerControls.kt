@@ -58,6 +58,10 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -282,6 +286,22 @@ internal fun CinemaVideoScrubber(
     Box(
         modifier = modifier
             .height(48.dp)
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = progress,
+                    range = 0f..1f
+                )
+                setProgress { target ->
+                    if (!latestCanScrub) {
+                        false
+                    } else {
+                        val clamped = target.coerceIn(0f, 1f)
+                        val targetSec = (clamped * latestDuration).toInt().coerceIn(0, latestDuration)
+                        latestOnScrubEnd(targetSec)
+                        true
+                    }
+                }
+            }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -384,6 +404,8 @@ internal fun CinemaVideoScrubber(
     }
 }
 
+private val RAIL_ACTION_SHADOW = Shadow(color = Color(0xC0000000), offset = Offset(0f, 1.5f), blurRadius = 5f)
+
 @Composable
 internal fun CleanRailAction(
     icon: ImageVector,
@@ -394,7 +416,7 @@ internal fun CleanRailAction(
     onClick: () -> Unit
 ) {
     val labelColor = Color.White.copy(alpha = 0.94f)
-    val railShadow = Shadow(color = Color(0xC0000000), offset = Offset(0f, 1.5f), blurRadius = 5f)
+    val railShadow = RAIL_ACTION_SHADOW
     var pulseTrigger by remember { mutableStateOf(false) }
     LaunchedEffect(bounceKey) {
         if (bounceKey) {

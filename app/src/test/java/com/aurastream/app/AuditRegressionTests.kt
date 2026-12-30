@@ -595,4 +595,67 @@ class AuditRegressionTests {
         assertTrue("Expected >= 5 chunks for five 250-char paragraphs, got ${chunks.size}", chunks.size >= 5)
         assertTrue("Paragraph 5 must not be truncated", chunks.joinToString("\n\n").contains(p5))
     }
+
+    @Test
+    fun v01319_parseProxyUsesUnresolvedSocketAddressAndExtractsCredentials() {
+        val raw = "http://user%40a:p%3Ass@proxy.example.com:8443"
+        val proxy = com.aurastream.app.data.AuraApiClient.parseProxy(raw)
+        assertNotNull(proxy)
+        val addr = proxy!!.address() as java.net.InetSocketAddress
+        assertTrue("Proxy InetSocketAddress must remain unresolved on calling thread", addr.isUnresolved)
+        assertEquals("proxy.example.com", addr.hostString)
+        assertEquals(8443, addr.port)
+
+        val creds = com.aurastream.app.data.AuraApiClient.parseProxyCredentials(raw)
+        assertEquals("user@a" to "p:ss", creds)
+    }
+
+    @Test
+    fun v01319_localTasteRankerIgnoresGenericCreatorPlaceholder() {
+        val cards = mapOf(
+            1 to com.aurastream.app.data.VideoCard(id = 1, title = "A", cover = "", author = com.aurastream.app.data.Author(1, "Creator")),
+            2 to com.aurastream.app.data.VideoCard(id = 2, title = "B", cover = "", author = com.aurastream.app.data.Author(2, "Unknown")),
+            3 to com.aurastream.app.data.VideoCard(id = 3, title = "C", cover = "", author = com.aurastream.app.data.Author(3, "AuraStream Studio")),
+            4 to com.aurastream.app.data.VideoCard(id = 4, title = "D", cover = "", author = com.aurastream.app.data.Author(4, "Short Drama")),
+            5 to com.aurastream.app.data.VideoCard(id = 5, title = "E", cover = "", author = com.aurastream.app.data.Author(5, "Real Studio"))
+        )
+        val affinities = com.aurastream.app.data.LocalTasteRanker.computeAuthorAffinities(
+            favIds = setOf(1, 2, 3, 4, 5),
+            likeIds = emptySet(),
+            history = emptyList(),
+            knownVideos = cards
+        )
+        assertFalse(affinities.containsKey("creator"))
+        assertFalse(affinities.containsKey("unknown"))
+        assertFalse(affinities.containsKey("aurastream studio"))
+        assertFalse(affinities.containsKey("short drama"))
+        assertTrue((affinities["real studio"] ?: 0.0) > 0.0)
+    }
+
+    private class DummySessionVm(private val onClear: () -> Unit) : androidx.lifecycle.ViewModel() {
+        override fun onCleared() {
+            onClear()
+            super.onCleared()
+        }
+    }
+
+    @Test
+    fun v01319_sessionStoreHolderClearStoreResetsViewModelInstance() {
+        var cleared = false
+        val holder = com.aurastream.app.SessionStoreHolderViewModel()
+        val store1 = holder.getOrCreateStore("acc_1")
+        val provider = androidx.lifecycle.ViewModelProvider(
+            store1,
+            object : androidx.lifecycle.ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T =
+                    DummySessionVm { cleared = true } as T
+            }
+        )
+        provider[DummySessionVm::class.java]
+        holder.clearStore()
+        assertTrue("clearStore() must clear the outgoing ViewModelStore", cleared)
+        val store2 = holder.getOrCreateStore("acc_1")
+        assertTrue("getOrCreateStore after clearStore must allocate a fresh store", store1 !== store2)
+    }
 }

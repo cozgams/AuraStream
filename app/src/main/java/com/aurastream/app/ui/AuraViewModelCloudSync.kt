@@ -21,6 +21,8 @@ import com.aurastream.app.data.VideoScaleMode
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.ui.screens.clampCcBgOpacity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -143,10 +145,20 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
     val repo = cloudSyncRepo ?: return
     cloudLibraryUploadJob?.cancel()
     cloudLibraryUploadJob = viewModelScope.launch {
-        delay(delayMs.coerceAtLeast(250L))
-        val encoded = CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
-        repo.saveUserLibrary(uid, encoded)
-            .onFailure { handleCloudSyncFailureImpl(it) }
+        try {
+            delay(delayMs.coerceAtLeast(250L))
+            val encoded = CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
+            repo.saveUserLibrary(uid, encoded)
+                .onFailure { handleCloudSyncFailureImpl(it) }
+        } finally {
+            val buffered = deferredCloudLibrary
+            if (buffered != null && cloudLibraryUploadJob === currentCoroutineContext()[Job]) {
+                deferredCloudLibrary = null
+                viewModelScope.launch {
+                    applyCloudUserLibraryImpl(buffered)
+                }
+            }
+        }
     }
 }
 
@@ -157,8 +169,10 @@ internal fun AuraViewModel.applyCloudUserLibraryImpl(cloud: CloudUserLibrary) {
             lastLocalEditMs = lastLocalLibraryEditMs
         )
     ) {
+        deferredCloudLibrary = cloud
         return
     }
+    deferredCloudLibrary = null
     val decodedCloud = CloudUserSyncRepository.decodeLibrarySnapshot(cloud)
     val localSnapshot = buildLocalDecodedLibrarySnapshotImpl()
     val (merged, shouldPushBack) = CloudUserSyncRepository.mergeLibrarySnapshots(
@@ -201,8 +215,10 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             lastLocalEditMs = lastLocalSettingsEditMs
         )
     ) {
+        deferredCloudSettings = cloud
         return
     }
+    deferredCloudSettings = null
     suppressCloudUpload = true
     try {
         val (safeX, safeY) = VoiceSubtitleEngine.clampCcPosition(
@@ -448,6 +464,41 @@ internal fun AuraViewModel.syncAllLocalKeysToCloudIfSignedInImpl() {
         exported.forEach { item ->
             repo.upsertSyncedApiKey(uid, item)
                 .onFailure { handleCloudSyncFailureImpl(it) }
+        }
+    }
+}
+
+internal fun AuraViewModel.syncSingleApiKeyToCloudIfSignedInImpl(keyId: String) {
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+    val repo = cloudSyncRepo ?: return
+    viewModelScope.launch {
+        val match = withContext(Dispatchers.IO) {
+            GeminiApiKeyPool.exportKeysForCloudSync().firstOrNull { it.id == keyId }
+        } ?: return@launch
+        repo.upsertSyncedApiKey(uid, match)
+            .onFailure { handleCloudSyncFailureImpl(it) }
+    }
+}
+
+internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl() {
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
+    val repo = cloudSyncRepo ?: return
+    if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) return
+    val needLibraryFlush = cloudLibraryUploadJob?.isActive == true
+    val needSettingsFlush = cloudSettingsUploadJob?.isActive == true
+    if (!needLibraryFlush && !needSettingsFlush) return
+    val libSnapshot = if (needLibraryFlush) {
+        CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
+    } else null
+    val settingsSnapshot = if (needSettingsFlush) {
+        buildCloudSettingsSnapshot(uid)
+    } else null
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+        if (libSnapshot != null) {
+            runCatching { repo.saveUserLibrary(uid, libSnapshot) }
+        }
+        if (settingsSnapshot != null) {
+            runCatching { repo.saveUserSettings(uid, settingsSnapshot) }
         }
     }
 }

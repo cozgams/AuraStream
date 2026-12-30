@@ -234,8 +234,20 @@ object AuraAdsManager {
     val isCustomTabsWarmedUp: Boolean
         get() = customTabsSession != null
 
+    @Volatile
+    internal var isOfflineOnlyMode: Boolean = false
+        set(value) {
+            field = value
+            if (value) {
+                clearForcedAdGate()
+            }
+        }
+
+    @Volatile
+    private var lastExternalLaunchSkippedByDebounce: Boolean = false
+
     val isAdsEnabled: Boolean
-        get() = testAdsEnabledOverride ?: BuildConfig.ADS_ENABLED
+        get() = !isOfflineOnlyMode && (testAdsEnabledOverride ?: BuildConfig.ADS_ENABLED)
 
     val admobAppId: String
         get() = (testAdMobAppIdOverride ?: BuildConfig.ADMOB_APP_ID).trim()
@@ -806,8 +818,10 @@ object AuraAdsManager {
             previousClickAtMs = prevClick
             previousLaunchStartedAtMs = externalAdLaunchStartedAtMs
             if (prevClick > 0L && (nowMs - prevClick) in 0 until SMARTLINK_CLICK_DEBOUNCE_MS) {
+                lastExternalLaunchSkippedByDebounce = true
                 false
             } else {
+                lastExternalLaunchSkippedByDebounce = false
                 lastExternalAdClickAtMs = nowMs
                 externalAdLaunchStartedAtMs = nowMs
                 _isExternalAdLaunchActiveFlow.value = true
@@ -1001,10 +1015,9 @@ object AuraAdsManager {
                                     pendingExternalAdSession?.pageLoadedConfirmed = true
                                 }
                                 TAB_HIDDEN -> {
-                                    val now = System.currentTimeMillis()
-                                    if (pendingExternalAdSession != null) {
-                                        onHostActivityResumed(activity = null, nowMs = now)
-                                    }
+                                    // Do not prematurely evaluate early-return on TAB_HIDDEN;
+                                    // wait for MainActivity.onResume() so Custom Tab transitions
+                                    // never trigger a false forced countdown gate.
                                 }
                             }
                         }
@@ -1337,14 +1350,21 @@ object AuraAdsManager {
         context: Context?,
         nowMs: Long
     ): String? {
+        lastExternalLaunchSkippedByDebounce = false
         val primaryCandidate = nextAdsterraSmartlinkUrl()
         if (openExternalAdUrl(context = context, rawUrl = primaryCandidate, nowMs = nowMs)) {
             return primaryCandidate
+        }
+        if (lastExternalLaunchSkippedByDebounce) {
+            return null
         }
         val backups = activeSmartlinkUrls().filterNot { it.equals(primaryCandidate, ignoreCase = true) }
         for (backupUrl in backups) {
             if (openExternalAdUrl(context = context, rawUrl = backupUrl, nowMs = nowMs)) {
                 return backupUrl
+            }
+            if (lastExternalLaunchSkippedByDebounce) {
+                return null
             }
         }
         return null
@@ -1382,6 +1402,8 @@ object AuraAdsManager {
             lastShownAtMs = nowMs
             recordPendingExternalForcedAdLocked(ForcedAdTrigger.VIDEO_WATCH, launchedUrl, nowMs)
             true
+        } else if (lastExternalLaunchSkippedByDebounce) {
+            false
         } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
             lastVideoWatchAdAtMs = nowMs
             lastShownAtMs = nowMs
@@ -1430,6 +1452,8 @@ object AuraAdsManager {
             lastShownAtMs = nowMs
             recordPendingExternalForcedAdLocked(ForcedAdTrigger.EPISODE_TRANSITION, launchedUrl, nowMs)
             true
+        } else if (lastExternalLaunchSkippedByDebounce) {
+            false
         } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
             episodeTransitionsSinceLastAd = 0
             pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
@@ -1472,6 +1496,8 @@ object AuraAdsManager {
             lastShownAtMs = nowMs
             recordPendingExternalForcedAdLocked(ForcedAdTrigger.DOWNLOAD, launchedUrl, nowMs)
             true
+        } else if (lastExternalLaunchSkippedByDebounce) {
+            false
         } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
             lastShownAtMs = nowMs
             activateForcedAdGate(
@@ -1576,6 +1602,8 @@ object AuraAdsManager {
     }
 
     internal fun resetForTesting() {
+        isOfflineOnlyMode = false
+        lastExternalLaunchSkippedByDebounce = false
         testAdsEnabledOverride = null
         testAdMobAppIdOverride = null
         testAdMobBannerUnitIdOverride = null

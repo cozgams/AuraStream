@@ -312,6 +312,7 @@ fun AppLockOverlay(
                     PinNumericKeypad(
                         compact = true,
                         enabled = cooldownSeconds <= 0 && !isVerifyingPin,
+                        isDimmed = cooldownSeconds > 0,
                         showPasskeyCornerKey = canUsePhonePasskey,
                         onDigit = ::handleDigit,
                         onBackspace = ::handleBackspace,
@@ -362,6 +363,7 @@ fun AppLockOverlay(
                         PinNumericKeypad(
                             compact = isCompactKeypadHeight,
                             enabled = cooldownSeconds <= 0 && !isVerifyingPin,
+                            isDimmed = cooldownSeconds > 0,
                             showPasskeyCornerKey = canUsePhonePasskey,
                             onDigit = ::handleDigit,
                             onBackspace = ::handleBackspace,
@@ -591,6 +593,7 @@ private fun PhonePasskeyActionButton(
 private fun PinNumericKeypad(
     compact: Boolean,
     enabled: Boolean,
+    isDimmed: Boolean = false,
     showPasskeyCornerKey: Boolean,
     onDigit: (String) -> Unit,
     onBackspace: () -> Unit,
@@ -630,7 +633,7 @@ private fun PinNumericKeypad(
                                 text = digit,
                                 fontSize = if (compact) 20.sp else 24.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (enabled) auraColors.textPrimary else auraColors.textMuted
+                                color = if (!isDimmed) auraColors.textPrimary else auraColors.textMuted
                             )
                         }
                     }
@@ -678,7 +681,7 @@ private fun PinNumericKeypad(
                         text = "0",
                         fontSize = if (compact) 20.sp else 24.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (enabled) auraColors.textPrimary else auraColors.textMuted
+                        color = if (!isDimmed) auraColors.textPrimary else auraColors.textMuted
                     )
                 }
             }
@@ -697,7 +700,7 @@ private fun PinNumericKeypad(
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Backspace,
                         contentDescription = "Delete digit",
-                        tint = if (enabled) auraColors.textSecondary else auraColors.textMuted,
+                        tint = if (!isDimmed) auraColors.textSecondary else auraColors.textMuted,
                         modifier = Modifier.size(if (compact) 20.dp else 22.dp)
                     )
                 }

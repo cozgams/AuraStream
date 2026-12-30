@@ -116,17 +116,18 @@ object CloudSubtitleRepository {
     private fun isCloudCcNetworkAllowed(): Boolean =
         isCloudCcEnabledForCurrentEdition() && !offlinePaused
 
-    private val r2HttpClient: OkHttpClient by lazy {
-        AuraApiClient.buildHttpClient(timeoutSec = 6L)
-            .newBuilder()
-            .dispatcher(okhttp3.Dispatcher().apply {
+    private val r2HttpClient: OkHttpClient
+        get() = AuraApiClient.getDerivedHttpClient("r2_cc") {
+            dispatcher(okhttp3.Dispatcher().apply {
                 maxRequests = 16
                 maxRequestsPerHost = 6
             })
-            .pingInterval(0L, TimeUnit.SECONDS)
-            .callTimeout(8L, TimeUnit.SECONDS)
-            .build()
-    }
+            pingInterval(0L, TimeUnit.SECONDS)
+            connectTimeout(6L, TimeUnit.SECONDS)
+            readTimeout(6L, TimeUnit.SECONDS)
+            writeTimeout(6L, TimeUnit.SECONDS)
+            callTimeout(8L, TimeUnit.SECONDS)
+        }
 
     private fun isUnitTestMockTransportActive(): Boolean =
         VoiceSubtitleEngine.testFirebaseStreamOverride != null ||
@@ -439,7 +440,7 @@ object CloudSubtitleRepository {
             call.execute().use { resp ->
                 if (resp.code == 404) return@use R2FetchResult(null, isDefinitiveMiss = true)
                 if (!resp.isSuccessful) return@use R2FetchResult(null, isDefinitiveMiss = false)
-                val body = resp.body?.string().orEmpty()
+                val body = resp.body?.readUtf8Bounded(4L * 1024L * 1024L).orEmpty()
                 if (body.isBlank() || body.length > maxChars) {
                     R2FetchResult(null, isDefinitiveMiss = false)
                 } else {
@@ -697,7 +698,7 @@ object CloudSubtitleRepository {
         return try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body?.string().orEmpty()
+                val body = resp.body?.readUtf8Bounded(4L * 1024L * 1024L).orEmpty()
                 body.takeIf { it.isNotBlank() }
             }
         } catch (ce: CancellationException) {

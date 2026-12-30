@@ -301,15 +301,20 @@ object EpisodePrebufferManager {
         context: Context,
         upstreamHttpFactory: DataSource.Factory
     ): DataSource.Factory {
-        val cache = getOrCreateCache(context)
-        if (cache == null) {
-            return DefaultDataSource.Factory(context.applicationContext, upstreamHttpFactory)
+        val appCtx = context.applicationContext
+        val lazyCacheFactory = DataSource.Factory {
+            val cache = simpleCache ?: getOrCreateCache(appCtx)
+            if (cache == null) {
+                upstreamHttpFactory.createDataSource()
+            } else {
+                CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(upstreamHttpFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .createDataSource()
+            }
         }
-        val cacheDataSourceFactory = CacheDataSource.Factory()
-            .setCache(cache)
-            .setUpstreamDataSourceFactory(upstreamHttpFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        return DefaultDataSource.Factory(context.applicationContext, cacheDataSourceFactory)
+        return DefaultDataSource.Factory(appCtx, lazyCacheFactory)
     }
 
     /**

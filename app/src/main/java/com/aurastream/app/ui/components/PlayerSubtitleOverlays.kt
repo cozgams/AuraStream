@@ -104,6 +104,8 @@ fun InteractiveSubtitleOverlay(
     bottomDockOffset: Dp,
     defaultPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
     defaultPosY: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_Y,
+    precomputedActiveCue: com.aurastream.app.data.SubtitleCue? = null,
+    usePrecomputedActiveCue: Boolean = false,
     onGestureActiveChanged: (Boolean) -> Unit,
     onCommitTransform: (x: Float, y: Float, scale: Float) -> Unit,
     onResetTransform: () -> Unit,
@@ -114,8 +116,12 @@ fun InteractiveSubtitleOverlay(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
-    val activeCue = remember(subtitleTrack.cues, activePosMs) {
-        VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
+    val activeCue = if (usePrecomputedActiveCue) {
+        precomputedActiveCue
+    } else {
+        remember(subtitleTrack.cues, activePosMs) {
+            VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
+        }
     }
 
     val captionText: String? = when {

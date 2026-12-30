@@ -175,7 +175,7 @@ internal fun AuraViewModel.setGeminiApiKeyEnabledImpl(keyId: String, enabled: Bo
     } else {
         enforcePublicMandatoryApiKeyGateIfNeeded("At least one live API key must remain active on AuraStream Public.")
     }
-    syncAllLocalKeysToCloudIfSignedIn()
+    syncSingleApiKeyToCloudIfSignedInImpl(keyId)
 }
 
 internal fun AuraViewModel.setApiKeyRoutingModeImpl(mode: ApiKeyRoutingMode) {
@@ -268,7 +268,7 @@ internal fun AuraViewModel.removeInvalidGeminiApiKeysImpl() {
 internal fun AuraViewModel.renameGeminiApiKeyImpl(keyId: String, newLabel: String) {
     val ctx = repository.appContext ?: return
     if (GeminiApiKeyPool.renameKey(ctx, keyId, newLabel)) {
-        syncAllLocalKeysToCloudIfSignedIn()
+        syncSingleApiKeyToCloudIfSignedInImpl(keyId)
         showToast("API key label updated")
     }
 }
@@ -399,8 +399,9 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
         }
     }
 
-    val activeJob = subtitleJobs[key]
-    val activeUrl = subtitleJobUrls[key]
+    val (activeJob, activeUrl) = synchronized(subtitleJobsLock) {
+        subtitleJobs[key] to subtitleJobUrls[key]
+    }
     if (!forceRegenerate && activeJob != null && activeJob.isActive && activeUrl == cleanUrl) return
     if (activeJob != null && activeJob.isActive) {
         activeJob.cancel()
@@ -638,10 +639,16 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, merged, 24))
             }
         } finally {
-            val isStillOwner = jobRef != null && subtitleJobs[key] === jobRef
+            val isStillOwner = synchronized(subtitleJobsLock) {
+                if (jobRef != null && subtitleJobs[key] === jobRef) {
+                    subtitleJobs.remove(key)
+                    subtitleJobUrls.remove(key)
+                    true
+                } else {
+                    false
+                }
+            }
             if (isStillOwner) {
-                subtitleJobs.remove(key)
-                subtitleJobUrls.remove(key)
                 _uiState.update { st ->
                     val cur = st.subtitleTracks[key]
                     if (cur != null && cur.isGenerating) {
@@ -661,8 +668,10 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
         }
     }
     jobRef = job
-    subtitleJobs[key] = job
-    subtitleJobUrls[key] = cleanUrl
+    synchronized(subtitleJobsLock) {
+        subtitleJobs[key] = job
+        subtitleJobUrls[key] = cleanUrl
+    }
     job.start()
 }
 
@@ -1112,8 +1121,10 @@ internal fun AuraViewModel.onBuiltInEnglishCcDetectedImpl(videoId: Int, epNum: I
     if (BuiltInSubtitleDetector.isForceOverridden(appCtx, videoId, epNum)) return
     BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = true)
     val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
-    val runningJob = subtitleJobs.remove(key)
-    subtitleJobUrls.remove(key)
+    val runningJob = synchronized(subtitleJobsLock) {
+        subtitleJobUrls.remove(key)
+        subtitleJobs.remove(key)
+    }
     runningJob?.cancel(CancellationException("Built-in English CC detected on video"))
     VoiceSubtitleEngine.cancelInFlightGeneration(videoId, epNum, "Built-in English CC detected on video")
     val builtInTrack = EpisodeSubtitleTrack(
@@ -1180,8 +1191,10 @@ internal fun AuraViewModel.importSubtitleFileImpl(videoId: Int, epNum: Int, uri:
             .firstOrNull { it.videoId == videoId && it.epNum == epNum }
         val offlineDir = offlineEp?.let { resolveOfflineEpisodeDir(videoId, epNum, it.videoUrl) }
 
-        subtitleJobs.remove(key)?.cancel(CancellationException("Replaced by manual subtitle import"))
-        subtitleJobUrls.remove(key)
+        synchronized(subtitleJobsLock) {
+            subtitleJobUrls.remove(key)
+            subtitleJobs.remove(key)
+        }?.cancel(CancellationException("Replaced by manual subtitle import"))
 
         val importedTrack = VoiceSubtitleEngine.cacheImportedSubtitles(
             context = appCtx,

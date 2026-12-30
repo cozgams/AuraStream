@@ -157,11 +157,23 @@ object BuiltInSubtitleDetector {
         if (hasBuiltInCc && isForceOverriddenInStorage(context, k)) return
         putMemoryVerdict(k, hasBuiltInCc)
         runCatching {
-            context.applicationContext
+            val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit {
-                    putInt(KEY_PREFIX + k, if (hasBuiltInCc) VERDICT_HAS_CC else VERDICT_NO_CC)
+            val allKeys = prefs.all.keys
+            val verdictKeys = allKeys.filter { it.startsWith(KEY_PREFIX) }
+            prefs.edit {
+                if (verdictKeys.size >= MAX_MEMORY_ENTRIES) {
+                    val removeCount = (verdictKeys.size - 1_200 + 1).coerceAtLeast(1)
+                    var removed = 0
+                    for (vk in verdictKeys) {
+                        if (removed >= removeCount) break
+                        if (vk == KEY_PREFIX + k) continue
+                        remove(vk)
+                        removed++
+                    }
                 }
+                putInt(KEY_PREFIX + k, if (hasBuiltInCc) VERDICT_HAS_CC else VERDICT_NO_CC)
+            }
         }
     }
 
@@ -488,7 +500,16 @@ object BuiltInSubtitleDetector {
                 }
                 val tsUs = (durationMs * fraction).toLong() * 1_000L
                 val frame = runCatching {
-                    retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            tsUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            480,
+                            960
+                        ) ?: retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    } else {
+                        retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }
                 }.getOrNull() ?: continue
                 samplesTaken++
                 try {

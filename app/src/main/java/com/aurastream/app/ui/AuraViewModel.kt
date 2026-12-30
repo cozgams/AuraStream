@@ -62,7 +62,7 @@ class AuraViewModel(
     internal fun monotonicClockMs(): Long =
         ((System.nanoTime() - monotonicOriginNs) / 1_000_000L).coerceAtLeast(0L) + 1L
     internal val prefetchingPlayInfoKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    private val fetchingPlayKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val playFetchJobs = ConcurrentHashMap<String, Job>()
     private val fetchingDetailIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
     private val fetchingCoverMetaIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
@@ -100,10 +100,11 @@ class AuraViewModel(
     internal var localCcBackfillJob: Job? = null
     internal val prefetchingSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val autoRecoveredPartialSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    internal val subtitleJobsLock = Any()
     internal val subtitleJobs = ConcurrentHashMap<String, Job>()
     internal val subtitleJobUrls = ConcurrentHashMap<String, String>()
     private var networkObserverJob: Job? = null
-    private var downloadWatchdogJob: Job? = null
+    internal var downloadWatchdogJob: Job? = null
     internal var episodeReminderCheckJob: Job? = null
     internal var lastAutoReminderCheckMs: Long = 0L
     private var userExplicitlyChangedThemeInSession: Boolean = false
@@ -127,6 +128,14 @@ class AuraViewModel(
     @Volatile
     internal var lastLocalLibraryEditMs: Long = 0L
     @Volatile
+    internal var deferredCloudLibrary: CloudUserLibrary? = null
+    @Volatile
+    internal var deferredCloudSettings: CloudUserSettings? = null
+    @Volatile
+    private var lastProgressCloudSyncMs: Long = 0L
+    @Volatile
+    private var lastProgressCloudSyncEpKey: String = ""
+    @Volatile
     internal var activeFirebaseUid: String? = firebaseUid?.takeIf { it.isNotBlank() }
     @Volatile
     internal var suppressCloudUpload: Boolean = false
@@ -144,6 +153,7 @@ class AuraViewModel(
             .getOrElse { com.aurastream.app.data.PersistedVaultState() }
         HybridDramaTranslator.setOfflinePaused(vault.offlineOnlyMode)
         com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(vault.offlineOnlyMode)
+        com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = vault.offlineOnlyMode
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
@@ -628,7 +638,7 @@ class AuraViewModel(
     }
 
     internal fun syncBackgroundServiceNotification(state: AuraUiState = _uiState.value) {
-        val hasRunnable = !state.isDownloadQueuePaused && state.activeDownloads.values.any {
+        val hasRunnable = !state.offlineOnlyMode && !state.isDownloadQueuePaused && state.activeDownloads.values.any {
             !it.paused && !pausedDownloadKeys.contains(it.key) && it.failedReason == null
         }
         hasActiveOrQueuedDownloads.set(hasRunnable)
@@ -639,6 +649,7 @@ class AuraViewModel(
     }
 
     private fun ensureDownloadWatchdogRunning() {
+        if (_uiState.value.offlineOnlyMode) return
         val watchdogJob = synchronized(downloadSchedulerLock) {
             if (downloadWatchdogJob?.isActive == true) return
             viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -809,9 +820,42 @@ class AuraViewModel(
 
     fun hasActiveUnpausedDownloads(): Boolean {
         val snap = _uiState.value
-        return !snap.isDownloadQueuePaused && snap.activeDownloads.values.any {
+        return !snap.offlineOnlyMode && !snap.isDownloadQueuePaused && snap.activeDownloads.values.any {
             !it.paused && !pausedDownloadKeys.contains(it.key) && it.failedReason == null
         }
+    }
+
+    internal fun cancelAllOnlineBrowseJobs() {
+        homeFeedJob?.cancel()
+        homeFeedJob = null
+        homeLoadMoreJob?.cancel()
+        homeLoadMoreJob = null
+        searchJob?.cancel()
+        searchJob = null
+        searchLoadMoreJob?.cancel()
+        searchLoadMoreJob = null
+        searchPostLoadMoreJob?.cancel()
+        searchPostLoadMoreJob = null
+        channelLoadJob?.cancel()
+        channelLoadJob = null
+        channelLoadMoreJob?.cancel()
+        channelLoadMoreJob = null
+        tagLoadJob?.cancel()
+        tagLoadJob = null
+        tagLoadMoreJob?.cancel()
+        tagLoadMoreJob = null
+        topicLoadJob?.cancel()
+        topicLoadJob = null
+        creatorLoadJob?.cancel()
+        creatorLoadJob = null
+        communityRefreshJob?.cancel()
+        communityRefreshJob = null
+        communityLoadMoreJob?.cancel()
+        communityLoadMoreJob = null
+        rankingJob?.cancel()
+        rankingJob = null
+        playFetchJobs.values.toList().forEach { it.cancel() }
+        playFetchJobs.clear()
     }
 
     fun onAppEnteringBackground(isInPipMode: Boolean = false) {
@@ -900,6 +944,7 @@ class AuraViewModel(
     }
 
     fun prepareForSignOut() {
+        flushPendingCloudUploadsForSignOutImpl()
         isSigningOutForClear = true
         BackgroundDownloadRunner.stopAll(repository.appContext)
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
@@ -2747,11 +2792,19 @@ class AuraViewModel(
         }
 
         // 1. Playback stream resolution runs independently and emits immediately (never waits on detail or comments)
-        if ((forceRefreshPlay || snapshot.playInfoCache[playKey] == null) && fetchingPlayKeys.add(playKey)) {
+        val existingPlayJob = playFetchJobs[playKey]
+        val shouldStartPlayFetch = if (forceRefreshPlay) {
+            existingPlayJob?.cancel()
+            true
+        } else {
+            snapshot.playInfoCache[playKey] == null && (existingPlayJob == null || !existingPlayJob.isActive)
+        }
+        if (shouldStartPlayFetch) {
             if (forceRefreshPlay) {
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
             }
-            viewModelScope.launch {
+            lateinit var launchedJob: Job
+            launchedJob = viewModelScope.launch {
                 try {
                     var thrownErr: String? = null
                     var playInfo: PlayInfo? = try {
@@ -2793,9 +2846,10 @@ class AuraViewModel(
                         }
                     }
                 } finally {
-                    fetchingPlayKeys.remove(playKey)
+                    playFetchJobs.remove(playKey, launchedJob)
                 }
             }
+            playFetchJobs[playKey] = launchedJob
         }
 
         // 2. Detail metadata loads concurrently to enrich drama cards, episodes, and cached offline metadata
@@ -3379,8 +3433,20 @@ class AuraViewModel(
                 episodeReminders = updatedReminders
             )
         }
-        saveLocalOnly()
-        scheduleCloudLibrarySyncImpl(delayMs = 2500L)
+        val epKey = "${video.id}:$safeEp"
+        val nowMonoMs = monotonicClockMs()
+        val isNearEnd = durationSec > 0 && positionSec >= (durationSec - 15).coerceAtLeast(1)
+        val shouldSyncCloud = epKey != lastProgressCloudSyncEpKey ||
+            isNearEnd ||
+            lastProgressCloudSyncMs == 0L ||
+            (nowMonoMs - lastProgressCloudSyncMs) >= 60_000L
+        if (shouldSyncCloud) {
+            lastProgressCloudSyncEpKey = epKey
+            lastProgressCloudSyncMs = nowMonoMs
+            scheduleCloudLibrarySyncImpl(delayMs = 2500L)
+        } else {
+            saveLocalOnly()
+        }
     }
 
     fun clearWatchHistory() {

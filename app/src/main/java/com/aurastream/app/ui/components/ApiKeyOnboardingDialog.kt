@@ -164,6 +164,7 @@ fun ApiKeyOnboardingDialog(
             shadowElevation = 12.dp,
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 520.dp)
                 .heightIn(max = 720.dp)

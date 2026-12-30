@@ -610,7 +610,9 @@ class AuraRepository internal constructor(
             mergedHistory != target.history ||
             mergedReminders != target.episodeReminders ||
             mergedCollections != target.customCollections
-        val mergedLibraryUpdatedAtMs = if (libraryChanged) {
+        val mergedLibraryUpdatedAtMs = if (target.libraryUpdatedAtMs <= 0L) {
+            0L
+        } else if (libraryChanged) {
             maxOf(target.libraryUpdatedAtMs, source.libraryUpdatedAtMs, System.currentTimeMillis())
         } else {
             target.libraryUpdatedAtMs

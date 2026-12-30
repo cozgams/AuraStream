@@ -22,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 import java.net.URI
@@ -403,37 +404,46 @@ object AesImageDecryptor {
                 return cached
             }
             // Only re-decode if disk bytes exist; otherwise keep cached to avoid redundant network hits on tiny images
-            val diskBytes = if (isFileUri) readLocalFileBytes(resolved) else readDiskCache(resolved)
-            if (diskBytes != null) {
-                val upgraded = decodeSemaphore.withPermit {
-                    decodeScaledBitmap(diskBytes, targetDim)
+            val upgraded = withContext(fetchDispatcher) {
+                val diskBytes = if (isFileUri) readLocalFileBytes(resolved) else readDiskCache(resolved)
+                if (diskBytes != null) {
+                    decodeSemaphore.withPermit {
+                        decodeScaledBitmap(diskBytes, targetDim)
+                    }
+                } else {
+                    null
                 }
-                if (upgraded != null && maxOf(upgraded.width, upgraded.height) > cachedMaxSide) {
-                    putInMemoryCache(resolved, upgraded)
-                    return upgraded
-                }
+            }
+            if (upgraded != null && maxOf(upgraded.width, upgraded.height) > cachedMaxSide) {
+                putInMemoryCache(resolved, upgraded)
+                return upgraded
             }
             return cached
         }
 
         if (isFileUri) {
-            val localBytes = readLocalFileBytes(resolved) ?: return null
-            val plain = if (isStandardImageHeader(localBytes)) localBytes else decryptCoverBytes(localBytes)
-            val bitmap = decodeSemaphore.withPermit {
-                decodeScaledBitmap(plain, targetDim)
-                    ?: if (plain !== localBytes) decodeScaledBitmap(localBytes, targetDim) else null
-            } ?: return null
-            putInMemoryCache(resolved, bitmap)
-            return bitmap
+            return withContext(fetchDispatcher) {
+                val localBytes = readLocalFileBytes(resolved) ?: return@withContext null
+                val plain = if (isStandardImageHeader(localBytes)) localBytes else decryptCoverBytes(localBytes)
+                val bitmap = decodeSemaphore.withPermit {
+                    decodeScaledBitmap(plain, targetDim)
+                        ?: if (plain !== localBytes) decodeScaledBitmap(localBytes, targetDim) else null
+                } ?: return@withContext null
+                putInMemoryCache(resolved, bitmap)
+                bitmap
+            }
         }
 
         if (isDataUri) {
-            val b64 = resolved.substringAfter("base64,", "")
-            if (b64.isBlank()) return null
-            val decodedBytes = decodeBase64Compat(b64) ?: return null
-            val bitmap = decodeSemaphore.withPermit { decodeScaledBitmap(decodedBytes, targetDim) } ?: return null
-            putInMemoryCache(resolved, bitmap)
-            return bitmap
+            return withContext(fetchDispatcher) {
+                val b64 = resolved.substringAfter("base64,", "")
+                if (b64.isBlank()) return@withContext null
+                val decodedBytes = decodeBase64Compat(b64) ?: return@withContext null
+                val bitmap = decodeSemaphore.withPermit { decodeScaledBitmap(decodedBytes, targetDim) }
+                    ?: return@withContext null
+                putInMemoryCache(resolved, bitmap)
+                bitmap
+            }
         }
 
         val sizeBucket = if (targetDim > 240) "lg" else "sm"
@@ -975,31 +985,34 @@ object AesImageDecryptor {
         if (resolved.isBlank()) return null
         val targetDim = requestedMaxDimPx.coerceIn(120, maxDecodeDimensionPx)
         getCachedBitmap(resolved)?.let { return it }
-        if (resolved.startsWith("file://", ignoreCase = true)) {
-            val localBytes = readLocalFileBytes(resolved) ?: return null
-            val plain = if (isStandardImageHeader(localBytes)) localBytes else decryptCoverBytes(localBytes)
-            val bitmap = decodeSemaphore.withPermit {
-                decodeScaledBitmap(plain, targetDim)
-                    ?: if (plain !== localBytes) decodeScaledBitmap(localBytes, targetDim) else null
-            } ?: return null
-            putInMemoryCache(resolved, bitmap)
-            return bitmap
+        return withContext(fetchDispatcher) {
+            if (resolved.startsWith("file://", ignoreCase = true)) {
+                val localBytes = readLocalFileBytes(resolved) ?: return@withContext null
+                val plain = if (isStandardImageHeader(localBytes)) localBytes else decryptCoverBytes(localBytes)
+                val bitmap = decodeSemaphore.withPermit {
+                    decodeScaledBitmap(plain, targetDim)
+                        ?: if (plain !== localBytes) decodeScaledBitmap(localBytes, targetDim) else null
+                } ?: return@withContext null
+                putInMemoryCache(resolved, bitmap)
+                return@withContext bitmap
+            }
+            if (resolved.startsWith("data:image/", ignoreCase = true)) {
+                val b64 = resolved.substringAfter("base64,", "")
+                if (b64.isBlank()) return@withContext null
+                val decodedBytes = decodeBase64Compat(b64) ?: return@withContext null
+                val bitmap = decodeSemaphore.withPermit { decodeScaledBitmap(decodedBytes, targetDim) }
+                    ?: return@withContext null
+                putInMemoryCache(resolved, bitmap)
+                return@withContext bitmap
+            }
+            val diskBytes = readDiskCache(resolved) ?: return@withContext null
+            val decoded = decodeSemaphore.withPermit {
+                decodeScaledBitmap(diskBytes, targetDim)
+            }
+            if (decoded != null) {
+                putInMemoryCache(resolved, decoded)
+            }
+            decoded
         }
-        if (resolved.startsWith("data:image/", ignoreCase = true)) {
-            val b64 = resolved.substringAfter("base64,", "")
-            if (b64.isBlank()) return null
-            val decodedBytes = decodeBase64Compat(b64) ?: return null
-            val bitmap = decodeSemaphore.withPermit { decodeScaledBitmap(decodedBytes, targetDim) } ?: return null
-            putInMemoryCache(resolved, bitmap)
-            return bitmap
-        }
-        val diskBytes = readDiskCache(resolved) ?: return null
-        val decoded = decodeSemaphore.withPermit {
-            decodeScaledBitmap(diskBytes, targetDim)
-        }
-        if (decoded != null) {
-            putInMemoryCache(resolved, decoded)
-        }
-        return decoded
     }
 }

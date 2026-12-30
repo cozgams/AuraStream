@@ -45,7 +45,38 @@ internal class VideoTextureHolder(
     var videoAspectRatio: Float = 9f / 16f,
     var scaleMode: VideoScaleMode = VideoScaleMode.SHORTS,
     var bakedLetterboxZoom: Float = 1f
-)
+) {
+    private var lastW: Int = -1
+    private var lastH: Int = -1
+    private var lastAspect: Float = Float.NaN
+    private var lastScaleMode: VideoScaleMode? = null
+    private var lastLetterboxZoom: Float = Float.NaN
+
+    fun applyTransformIfNeeded(viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        if (lastW == viewWidth &&
+            lastH == viewHeight &&
+            lastAspect == videoAspectRatio &&
+            lastScaleMode == scaleMode &&
+            lastLetterboxZoom == bakedLetterboxZoom
+        ) {
+            return
+        }
+        lastW = viewWidth
+        lastH = viewHeight
+        lastAspect = videoAspectRatio
+        lastScaleMode = scaleMode
+        lastLetterboxZoom = bakedLetterboxZoom
+        applyVideoTextureTransform(
+            textureView = textureView,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            rawVideoAspectRatio = videoAspectRatio,
+            scaleMode = scaleMode,
+            bakedLetterboxZoom = bakedLetterboxZoom
+        )
+    }
+}
 
 internal fun applyVideoTextureTransform(
     textureView: TextureView,

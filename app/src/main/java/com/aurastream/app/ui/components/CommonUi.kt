@@ -826,7 +826,9 @@ fun RankRowItem(
             Text(
                 text = "${item.cateName} · ${formatEpisodeCountLabel(item.episodeCount)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = auraColors.textSecondary
+                color = auraColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(5.dp))
             Row(
@@ -1138,9 +1140,16 @@ class AuraScrollStateStore {
             }
         }
     }
+
+    internal fun clearAll() {
+        offsets.clear()
+        stringValues.clear()
+    }
 }
 
-val LocalAuraScrollStates = staticCompositionLocalOf { AuraScrollStateStore() }
+internal val DefaultAuraScrollStateStore = AuraScrollStateStore()
+
+val LocalAuraScrollStates = staticCompositionLocalOf { DefaultAuraScrollStateStore }
 
 @Composable
 fun rememberPreservedLazyListState(key: String): LazyListState {

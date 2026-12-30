@@ -33,7 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -451,19 +451,25 @@ fun AuraProfileAvatar(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(fillBrush)
-                                .drawBehind {
+                                .drawWithCache {
                                     // Subtle soft top studio sheen for refined depth
                                     val glowRadius = this.size.width * 0.72f
-                                    if (glowRadius > 0f) {
-                                        drawCircle(
-                                            brush = Brush.radialGradient(
-                                                colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
-                                                center = Offset(this.size.width * 0.30f, this.size.height * 0.20f),
-                                                radius = glowRadius
-                                            ),
-                                            radius = glowRadius,
-                                            center = Offset(this.size.width * 0.30f, this.size.height * 0.20f)
+                                    val centerOffset = Offset(this.size.width * 0.30f, this.size.height * 0.20f)
+                                    val brush = if (glowRadius > 0f) {
+                                        Brush.radialGradient(
+                                            colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                                            center = centerOffset,
+                                            radius = glowRadius
                                         )
+                                    } else null
+                                    onDrawBehind {
+                                        if (brush != null && glowRadius > 0f) {
+                                            drawCircle(
+                                                brush = brush,
+                                                radius = glowRadius,
+                                                center = centerOffset
+                                            )
+                                        }
                                     }
                                 },
                             contentAlignment = Alignment.Center

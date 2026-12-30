@@ -6408,5 +6408,98 @@ class CcAccuracyAndSyncTest {
             )
         )
     }
+
+    @Test
+    fun v01319_appLockPersistsBackgroundTimestampAcrossProcessDeath() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val mgr1 = com.aurastream.app.data.AppLockManager(ctx)
+        assertTrue(mgr1.setCustomPin("2468"))
+        mgr1.setLockTimeout(com.aurastream.app.data.AppLockTimeout.IMMEDIATE)
+        mgr1.setLockEnabled(true)
+        mgr1.resetBackgroundTimer()
+        mgr1.onAppBackgrounded(nowMs = 1_000L)
+
+        // Simulate process death by constructing a fresh AppLockManager instance
+        val mgr2 = com.aurastream.app.data.AppLockManager(ctx)
+        assertTrue(
+            "App Lock must still engage after process death using persisted background timestamp",
+            mgr2.shouldLockOnForegroundResume(nowMs = 10_000L, isInPip = false)
+        )
+    }
+
+    @Test
+    fun v01319_mergeGuestIntoFreshGoogleAccountPreservesZeroLibraryTimestamp() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val suffix = System.nanoTime()
+        val guestRepo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "guest_zero_$suffix")
+        guestRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                favs = setOf(101),
+                libraryUpdatedAtMs = 5_000L
+            )
+        )
+        val googleRepo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "google_zero_$suffix")
+        googleRepo.saveVaultState(
+            com.aurastream.app.data.PersistedVaultState(
+                favs = emptySet(),
+                libraryUpdatedAtMs = 0L
+            )
+        )
+
+        val merged = googleRepo.mergeFromAccount("guest_zero_$suffix")
+        assertNotNull(merged)
+        assertTrue(101 in merged!!.favs)
+        assertEquals(
+            "Merging into a fresh unsynced Google account must keep libraryUpdatedAtMs == 0L",
+            0L,
+            merged.libraryUpdatedAtMs
+        )
+    }
+
+    @Test
+    fun v01319_offlineOnlyModeBlocksAllAdsAndWatchdog() {
+        try {
+            com.aurastream.app.data.AuraAdsManager.resetForTesting()
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = true
+            com.aurastream.app.data.AuraAdsManager.testAdsterraSmartlinkUrlOverride = "https://example.com/offer"
+            com.aurastream.app.data.AuraAdsManager.testExternalBrowserLauncherOverride = { true }
+            com.aurastream.app.data.AuraAdsManager.testNetworkConnectedOverride = true
+            com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = true
+
+            assertFalse(com.aurastream.app.data.AuraAdsManager.isAdsEnabled)
+            assertFalse(com.aurastream.app.data.AuraAdsManager.onVideoWatchRequested(nowMs = 1_000L))
+            assertFalse(com.aurastream.app.data.AuraAdsManager.onEpisodeTransition(nowMs = 2_000L))
+            assertFalse(com.aurastream.app.data.AuraAdsManager.onDownloadTriggered(nowMs = 3_000L))
+            assertFalse(com.aurastream.app.data.AuraAdsManager.onBrowseActionTriggered(nowMs = 4_000L))
+            assertFalse(com.aurastream.app.data.AuraAdsManager.onMeaningfulNavigation(null, false, false, nowMs = 5_000L))
+        } finally {
+            com.aurastream.app.data.AuraAdsManager.resetForTesting()
+        }
+    }
+
+    @Test
+    fun v01319_builtInSubtitleDetectorCapsDiskCacheWhileKeepingForceOverrides() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+            com.aurastream.app.data.BuiltInSubtitleDetector.clearVerdictForForceRegenerate(ctx, 99999, 1)
+            val prefs = ctx.getSharedPreferences("aura_builtin_cc_cache", Context.MODE_PRIVATE)
+            prefs.edit().apply {
+                for (i in 1..1505) {
+                    putInt("verdict_50000_$i", 2)
+                }
+                commit()
+            }
+            com.aurastream.app.data.BuiltInSubtitleDetector.markVerdict(ctx, 88888, 1, false)
+            val remainingVerdicts = prefs.all.keys.count { it.startsWith("verdict_") }
+            assertTrue("Expected verdict_* keys pruned <= 1205, got $remainingVerdicts", remainingVerdicts <= 1205)
+            assertTrue(
+                "force_override_* key must survive disk cache pruning",
+                com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(ctx, 99999, 1)
+            )
+        } finally {
+            com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+        }
+    }
 }
 

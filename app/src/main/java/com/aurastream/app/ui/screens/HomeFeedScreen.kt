@@ -73,8 +73,10 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -269,6 +271,7 @@ fun HomeFeedScreen(
     contextSessionId: String? = null,
     initialIndex: Int = 0,
     isAppLocked: Boolean = false,
+    hasBottomNavBar: Boolean = true,
     onBackFromContext: (() -> Unit)? = null,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
     onCleanViewChanged: (Boolean) -> Unit = {},
@@ -606,6 +609,14 @@ fun HomeFeedScreen(
     }
 
     var activeSheet by remember { mutableStateOf(ActivePlayerSheet.NONE) }
+    var commentDraftByVideo by rememberSaveable { mutableStateOf("") }
+    var commentDraftVideoId by rememberSaveable { mutableIntStateOf(currentVideo.id) }
+    LaunchedEffect(currentVideo.id) {
+        if (commentDraftVideoId != currentVideo.id) {
+            commentDraftVideoId = currentVideo.id
+            commentDraftByVideo = ""
+        }
+    }
     val videoScaleMode = uiState.videoScaleMode
 
     // Pressing Back when in Clean View / Lock restores normal player controls instead of exiting the screen
@@ -831,8 +842,8 @@ fun HomeFeedScreen(
         }?.videoUrl.orEmpty()
         if (raw.isNotBlank() && uiState.verifiedOfflineKeys.contains(currentVideo.id to currentEp)) raw else null
     }
-    val pagerOverlayAlpha by remember(isInPipMode) {
-        derivedStateOf {
+    val pagerOverlayAlphaProvider = remember(isInPipMode, pagerState) {
+        {
             if (isInPipMode) {
                 0f
             } else {
@@ -848,10 +859,11 @@ fun HomeFeedScreen(
     }
 
     // Pause video decoder after actual vertical swipe movement so micro touch jitter never stutters,
-    // and resume cleanly if the user cancels the swipe and snaps back to the same page.
+    // and resume cleanly ONLY if the user cancels the swipe and snaps back to the exact same page.
     LaunchedEffect(pagerState, sharedExoPlayer, playerBundle) {
         if (sharedExoPlayer == null) return@LaunchedEffect
         var pausedBySwipe = false
+        var pausedPage = -1
         snapshotFlow {
             Triple(
                 pagerState.isScrollInProgress,
@@ -860,24 +872,29 @@ fun HomeFeedScreen(
             )
         }
             .distinctUntilChanged()
-            .collect { (scrolling, pastThreshold, _) ->
+            .collect { (scrolling, pastThreshold, page) ->
                 if (scrolling && pastThreshold) {
                     runCatching {
                         if (sharedExoPlayer.isPlaying || sharedExoPlayer.playWhenReady) {
                             pausedBySwipe = true
+                            pausedPage = page
                             sharedExoPlayer.pause()
                         }
                     }
                 } else if (!scrolling && pausedBySwipe) {
+                    val samePage = page == pausedPage
                     pausedBySwipe = false
-                    runCatching {
-                        if (latestIsHostForeground &&
-                            !latestIsAppLocked &&
-                            latestActiveBridge.isPlayingState.value &&
-                            sharedExoPlayer.playbackState != Player.STATE_IDLE &&
-                            !sharedExoPlayer.playWhenReady
-                        ) {
-                            sharedExoPlayer.play()
+                    pausedPage = -1
+                    if (samePage) {
+                        runCatching {
+                            if (latestIsHostForeground &&
+                                !latestIsAppLocked &&
+                                latestActiveBridge.isPlayingState.value &&
+                                sharedExoPlayer.playbackState != Player.STATE_IDLE &&
+                                !sharedExoPlayer.playWhenReady
+                            ) {
+                                sharedExoPlayer.play()
+                            }
                         }
                     }
                 }
@@ -941,6 +958,16 @@ fun HomeFeedScreen(
             if (canPullToRefreshHome) {
                 viewModel.refreshHomeFeed(randomized = true, userInitiatedRefresh = true)
             }
+        },
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = pullRefreshState,
+                isRefreshing = contextItems == null && uiState.isRefreshingHome,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 48.dp)
+            )
         },
         modifier = Modifier
             .fillMaxSize()
@@ -1120,7 +1147,8 @@ fun HomeFeedScreen(
                 ccPosY = if (isLandscapeContainer) uiState.ccPosYLandscape else uiState.ccPosY,
                 subtitleTrack = uiState.subtitleTracks[currentPlayKey],
                 isInPipMode = isInPipMode,
-                pagerOverlayAlpha = pagerOverlayAlpha,
+                pagerOverlayAlphaProvider = pagerOverlayAlphaProvider,
+                hasBottomNavBar = hasBottomNavBar,
                 bridge = activeBridge,
                 viewModel = viewModel,
                 onOpenEpisodes = { activeSheet = ActivePlayerSheet.EPISODES },
@@ -1604,7 +1632,12 @@ fun HomeFeedScreen(
                     comments = uiState.commentsByVideo[currentVideo.id] ?: emptyList(),
                     onPostComment = { text -> viewModel.postComment(currentVideo.id, text) },
                     onToggleLike = { commentId -> viewModel.toggleCommentLike(currentVideo.id, commentId) },
-                    onDismiss = { activeSheet = ActivePlayerSheet.NONE }
+                    onDismiss = { activeSheet = ActivePlayerSheet.NONE },
+                    draft = if (commentDraftVideoId == currentVideo.id) commentDraftByVideo else "",
+                    onDraftChange = { next ->
+                        commentDraftVideoId = currentVideo.id
+                        commentDraftByVideo = next
+                    }
                 )
             }
             ActivePlayerSheet.DOWNLOAD -> {

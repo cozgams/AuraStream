@@ -117,7 +117,7 @@ internal object GroqAudioClient {
         }
         try {
             call.execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
+                val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 if (!resp.isSuccessful) {
                     return GeminiApiKeyPool.RestCallResult(
@@ -213,7 +213,7 @@ internal object GroqAudioClient {
         }
         try {
             call.execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
+                val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 if (!resp.isSuccessful) {
                     return GeminiApiKeyPool.RestCallResult(

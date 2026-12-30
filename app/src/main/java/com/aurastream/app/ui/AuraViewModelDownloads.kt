@@ -967,7 +967,9 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
 
             val localUrl = "file://${savedFile.absolutePath}"
             if (!AuraRepository.isOfflineMediaPlayable(localUrl)) {
-                runCatching { targetDir.deleteRecursively() }
+                if (!repository.isEpisodeReferencedByOtherAccounts(video.id, epNum)) {
+                    runCatching { targetDir.deleteRecursively() }
+                }
                 throw CorruptOfflineDownloadException("Downloaded file failed local playback verification")
             }
 
@@ -1073,7 +1075,7 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
         } catch (e: Exception) {
             val targetDir = File(repository.offlineMediaDir(), "${video.id}_ep${epNum}")
             val isCorrupt = e is CorruptOfflineDownloadException
-            if (isCorrupt) {
+            if (isCorrupt && !repository.isEpisodeReferencedByOtherAccounts(video.id, epNum)) {
                 runCatching { targetDir.deleteRecursively() }
             }
             val partialBytes = if (isCorrupt) 0L else repository.measureDirectoryBytes(targetDir)
@@ -1724,13 +1726,15 @@ internal fun AuraViewModel.isEpisodeActiveOrSavedImpl(videoId: Int, epNum: Int):
 
 internal fun AuraViewModel.cancelOfflineSubtitleJobsImpl(keys: Set<String>): List<Job> {
     val cancelled = mutableListOf<Job>()
-    keys.forEach { key ->
-        val url = subtitleJobUrls[key]
-        if (url == null || url.startsWith("file://")) {
-            subtitleJobUrls.remove(key)
-            subtitleJobs.remove(key)?.let { job ->
-                job.cancel()
-                cancelled.add(job)
+    synchronized(subtitleJobsLock) {
+        keys.forEach { key ->
+            val url = subtitleJobUrls[key]
+            if (url == null || url.startsWith("file://")) {
+                subtitleJobUrls.remove(key)
+                subtitleJobs.remove(key)?.let { job ->
+                    job.cancel()
+                    cancelled.add(job)
+                }
             }
         }
     }
@@ -1740,6 +1744,8 @@ internal fun AuraViewModel.cancelOfflineSubtitleJobsImpl(keys: Set<String>): Lis
 internal fun AuraViewModel.deleteOfflineEpisodeImpl(videoId: Int, epNum: Int, silent: Boolean = false) {
     val strKey = "$videoId:$epNum"
     autoQueuedNextKeys.remove(strKey)
+    batchOfflineCcJob?.cancel()
+    batchOfflineCcJob = null
     OfflineMediaPipeline.cancelForKeys(setOf(strKey))
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(setOf(strKey))
     VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
@@ -1797,6 +1803,8 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
     toDeleteKeys.forEach { key ->
         autoQueuedNextKeys.remove(key)
     }
+    batchOfflineCcJob?.cancel()
+    batchOfflineCcJob = null
     OfflineMediaPipeline.cancelForKeys(toDeleteKeys)
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(toDeleteKeys)
     toDeleteEps.forEach { epNum -> VoiceSubtitleEngine.evictFromMemory(videoId, epNum) }

@@ -953,7 +953,7 @@ fun CcLayoutEditorScreen(
                             ),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(28.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("cc_editor_video_scrubber")
                         )
                         Text(
@@ -1434,9 +1434,12 @@ fun CcLayoutEditorScreen(
         }
     }
 
-    if (showDiscardDialog) {
+    if (showDiscardDialog && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
         AlertDialog(
             onDismissRequest = { showDiscardDialog = false },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
             title = { Text(stringResource(R.string.cc_editor_discard_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

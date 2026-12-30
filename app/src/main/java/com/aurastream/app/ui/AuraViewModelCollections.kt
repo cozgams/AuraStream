@@ -149,7 +149,11 @@ internal fun AuraViewModel.removeVideoFromCollectionImpl(collectionId: String, v
 
 internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
     if (_uiState.value.offlineOnlyMode == enabled) return
+    com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = enabled
     if (enabled) {
+        cancelAllOnlineBrowseJobs()
+        downloadWatchdogJob?.cancel()
+        downloadWatchdogJob = null
         prebufferJob?.cancel()
         fullCacheJob?.cancel()
         nextEpisodeCcPreGenJob?.cancel()
@@ -175,9 +179,13 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         appUpdateDownloadJob = null
         episodeReminderCheckJob?.cancel()
         episodeReminderCheckJob = null
-        val activeSubtitleJobs = subtitleJobs.values.toList().also { subtitleJobs.clear() }
+        val activeSubtitleJobs = synchronized(subtitleJobsLock) {
+            subtitleJobs.values.toList().also {
+                subtitleJobs.clear()
+                subtitleJobUrls.clear()
+            }
+        }
         activeSubtitleJobs.forEach { it.cancel() }
-        subtitleJobUrls.clear()
         prefetchingSubtitleKeys.clear()
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()

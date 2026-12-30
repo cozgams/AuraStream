@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.318",
-  "version": "0.1.318",
-  "name": "AuraStream v0.1.318",
+  "tag_name": "v0.1.319",
+  "version": "0.1.319",
+  "name": "AuraStream v0.1.319",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.318 hardens App Lock and forced-ad overlay layering inside full-screen non-dismissible Dialog windows (keeping PiP ad countdown ticking smoothly), survives uiMode/fontScale/density/locale configuration changes via a retained SessionStoreHolderViewModel, fixes ExternalKeySetupTracker latching after translucent system pickers, fixes false-INVALID classification on transient Gemini HTTP 429 billing-details errors, clears stale per-model cooldowns on HTTP 200 live probes, protects autoDeleteWatched episode history ordering, enforces Offline-Only Mode across feed/search/browse/update/Cloud CC/OfflineMediaPipeline, fixes DownloadForegroundService resume lock tracking and cancel/detach races, adds per-directory download mutexes and 16-byte AES-128 key plus recursive HLS sub-playlist validation, hardens parseEnvelopeData and HTML entity decoding, adds AppUpdater version verification and stale APK cleanup, improves double-tap seek accuracy and landscape sheet layouts, fixes Kana/Hangul detection and MyMemory chunking, and hardens Python CC pipeline VAD windowing and R2 upload rollback.",
+  "notes": "AuraStream v0.1.319 fixes session store teardown on sign-out and account switching, converts the Forced Ad Break into a single persistent in-Activity overlay that survives PiP transitions without resetting countdowns, fixes App Lock back-to-minimize and light-mode system bar contrast, persists App Lock background timestamps across process death, preserves unsaved sheet/dialog drafts across modal suppression and IME keyboard resizing, improves light-mode warning/success contrast and TalkBack semantics (toggleable switches/checkboxes, tab roles, scrubber range info), isolates subtitle cue derivedStateOf ticks and offloads image/OCR/cache I/O off the main thread, demuxes MPEG-TS audio in parallel HLS workers, unifies MediaCodec audio decoding onto a single cancellable Mutex, adds unresolved proxy socket addresses with URL-decoded Proxy-Authorization credentials and shared derived OkHttp clients, bounds all HTTP body reads and short-circuits dead mirrors, protects fresh unsynced Google accounts from overwriting Cloud Library, buffers deferred inbound cloud snapshots, enforces Offline-Only Mode across ads and download watchdogs, guards cross-account episode deletions, ignores generic creator placeholders in LocalTasteRanker, caps BuiltInSubtitleDetector disk cache while preserving force overrides, and reuses signingInfo.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.318_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.318/AuraStream_v0.1.318_personal_release.apk",
-      "size": 22251697,
-      "sha256": "d67a0b03ba271db9808049fe7fe154caa67acaf00749f0f4d4f584d90aaf0ddb"
+      "name": "AuraStream_v0.1.319_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.319/AuraStream_v0.1.319_personal_release.apk",
+      "size": 22270309,
+      "sha256": "6df85ac2f29ecbb9b67ce69859b84c2ed44337ba777b009a9b4f8097122f176f"
     },
     {
-      "name": "AuraStream_v0.1.318_public_ads_release.apk",
+      "name": "AuraStream_v0.1.319_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22267077,
-      "sha256": "471531b00776312aafa0782dd253405b8c1c6971792a92bef71ddf189af7bb70"
+      "size": 22288957,
+      "sha256": "14f7d6258a8bcce40adbd743f00ce7b9ad839a58e46e5511b1da2d557f11b8bf"
     }
   ]
 }

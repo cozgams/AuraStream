@@ -404,21 +404,25 @@ class AppLockManager internal constructor(
     }
 
     fun onAppBackgrounded(nowMs: Long = System.currentTimeMillis()) {
-        if (lastBackgroundedAtMs == 0L) {
+        if (lastBackgroundedAtMs == 0L && prefs.getLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L) == 0L) {
             lastBackgroundedAtMs = nowMs
+            prefs.edit { putLong(KEY_LAST_BACKGROUNDED_AT_MS, nowMs) }
         }
     }
 
     fun resetBackgroundTimer() {
         lastBackgroundedAtMs = 0L
+        prefs.edit { remove(KEY_LAST_BACKGROUNDED_AT_MS) }
     }
 
     fun shouldLockOnForegroundResume(
         nowMs: Long = System.currentTimeMillis(),
         isInPip: Boolean = false
     ): Boolean {
-        val bgAt = lastBackgroundedAtMs
+        val bgAt = lastBackgroundedAtMs.takeIf { it > 0L }
+            ?: prefs.getLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
         lastBackgroundedAtMs = 0L
+        prefs.edit { remove(KEY_LAST_BACKGROUNDED_AT_MS) }
         if (isInPip || bgAt <= 0L) return false
         if (!prefs.getBoolean(KEY_LOCK_ENABLED, false)) return false
         val cfg = loadConfig()
@@ -589,6 +593,7 @@ class AppLockManager internal constructor(
         private const val KEY_PASSKEY_FINGERPRINT = "passkey_fp"
         private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
         private const val KEY_LOCKOUT_UNTIL_MS = "lockout_until_ms"
+        private const val KEY_LAST_BACKGROUNDED_AT_MS = "last_backgrounded_at_ms"
 
         const val MIN_PIN_LENGTH = 4
         const val MAX_PIN_LENGTH = 6

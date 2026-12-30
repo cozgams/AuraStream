@@ -66,6 +66,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -155,7 +156,9 @@ internal fun ActivePlayerOverlayLayer(
     ccPosY: Float,
     subtitleTrack: EpisodeSubtitleTrack?,
     isInPipMode: Boolean,
-    pagerOverlayAlpha: Float,
+    pagerOverlayAlpha: Float = 1f,
+    pagerOverlayAlphaProvider: (() -> Float)? = null,
+    hasBottomNavBar: Boolean = true,
     bridge: ActivePlayerBridge,
     viewModel: AuraViewModel,
     onOpenEpisodes: () -> Unit,
@@ -602,8 +605,8 @@ internal fun ActivePlayerOverlayLayer(
             )
         }
 
-        val railBottomPadding = if (isContextFeed) 62.dp else 114.dp
-        val bottomDockOffset = if (isContextFeed || playbackLocked || cleanViewMode) 8.dp else 60.dp
+        val railBottomPadding = if (isContextFeed || !hasBottomNavBar) 62.dp else 114.dp
+        val bottomDockOffset = if (isContextFeed || !hasBottomNavBar || playbackLocked || cleanViewMode) 8.dp else 60.dp
         val isActivelyScrubbing = timelineState.isScrubbing
         val chromeIdleAlpha by animateFloatAsState(
             targetValue = when {
@@ -614,7 +617,10 @@ internal fun ActivePlayerOverlayLayer(
             animationSpec = tween(durationMillis = if (isActivelyScrubbing) 140 else 380),
             label = "player_chrome_idle_alpha"
         )
-        val effectiveChromeAlpha = (chromeIdleAlpha * pagerOverlayAlpha).coerceIn(0f, 1f)
+        val alphaRead: () -> Float = {
+            val pagerAlpha = pagerOverlayAlphaProvider?.invoke() ?: pagerOverlayAlpha
+            (chromeIdleAlpha * pagerAlpha).coerceIn(0f, 1f)
+        }
 
         if (!isInPipMode && !playbackLocked && !cleanViewMode) {
             // Minimal Borderless Right Action Rail (Fav, Comments, Download, More)
@@ -629,7 +635,7 @@ internal fun ActivePlayerOverlayLayer(
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
                     .padding(end = 10.dp, bottom = railBottomPadding)
-                    .graphicsLayer { alpha = effectiveChromeAlpha },
+                    .graphicsLayer { alpha = alphaRead() },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
@@ -770,7 +776,7 @@ internal fun ActivePlayerOverlayLayer(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 14.dp, end = 72.dp)
-                        .graphicsLayer { alpha = effectiveChromeAlpha }
+                        .graphicsLayer { alpha = alphaRead() }
                 ) {
                     val resolvedAuthor = remember(video.author, detail?.author) {
                         val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
@@ -929,7 +935,7 @@ internal fun ActivePlayerOverlayLayer(
                     onSeekTo = { targetSec -> bridge.onSeekTo(targetSec) },
                     modifier = Modifier
                         .padding(horizontal = 14.dp)
-                        .graphicsLayer { alpha = pagerOverlayAlpha }
+                        .graphicsLayer { alpha = pagerOverlayAlphaProvider?.invoke() ?: pagerOverlayAlpha }
                 )
             }
         }
@@ -951,16 +957,23 @@ private fun ActivePlayerSubtitleLayer(
     bridge: ActivePlayerBridge,
     viewModel: AuraViewModel
 ) {
-    val activeSubPosMs = if (timelineState.isScrubbing) {
-        timelineState.scrubPreviewSec.toLong() * 1000L
-    } else {
-        timelineState.positionMs
+    val activeCue by remember(subtitleTrack.cues, timelineState) {
+        derivedStateOf {
+            val posMs = if (timelineState.isScrubbing) {
+                timelineState.scrubPreviewSec.toLong() * 1000L
+            } else {
+                timelineState.positionMs
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, posMs)
+        }
     }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isLandscapeNow = maxWidth > maxHeight
         InteractiveSubtitleOverlay(
             subtitleTrack = subtitleTrack,
-            activePosMs = activeSubPosMs,
+            activePosMs = 0L,
+            precomputedActiveCue = activeCue,
+            usePrecomputedActiveCue = true,
             cleanViewMode = cleanViewMode,
             cinemaShadow = PLAYER_CINEMA_SHADOW,
             ccTextScale = ccTextScale,

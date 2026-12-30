@@ -72,7 +72,8 @@ data class AuraExtendedColors(
     val accentSoft: Color,
     val danger: Color,
     val success: Color,
-    val warning: Color
+    val warning: Color,
+    val onWarning: Color = Color.White
 )
 
 val LocalAuraColors = staticCompositionLocalOf {
@@ -93,8 +94,9 @@ val LocalAuraColors = staticCompositionLocalOf {
         onAccent = Color.White,
         accentSoft = Color(0x1F1D4ED8),
         danger = Color(0xFFE53935),
-        success = Color(0xFF12A150),
-        warning = Color(0xFFE68A00)
+        success = Color(0xFF047857),
+        warning = Color(0xFFB45309),
+        onWarning = Color.White
     )
 }
 
@@ -228,7 +230,8 @@ fun AuraStreamTheme(
                 accentSoft = primaryColor.copy(alpha = 0.18f),
                 danger = Color(0xFFFF4D4F),
                 success = Color(0xFF32D768),
-                warning = Color(0xFFFFB020)
+                warning = Color(0xFFFFB020),
+                onWarning = Color(0xFF111827)
             )
         } else {
             AuraExtendedColors(
@@ -248,8 +251,9 @@ fun AuraStreamTheme(
                 onAccent = Color.White,
                 accentSoft = primaryColor.copy(alpha = 0.12f),
                 danger = Color(0xFFE53935),
-                success = Color(0xFF12A150),
-                warning = Color(0xFFE68A00)
+                success = Color(0xFF047857),
+                warning = Color(0xFFB45309),
+                onWarning = Color.White
             )
         }
     }
