@@ -17,16 +17,20 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
+import okhttp3.ResponseBody
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -39,6 +43,30 @@ import java.util.concurrent.atomic.AtomicLong
 private val HLS_DOWNLOAD_URI_ATTR_REGEX = Regex("""URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))""", RegexOption.IGNORE_CASE)
 private val HLS_DOWNLOAD_BYTERANGE_ATTR_REGEX = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private val HLS_DOWNLOAD_BANDWIDTH_REGEX = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+private val episodeDirMutexes = ConcurrentHashMap<String, Mutex>()
+private const val MAX_HLS_PLAYLIST_BYTES = 4L * 1024L * 1024L
+
+private fun readBoundedBytes(body: ResponseBody, maxBytes: Long = MAX_HLS_PLAYLIST_BYTES): ByteArray {
+    val contentLen = body.contentLength()
+    if (contentLen > maxBytes) {
+        throw java.io.IOException("HLS playlist exceeds ${maxBytes / (1024L * 1024L)} MB limit")
+    }
+    val out = java.io.ByteArrayOutputStream(minOf(maxBytes, maxOf(contentLen, 16L * 1024L)).toInt())
+    val buf = ByteArray(16 * 1024)
+    var total = 0L
+    body.byteStream().use { ins ->
+        while (true) {
+            val read = ins.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw java.io.IOException("HLS playlist exceeds ${maxBytes / (1024L * 1024L)} MB limit")
+            }
+            out.write(buf, 0, read)
+        }
+    }
+    return out.toByteArray()
+}
 
 internal fun resolveHlsRelativeUrl(baseUrl: String, ref: String): String {
     val clean = ref.trim()
@@ -91,6 +119,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     onWaitingChanged: (String?) -> Unit = {},
     onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int, speedBytesPerSec: Long) -> Unit
 ): Pair<File, Long> = withContext(Dispatchers.IO) {
+    val dirLockKey = runCatching { targetDir.canonicalPath }.getOrElse { targetDir.absolutePath }
+    val dirMutex = episodeDirMutexes.getOrPut(dirLockKey) { Mutex() }
+    dirMutex.withLock {
     val prevThreadPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
     runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
     try {
@@ -219,7 +250,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         }
         headers.forEach { (k, v) ->
             if (includeOriginHeaders || (!k.equals("Origin", ignoreCase = true) && !k.equals("Referer", ignoreCase = true))) {
-                rb.header(k, v)
+                runCatching { rb.header(k, v) }
             }
         }
         return rb.build()
@@ -383,7 +414,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         if (isRejectedTextErrorContentType(ct)) {
                             throw IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
                         }
-                        val bytes = resp.body?.bytes()
+                        val bytes = resp.body?.let { readBoundedBytes(it, MAX_HLS_PLAYLIST_BYTES) }
                         if (bytes != null && bytes.isNotEmpty()) {
                             if (isRejectedErrorBytesPrefix(bytes, bytes.size)) {
                                 throw IllegalStateException("Upstream returned error payload while downloading $label")
@@ -423,11 +454,13 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         destFile: File,
         label: String,
         byteRange: Pair<Long, Long>? = null,
-        checkErrorPrefix: Boolean = true
+        checkErrorPrefix: Boolean = true,
+        requireExactAesKeyBytes: Boolean = false
     ): Pair<Long, Boolean> {
         val expectedRangeLen = byteRange?.let { (it.second - it.first + 1L).coerceAtLeast(1L) }
         if (destFile.exists() && destFile.isFile && destFile.length() > 0L) {
-            val rangeMatches = expectedRangeLen == null || destFile.length() == expectedRangeLen
+            val rangeMatches = (expectedRangeLen == null || destFile.length() == expectedRangeLen) &&
+                (!requireExactAesKeyBytes || destFile.length() == 16L)
             if (rangeMatches) {
                 return destFile.length() to false
             }
@@ -456,7 +489,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                 val streamedResult = executeCancellable(req) { resp ->
                     if (resp.isSuccessful || (byteRange != null && resp.code == 206)) {
                         val ct = resp.header("Content-Type")
-                        if (isRejectedTextErrorContentType(ct)) {
+                        if (isRejectedTextErrorContentType(ct) ||
+                            (requireExactAesKeyBytes && ct.orEmpty().lowercase(Locale.ROOT).contains("text/plain"))
+                        ) {
                             lastErr = IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
                             return@executeCancellable null
                         }
@@ -545,6 +580,10 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                             if (expectedBytes > 0L && written < expectedBytes) {
                                 partFile.delete()
                                 throw java.io.IOException("Truncated $label ($written / $expectedBytes bytes)")
+                            }
+                            if (requireExactAesKeyBytes && written != 16L) {
+                                partFile.delete()
+                                throw IllegalStateException("Invalid AES-128 key length ($written bytes)")
                             }
                             if (written > 0L) {
                                 if (!partFile.renameTo(destFile)) {
@@ -656,7 +695,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         }
     }
     val speedSampler = SpeedSampler()
-    var isHls = streamUrl.contains(".m3u8", ignoreCase = true)
+    var isHls = streamUrl.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
     var initialPlaylistText: String? = null
     var initialPlaylistFinalUrl: String? = null
 
@@ -1066,7 +1105,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     if (contentType.contains("mpegurl") || contentType.contains("m3u8")) {
                         sniffedAsHls = true
                         initialPlaylistFinalUrl = resp.request.url.toString()
-                        initialPlaylistText = body.string()
+                        initialPlaylistText = String(readBoundedBytes(body, MAX_HLS_PLAYLIST_BYTES), Charsets.UTF_8)
                         mp4Completed = true
                     } else if (isRejectedTextErrorContentType(contentType)) {
                         throw IllegalStateException("Upstream returned error ($contentType) instead of video stream")
@@ -1111,38 +1150,59 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         var emittedFirstChunk = false
                         var bytesSinceNetCheck = 0L
                         var bytesSinceStorageCheck = 0L
-                        BufferedOutputStream(FileOutputStream(tempFile, isAppend), writeBufSize).use { fos ->
-                            body.byteStream().use { ins ->
+                        body.byteStream().use { ins ->
+                            var openingBytes: ByteArray? = null
+                            var openingLen = 0
+                            if (!checkedPrefix) {
+                                checkedPrefix = true
+                                val probe = ByteArray(64)
+                                var pLen = 0
+                                while (pLen < probe.size) {
+                                    waitIfPausedFast(false)
+                                    val r = ins.read(probe, pLen, probe.size - pLen)
+                                    if (r == -1) break
+                                    pLen += r
+                                }
+                                if (pLen == 0) {
+                                    throw IllegalStateException("Empty stream response body")
+                                }
+                                val prefix = String(probe, 0, minOf(pLen, 48), Charsets.UTF_8)
+                                    .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                                if (prefix.startsWith("#EXTM3U")) {
+                                    sniffedAsHls = true
+                                    initialPlaylistFinalUrl = resp.request.url.toString()
+                                    val maxPlaylistBytes = MAX_HLS_PLAYLIST_BYTES.toInt()
+                                    val out = java.io.ByteArrayOutputStream(minOf(maxPlaylistBytes, maxOf(pLen, 16 * 1024)))
+                                    out.write(probe, 0, pLen)
+                                    var playlistBytesTotal = pLen
+                                    while (playlistBytesTotal < maxPlaylistBytes) {
+                                        val n = ins.read(buf, 0, minOf(buf.size, maxPlaylistBytes - playlistBytesTotal))
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                        playlistBytesTotal += n
+                                    }
+                                    initialPlaylistText = String(out.toByteArray(), Charsets.UTF_8)
+                                    return@use
+                                }
+                                if (isRejectedErrorBytesPrefix(probe, pLen)) {
+                                    throw IllegalStateException("Upstream returned HTML/JSON error instead of playable video")
+                                }
+                                openingBytes = probe
+                                openingLen = pLen
+                            }
+                            BufferedOutputStream(FileOutputStream(tempFile, isAppend), writeBufSize).use { fos ->
+                                if (openingBytes != null && openingLen > 0) {
+                                    fos.write(openingBytes, 0, openingLen)
+                                    downloaded += openingLen
+                                    bytesSinceNetCheck += openingLen
+                                    bytesSinceStorageCheck += openingLen
+                                }
                                 while (true) {
                                     val checkNet = bytesSinceNetCheck >= 256L * 1024L
                                     if (checkNet) bytesSinceNetCheck = 0L
                                     waitIfPausedFast(checkNet)
                                     val read = ins.read(buf)
                                     if (read == -1) break
-                                    if (!checkedPrefix) {
-                                        checkedPrefix = true
-                                        val prefix = String(buf, 0, minOf(read, 48), Charsets.UTF_8)
-                                            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                                        if (prefix.startsWith("#EXTM3U")) {
-                                            sniffedAsHls = true
-                                            initialPlaylistFinalUrl = resp.request.url.toString()
-                                            val maxPlaylistBytes = 4 * 1024 * 1024
-                                            val out = java.io.ByteArrayOutputStream(minOf(maxPlaylistBytes, maxOf(read, 16 * 1024)))
-                                            out.write(buf, 0, read)
-                                            var playlistBytesTotal = read
-                                            while (playlistBytesTotal < maxPlaylistBytes) {
-                                                val n = ins.read(buf, 0, minOf(buf.size, maxPlaylistBytes - playlistBytesTotal))
-                                                if (n <= 0) break
-                                                out.write(buf, 0, n)
-                                                playlistBytesTotal += n
-                                            }
-                                            initialPlaylistText = String(out.toByteArray(), Charsets.UTF_8)
-                                            break
-                                        }
-                                        if (isRejectedErrorBytesPrefix(buf, read)) {
-                                            throw IllegalStateException("Upstream returned HTML/JSON error instead of playable video")
-                                        }
-                                    }
                                     fos.write(buf, 0, read)
                                     downloaded += read
                                     bytesSinceNetCheck += read
@@ -1164,8 +1224,8 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                         onProgress(downloaded, maxOf(total, downloaded), pct, speed)
                                     }
                                 }
+                                fos.flush()
                             }
-                            fos.flush()
                         }
                         if (!sniffedAsHls && expectedTotal > 0L && downloaded < expectedTotal) {
                             throw java.io.IOException("Incomplete stream ($downloaded / $expectedTotal bytes)")
@@ -1403,8 +1463,19 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         continue
                     }
                     val keyUrl = resolveRelative(trackUrl, rawKeyUri)
+                    val isAes128 = trimmed.contains("METHOD=AES-128", ignoreCase = true)
                     val keyFile = File(trackDir, "key_${keyCount++}.key")
-                    val (bytes, fresh) = streamToFileWithRetry(keyUrl, keyFile, "AES key $keyCount", checkErrorPrefix = false)
+                    val (bytes, fresh) = streamToFileWithRetry(
+                        keyUrl,
+                        keyFile,
+                        "AES key $keyCount",
+                        checkErrorPrefix = false,
+                        requireExactAesKeyBytes = isAes128
+                    )
+                    if (isAes128 && (!keyFile.exists() || keyFile.length() != 16L)) {
+                        runCatching { keyFile.delete() }
+                        throw IllegalStateException("Invalid AES-128 key length")
+                    }
                     totalDownloaded.addAndGet(bytes)
                     if (fresh) newlyDownloaded.addAndGet(bytes)
                     rewrittenLines.add(trimmed.replace(match.value, """URI="${keyFile.name}""""))
@@ -1656,5 +1727,6 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
         if (prevThreadPriority != null) {
             runCatching { Process.setThreadPriority(prevThreadPriority) }
         }
+    }
     }
 }

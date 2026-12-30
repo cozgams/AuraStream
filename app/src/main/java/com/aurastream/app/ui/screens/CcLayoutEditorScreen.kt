@@ -442,6 +442,12 @@ fun CcLayoutEditorScreen(
                         view.resizeMode = targetResizeMode
                     }
                 },
+                onReset = { view ->
+                    view.player = null
+                },
+                onRelease = { view ->
+                    view.player = null
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .alpha(if (firstFrameReady && !hasVideoError) 1f else 0f)

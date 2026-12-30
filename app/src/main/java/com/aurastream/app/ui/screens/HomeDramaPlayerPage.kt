@@ -1366,27 +1366,28 @@ internal fun DramaPlayerPage(
                     if (secondDown == null) {
                         latestHandleCenterPlayPauseToggle()
                     } else {
-                        val secondFrac = secondDown.position.x / widthPx
-                        val effectiveSide = when {
-                            secondFrac < 0.42f -> -1
-                            secondFrac > 0.58f -> 1
-                            else -> firstSide
-                        }
-                        when {
-                            effectiveSide < 0 -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                latestSeekBySeconds(-10, -1)
-                            }
-                            effectiveSide > 0 -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                latestSeekBySeconds(10, 1)
-                            }
-                            else -> {
-                                latestHandleCenterPlayPauseToggle()
-                            }
-                        }
-                        withTimeoutOrNull(300L) {
+                        val secondUp = withTimeoutOrNull(220L) {
                             waitForUpOrCancellation()
+                        }
+                        if (secondUp != null) {
+                            val travel = (secondUp.position - secondDown.position).getDistance()
+                            if (travel < viewConfiguration.touchSlop) {
+                                val secondFrac = secondUp.position.x / widthPx
+                                val secondSide = when {
+                                    secondFrac < 0.36f -> -1
+                                    secondFrac > 0.64f -> 1
+                                    else -> 0
+                                }
+                                when {
+                                    firstSide != 0 && secondSide == firstSide -> {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        latestSeekBySeconds(if (firstSide < 0) -10 else 10, firstSide)
+                                    }
+                                    firstSide == 0 && secondSide == 0 -> {
+                                        latestHandleCenterPlayPauseToggle()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1401,7 +1402,7 @@ internal fun DramaPlayerPage(
                 title = video.title,
                 seedId = video.id,
                 showPlaceholderOverlay = false,
-                allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile,
+                allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile && !pageState.offlineOnlyMode,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = 0.34f }
@@ -1678,7 +1679,7 @@ internal fun DramaPlayerPage(
                 title = video.title,
                 seedId = video.id,
                 showPlaceholderOverlay = false,
-                allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile,
+                allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile && !pageState.offlineOnlyMode,
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(1f)

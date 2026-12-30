@@ -1237,6 +1237,7 @@ fun SettingsScreen(
         }
     }
 
+    if (!com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
     if (showPinDialog) {
         SettingsAppPinDialog(
             lockManager = lockManager,
@@ -1400,6 +1401,7 @@ fun SettingsScreen(
                 }
             }
         )
+    }
     }
 }
 

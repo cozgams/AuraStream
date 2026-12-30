@@ -829,7 +829,7 @@ fun SearchScreen(
                         if (uiState.isSearching && uiState.searchResults.isEmpty()) {
                             ShimmerPosterGridSkeleton(rows = 3)
                         } else if (uiState.searchResults.isEmpty()) {
-                            val isOnline = viewModel.isNetworkAvailable()
+                            val isOnline = viewModel.isOnlineRequestsAllowed()
                             EmptyStateBox(
                                 icon = Icons.Default.SearchOff,
                                 title = "No Dramas Found",
@@ -925,7 +925,7 @@ fun SearchScreen(
                                 )
                             }
                         } else if (uiState.searchPostResults.isEmpty()) {
-                            val isOnline = viewModel.isNetworkAvailable()
+                            val isOnline = viewModel.isOnlineRequestsAllowed()
                             EmptyStateBox(
                                 icon = Icons.Default.Forum,
                                 title = "No Community Posts Found",

@@ -1523,7 +1523,12 @@ object VoiceSubtitleEngine {
                 } else {
                     emptySet()
                 }
-                val missingAll = ((failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete + abortedTail) - completedChunkIndices).toSet()
+                val baseMissing = ((failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete + abortedTail) - completedChunkIndices).toSet()
+                val missingAll = if (extractionIncomplete && baseMissing.isEmpty()) {
+                    setOf(maxOf(extractedChunkCount, maxKnownTotalChunks))
+                } else {
+                    baseMissing
+                }
                 Triple(missingAll, completedChunkIndices.size, extractionIncomplete)
             }
             val finalFailedCount = missingIndicesSnapshot.size
@@ -1551,7 +1556,8 @@ object VoiceSubtitleEngine {
             // or if audio extraction aborted mid-episode; still deliver partial cues to the viewer
             // and checkpoint them so Retry Missing only re-transcribes the missing chunks.
             val isCompleteTrack = finalFailedCount == 0 && !extractionIncompleteNow
-            val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount)
+            val maxMissingIdx = missingIndicesSnapshot.maxOrNull() ?: -1
+            val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount, maxMissingIdx + 1)
             if (isCompleteTrack) {
                 partialCheckpoints.remove(key)
                 val onlineFile = onlineSubtitleFile(context, videoId, epNum)

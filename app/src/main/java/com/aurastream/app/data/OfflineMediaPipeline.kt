@@ -46,6 +46,7 @@ internal data class PendingOfflineCcTask(
     val offlineEpisodeDir: File,
     val episodeLabel: String,
     val allowAiGeneration: Boolean,
+    val allowNetwork: Boolean = allowAiGeneration,
     val downloadedAt: Long,
     val enqueuedSeq: Long
 )
@@ -621,7 +622,9 @@ object OfflineMediaPipeline {
                 val repo = AuraRepository(appCtx, accountKey = task.accountKey)
                 repo.refreshNetworkStatusNow()
                 val networkUp = repo.isNetworkAvailable()
-                if (networkUp &&
+                if (task.allowNetwork &&
+                    networkUp &&
+                    !CloudSubtitleRepository.isOfflinePaused() &&
                     CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
                     !BuiltInSubtitleDetector.isForceOverridden(appCtx, task.videoId, task.epNum)
                 ) {

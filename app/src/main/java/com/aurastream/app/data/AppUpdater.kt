@@ -20,6 +20,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.Json
@@ -103,6 +105,9 @@ object AppUpdater {
 
     private val X86_ABI_REGEX = Regex("""(^|[^a-z0-9])x86([^_0-9]|$)""")
     private val MULTI_WHITESPACE_REGEX = Regex("\\s+")
+    private val downloadMutex = Mutex()
+    private val STALE_PART_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    private val APK_FILENAME_VER_REGEX = Regex("""v?(\d+\.\d+\.\d+)""")
     private val SAFE_ASSET_NAME_REGEX = Regex("[^A-Za-z0-9._-]")
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 
@@ -503,13 +508,17 @@ object AppUpdater {
         }.getOrDefault(false)
     }
 
-    internal fun verifyApkPackageMatches(context: Context, file: File): Boolean {
+    internal fun verifyApkPackageMatches(
+        context: Context,
+        file: File,
+        expectedVersionName: String = ""
+    ): Boolean {
         if (!verifyInstallableApkArchive(file)) return false
         val expectedPkg = context.packageName.trim()
         if (expectedPkg.isEmpty()) return true
-        val archivePkg = runCatching {
+        val archiveInfo = runCatching {
             @Suppress("DEPRECATION")
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageArchiveInfo(
                     file.absolutePath,
                     android.content.pm.PackageManager.PackageInfoFlags.of(0L)
@@ -517,11 +526,17 @@ object AppUpdater {
             } else {
                 context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
             }
-            info?.packageName?.trim()
         }.getOrNull()
+        val archivePkg = archiveInfo?.packageName?.trim()
         // If PackageManager returned archive metadata, require exact packageName match so
         // Personal Edition never installs Public Edition (or vice versa).
         if (!(archivePkg.isNullOrEmpty() || archivePkg == expectedPkg)) return false
+        val archiveVer = archiveInfo?.versionName?.trim()
+        if (!archiveVer.isNullOrEmpty()) {
+            if (!isNewerVersion(archiveVer, BuildConfig.VERSION_NAME)) return false
+            val normExpected = normalizeVersion(expectedVersionName)
+            if (normExpected.isNotBlank() && normalizeVersion(archiveVer) != normExpected) return false
+        }
         return AuraSecurityGuard.verifyArchiveSigningMatchesInstalled(context, file)
     }
 
@@ -645,7 +660,12 @@ object AppUpdater {
         return try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                if (ct.startsWith("text/") || ct.contains("application/json") || ct.contains("xml")) {
+                    return@use null
+                }
                 val len = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                if (len in 1L until DEFAULT_MIN_APK_BYTES) return@use null
                 len
             }
         } catch (ce: CancellationException) {
@@ -864,7 +884,12 @@ object AppUpdater {
             .trimStart('.')
             .takeIf { it.isNotBlank() && it != "." && it != ".." }
             ?: fallbackName
-        val normalizedName = if (rawSafe.endsWith(".apk", ignoreCase = true)) rawSafe else "$rawSafe.apk"
+        val withExt = if (rawSafe.endsWith(".apk", ignoreCase = true)) rawSafe else "$rawSafe.apk"
+        val normalizedName = if (safeVersion != "latest" && !withExt.contains(safeVersion)) {
+            withExt.removeSuffix(".apk").removeSuffix(".APK") + "_v$safeVersion.apk"
+        } else {
+            withExt
+        }
         val candidate = File(updatesDir, normalizedName)
         val confined = runCatching {
             val baseCanonical = updatesDir.canonicalPath
@@ -874,22 +899,70 @@ object AppUpdater {
         return if (confined) candidate else File(updatesDir, fallbackName)
     }
 
+    fun cleanupStaleUpdateApks(context: Context): Int {
+        if (!downloadMutex.tryLock()) return 0
+        var deleted = 0
+        val now = System.currentTimeMillis()
+        try {
+            runCatching {
+                val updatesDir = File(context.cacheDir, "updates")
+                if (!updatesDir.isDirectory) return 0
+                updatesDir.listFiles()?.forEach { child ->
+                    if (!child.isFile) return@forEach
+                    val name = child.name
+                    val lower = name.lowercase()
+                    if (lower.endsWith(".part") || lower.endsWith(".part.meta")) {
+                        if (now - child.lastModified() > STALE_PART_MAX_AGE_MS && child.delete()) {
+                            deleted++
+                        }
+                    } else if (lower.endsWith(".apk")) {
+                        if (now - child.lastModified() < 5L * 60L * 1000L) return@forEach
+                        val archiveVer = runCatching {
+                            @Suppress("DEPRECATION")
+                            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                context.packageManager.getPackageArchiveInfo(
+                                    child.absolutePath,
+                                    android.content.pm.PackageManager.PackageInfoFlags.of(0L)
+                                )
+                            } else {
+                                context.packageManager.getPackageArchiveInfo(child.absolutePath, 0)
+                            }
+                            info?.versionName?.trim()
+                        }.getOrNull()
+                        val inferredVer = archiveVer?.takeIf { it.isNotBlank() }
+                            ?: APK_FILENAME_VER_REGEX.find(name)?.groupValues?.getOrNull(1)
+                        val isStaleOrInvalid = inferredVer.isNullOrBlank() ||
+                            !isNewerVersion(inferredVer, BuildConfig.VERSION_NAME) ||
+                            !verifyInstallableApkArchive(child)
+                        if (isStaleOrInvalid && child.delete()) {
+                            deleted++
+                        }
+                    }
+                }
+            }
+        } finally {
+            downloadMutex.unlock()
+        }
+        return deleted
+    }
+
     suspend fun downloadApk(
         context: Context,
         update: AppUpdateInfo,
         onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        downloadMutex.withLock {
         val updatesDir = updateCacheDir(context)
         val finalFile = targetApkFile(context, update)
 
         val cachedSizeMatches = update.sizeBytes <= 0L || finalFile.length() == update.sizeBytes
         if (cachedSizeMatches &&
-            verifyApkPackageMatches(context, finalFile) &&
+            verifyApkPackageMatches(context, finalFile, expectedVersionName = update.versionName) &&
             verifyApkSha256(finalFile, update.sha256)
         ) {
             val len = finalFile.length()
             onProgress(len, len, 100)
-            return@withContext Result.success(finalFile)
+            return@withLock Result.success(finalFile)
         }
         if (finalFile.exists()) {
             finalFile.delete()
@@ -929,7 +1002,7 @@ object AppUpdater {
         val freeBytesBefore = AuraRepository.queryAllocatableFreeBytesOrNull(context, updatesDir)
         if (freeBytesBefore != null && freeBytesBefore < minUpdateFreeBytes + estimatedRemainingApk) {
             val freeMb = (freeBytesBefore / (1024L * 1024L)).coerceAtLeast(0L)
-            return@withContext Result.failure(
+            return@withLock Result.failure(
                 StorageFullException(
                     freeBytes = freeBytesBefore,
                     requiredBytes = minUpdateFreeBytes + estimatedRemainingApk,
@@ -945,6 +1018,14 @@ object AppUpdater {
                 add(OFFICIAL_WEBSITE_APK_URL)
             } else if (update.downloadUrl.equals(OFFICIAL_WEBSITE_APK_URL, ignoreCase = true)) {
                 add(CLOUDFLARE_R2_FALLBACK_APK_URL)
+            }
+            val normVer = normalizeVersion(update.versionName)
+            if (normVer.isNotBlank() &&
+                (update.downloadUrl.equals(OFFICIAL_WEBSITE_APK_URL, ignoreCase = true) ||
+                    update.downloadUrl.equals(CLOUDFLARE_R2_FALLBACK_APK_URL, ignoreCase = true))
+            ) {
+                val editionSlug = if (BuildConfig.ADS_ENABLED) "public_ads" else "personal"
+                add("https://github.com/cozgams/AuraStream/releases/download/v$normVer/AuraStream_v${normVer}_${editionSlug}_release.apk")
             }
         }
 
@@ -1117,7 +1198,7 @@ object AppUpdater {
                         if (expectedTotalBytes > 0L && downloaded < expectedTotalBytes) {
                             throw java.io.IOException("Incomplete APK download ($downloaded / $expectedTotalBytes bytes)")
                         }
-                        if (!verifyApkPackageMatches(context, tempFile)) {
+                        if (!verifyApkPackageMatches(context, tempFile, expectedVersionName = update.versionName)) {
                             tempFile.delete()
                             tempMetaFile.delete()
                             if (!isAppend) mirrorIntegrityFailed = true
@@ -1139,7 +1220,7 @@ object AppUpdater {
                         tempMetaFile.delete()
                         val finalSize = finalFile.length()
                         onProgress(finalSize, finalSize, 100)
-                        return@withContext Result.success(finalFile)
+                        return@withLock Result.success(finalFile)
                     }
                     if (retryImmediately) continue
                     attempt++
@@ -1155,7 +1236,7 @@ object AppUpdater {
                     if (AuraRepository.isStorageFullException(t)) {
                         tempFile.delete()
                         tempMetaFile.delete()
-                        return@withContext Result.failure(t)
+                        return@withLock Result.failure(t)
                     }
                     // If a fresh full download from this mirror failed integrity/SHA-256 verification,
                     // fail over immediately to the next mirror instead of re-downloading the same stale APK.
@@ -1179,6 +1260,7 @@ object AppUpdater {
             tempMetaFile.delete()
         }
         Result.failure(lastError ?: IllegalStateException("APK download failed"))
+        }
     }
 
     fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {

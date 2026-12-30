@@ -511,7 +511,7 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
         matchesAuthor(card.author, snap.detailCache[card.id]?.author)
     } + postLinkedVideos).distinctBy { it.id }
 
-    val online = repository.isNetworkAvailable()
+    val online = isOnlineRequestsAllowed(snap)
     creatorLoadJob?.cancel()
     _uiState.update { state ->
         state.copy(
@@ -524,7 +524,7 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
 
     if (!online) return
 
-    creatorLoadJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
         val currentJob = coroutineContext[Job]
         try {
             val remoteVideosDeferred = async { runSuspendCatching { api.searchVideos(cleanName) }.getOrDefault(emptyList()) }
@@ -563,6 +563,8 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
             }
         }
     }
+    creatorLoadJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.toggleFollowAuthorImpl(authorId: Int, authorName: String) {
@@ -760,7 +762,7 @@ internal fun AuraViewModel.updateSearchQueryImpl(query: String) {
         }
         return
     }
-    val online = repository.isNetworkAvailable()
+    val online = isOnlineRequestsAllowed()
     val snap = _uiState.value
     val localPool = if (!online) filterLocalPoolForQueryImpl(snap, trimmed) else emptyList()
     val localPosts = if (!online) filterLocalPostsForQueryImpl(snap, trimmed) else emptyList()
@@ -831,7 +833,7 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
     searchJob?.cancel()
     searchLoadMoreJob?.cancel()
     searchPostLoadMoreJob?.cancel()
-    val online = repository.isNetworkAvailable()
+    val online = isOnlineRequestsAllowed()
     val snap = _uiState.value
     val localPool = if (!online) filterLocalPoolForQueryImpl(snap, cleaned) else emptyList()
     val localPosts = if (!online) filterLocalPostsForQueryImpl(snap, cleaned) else emptyList()
@@ -853,7 +855,7 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
     }
     persistVault()
     if (!online) return
-    searchJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
         val currentJob = coroutineContext[Job]
         try {
             val (videoResults, postResults) = executeUpstreamSearchImpl(cleaned, page = 1)
@@ -893,17 +895,19 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
             }
         }
     }
+    searchJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.loadMoreSearchVideosImpl() {
     val state = _uiState.value
     val q = state.searchQuery.trim()
-    if (q.isEmpty() || state.isSearching || state.isLoadingMoreSearchVideos || !state.hasMoreSearchVideos || !repository.isNetworkAvailable()) {
+    if (q.isEmpty() || state.isSearching || state.isLoadingMoreSearchVideos || !state.hasMoreSearchVideos || !isOnlineRequestsAllowed(state)) {
         return
     }
     val nextPage = state.searchVideoPage + 1
     searchLoadMoreJob?.cancel()
-    searchLoadMoreJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
         val currentJob = coroutineContext[Job]
         _uiState.update { it.copy(isLoadingMoreSearchVideos = true) }
         try {
@@ -932,17 +936,19 @@ internal fun AuraViewModel.loadMoreSearchVideosImpl() {
             }
         }
     }
+    searchLoadMoreJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.loadMoreSearchPostsImpl() {
     val state = _uiState.value
     val q = state.searchQuery.trim()
-    if (q.isEmpty() || state.isSearching || state.isLoadingMoreSearchPosts || !state.hasMoreSearchPosts || !repository.isNetworkAvailable()) {
+    if (q.isEmpty() || state.isSearching || state.isLoadingMoreSearchPosts || !state.hasMoreSearchPosts || !isOnlineRequestsAllowed(state)) {
         return
     }
     val nextPage = state.searchPostPage + 1
     searchPostLoadMoreJob?.cancel()
-    searchPostLoadMoreJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
         val currentJob = coroutineContext[Job]
         _uiState.update { it.copy(isLoadingMoreSearchPosts = true) }
         try {
@@ -970,6 +976,8 @@ internal fun AuraViewModel.loadMoreSearchPostsImpl() {
             }
         }
     }
+    searchPostLoadMoreJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.resolveFollowedCreatorsImpl(state: AuraUiState = _uiState.value): List<Author> {
@@ -1393,7 +1401,7 @@ internal fun AuraViewModel.buildCommunityVideoCardImpl(post: PostItem, videoId: 
 }
 
 internal fun AuraViewModel.loadPostDetailImpl(post: PostItem) {
-    if (post.id <= 0) return
+    if (post.id <= 0 || !isOnlineRequestsAllowed()) return
     viewModelScope.launch {
         val remote = runSuspendCatching { api.fetchPostDetail(post.id) }.getOrNull()
         val merged = if (remote != null) mergePostDetailsImpl(post, remote) else post
@@ -1410,6 +1418,7 @@ internal suspend fun AuraViewModel.resolveCommunityPostTargetImpl(post: PostItem
     val cached = _uiState.value.postDetailCache[post.id] ?: post
     var resolved = cached
     if (resolved.videoUrl.isBlank() && resolved.videoId <= 0) {
+        if (!isOnlineRequestsAllowed()) return null
         val remote = runSuspendCatching { api.fetchPostDetail(post.id) }.getOrNull()
         if (remote != null) {
             resolved = mergePostDetailsImpl(resolved, remote)

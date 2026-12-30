@@ -44,6 +44,10 @@ internal fun AuraViewModel.downloadAllWatchLaterImpl() {
         showToast("Wi-Fi Only Downloads enabled · Connect to Wi-Fi or disable in Settings")
         return
     }
+    if (state.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to download")
+        return
+    }
     if (!repository.isNetworkAvailable()) {
         showToast("Offline · Connect to the internet to download Watch Later series")
         return
@@ -156,6 +160,10 @@ internal fun AuraViewModel.downloadCommunityPostVideoImpl(post: PostItem) {
         return
     }
 
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to download")
+        return
+    }
     if (!repository.isNetworkAvailable()) {
         showToast("Offline · Connect to the internet to download this thread video")
         return

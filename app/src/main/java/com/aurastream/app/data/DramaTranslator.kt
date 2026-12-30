@@ -693,7 +693,7 @@ object DramaTranslator {
         Regex("非常|特别") to "very "
     )
 
-    private val CJK_REGEX = Regex("[\\u4E00-\\u9FFF]")
+    private val CJK_REGEX = Regex("[\\u3040-\\u30FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF]")
     private const val MAX_FALLBACK_MEMO_ENTRIES = 1000
     private val fallbackTitleMemo = ConcurrentHashMap<String, String>()
     private val fallbackTagMemo = ConcurrentHashMap<String, String>()

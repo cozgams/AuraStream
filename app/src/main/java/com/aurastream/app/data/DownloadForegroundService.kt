@@ -194,6 +194,9 @@ class DownloadForegroundService : Service() {
                         isServiceRunning = promoted
                         if (!promoted) {
                             lastForegroundStartFailureMs = monotonicNowMs()
+                        } else {
+                            lastHoldLocksState = true
+                            lastHoldWifiState = true
                         }
                     }
                     if (!promoted) {
@@ -206,18 +209,24 @@ class DownloadForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_CMD_CANCEL -> {
-                _commands.tryEmit(DownloadNotificationCommand.CANCEL_ALL)
-                runCatching { OfflineMediaPipeline.cancelAll() }
                 val needsDummyForeground = synchronized(stateLock) {
                     shouldStopAfterForeground = false
                     parallelCcActiveCount = 0
                     parallelCcLabel = ""
+                    lastActiveDownloadsSnapshot = emptyMap()
+                    lastActiveCount = 0
+                    lastHoldLocksState = null
+                    lastHoldWifiState = null
+                    lastNotification = null
+                    syncGeneration++
                     val needed = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
                     pendingForegroundStart = false
                     pendingForegroundStartAtMs = 0L
                     isServiceRunning = false
                     needed
                 }
+                _commands.tryEmit(DownloadNotificationCommand.CANCEL_ALL)
+                runCatching { OfflineMediaPipeline.cancelAll() }
                 if (needsDummyForeground) {
                     ensureChannel(this)
                     val dummy = buildNotification(
@@ -1098,6 +1107,7 @@ class DownloadForegroundService : Service() {
                         notifTitle != lastItemTitle
                     val updateElapsed = now - lastUpdateSentMs
                     if ((isServiceRunning || pendingForegroundStart) &&
+                        holdLocksNow &&
                         !stateChanged &&
                         !needsWakeLockRefresh &&
                         updateElapsed in 0L until 1_100L &&

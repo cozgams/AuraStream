@@ -182,6 +182,7 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()
         HybridDramaTranslator.setOfflinePaused(true)
+        com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(true)
         cloudSyncRepo = null
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
@@ -222,6 +223,7 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         syncBackgroundServiceNotification(_uiState.value)
     } else {
         HybridDramaTranslator.setOfflinePaused(false)
+        com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(false)
         _uiState.update { state ->
             val updatedDownloads = if (state.activeDownloads.isEmpty()) {
                 state.activeDownloads

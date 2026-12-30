@@ -188,6 +188,8 @@ data class TagItem(
     val rawName: String = ""
 )
 
+internal fun TagItem.scrollKey(): String = slug.ifBlank { rawName.ifBlank { name } }
+
 @Serializable
 data class TagGroup(
     val id: Int,

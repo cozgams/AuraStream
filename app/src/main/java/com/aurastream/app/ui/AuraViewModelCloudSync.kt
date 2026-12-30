@@ -306,7 +306,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
     cloudSyncInitJob = viewModelScope.launch(Dispatchers.IO) {
         val repo = runCatching { CloudUserSyncRepository(appCtx) }.getOrNull() ?: return@launch
         withContext(Dispatchers.Main.immediate) {
-            if (!isActive || activeFirebaseUid != uid || authMode != AuthMode.GOOGLE) return@withContext
+            if (!isActive || activeFirebaseUid != uid || authMode != AuthMode.GOOGLE || _uiState.value.offlineOnlyMode) return@withContext
             cloudSyncRepo = repo
             _uiState.update { it.copy(isCloudSyncActive = true) }
             // Personal Edition only: quietly back up any local CC tracks generated offline or before sign-in.

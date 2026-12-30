@@ -478,7 +478,7 @@ fun PostDetailScreen(
                                     state = pagerState,
                                     modifier = Modifier.fillMaxSize()
                                 ) { pageIndex ->
-                                    val imgUrl = galleryImages[pageIndex]
+                                    val imgUrl = galleryImages.getOrNull(pageIndex) ?: return@HorizontalPager
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1049,7 +1049,7 @@ fun PostDetailScreen(
     }
 
     val openLightboxIdx = lightboxInitialIndex
-    if (openLightboxIdx != null && galleryImages.isNotEmpty()) {
+    if (openLightboxIdx != null && galleryImages.isNotEmpty() && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
         CommunityPhotoLightboxDialog(
             images = galleryImages,
             initialIndex = openLightboxIdx.coerceIn(0, galleryImages.lastIndex),
@@ -1212,8 +1212,9 @@ private fun CommunityPhotoLightboxDialog(
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    val imgUrl = images.getOrNull(pageIndex) ?: return@Box
                     DecryptingCoverImage(
-                        coverUrl = images[pageIndex],
+                        coverUrl = imgUrl,
                         title = "$title photo ${pageIndex + 1}",
                         seedId = seedId + pageIndex,
                         maxDecodeDimensionPx = 1280,

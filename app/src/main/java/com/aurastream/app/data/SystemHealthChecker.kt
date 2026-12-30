@@ -216,7 +216,11 @@ object SystemHealthChecker {
             val ready = snap.activeHealthyCount
             val invalid = snap.invalidCount
             val verifiedLive = snap.verifiedLiveCount
-            val primaryLabel = if (snap.effectiveApiKeysPrimary()) "API Key Pool" else "Firebase AI Logic"
+            val primaryLabel = when {
+                snap.effectiveCloudflarePrimary() -> "Cloudflare AI"
+                snap.effectiveApiKeysPrimary() -> "API Key Pool"
+                else -> "Firebase AI Logic"
+            }
             val appCheckError = lastAppCheckInitError()?.takeIf { it.isNotBlank() }
             val appCheckStatus = if (isAppCheckConfigured()) "App Check ready" else "App Check pending"
             when {
@@ -253,7 +257,7 @@ object SystemHealthChecker {
                 else -> HealthCheckItem(
                     title = "AI Closed Captions",
                     status = HealthCheckStatus.PASS,
-                    detail = "Main: Firebase AI Logic ($appCheckStatus) · Add backup Gemini or Groq keys in Settings"
+                    detail = "Main: $primaryLabel ($appCheckStatus) · Add backup Gemini or Groq keys in Settings"
                 )
             }
         }.getOrElse { err ->

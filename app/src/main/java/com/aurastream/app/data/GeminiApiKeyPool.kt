@@ -351,6 +351,7 @@ object GeminiApiKeyPool {
     private var cachedRecords: List<StoredApiKeyRecord> = emptyList()
     private var cachedRoutingMode: ApiKeyRoutingMode = ApiKeyRoutingMode.AUTO
     private var currentAccountKey: String = LocalAccountStore.GUEST_ACCOUNT_KEY
+    private val accountEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private var lastBackendLabel: String = ""
     private var testingAllInProgress: Boolean = false
     private var inFlightTestAllDeferred: CompletableDeferred<Unit>? = null
@@ -400,10 +401,14 @@ object GeminiApiKeyPool {
         val appCtx = context.applicationContext
         appContextRef = appCtx
         val normalized = normalizeAccountKey(accountKey)
-        synchronized(stateLock) {
+        val prevBatch = synchronized(stateLock) {
             if (initialized.get() && currentAccountKey == normalized) return
             initialized.set(true)
             currentAccountKey = normalized
+            accountEpoch.incrementAndGet()
+            val batch = inFlightTestAllDeferred
+            inFlightTestAllDeferred = null
+            testingAllInProgress = false
             runtimeHealth.clear()
             modelCooldowns.clear()
             cachedRecords = emptyList()
@@ -411,7 +416,9 @@ object GeminiApiKeyPool {
             lastBackendLabel = ""
             totalRoutedCounter.set(0L)
             loadFromDiskLocked(appCtx, normalized)
+            batch
         }
+        prevBatch?.cancel(CancellationException("Account switched during API key test"))
     }
 
     private fun vaultKeyForAccount(accountKey: String): String =
@@ -1333,7 +1340,7 @@ object GeminiApiKeyPool {
         }
     }
 
-    private fun classifyHttpFailure(
+    internal fun classifyHttpFailure(
         code: Int,
         errorBody: String,
         retryAfterMs: Long? = null
@@ -1353,7 +1360,11 @@ object GeminiApiKeyPool {
                 "limit\": 0" in lower ||
                 "quotavalue\": \"0\"" in lower ||
                 "quota_value\": \"0\"" in lower ||
-                "billing" in lower ||
+                "billing not enabled" in lower ||
+                "billing is not enabled" in lower ||
+                "enable billing" in lower ||
+                "billing account not found" in lower ||
+                "billing_not_active" in lower ||
                 "not enabled" in lower
             )
         return when {
@@ -2165,9 +2176,13 @@ object GeminiApiKeyPool {
      * recording real live latency, responding model name, and exact health status.
      */
     suspend fun testSingleKey(keyId: String): ApiKeyEntry? = withContext(Dispatchers.IO) {
-        val record = synchronized(stateLock) { cachedRecords.firstOrNull { it.id == keyId } } ?: return@withContext null
+        val (probeEpoch, record) = synchronized(stateLock) {
+            accountEpoch.get() to cachedRecords.firstOrNull { it.id == keyId }
+        }
+        if (record == null) return@withContext null
         val plainKey = decryptKey(record.encryptedKey)
         if (plainKey.isNullOrBlank()) {
+            if (accountEpoch.get() != probeEpoch) return@withContext null
             updateKeyHealth(record.id) {
                 it.copy(
                     status = ApiKeyHealthStatus.INVALID,
@@ -2178,6 +2193,7 @@ object GeminiApiKeyPool {
         }
 
         val previousHealth = synchronized(stateLock) {
+            if (accountEpoch.get() != probeEpoch) return@withContext null
             runtimeHealth[record.id]?.takeIf { it.status != ApiKeyHealthStatus.TESTING }
         }
         updateKeyHealth(record.id) {
@@ -2206,7 +2222,9 @@ object GeminiApiKeyPool {
                     RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
                 }
 
+                if (accountEpoch.get() != probeEpoch) return@withContext null
                 if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                    clearModelCooldown(record.id, GROQ_WHISPER_MODEL)
                     val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
                     updateKeyHealth(record.id) {
                         it.copy(
@@ -2243,6 +2261,7 @@ object GeminiApiKeyPool {
             var transientFallbackAttempts = 0
             for (spec in LIVE_TEST_MODEL_CASCADE) {
                 currentCoroutineContext().ensureActive()
+                if (accountEpoch.get() != probeEpoch) return@withContext null
                 testedModel = spec.modelName
                 val startMs = System.currentTimeMillis()
                 val res = try {
@@ -2264,7 +2283,9 @@ object GeminiApiKeyPool {
                 }
                 lastResult = res
 
+                if (accountEpoch.get() != probeEpoch) return@withContext null
                 if (res.httpCode in 200..299 && res.responseText.isNotBlank()) {
+                    clearModelCooldown(record.id, spec.modelName)
                     val latency = res.latencyMs.takeIf { it > 0L } ?: (System.currentTimeMillis() - startMs)
                     updateKeyHealth(record.id) {
                         it.copy(
@@ -2290,6 +2311,7 @@ object GeminiApiKeyPool {
                 break
             }
 
+            if (accountEpoch.get() != probeEpoch) return@withContext null
             val finalRes = lastResult
             if (finalRes != null) {
                 val (status, msg) = classifyHttpFailure(finalRes.httpCode, finalRes.errorBody, finalRes.retryAfterMs)
@@ -2318,7 +2340,7 @@ object GeminiApiKeyPool {
             completedProbe = true
             _stateFlow.value.keys.firstOrNull { it.id == keyId }
         } finally {
-            if (!completedProbe) {
+            if (!completedProbe && accountEpoch.get() == probeEpoch) {
                 updateKeyHealth(record.id) { current ->
                     if (current.status == ApiKeyHealthStatus.TESTING) {
                         previousHealth ?: RuntimeKeyHealth(status = ApiKeyHealthStatus.UNTESTED)

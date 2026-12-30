@@ -271,7 +271,8 @@ fun HomeFeedScreen(
     isAppLocked: Boolean = false,
     onBackFromContext: (() -> Unit)? = null,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
-    onCleanViewChanged: (Boolean) -> Unit = {}
+    onCleanViewChanged: (Boolean) -> Unit = {},
+    onPlaybackPipEligibleChanged: (Boolean) -> Unit = {}
 ) {
     val feedItems = contextItems ?: uiState.homeCatalog
     val auraColors = LocalAuraColors.current
@@ -329,7 +330,7 @@ fun HomeFeedScreen(
                     }
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = "Unable to Load Feed",
+                        text = if (uiState.offlineOnlyMode) "Offline-Only Mode Active" else "Unable to Load Feed",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.ExtraBold,
                         color = auraColors.textPrimary,
@@ -337,12 +338,23 @@ fun HomeFeedScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = if (uiState.offlineEpisodes.isNotEmpty()) {
-                            val count = uiState.offlineEpisodes.size
-                            val epLabel = if (count == 1) "1 downloaded episode" else "$count downloaded episodes"
-                            "Check your internet connection to refresh the live feed, or watch your $epLabel offline."
-                        } else {
-                            "Check your internet connection and tap Retry or Auto-Recover."
+                        text = when {
+                            uiState.offlineOnlyMode && uiState.offlineEpisodes.isNotEmpty() -> {
+                                val count = uiState.offlineEpisodes.size
+                                val epLabel = if (count == 1) "1 downloaded episode" else "$count downloaded episodes"
+                                "Online catalog loading is paused. Watch your $epLabel offline or turn off Offline-Only Mode to browse."
+                            }
+                            uiState.offlineOnlyMode -> {
+                                "Online catalog loading is paused. Turn off Offline-Only Mode to browse live dramas."
+                            }
+                            uiState.offlineEpisodes.isNotEmpty() -> {
+                                val count = uiState.offlineEpisodes.size
+                                val epLabel = if (count == 1) "1 downloaded episode" else "$count downloaded episodes"
+                                "Check your internet connection to refresh the live feed, or watch your $epLabel offline."
+                            }
+                            else -> {
+                                "Check your internet connection and tap Retry or Auto-Recover."
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = auraColors.textSecondary,
@@ -371,27 +383,38 @@ fun HomeFeedScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = { viewModel.refreshHomeFeed() },
-                            colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.testTag("retry_feed_button")
-                        ) {
-                            Text(stringResource(R.string.action_retry), fontWeight = FontWeight.Bold)
-                        }
-                        if (contextItems == null && uiState.homeFilter != HomeFeedFilter.RECOMMEND) {
-                            OutlinedButton(
-                                onClick = { viewModel.setHomeFilter(HomeFeedFilter.RECOMMEND) },
-                                modifier = Modifier.testTag("back_to_for_you_button")
+                        if (uiState.offlineOnlyMode) {
+                            Button(
+                                onClick = { viewModel.setOfflineOnlyMode(false) },
+                                colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.testTag("disable_offline_only_feed_button")
                             ) {
-                                Text(stringResource(R.string.action_for_you))
+                                Text("Turn Off Offline Mode", fontWeight = FontWeight.Bold)
                             }
                         } else {
-                            OutlinedButton(
-                                onClick = { viewModel.autoRecoverAndRefreshFeed() },
-                                modifier = Modifier.testTag("auto_recover_feed_button")
+                            Button(
+                                onClick = { viewModel.refreshHomeFeed() },
+                                colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.testTag("retry_feed_button")
                             ) {
-                                Text(stringResource(R.string.action_auto_recover))
+                                Text(stringResource(R.string.action_retry), fontWeight = FontWeight.Bold)
+                            }
+                            if (contextItems == null && uiState.homeFilter != HomeFeedFilter.RECOMMEND) {
+                                OutlinedButton(
+                                    onClick = { viewModel.setHomeFilter(HomeFeedFilter.RECOMMEND) },
+                                    modifier = Modifier.testTag("back_to_for_you_button")
+                                ) {
+                                    Text(stringResource(R.string.action_for_you))
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { viewModel.autoRecoverAndRefreshFeed() },
+                                    modifier = Modifier.testTag("auto_recover_feed_button")
+                                ) {
+                                    Text(stringResource(R.string.action_auto_recover))
+                                }
                             }
                         }
                     }
@@ -500,7 +523,7 @@ fun HomeFeedScreen(
             } else 1
             val settledOffline = settledVideo != null &&
                 uiState.verifiedOfflineKeys.contains(settledVideo.id to settledEp)
-            if (!isOfflineOnlyFeed && !settledOffline && !uiState.playbackLocked && !isAppLocked && !com.aurastream.app.data.AuraAdsManager.isPlaybackPausedByAdFlow.value) {
+            if (!isOfflineOnlyFeed && !uiState.offlineOnlyMode && !settledOffline && !uiState.playbackLocked && !isAppLocked && !com.aurastream.app.data.AuraAdsManager.isPlaybackPausedByAdFlow.value) {
                 com.aurastream.app.data.AuraAdsManager.onEpisodeTransition(context = context)
             }
         }
@@ -646,6 +669,16 @@ fun HomeFeedScreen(
         if (!activeBridge.isPlayingState.value) {
             wasPlayingBeforeBackground = false
         }
+    }
+    val latestOnPlaybackPipEligibleChanged by rememberUpdatedState(onPlaybackPipEligibleChanged)
+    val isPipPlaybackEligible = activeBridge.isPlayingState.value &&
+        !activeBridge.hasFatalStreamError &&
+        !activeBridge.offlineEpisodeMissing
+    LaunchedEffect(isPipPlaybackEligible) {
+        latestOnPlaybackPipEligibleChanged(isPipPlaybackEligible)
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnPlaybackPipEligibleChanged(false) }
     }
     val isPausedByForcedAd by com.aurastream.app.data.AuraAdsManager.isPlaybackPausedByAdFlow.collectAsStateWithLifecycle()
     val isPlaybackBlocked = isAppLocked || isPausedByForcedAd
@@ -1454,10 +1487,10 @@ fun HomeFeedScreen(
         }
 
         // Bottom Sheets with safe navigation bar clearance (v0.1.12)
-        if (!isInPipMode) when (activeSheet) {
+        if (!isInPipMode && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) when (activeSheet) {
             ActivePlayerSheet.EPISODES -> {
                 LaunchedEffect(currentVideo.id, currentEp, isOfflineOnlyFeed) {
-                    if (!isOfflineOnlyFeed && viewModel.isNetworkAvailable()) {
+                    if (!isOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         viewModel.loadDramaSheetsMetadataIfOnline(currentVideo.id, currentEp)
                         viewModel.loadRelatedAndSeasons(currentVideo)
                     }

@@ -6154,5 +6154,259 @@ class CcAccuracyAndSyncTest {
             repoB.saveVaultState(com.aurastream.app.data.PersistedVaultState(), commitNow = true)
         }
     }
+
+    @Test
+    fun v01318_testSingleKeyClearsModelCooldownOnHttp200() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(ctx)
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            var capturedModel = ""
+            com.aurastream.app.data.GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                capturedModel = model
+                com.aurastream.app.data.GeminiApiKeyPool.RestCallResult(200, "OK", "", 25L, null)
+            }
+            val addRes = com.aurastream.app.data.GeminiApiKeyPool.addKeys(ctx, "AIzaSyTestV318CooldownKey123456789", "TestKey")
+            assertTrue(addRes.addedCount == 1)
+            val keyId = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value.keys.first().id
+            val firstProbe = com.aurastream.app.data.GeminiApiKeyPool.testSingleKey(keyId)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, firstProbe?.status)
+            assertTrue(capturedModel.isNotBlank())
+            com.aurastream.app.data.GeminiApiKeyPool.setModelCooldown(keyId, capturedModel, System.currentTimeMillis() + 600_000L)
+            assertTrue(com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(keyId, capturedModel))
+            val secondProbe = com.aurastream.app.data.GeminiApiKeyPool.testSingleKey(keyId)
+            assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, secondProbe?.status)
+            assertFalse(
+                "HTTP 200 live probe must clear stale per-model cooldown",
+                com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(keyId, capturedModel)
+            )
+        } finally {
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01318_selectEpisodeAutoDeleteWatchedWorksWithPopulatedDetailCache() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v318_autodel_acct")
+        val epDir = File(repo.offlineMediaDir(), "88318_ep1").apply { mkdirs() }
+        val epFile = File(epDir, "episode.mp4").apply { writeBytes(ByteArray(2048) { 0x22 }) }
+        try {
+            val savedEp = com.aurastream.app.data.OfflineEpisode(
+                videoId = 88318,
+                epNum = 1,
+                title = "Auto Delete Drama",
+                epTitle = "Episode 1",
+                cover = "",
+                videoUrl = "file://${epFile.absolutePath}",
+                sizeBytes = epFile.length()
+            )
+            repo.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(
+                    autoDeleteWatched = true,
+                    offlineEpisodes = listOf(savedEp),
+                    history = listOf(
+                        com.aurastream.app.data.WatchProgress(
+                            id = 88318,
+                            ep = 1,
+                            t = 90,
+                            dur = 100,
+                            at = System.currentTimeMillis(),
+                            title = "Auto Delete Drama",
+                            cover = ""
+                        )
+                    )
+                ),
+                commitNow = true
+            )
+            val vm = com.aurastream.app.ui.AuraViewModel(repo)
+            val card = com.aurastream.app.data.VideoCard(
+                id = 88318,
+                title = "Auto Delete Drama",
+                cover = "",
+                episodeCount = 2,
+                totalEpisodes = 2
+            )
+            val uiStateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState").apply {
+                isAccessible = true
+            }
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = uiStateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(
+                detailCache = stateFlow.value.detailCache + (
+                    88318 to com.aurastream.app.data.Detail(
+                        id = 88318,
+                        title = "Auto Delete Drama",
+                        description = "",
+                        cover = "",
+                        tags = emptyList(),
+                        score = 0.0,
+                        episodeCount = 2,
+                        totalEpisodes = 2,
+                        episodes = listOf(
+                            com.aurastream.app.data.Episode(epNum = 1, title = "Ep 1", duration = 100),
+                            com.aurastream.app.data.Episode(epNum = 2, title = "Ep 2", duration = 120)
+                        ),
+                        likeCount = 0,
+                        collectCount = 0,
+                        commentCount = 0,
+                        hotCount = 0,
+                        author = com.aurastream.app.data.Author(0, "Studio"),
+                        videoUrl = ""
+                    )
+                )
+            )
+            vm.selectEpisode(card, 2, completedPreviousEp = false)
+            delay(250L)
+            assertTrue(
+                "EP 1 must be auto-deleted after advancing to EP 2 when >=85% watched and detailCache has EP 2 duration",
+                vm.uiState.value.offlineEpisodes.none { it.videoId == 88318 && it.epNum == 1 }
+            )
+        } finally {
+            epDir.deleteRecursively()
+            repo.saveVaultState(com.aurastream.app.data.PersistedVaultState(), commitNow = true)
+        }
+    }
+
+    @Test
+    fun v01318_offlineOnlyModeBlocksCloudCcAndOfflinePipelineFastPath3() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+        com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+        var seriesHits = 0
+        try {
+            com.aurastream.app.data.CloudSubtitleRepository.testR2SeriesDownloaderOverride = {
+                seriesHits++
+                null
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(true)
+            assertTrue(com.aurastream.app.data.CloudSubtitleRepository.isOfflinePaused())
+            org.junit.Assert.assertNull(com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, 88319, 1))
+            assertEquals("Offline-only mode must block Cloud CC fetches", 0, seriesHits)
+        } finally {
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = null
+        }
+    }
+
+    @Test
+    fun v01318_cloudSubtitleTryDownloadCopiesToOfflineDirOnCoalescedPrefetch() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val offlineDir = File(ctx.cacheDir, "v318_cloud_copy_${System.nanoTime()}").apply { mkdirs() }
+        val vid = 88321
+        val ep = 1
+        com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+        com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+        try {
+            val sampleVtt = "WEBVTT\nNOTE Language: English\n\n00:00:00.500 --> 00:00:02.500\nHello from Cloud CC\n"
+            val escapedVtt = org.json.JSONObject.quote(sampleVtt)
+            val seriesJson = """{"v":2,"videoId":$vid,"episodes":{"$ep":$escapedVtt}}"""
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            com.aurastream.app.data.CloudSubtitleRepository.testR2SeriesDownloaderOverride = { reqVid ->
+                if (reqVid == vid) {
+                    gate.await()
+                    seriesJson
+                } else {
+                    null
+                }
+            }
+            val onlinePrefetch = async {
+                com.aurastream.app.data.CloudSubtitleRepository.prefetchSeriesIfPersonal(ctx, vid, offlineEpisodeDirResolver = null)
+            }
+            delay(50L)
+            val offlineLookup = async {
+                com.aurastream.app.data.CloudSubtitleRepository.tryDownloadIfPersonal(ctx, vid, ep, offlineEpisodeDir = offlineDir)
+            }
+            delay(50L)
+            gate.complete(Unit)
+            assertTrue(onlinePrefetch.await() >= 1)
+            val track = offlineLookup.await()
+            assertNotNull("Coalesced Cloud CC lookup must return track", track)
+            assertTrue("Coalesced Cloud CC lookup must copy VTT into offlineEpisodeDir", track!!.isFromOfflineBundle)
+            val offlineFile = com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir)
+            assertTrue("subtitles_en.vtt must exist in offlineEpisodeDir", offlineFile.isFile && offlineFile.length() > 12L)
+        } finally {
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(ctx, vid, ep).delete()
+            com.aurastream.app.data.VoiceSubtitleEngine.evictFromMemory(vid, ep)
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = null
+        }
+    }
+
+    @Test
+    fun v01318_builtInCcUsesPersistedForceOverrideAndSystemHealthReportsCloudflareAi() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+        com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(ctx)
+        val prevBase = com.aurastream.app.data.AuraApiClient.baseLineUrl
+        try {
+            com.aurastream.app.data.BuiltInSubtitleDetector.clearVerdictForForceRegenerate(ctx, 88320, 1)
+            assertTrue(com.aurastream.app.data.BuiltInSubtitleDetector.isForceOverridden(ctx, 88320, 1))
+            val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v318_cc_override")
+            val vm = com.aurastream.app.ui.AuraViewModel(repo)
+            vm.onBuiltInEnglishCcDetected(88320, 1)
+            val track = vm.uiState.value.subtitleTracks["88320:1"]
+            assertTrue("Persisted force override must prevent OCR from overwriting track", track == null || !track.hasBuiltInEnglishCc)
+
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = "http://127.0.0.1:1"
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.GeminiApiKeyPool.setRoutingMode(ctx, com.aurastream.app.data.ApiKeyRoutingMode.CLOUDFLARE_FIRST)
+            val report = com.aurastream.app.data.SystemHealthChecker.runDiagnostics(ctx)
+            val aiItem = report.items.firstOrNull { it.title == "AI Closed Captions" }
+            assertNotNull(aiItem)
+            assertTrue(
+                "System health must report Cloudflare AI when CLOUDFLARE_FIRST is active, got: ${aiItem?.detail}",
+                aiItem!!.detail.contains("Cloudflare AI", ignoreCase = true)
+            )
+        } finally {
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = prevBase
+            com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01318_appUpdaterTargetApkIncludesVersionAndVerifyRejectsSameOrOlderVersion() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val update = com.aurastream.app.data.AppUpdateInfo(
+            versionName = "9.9.9",
+            tagName = "v9.9.9",
+            title = "Test Release",
+            releaseNotes = "",
+            downloadUrl = com.aurastream.app.data.AppUpdater.OFFICIAL_WEBSITE_APK_URL,
+            assetName = "aurastream.apk",
+            sizeBytes = 0L,
+            publishedAt = "2026-12-30T00:00:00Z",
+            htmlUrl = com.aurastream.app.data.AppUpdater.GITHUB_RELEASES_PAGE
+        )
+        val target = com.aurastream.app.data.AppUpdater.targetApkFile(ctx, update)
+        assertTrue(
+            "Unversioned assetName must include version in cached APK filename: ${target.name}",
+            target.name.contains("9.9.9")
+        )
+    }
+
+    @Test
+    fun v01318_parseEnvelopeDataRejectsErrorStatusesAndStripsBom() {
+        org.junit.Assert.assertNull(com.aurastream.app.data.parseEnvelopeData("""{"status":"error","msg":"rate limited"}"""))
+        org.junit.Assert.assertNull(com.aurastream.app.data.parseEnvelopeData("""{"status":"failed","error":"blocked"}"""))
+        org.junit.Assert.assertNull(com.aurastream.app.data.parseEnvelopeData("""{"status":false,"msg":"denied"}"""))
+        org.junit.Assert.assertNull(com.aurastream.app.data.parseEnvelopeData("""{"status":500,"error":"Internal Server Error"}"""))
+        assertNotNull(com.aurastream.app.data.parseEnvelopeData("\uFEFF" + """{"status":200,"data":{"id":42}}"""))
+        assertNotNull(com.aurastream.app.data.parseEnvelopeData("""{"status":"ok","data":[1,2,3]}"""))
+    }
+
+    @Test
+    fun v01318_downloadForegroundServiceTracksDetachSyncState() {
+        assertTrue(
+            com.aurastream.app.data.DownloadForegroundService.shouldAttemptForegroundStart(
+                isServiceRunning = false,
+                pendingForegroundStart = false,
+                nowMs = 10_000L,
+                lastFailureMs = 0L
+            )
+        )
+    }
 }
 

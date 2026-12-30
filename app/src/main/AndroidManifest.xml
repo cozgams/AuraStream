@@ -38,7 +38,7 @@
             android:exported="true"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|fontScale|density|layoutDirection|locale"
             android:theme="@style/Theme.AuraStream">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

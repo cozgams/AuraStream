@@ -70,7 +70,7 @@ internal fun JsonObject?.cleanJsonDouble(vararg keys: String, default: Double = 
 }
 
 internal fun parseEnvelopeData(rawText: String): Any? {
-    val trimmed = rawText.trim()
+    val trimmed = rawText.removePrefix("\uFEFF").trim()
     if (trimmed.isEmpty()) return null
     return try {
         when {
@@ -79,20 +79,36 @@ internal fun parseEnvelopeData(rawText: String): Any? {
                 val obj = JSONObject(trimmed)
                 if (obj.has("status")) {
                     val statusRaw = obj.opt("status")
-                    val msg = obj.optString("msg", "")
+                    val msg = obj.optString("msg", "").trim()
+                    val message = obj.optString("message", "").trim()
+                    val errText = obj.optString("error", "").ifBlank { obj.optString("err", "") }.trim()
+                    val hasErrorField = errText.isNotEmpty() ||
+                        (msg.isNotEmpty() && !msg.equals("ok", ignoreCase = true) && !msg.equals("success", ignoreCase = true)) ||
+                        (message.isNotEmpty() && !message.equals("ok", ignoreCase = true) && !message.equals("success", ignoreCase = true))
                     val dataVal = obj.opt("data")
                     val hasData = dataVal != null && dataVal != JSONObject.NULL
+                    val hasEntityKeys = obj.has("id") || obj.has("title") || obj.has("episodes") ||
+                        obj.has("videos") || obj.has("url") || obj.has("list")
                     val isSuccess = when (statusRaw) {
                         is Number -> {
                             val s = statusRaw.toInt()
-                            s == 1 || (s == 0 && (msg.equals("success", ignoreCase = true) || msg.isBlank()) && hasData) ||
-                                (!hasData && !obj.has("msg"))
+                            when {
+                                s < 0 || s >= 400 -> false
+                                s == 1 || s == 200 -> hasData || !hasErrorField
+                                s == 0 -> hasData && !hasErrorField
+                                else -> false
+                            }
                         }
-                        is String -> statusRaw.equals("ok", ignoreCase = true) ||
-                            statusRaw.equals("success", ignoreCase = true) ||
-                            statusRaw == "1" ||
-                            !hasData
-                        else -> !hasData
+                        is String -> {
+                            val st = statusRaw.trim().lowercase(Locale.ROOT)
+                            when (st) {
+                                "ok", "success", "1", "200", "true" -> hasData || !hasErrorField
+                                "error", "fail", "failed", "false", "0", "denied", "forbidden" -> false
+                                else -> !hasData && !hasErrorField && hasEntityKeys
+                            }
+                        }
+                        is Boolean -> statusRaw && (hasData || !hasErrorField)
+                        else -> false
                     }
                     if (isSuccess) {
                         if (hasData) dataVal else obj
@@ -491,15 +507,22 @@ private fun isLikelyImageMediaUrl(url: String): Boolean {
         lower.startsWith("data:image/")
 }
 
+private fun decodeEmbeddedMediaUrl(raw: String): String =
+    raw.replace("\\/", "/")
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .trim()
+
 internal fun extractEmbeddedVideoUrlFromHtml(html: String): String {
     if (html.isBlank()) return ""
     HTML_VIDEO_ATTR_REGEX.find(html)?.let { match ->
         val raw = match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: match.groupValues.getOrNull(2).orEmpty()
-        val unescaped = raw.replace("\\/", "/").trim()
+        val unescaped = decodeEmbeddedMediaUrl(raw)
         if (unescaped.isNotBlank()) return unescaped
     }
-    HTML_DIRECT_MEDIA_URL_REGEX.find(html)?.value?.replace("\\/", "/")?.trim()?.takeIf { it.isNotBlank() }?.let {
+    HTML_DIRECT_MEDIA_URL_REGEX.find(html)?.value?.let { decodeEmbeddedMediaUrl(it) }?.takeIf { it.isNotBlank() }?.let {
         return it
     }
     return ""
@@ -511,7 +534,7 @@ internal fun extractEmbeddedImageUrlsFromHtml(html: String): List<String> {
     for (match in HTML_IMG_SRC_REGEX.findAll(html)) {
         val raw = match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: match.groupValues.getOrNull(2).orEmpty()
-        val unescaped = raw.replace("\\/", "/").trim()
+        val unescaped = decodeEmbeddedMediaUrl(raw)
         if (isLikelyImageMediaUrl(unescaped)) {
             out.add(unescaped)
         }

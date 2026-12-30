@@ -2549,8 +2549,15 @@ def main() -> None:
                 windows: List[List[int]] = []
                 max_win_samples = 28 * 16000
                 max_gap_samples = 4 * 16000
+                split_vad_segs: List[Tuple[int, int]] = []
                 for vs in vad_segs:
                     st_i, en_i = int(vs["start"]), int(vs["end"])
+                    while en_i - st_i > max_win_samples:
+                        split_vad_segs.append((st_i, st_i + max_win_samples))
+                        st_i += max_win_samples
+                    if en_i > st_i:
+                        split_vad_segs.append((st_i, en_i))
+                for st_i, en_i in split_vad_segs:
                     if windows and (en_i - windows[-1][0]) <= max_win_samples and (st_i - windows[-1][1]) <= max_gap_samples:
                         windows[-1][1] = en_i
                     else:
@@ -2684,11 +2691,25 @@ def main() -> None:
                 f"bytes={len(vtt_bytes)} time={dt:.2f}s{cjk_note} done={done_count} skipped={skipped_count}"
             )
 
+            def _handle_batch_upload_result(res: dict):
+                for fid in (res.get("failed_ids") or []):
+                    known_ids.discard(fid)
+                    session_failed_ids.add(fid)
+                    if "_" in fid:
+                        fvid, fep = fid.split("_", 1)
+                        fpath = out_dir / f"{fvid}_ep{fep}_en.vtt"
+                        try:
+                            if fpath.is_file():
+                                fpath.unlink()
+                        except Exception:
+                            pass
+
             if args.upload_r2:
                 pending_uploads.append({"docId": doc_id, "vtt": vtt, "claimedHere": claimed_here})
                 now_up = time.time()
                 if len(pending_uploads) >= BATCH_UPLOAD_SIZE or (now_up - last_batch_upload_at >= 60.0):
                     res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)
+                    _handle_batch_upload_result(res)
                     print(f"[R2_BATCH] {res}")
                     last_batch_upload_at = now_up
 
@@ -2701,6 +2722,7 @@ def main() -> None:
             if need_count_pack or need_time_pack:
                 if args.upload_r2 and pending_uploads:
                     res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)
+                    _handle_batch_upload_result(res)
                     print(f"[R2_BATCH] {res}")
                     last_batch_upload_at = time.time()
                 build_and_upload_pack(
@@ -2938,6 +2960,17 @@ def main() -> None:
         stop_probe_event.set()
         if args.upload_r2 and pending_uploads:
             res = upload_vtt_batch_tolerant(args.r2_admin_base, token, pending_uploads, worker_id)
+            for fid in (res.get("failed_ids") or []):
+                known_ids.discard(fid)
+                session_failed_ids.add(fid)
+                if "_" in fid:
+                    fvid, fep = fid.split("_", 1)
+                    fpath = out_dir / f"{fvid}_ep{fep}_en.vtt"
+                    try:
+                        if fpath.is_file():
+                            fpath.unlink()
+                    except Exception:
+                        pass
             print(f"[R2_BATCH_FINAL] {res}")
         if done_since_pack > 0 or dirty_series_ids or (not args.upload_r2 and done_count > 0 and list(out_dir.glob("*.vtt"))):
             try:

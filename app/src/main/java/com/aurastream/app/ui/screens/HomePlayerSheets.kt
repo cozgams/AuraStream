@@ -656,6 +656,7 @@ internal fun EpisodesBottomSheet(
                     state = epGridState,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .heightIn(max = 320.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1356,6 +1357,7 @@ fun DownloadAndBatchSheet(
                 columns = GridCells.Adaptive(minSize = 48.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 190.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -2067,6 +2069,7 @@ internal fun MoreControlsSheet(
                     val subtitleImportLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri ->
+                        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                         if (uri != null) {
                             viewModel.importSubtitleFile(video.id, epNum, uri)
                         }

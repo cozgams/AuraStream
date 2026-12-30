@@ -490,4 +490,109 @@ class AuditRegressionTests {
             com.aurastream.app.data.HybridDramaTranslator.resetForTesting()
         }
     }
+
+    @Test
+    fun v01318_gemini429BillingDetailsIsRateLimitedNotInvalid() {
+        val transient429 = com.aurastream.app.data.GeminiApiKeyPool.classifyHttpFailure(
+            code = 429,
+            errorBody = """{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits."}}""",
+            retryAfterMs = 30_000L
+        )
+        assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.RATE_LIMITED, transient429.first)
+
+        val billingDisabled429 = com.aurastream.app.data.GeminiApiKeyPool.classifyHttpFailure(
+            code = 429,
+            errorBody = """{"error":{"code":429,"message":"Quota exceeded: billing is not enabled for this project."}}""",
+            retryAfterMs = null
+        )
+        assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, billingDisabled429.first)
+
+        val zeroQuota429 = com.aurastream.app.data.GeminiApiKeyPool.classifyHttpFailure(
+            code = 429,
+            errorBody = """{"error":{"code":429,"message":"limit: 0"}}""",
+            retryAfterMs = null
+        )
+        assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, zeroQuota429.first)
+    }
+
+    @Test
+    fun v01318_extractEmbeddedMediaUrlsDecodesHtmlAmpersands() {
+        val videoUrl = com.aurastream.app.data.extractEmbeddedVideoUrlFromHtml(
+            """<video src="https://cdn.example.com/v.m3u8?token=abc&amp;exp=1700000000"></video>"""
+        )
+        assertEquals("https://cdn.example.com/v.m3u8?token=abc&exp=1700000000", videoUrl)
+
+        val images = com.aurastream.app.data.extractEmbeddedImageUrlsFromHtml(
+            """<img src="https://cdn.example.com/p.jpg?w=720&amp;sig=xyz&#38;v=2"/>"""
+        )
+        assertEquals(listOf("https://cdn.example.com/p.jpg?w=720&sig=xyz&v=2"), images)
+    }
+
+    @Test
+    fun v01318_offlineMediaPlayableRequires16ByteAesKeyAndValidatesSubPlaylists() {
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"), "aura_v318_hls_${System.nanoTime()}")
+        try {
+            dir.mkdirs()
+            val badKey = java.io.File(dir, "key_0.key").apply { writeBytes("token expired".toByteArray()) }
+            val seg = java.io.File(dir, "seg_0.ts").apply { writeBytes(ByteArray(1024) { 0x47 }) }
+            val m3u8 = java.io.File(dir, "video.m3u8").apply {
+                writeText(
+                    "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key_0.key\"\n#EXTINF:5.0,\nseg_0.ts\n#EXT-X-ENDLIST\n"
+                )
+            }
+            assertFalse(
+                "13-byte error text AES-128 key must be rejected",
+                com.aurastream.app.data.AuraRepository.isOfflineMediaPlayable("file://${m3u8.absolutePath}")
+            )
+            badKey.writeBytes(ByteArray(16) { 0x0A })
+            assertTrue(
+                "16-byte AES-128 key with valid segment must pass",
+                com.aurastream.app.data.AuraRepository.isOfflineMediaPlayable("file://${m3u8.absolutePath}")
+            )
+
+            // Multi-track master playlist must recursively validate sub-playlists
+            val audioDir = java.io.File(dir, "audio").apply { mkdirs() }
+            val audioPlaylist = java.io.File(audioDir, "audio.m3u8").apply {
+                writeText("#EXTM3U\n#EXTINF:5.0,\nmissing_audio_seg.aac\n#EXT-X-ENDLIST\n")
+            }
+            val master = java.io.File(dir, "index.m3u8").apply {
+                writeText(
+                    "#EXTM3U\n" +
+                        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/audio.m3u8\"\n" +
+                        "#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\n" +
+                        "video.m3u8\n"
+                )
+            }
+            assertFalse(
+                "Master playlist referencing audio sub-playlist with missing segment must fail",
+                com.aurastream.app.data.AuraRepository.isOfflineMediaPlayable("file://${master.absolutePath}")
+            )
+            java.io.File(audioDir, "missing_audio_seg.aac").writeBytes(ByteArray(1024) { 0x01 })
+            assertTrue(
+                "Master playlist with valid audio and video sub-playlists must pass",
+                com.aurastream.app.data.AuraRepository.isOfflineMediaPlayable("file://${master.absolutePath}")
+            )
+            assertTrue(seg.exists() && audioPlaylist.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v01318_dramaTranslatorDetectsKanaHangulAndChunkerDoesNotTruncateFiveParagraphs() {
+        assertTrue(com.aurastream.app.data.DramaTranslator.containsCjk("アニメ"))
+        assertTrue(com.aurastream.app.data.DramaTranslator.containsCjk("드라마"))
+        assertTrue(com.aurastream.app.data.DramaTranslator.containsCjk("霸道总裁"))
+        assertFalse(com.aurastream.app.data.DramaTranslator.containsCjk("Pure English Title"))
+
+        val p1 = "A".repeat(250)
+        val p2 = "B".repeat(250)
+        val p3 = "C".repeat(250)
+        val p4 = "D".repeat(250)
+        val p5 = "E".repeat(250)
+        val fullText = listOf(p1, p2, p3, p4, p5).joinToString("\n\n")
+        val chunks = com.aurastream.app.data.HybridDramaTranslator.chunkTextForMyMemory(fullText)
+        assertTrue("Expected >= 5 chunks for five 250-char paragraphs, got ${chunks.size}", chunks.size >= 5)
+        assertTrue("Paragraph 5 must not be truncated", chunks.joinToString("\n\n").contains(p5))
+    }
 }

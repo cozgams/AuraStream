@@ -159,6 +159,7 @@ internal fun AuraViewModel.removeGeminiApiKeyImpl(keyId: String) {
     if (uid != null && repo != null) {
         viewModelScope.launch {
             repo.deleteSyncedApiKey(uid, keyId)
+                .onFailure { handleCloudSyncFailureImpl(it) }
         }
     }
     enforcePublicMandatoryApiKeyGateIfNeeded("No live API key remaining. Add a live Gemini or Groq key to continue.")
@@ -251,7 +252,10 @@ internal fun AuraViewModel.removeInvalidGeminiApiKeysImpl() {
         val repo = cloudSyncRepo
         if (uid != null && repo != null && deletedIds.isNotEmpty()) {
             viewModelScope.launch {
-                deletedIds.forEach { repo.deleteSyncedApiKey(uid, it) }
+                deletedIds.forEach {
+                    repo.deleteSyncedApiKey(uid, it)
+                        .onFailure { err -> handleCloudSyncFailureImpl(err) }
+                }
             }
         }
         enforcePublicMandatoryApiKeyGateIfNeeded("Invalid keys removed. Add a live Gemini or Groq key to continue.")
@@ -833,7 +837,9 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 }
                 return@launch
             }
-            if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, targetVideoId, targetEpNum) == true) {
+            if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, targetVideoId, targetEpNum) == true &&
+                !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()
+            ) {
                 val builtInNext = EpisodeSubtitleTrack(
                     videoId = targetVideoId,
                     epNum = targetEpNum,
@@ -1103,7 +1109,7 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
 
 internal fun AuraViewModel.onBuiltInEnglishCcDetectedImpl(videoId: Int, epNum: Int) {
     val appCtx = repository.appContext ?: return
-    if (BuiltInSubtitleDetector.isForceOverridden(videoId, epNum)) return
+    if (BuiltInSubtitleDetector.isForceOverridden(appCtx, videoId, epNum)) return
     BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = true)
     val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
     val runningJob = subtitleJobs.remove(key)

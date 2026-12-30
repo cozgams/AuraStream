@@ -870,8 +870,10 @@ class AuraRepository internal constructor(
             }.getOrDefault(true)
         }
 
-        fun isOfflineMediaPlayable(videoUrl: String): Boolean {
-            if (videoUrl.isBlank()) return false
+        fun isOfflineMediaPlayable(videoUrl: String): Boolean = isOfflineMediaPlayableInternal(videoUrl, depth = 0)
+
+        private fun isOfflineMediaPlayableInternal(videoUrl: String, depth: Int): Boolean {
+            if (videoUrl.isBlank() || depth > 2) return false
             if (!videoUrl.startsWith("file://")) return false
             val file = resolveLocalFile(videoUrl) ?: return false
             if (!file.exists() || !file.isFile || file.length() <= 0L) return false
@@ -908,11 +910,13 @@ class AuraRepository internal constructor(
                     }
                     if (trimmed.startsWith("#EXT-X-KEY", ignoreCase = true)) {
                         if (trimmed.contains("METHOD=NONE", ignoreCase = true)) continue
+                        val isAes128 = trimmed.contains("METHOD=AES-128", ignoreCase = true)
                         val uriRef = extractUriAttr(trimmed)
                         if (!uriRef.isNullOrBlank()) {
                             if (uriRef.startsWith("data:", ignoreCase = true)) continue
                             val keyFile = resolveLocalEntry(uriRef) ?: return false
                             if (!keyFile.exists() || !keyFile.isFile || keyFile.length() <= 0L) return false
+                            if (isAes128 && keyFile.length() != 16L) return false
                         }
                         continue
                     }
@@ -930,6 +934,11 @@ class AuraRepository internal constructor(
                             }
                             val auxFile = resolveLocalEntry(uriRef) ?: return false
                             if (!auxFile.exists() || !auxFile.isFile || auxFile.length() <= 0L) return false
+                            if (auxFile.name.endsWith(".m3u8", ignoreCase = true) &&
+                                !isOfflineMediaPlayableInternal("file://${auxFile.absolutePath}", depth + 1)
+                            ) {
+                                return false
+                            }
                         } else if (trimmed.startsWith("#EXT-X-MAP", ignoreCase = true)) {
                             return false
                         }
@@ -938,7 +947,13 @@ class AuraRepository internal constructor(
                     if (!trimmed.startsWith("#")) {
                         val segFile = resolveLocalEntry(trimmed) ?: return false
                         if (!segFile.exists() || !segFile.isFile || segFile.length() <= 0L) return false
-                        if (segFile.length() < 512L && looksLikeTextErrorPayload(segFile)) return false
+                        if (segFile.name.endsWith(".m3u8", ignoreCase = true)) {
+                            if (!isOfflineMediaPlayableInternal("file://${segFile.absolutePath}", depth + 1)) {
+                                return false
+                            }
+                        } else if (segFile.length() < 512L && looksLikeTextErrorPayload(segFile)) {
+                            return false
+                        }
                         segmentCount++
                     }
                 }

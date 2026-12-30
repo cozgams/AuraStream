@@ -187,6 +187,7 @@ fun ProfileScreen(
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { pickedUri ->
+        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
         if (pickedUri != null) {
             onAvatarUriPicked?.invoke(pickedUri)
         }
@@ -1729,7 +1730,7 @@ fun ProfileScreen(
                             }
                         }
 
-                        if (showNewCollectionDialog) {
+                        if (showNewCollectionDialog && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
                             CreateOrRenameCollectionDialog(
                                 title = "New Collection",
                                 confirmLabel = "Create",
@@ -1851,7 +1852,7 @@ fun ProfileScreen(
     }
 
     // Polished Phone-First Account & Profile Bottom Sheet
-    if (showAccountSheet) {
+    if (showAccountSheet && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
         val currentName = uiState.userProfile?.nickname.orEmpty()
         val initialBioText = uiState.userProfile?.desc?.trim()
             ?.takeIf { !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true) }
@@ -3185,7 +3186,7 @@ fun ProfileCollectionDetailScreen(
         }
     }
 
-    if (showRenameDialog && customCollection != null) {
+    if (showRenameDialog && customCollection != null && !com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
         CreateOrRenameCollectionDialog(
             title = "Rename Collection",
             initialName = customCollection.name,
@@ -3195,7 +3196,7 @@ fun ProfileCollectionDetailScreen(
         )
     }
 
-    confirmClearSection?.let { targetSection ->
+    if (!com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) confirmClearSection?.let { targetSection ->
         val isCustomDelete = targetSection.startsWith("collection:")
         val titleText = when {
             isCustomDelete -> "Delete Collection?"

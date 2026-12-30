@@ -13,6 +13,7 @@ import com.aurastream.app.data.InstallLaunchResult
 import com.aurastream.app.data.VoiceSubtitleEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,6 +33,12 @@ internal fun AuraViewModel.checkAppAndMirrorStatusImpl() {
 
 internal fun AuraViewModel.checkForAppUpdateImpl(manual: Boolean = true): Boolean {
     if (_uiState.value.appUpdateState.isChecking || _uiState.value.appUpdateState.isDownloading) {
+        return false
+    }
+    if (_uiState.value.offlineOnlyMode) {
+        if (manual) {
+            showToast("Offline-Only Mode is active · Turn it off to check for updates")
+        }
         return false
     }
     if (!repository.isNetworkAvailable()) {
@@ -114,25 +121,26 @@ internal fun AuraViewModel.checkForAppUpdateImpl(manual: Boolean = true): Boolea
 private suspend fun verifyCachedUpdateApk(
     appCtx: Context,
     file: File,
-    expectedSha256: String
+    expectedSha256: String,
+    expectedVersionName: String = ""
 ): Boolean = withContext(Dispatchers.IO) {
-    AppUpdater.verifyApkPackageMatches(appCtx, file) &&
+    AppUpdater.verifyApkPackageMatches(appCtx, file, expectedVersionName = expectedVersionName) &&
         AppUpdater.verifyApkSha256(file, expectedSha256)
 }
 
 internal fun AuraViewModel.downloadAndInstallAppUpdateImpl(context: Context) {
     val state = _uiState.value.appUpdateState
     val update = state.availableUpdate ?: return
-    if (state.isDownloading) return
+    if (state.isDownloading || appUpdateDownloadJob?.isActive == true) return
 
     val cachedPath = state.downloadedApkPath
     val appCtx = context.applicationContext
     val activityRef = WeakReference(AppUpdater.findActivity(context))
-    appUpdateDownloadJob?.cancel()
-    appUpdateDownloadJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+        val selfJob = coroutineContext[Job]
         if (!cachedPath.isNullOrBlank()) {
             val cachedFile = File(cachedPath)
-            val cachedValid = verifyCachedUpdateApk(appCtx, cachedFile, update.sha256)
+            val cachedValid = verifyCachedUpdateApk(appCtx, cachedFile, update.sha256, update.versionName)
             if (cachedValid) {
                 val launchCtx: Context = activityRef.get()
                     ?.takeUnless { it.isFinishing || it.isDestroyed }
@@ -141,82 +149,125 @@ internal fun AuraViewModel.downloadAndInstallAppUpdateImpl(context: Context) {
                 return@launch
             } else {
                 withContext(Dispatchers.IO) { runCatching { cachedFile.delete() } }
-                _uiState.update { cur ->
-                    cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+                if (appUpdateDownloadJob === selfJob) {
+                    _uiState.update { cur ->
+                        cur.copy(appUpdateState = cur.appUpdateState.copy(downloadedApkPath = null))
+                    }
                 }
             }
         }
 
-        _uiState.update { cur ->
-            cur.copy(
-                appUpdateState = cur.appUpdateState.copy(
-                    isDownloading = true,
-                    downloadProgressPercent = 0,
-                    downloadedBytes = 0L,
-                    totalBytes = update.sizeBytes,
-                    errorMessage = null,
-                    needsInstallPermission = false,
-                    dismissedBanner = false
-                )
-            )
-        }
-        try {
-            val downloadResult = AppUpdater.downloadApk(appCtx, update) { downloaded, total, pct ->
-                _uiState.update { cur ->
-                    cur.copy(
-                        appUpdateState = cur.appUpdateState.copy(
-                            isDownloading = true,
-                            downloadedBytes = downloaded,
-                            totalBytes = total,
-                            downloadProgressPercent = pct
-                        )
-                    )
-                }
-            }
-            downloadResult.onSuccess { apkFile ->
+        if (_uiState.value.offlineOnlyMode) {
+            if (appUpdateDownloadJob === selfJob) {
                 _uiState.update { cur ->
                     cur.copy(
                         appUpdateState = cur.appUpdateState.copy(
                             isDownloading = false,
-                            downloadProgressPercent = 100,
-                            downloadedBytes = apkFile.length(),
-                            totalBytes = apkFile.length(),
-                            downloadedApkPath = apkFile.absolutePath,
+                            errorMessage = "Offline-Only Mode is active"
+                        )
+                    )
+                }
+            }
+            showToast("Offline-Only Mode is active · Turn it off to download update")
+            return@launch
+        }
+        if (!repository.isNetworkAvailable()) {
+            if (appUpdateDownloadJob === selfJob) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdateState = cur.appUpdateState.copy(
+                            isDownloading = false,
+                            errorMessage = "No internet connection"
+                        )
+                    )
+                }
+            }
+            showToast("Connect to the internet to download update")
+            return@launch
+        }
+
+        if (appUpdateDownloadJob === selfJob) {
+            _uiState.update { cur ->
+                cur.copy(
+                    appUpdateState = cur.appUpdateState.copy(
+                        isDownloading = true,
+                        downloadProgressPercent = 0,
+                        downloadedBytes = 0L,
+                        totalBytes = update.sizeBytes,
+                        errorMessage = null,
+                        needsInstallPermission = false,
+                        dismissedBanner = false
+                    )
+                )
+            }
+        }
+        try {
+            val downloadResult = AppUpdater.downloadApk(appCtx, update) { downloaded, total, pct ->
+                if (appUpdateDownloadJob === selfJob) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                isDownloading = true,
+                                downloadedBytes = downloaded,
+                                totalBytes = total,
+                                downloadProgressPercent = pct
+                            )
+                        )
+                    }
+                }
+            }
+            downloadResult.onSuccess { apkFile ->
+                if (appUpdateDownloadJob === selfJob) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                isDownloading = false,
+                                downloadProgressPercent = 100,
+                                downloadedBytes = apkFile.length(),
+                                totalBytes = apkFile.length(),
+                                downloadedApkPath = apkFile.absolutePath,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    val launchCtx: Context = activityRef.get()
+                        ?.takeUnless { it.isFinishing || it.isDestroyed }
+                        ?: appCtx
+                    launchVerifiedUpdateInstallerImpl(launchCtx, apkFile)
+                }
+            }.onFailure { err ->
+                if (appUpdateDownloadJob === selfJob) {
+                    val msg = AuraSecurityGuard.maskSecretDomains(
+                        err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Update download failed"
+                    )
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                isDownloading = false,
+                                errorMessage = msg
+                            )
+                        )
+                    }
+                    showToast(msg)
+                }
+            }
+        } catch (ce: CancellationException) {
+            if (appUpdateDownloadJob === selfJob) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdateState = cur.appUpdateState.copy(
+                            isDownloading = false,
+                            downloadProgressPercent = 0,
                             errorMessage = null
                         )
                     )
                 }
-                val launchCtx: Context = activityRef.get()
-                    ?.takeUnless { it.isFinishing || it.isDestroyed }
-                    ?: appCtx
-                launchVerifiedUpdateInstallerImpl(launchCtx, apkFile)
-            }.onFailure { err ->
-                val msg = AuraSecurityGuard.maskSecretDomains(
-                    err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Update download failed"
-                )
-                _uiState.update { cur ->
-                    cur.copy(
-                        appUpdateState = cur.appUpdateState.copy(
-                            isDownloading = false,
-                            errorMessage = msg
-                        )
-                    )
-                }
-                showToast(msg)
-            }
-        } catch (ce: CancellationException) {
-            _uiState.update { cur ->
-                cur.copy(
-                    appUpdateState = cur.appUpdateState.copy(
-                        isDownloading = false,
-                        downloadProgressPercent = 0,
-                        errorMessage = null
-                    )
-                )
             }
             throw ce
         }
     }
+    appUpdateDownloadJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.refreshInstallPermissionStateImpl(context: Context) {

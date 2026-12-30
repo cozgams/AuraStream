@@ -267,8 +267,16 @@ def flush_r2_updates(
                         ok_new_ids.append(did)
             else:
                 print(f"[WARN] cc-series/{vid} response: {resp}")
+                for ep_s in ep_map.keys():
+                    did = f"{vid}_{ep_s}"
+                    uploaded_ok.discard(did)
+                    failed_ids.add(did)
         except Exception as exc:
             print(f"[WARN] cc-series/{vid} failed: {exc}")
+            for ep_s in ep_map.keys():
+                did = f"{vid}_{ep_s}"
+                uploaded_ok.discard(did)
+                failed_ids.add(did)
 
     if ok_new_ids:
         now_iso = _now_iso()
@@ -400,8 +408,15 @@ def transcribe_pass1_and_gapfill(
     windows: List[List[int]] = []
     max_win_samples = 28 * 16000
     max_gap_samples = 4 * 16000
+    split_vad_segs: List[Tuple[int, int]] = []
     for vs in vad_segs:
         st_i, en_i = int(vs["start"]), int(vs["end"])
+        while en_i - st_i > max_win_samples:
+            split_vad_segs.append((st_i, st_i + max_win_samples))
+            st_i += max_win_samples
+        if en_i > st_i:
+            split_vad_segs.append((st_i, en_i))
+    for st_i, en_i in split_vad_segs:
         if windows and (en_i - windows[-1][0]) <= max_win_samples and (st_i - windows[-1][1]) <= max_gap_samples:
             windows[-1][1] = en_i
         else:
@@ -542,7 +557,8 @@ def load_done_ids(out_jsonl: Path) -> Set[str]:
             continue
         try:
             obj = json.loads(s)
-            if isinstance(obj.get("doc_id"), str) and obj.get("action") not in {"ERROR", "STREAM_ERROR", "UPLOAD_FAILED"}:
+            act = str(obj.get("action") or "")
+            if isinstance(obj.get("doc_id"), str) and act not in {"ERROR", "STREAM_ERROR", "UPLOAD_FAILED"} and not act.startswith("DRYRUN_"):
                 done.add(obj["doc_id"])
         except json.JSONDecodeError:
             continue
@@ -729,8 +745,12 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
                             new_sev = len(new_flags & ccv.SEVERE_FLAGS)
                             if (
                                 new_score > old_score + 1.0
-                                or float(new_rec.get("speech_cov", 0.0)) > float(old_rec.get("speech_cov", 0.0)) + 0.02
-                                or new_sev < old_sev
+                                or (
+                                    float(new_rec.get("speech_cov", 0.0)) > float(old_rec.get("speech_cov", 0.0)) + 0.02
+                                    and new_sev <= old_sev
+                                    and new_score >= old_score - 1.0
+                                )
+                                or (new_sev < old_sev and new_score >= old_score - 3.0)
                                 or ("WRONG_LANG_TAG" in old_flags and "WRONG_LANG_TAG" not in new_flags and new_sev <= old_sev)
                                 or ("DURATION_OVERFLOW_SEVERE" in old_flags and "DURATION_OVERFLOW_SEVERE" not in new_flags and new_sev <= old_sev)
                             ):
@@ -738,6 +758,9 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
                                 action = "IMPROVED"
                             else:
                                 action = "KEPT_EXISTING"
+
+                    if accept and not args.upload_r2:
+                        action = f"DRYRUN_{action}"
 
                     rec_log = {
                         "doc_id": doc_id,

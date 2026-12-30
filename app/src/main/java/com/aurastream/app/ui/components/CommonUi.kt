@@ -86,6 +86,9 @@ private val POSTER_TOP_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color(0x18000
 private val POSTER_BOTTOM_SCRIM_DARK = Brush.verticalGradient(listOf(Color.Transparent, Color(0xA3000000)))
 private val POSTER_BOTTOM_SCRIM_LIGHT = Brush.verticalGradient(listOf(Color.Transparent, Color(0x28000000)))
 
+val LocalSuppressModalOverlays = staticCompositionLocalOf { false }
+val LocalOfflineOnlyMode = staticCompositionLocalOf { false }
+
 internal fun safeSeedIndex(seedId: Int, poolSize: Int): Int {
     if (poolSize <= 1) return 0
     return ((seedId % poolSize) + poolSize) % poolSize
@@ -103,6 +106,7 @@ fun DecryptingCoverImage(
     contentAlignment: Alignment = Alignment.Center,
     contentScale: ContentScale = ContentScale.Crop
 ) {
+    val effectiveAllowNetwork = allowNetwork && !LocalOfflineOnlyMode.current
     val resolvedUrl = remember(coverUrl, AuraApiClient.currentBase) {
         AuraApiClient.resolveMediaUrl(coverUrl)
     }
@@ -118,7 +122,7 @@ fun DecryptingCoverImage(
         mutableStateOf(cachedInitial == null && isLoadableUrl)
     }
 
-    LaunchedEffect(resolvedUrl, maxDecodeDimensionPx, retryEpoch, allowNetwork) {
+    LaunchedEffect(resolvedUrl, maxDecodeDimensionPx, retryEpoch, effectiveAllowNetwork) {
         val currentBmp = bitmap
         val needsUpgrade = currentBmp != null &&
             !currentBmp.isRecycled &&
@@ -131,12 +135,12 @@ fun DecryptingCoverImage(
             if (!needsUpgrade) {
                 isLoading = true
             }
-            var loaded = if (allowNetwork) {
+            var loaded = if (effectiveAllowNetwork) {
                 AesImageDecryptor.loadBitmap(resolvedUrl, maxDecodeDimensionPx)
             } else {
                 AesImageDecryptor.loadBitmapFromCacheOnly(resolvedUrl, maxDecodeDimensionPx)
             }
-            if (loaded == null && !needsUpgrade && allowNetwork && resolvedUrl.startsWith("http")) {
+            if (loaded == null && !needsUpgrade && effectiveAllowNetwork && resolvedUrl.startsWith("http")) {
                 delay(1_800L)
                 loaded = AesImageDecryptor.loadBitmap(
                     url = resolvedUrl,

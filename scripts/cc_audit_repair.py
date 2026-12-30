@@ -477,6 +477,8 @@ def main() -> int:
                 continue
             if rec["cleaned_cues"] <= 0:
                 continue
+            if rec["quality_changed"] and doc_id not in repaired_ok_ids:
+                continue
             candidate_vtt = rec["cleaned_vtt"] if rec["quality_changed"] else vtts.get(doc_id, "")
             cand_bytes = len(candidate_vtt.encode("utf-8"))
             if cand_bytes <= 12 or cand_bytes > MAX_VTT_BYTES:

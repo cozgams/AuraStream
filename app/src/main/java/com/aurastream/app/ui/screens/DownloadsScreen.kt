@@ -1879,6 +1879,7 @@ fun DownloadsStudioScreen(
         }
     }
 
+    if (!com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) {
     batchTargetVideo?.let { targetVideo ->
         LaunchedEffect(targetVideo.id) {
             viewModel.ensureVideoDetailLoaded(targetVideo.id, 1)
@@ -2392,6 +2393,7 @@ fun DownloadsStudioScreen(
                 }
             }
         )
+    }
     }
 }
 

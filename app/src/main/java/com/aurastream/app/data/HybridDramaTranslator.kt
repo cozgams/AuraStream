@@ -618,9 +618,9 @@ object HybridDramaTranslator {
             return mapped
         }
 
-        // Fallback if separator was mangled: translate items individually (capped at 6 per batch to stay fast)
+        // Fallback if separator was mangled: translate every item in batch individually
         val mapped = linkedMapOf<String, String>()
-        for (entry in batch.take(6)) {
+        for (entry in batch) {
             val single = executeGoogleTranslatePost(endpointUrl, userAgent, entry.rawText, onRateLimited)
                 ?: break
             if (single.isNotBlank()) {
@@ -755,7 +755,7 @@ object HybridDramaTranslator {
         }.getOrNull()
     }
 
-    private fun chunkTextForMyMemory(text: String): List<String> {
+    internal fun chunkTextForMyMemory(text: String): List<String> {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return emptyList()
         if (cleaned.length <= MYMEMORY_CHUNK_MAX_CHARS) return listOf(cleaned)
@@ -776,7 +776,7 @@ object HybridDramaTranslator {
                     buf.clear()
                 }
                 var idx = 0
-                while (idx < para.length && out.size < 4) {
+                while (idx < para.length && out.size < 8) {
                     val end = (idx + MYMEMORY_CHUNK_MAX_CHARS).coerceAtMost(para.length)
                     var splitAt = end
                     if (end < para.length) {
@@ -787,9 +787,9 @@ object HybridDramaTranslator {
                     idx = splitAt
                 }
             }
-            if (out.size >= 4) break
+            if (out.size >= 8) break
         }
-        if (buf.isNotEmpty() && out.size < 4) {
+        if (buf.isNotEmpty() && out.size < 8) {
             out.add(buf.toString())
         }
         return out

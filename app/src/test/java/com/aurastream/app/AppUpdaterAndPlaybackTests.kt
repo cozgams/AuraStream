@@ -1640,7 +1640,7 @@ class AppUpdaterAndPlaybackTests {
             try {
                 val firstAttempt = AppUpdater.downloadApk(ctx, update) { _, _, _ -> }
                 assertTrue("First interrupted attempt should return failure while preserving .part", firstAttempt.isFailure)
-                val partFile = File(AppUpdater.updateCacheDir(ctx), "${update.assetName}.part")
+                val partFile = File(AppUpdater.updateCacheDir(ctx), "${AppUpdater.targetApkFile(ctx, update).name}.part")
                 assertTrue("Partial .apk.part must be preserved on network error", partFile.exists() && partFile.length() == firstCut.toLong())
 
                 allowFullResume.set(true)

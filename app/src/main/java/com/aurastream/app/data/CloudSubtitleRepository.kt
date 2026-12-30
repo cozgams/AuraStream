@@ -103,6 +103,19 @@ object CloudSubtitleRepository {
     @Volatile
     internal var testR2SeriesDownloaderOverride: (suspend (videoId: Int) -> String?)? = null
 
+    @Volatile
+    private var offlinePaused: Boolean = false
+
+    fun setOfflinePaused(paused: Boolean) {
+        offlinePaused = paused
+        if (paused) cancelPendingBackups()
+    }
+
+    fun isOfflinePaused(): Boolean = offlinePaused
+
+    private fun isCloudCcNetworkAllowed(): Boolean =
+        isCloudCcEnabledForCurrentEdition() && !offlinePaused
+
     private val r2HttpClient: OkHttpClient by lazy {
         AuraApiClient.buildHttpClient(timeoutSec = 6L)
             .newBuilder()
@@ -268,7 +281,7 @@ object CloudSubtitleRepository {
     }
 
     fun ensureManifestLoadedAsync(context: Context) {
-        if (!isCloudCcEnabledForCurrentEdition()) return
+        if (!isCloudCcNetworkAllowed()) return
         if (testR2ManifestDownloaderOverride == null && isRunningUnderUnitTest()) return
         val nowMs = System.currentTimeMillis()
         if (manifestLoaded.get() && nowMs - manifestFetchedAtMs < MANIFEST_TTL_MS) return
@@ -282,7 +295,7 @@ object CloudSubtitleRepository {
         context: Context,
         forceRefresh: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
-        if (!isCloudCcEnabledForCurrentEdition()) return@withContext false
+        if (!isCloudCcNetworkAllowed()) return@withContext false
         val appCtx = context.applicationContext
         val nowMs = System.currentTimeMillis()
         if (!forceRefresh && testR2ManifestDownloaderOverride == null &&
@@ -451,7 +464,7 @@ object CloudSubtitleRepository {
         videoId: Int,
         offlineEpisodeDirResolver: ((Int, Int) -> File?)? = null
     ): Int = withContext(Dispatchers.IO) {
-        if (!isCloudCcEnabledForCurrentEdition() || videoId <= 0) return@withContext 0
+        if (!isCloudCcNetworkAllowed() || videoId <= 0) return@withContext 0
         if (fetchedSeriesInSession.contains(videoId)) return@withContext 0
         if (manifestLoaded.get() && seriesCatalog[videoId].isNullOrEmpty() && testR2SeriesDownloaderOverride == null) {
             return@withContext 0
@@ -547,7 +560,7 @@ object CloudSubtitleRepository {
         epNum: Int,
         offlineEpisodeDir: File? = null
     ): EpisodeSubtitleTrack? = withContext(Dispatchers.IO) {
-        if (!isCloudCcEnabledForCurrentEdition()) return@withContext null
+        if (!isCloudCcNetworkAllowed()) return@withContext null
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return@withContext null
         if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir)) {
             return@withContext null
@@ -580,7 +593,18 @@ object CloudSubtitleRepository {
                 ) {
                     val loaded = VoiceSubtitleEngine.loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)
                     if (loaded != null && loaded.cues.isNotEmpty() && loaded.sourceLabel != "Imported") {
-                        return@withContext loaded.copy(sourceLabel = "Cloud CC")
+                        val hasOffline = if (offlineEpisodeDir != null && !loaded.isFromOfflineBundle) {
+                            VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(
+                                context = context,
+                                videoId = videoId,
+                                epNum = epNum,
+                                offlineEpisodeDir = offlineEpisodeDir,
+                                overwriteNonManual = true
+                            )
+                        } else {
+                            loaded.isFromOfflineBundle
+                        }
+                        return@withContext loaded.copy(sourceLabel = "Cloud CC", isFromOfflineBundle = hasOffline)
                     }
                 }
             }
@@ -685,7 +709,7 @@ object CloudSubtitleRepository {
     }
 
     private suspend fun uploadToR2(docId: String, vtt: String): Boolean {
-        if (!isCloudCcEnabledForCurrentEdition()) return false
+        if (!isCloudCcNetworkAllowed()) return false
         testR2UploaderOverride?.let { override ->
             return override(docId, vtt)
         }
@@ -782,7 +806,7 @@ object CloudSubtitleRepository {
         detectedLanguage: String,
         cues: List<SubtitleCue>
     ) {
-        if (!isCloudCcEnabledForCurrentEdition()) return
+        if (!isCloudCcNetworkAllowed()) return
         if (cues.isEmpty() || cues.size > MAX_CUE_COUNT) return
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return
         val appCtx = context.applicationContext
@@ -802,7 +826,7 @@ object CloudSubtitleRepository {
         detectedLanguage: String,
         cues: List<SubtitleCue>
     ) {
-        if (!isCloudCcEnabledForCurrentEdition()) return
+        if (!isCloudCcNetworkAllowed()) return
         if (cues.isEmpty() || cues.size > MAX_CUE_COUNT) return
         val docId = sharedSubtitleDocId(videoId, epNum) ?: return
         val appCtx = context.applicationContext
@@ -826,7 +850,7 @@ object CloudSubtitleRepository {
         context: Context,
         initialDelayMs: Long = AUTO_BACKUP_INITIAL_DELAY_MS
     ) {
-        if (!isCloudCcEnabledForCurrentEdition()) return
+        if (!isCloudCcNetworkAllowed()) return
         val appCtx = context.applicationContext
         val previous = activeBackupSweepJob.get()
         if (previous != null && previous.isActive) return
@@ -834,7 +858,7 @@ object CloudSubtitleRepository {
         val job = uploadScope.launch {
             try {
                 if (initialDelayMs > 0L) delay(initialDelayMs)
-                if (!isCloudCcEnabledForCurrentEdition()) return@launch
+                if (!isCloudCcNetworkAllowed()) return@launch
                 ensureLedgerLoaded(appCtx)
 
                 val localRefs = VoiceSubtitleEngine.listDurableLocalSubtitles(appCtx)
@@ -842,7 +866,7 @@ object CloudSubtitleRepository {
                 for (ref in localRefs) {
                     currentCoroutineContext().ensureActive()
                     if (uploadedCount >= AUTO_BACKUP_MAX_PER_SWEEP) break
-                    if (!isCloudCcEnabledForCurrentEdition()) break
+                    if (!isCloudCcNetworkAllowed()) break
                     val docId = sharedSubtitleDocId(ref.videoId, ref.epNum) ?: continue
                     if (VoiceSubtitleEngine.isManuallyImportedLocalSubtitle(appCtx, ref.videoId, ref.epNum)) continue
                     val parsed = runCatching {
@@ -893,7 +917,7 @@ object CloudSubtitleRepository {
         detectedLanguage: String,
         cues: List<SubtitleCue>
     ): Boolean {
-        if (!isCloudCcEnabledForCurrentEdition()) return false
+        if (!isCloudCcNetworkAllowed()) return false
         ensureLedgerLoaded(context)
 
         val safeLang = sanitizeSharedLanguage(detectedLanguage)
@@ -985,6 +1009,7 @@ object CloudSubtitleRepository {
     }
 
     internal fun clearSessionDedupForTesting() {
+        offlinePaused = false
         testR2DownloaderOverride = null
         testR2UploaderOverride = null
         testR2ManifestDownloaderOverride = null

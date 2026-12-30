@@ -432,7 +432,7 @@ internal fun ActivePlayerOverlayLayer(
 
         // Center Stream Retry, Smooth Buffering Ring, or Single Centered Play Icon (when paused)
         if (!isInPipMode && hasFatalStreamError) {
-            val isOfflineNow = offlineEpisodeMissing || !viewModel.isNetworkAvailable()
+            val isOfflineNow = offlineEpisodeMissing || !viewModel.isOnlineRequestsAllowed()
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)

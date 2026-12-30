@@ -74,6 +74,7 @@ class AuraViewModel(
     internal var sleepTimerJob: Job? = null
     private var toastJob: Job? = null
     private var localSaveJob: Job? = null
+    private val localSaveLock = Any()
     private val localSaveRevision = java.util.concurrent.atomic.AtomicLong(0L)
     private val localPersistMutex = Mutex()
     internal var searchJob: Job? = null
@@ -142,6 +143,7 @@ class AuraViewModel(
         val vault = runCatching { repository.loadVaultState(verifyOfflineFiles = false) }
             .getOrElse { com.aurastream.app.data.PersistedVaultState() }
         HybridDramaTranslator.setOfflinePaused(vault.offlineOnlyMode)
+        com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(vault.offlineOnlyMode)
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
@@ -222,7 +224,7 @@ class AuraViewModel(
             }
         }
 
-        val validOffline = vault.offlineEpisodes
+        val validOffline = (vault.offlineEpisodes + reclaimedBg?.recentlyCompleted.orEmpty())
             .distinctBy { it.videoId to it.epNum }
             .map { ep ->
                 val normalized = DramaTranslator.formatDramaTitle(ep.title).ifBlank { ep.title }
@@ -821,8 +823,11 @@ class AuraViewModel(
         val snap = _uiState.value
         val hasRunnable = hasActiveUnpausedDownloads()
         hasActiveOrQueuedDownloads.set(hasRunnable)
+        val hasPendingSave = synchronized(localSaveLock) { localSaveJob?.isActive == true }
+        if (hasPendingSave || hasRunnable || snap.activeDownloads.isNotEmpty()) {
+            flushLocalSaveImmediately()
+        }
         if (hasRunnable || snap.activeDownloads.isNotEmpty()) {
-            saveLocalOnly()
             DownloadForegroundService.clearForegroundStartCooldown()
             repository.syncDownloadNotification(snap.activeDownloads)
             if (hasRunnable) {
@@ -914,8 +919,28 @@ class AuraViewModel(
         localCcBackfillJob = null
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
-        localSaveJob?.cancel()
-        localSaveJob = null
+        synchronized(localSaveLock) {
+            localSaveRevision.incrementAndGet()
+            localSaveJob?.cancel()
+            localSaveJob = null
+        }
+        sleepTimerJob?.cancel()
+        toastJob?.cancel()
+        searchJob?.cancel()
+        searchLoadMoreJob?.cancel()
+        searchPostLoadMoreJob?.cancel()
+        channelLoadJob?.cancel()
+        channelLoadMoreJob?.cancel()
+        tagLoadJob?.cancel()
+        tagLoadMoreJob?.cancel()
+        topicLoadJob?.cancel()
+        creatorLoadJob?.cancel()
+        communityRefreshJob?.cancel()
+        communityLoadMoreJob?.cancel()
+        rankingJob?.cancel()
+        homeFeedJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        networkObserverJob?.cancel()
         lastWorkerProgressMs.clear()
         val jobsToCancel = synchronized(downloadSchedulerLock) {
             downloadJobs.values.toList().also { downloadJobs.clear() }
@@ -942,6 +967,7 @@ class AuraViewModel(
         episodeReminderCheckJob?.cancel()
         episodeReminderCheckJob = null
         HybridDramaTranslator.setOfflinePaused(false)
+        com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(false)
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
@@ -989,8 +1015,28 @@ class AuraViewModel(
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
         lastWorkerProgressMs.clear()
-        localSaveJob?.cancel()
-        localSaveJob = null
+        synchronized(localSaveLock) {
+            localSaveRevision.incrementAndGet()
+            localSaveJob?.cancel()
+            localSaveJob = null
+        }
+        sleepTimerJob?.cancel()
+        toastJob?.cancel()
+        searchJob?.cancel()
+        searchLoadMoreJob?.cancel()
+        searchPostLoadMoreJob?.cancel()
+        channelLoadJob?.cancel()
+        channelLoadMoreJob?.cancel()
+        tagLoadJob?.cancel()
+        tagLoadMoreJob?.cancel()
+        topicLoadJob?.cancel()
+        creatorLoadJob?.cancel()
+        communityRefreshJob?.cancel()
+        communityLoadMoreJob?.cancel()
+        rankingJob?.cancel()
+        homeFeedJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        networkObserverJob?.cancel()
         if (!isSigningOutForClear) {
             runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
             AuraApiClient.isLivePlaybackActive = false
@@ -1024,18 +1070,18 @@ class AuraViewModel(
             appCtx != null &&
             !com.aurastream.app.data.OfflineMediaPipeline.isPausedByUser.value
         ) {
-            val isOnline = repository.isNetworkAvailable()
-            val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
-            com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
-                context = appCtx,
-                accountKey = repository.activeAccountKey,
-                offlineMediaRoot = repository.offlineMediaDir(),
-                episodes = missingCcEpisodes,
-                allowNetworkForCovers = isOnline,
-                allowParallelCc = true,
-                allowAiGeneration = canUseNetForCc,
-                history = snap.history
-            )
+        val isOnline = isOnlineRequestsAllowed(snap)
+        val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
+        com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
+            context = appCtx,
+            accountKey = repository.activeAccountKey,
+            offlineMediaRoot = repository.offlineMediaDir(),
+            episodes = missingCcEpisodes,
+            allowNetworkForCovers = isOnline,
+            allowParallelCc = true,
+            allowAiGeneration = canUseNetForCc,
+            history = snap.history
+        )
         }
         if (!isSigningOutForClear) {
             if (handedOff) {
@@ -1145,19 +1191,42 @@ class AuraViewModel(
     }
 
     internal fun saveLocalOnly() {
-        val rev = localSaveRevision.incrementAndGet()
         val autoLineNow = _uiState.value.autoLine
         api.autoLineFailover = autoLineNow
-        localSaveJob?.cancel()
-        localSaveJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(80)
-            localPersistMutex.withLock {
-                if (rev != localSaveRevision.get()) return@withLock
-                currentCoroutineContext().ensureActive()
-                val persisted = buildPersistedState()
-                if (rev != localSaveRevision.get()) return@withLock
-                runCatching { repository.saveVaultState(persisted) }
+        synchronized(localSaveLock) {
+            val rev = localSaveRevision.incrementAndGet()
+            localSaveJob?.cancel()
+            val job = viewModelScope.launch(context = Dispatchers.IO, start = CoroutineStart.LAZY) {
+                delay(80)
+                localPersistMutex.withLock {
+                    if (rev != localSaveRevision.get()) return@withLock
+                    currentCoroutineContext().ensureActive()
+                    val persisted = buildPersistedState()
+                    if (rev != localSaveRevision.get()) return@withLock
+                    runCatching { repository.saveVaultState(persisted) }
+                }
             }
+            localSaveJob = job
+            job.start()
+        }
+    }
+
+    private fun flushLocalSaveImmediately() {
+        val autoLineNow = _uiState.value.autoLine
+        api.autoLineFailover = autoLineNow
+        synchronized(localSaveLock) {
+            val rev = localSaveRevision.incrementAndGet()
+            localSaveJob?.cancel()
+            val job = viewModelScope.launch(context = Dispatchers.IO, start = CoroutineStart.LAZY) {
+                localPersistMutex.withLock {
+                    if (rev != localSaveRevision.get()) return@withLock
+                    val persisted = buildPersistedState()
+                    if (rev != localSaveRevision.get()) return@withLock
+                    runCatching { repository.saveVaultState(persisted, commitNow = true) }
+                }
+            }
+            localSaveJob = job
+            job.start()
         }
     }
 
@@ -1509,6 +1578,13 @@ class AuraViewModel(
     }
 
     fun refreshHomeFeed(randomized: Boolean = true, userInitiatedRefresh: Boolean = false) {
+        if (_uiState.value.offlineOnlyMode) {
+            _uiState.update { it.copy(isLoadingFeed = false, isRefreshingHome = false, isLoadingMoreFeed = false) }
+            if (userInitiatedRefresh) {
+                showToast("Offline-Only Mode is active · Turn it off to refresh feed")
+            }
+            return
+        }
         homeLoadMoreJob?.cancel()
         homeFeedJob?.cancel()
         val filter = _uiState.value.homeFilter
@@ -1738,8 +1814,13 @@ class AuraViewModel(
         if (state.isLoadingFeed || state.isRefreshingHome || state.isLoadingMoreFeed || !state.hasMoreHome) {
             return
         }
-        if (!repository.isNetworkAvailable()) {
-            _uiState.update { it.copy(homeLoadMoreError = "Offline · Connect to load more dramas") }
+        if (!isOnlineRequestsAllowed(state)) {
+            val msg = if (state.offlineOnlyMode) {
+                "Offline-Only Mode · Turn it off to load more dramas"
+            } else {
+                "Offline · Connect to load more dramas"
+            }
+            _uiState.update { it.copy(homeLoadMoreError = msg) }
             return
         }
         val filter = state.homeFilter
@@ -1829,6 +1910,7 @@ class AuraViewModel(
     }
 
     fun refreshDiscoveryCatalog() {
+        if (_uiState.value.offlineOnlyMode) return
         if (_uiState.value.isRefreshingCatalog) return
         AesImageDecryptor.clearFailedUrls()
         viewModelScope.launch {
@@ -1943,6 +2025,7 @@ class AuraViewModel(
     }
 
     internal fun loadDiscoveryMetadata() {
+        if (_uiState.value.offlineOnlyMode) return
         _uiState.update {
             it.copy(
                 isLoadingShortDramas = it.shortDramas.isEmpty(),
@@ -2076,6 +2159,10 @@ class AuraViewModel(
     }
 
     fun refreshCommunityPosts() {
+        if (!isOnlineRequestsAllowed()) {
+            _uiState.update { it.copy(isRefreshingSubScreen = false, isLoadingMoreCommunity = false) }
+            return
+        }
         communityRefreshJob?.cancel()
         communityLoadMoreJob?.cancel()
         communityLoadMoreJob = null
@@ -2108,7 +2195,7 @@ class AuraViewModel(
 
     fun loadMoreCommunityPosts() {
         val state = _uiState.value
-        if (state.isLoadingMoreCommunity || !state.hasMoreCommunity || !repository.isNetworkAvailable()) return
+        if (state.isLoadingMoreCommunity || !state.hasMoreCommunity || !isOnlineRequestsAllowed(state)) return
         val nextPage = state.communityPage + 1
         communityLoadMoreJob?.cancel()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -2157,6 +2244,10 @@ class AuraViewModel(
     }
 
     fun loadChannelVideos(cate: String, sort: String = "latest", forceRefresh: Boolean = false) {
+        if (!isOnlineRequestsAllowed()) {
+            _uiState.update { it.copy(isLoadingChannel = false, isRefreshingSubScreen = false) }
+            return
+        }
         channelLoadJob?.cancel()
         channelLoadMoreJob?.cancel()
         val switchingSort = _uiState.value.channelSortByCate[cate] != sort
@@ -2224,7 +2315,7 @@ class AuraViewModel(
             return
         }
         val hasMore = state.channelHasMoreByCate[cate] ?: true
-        if (state.isLoadingChannel || state.isLoadingMoreChannel || !hasMore || !repository.isNetworkAvailable()) return
+        if (state.isLoadingChannel || state.isLoadingMoreChannel || !hasMore || !isOnlineRequestsAllowed(state)) return
         val nextPage = (state.channelPageByCate[cate] ?: 1) + 1
         channelLoadMoreJob?.cancel()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -2273,6 +2364,10 @@ class AuraViewModel(
     }
 
     fun loadTopicVideos(slug: String, pullRefresh: Boolean = false) {
+        if (!isOnlineRequestsAllowed()) {
+            _uiState.update { it.copy(isRefreshingSubScreen = false) }
+            return
+        }
         topicLoadJob?.cancel()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
@@ -2375,6 +2470,10 @@ class AuraViewModel(
         tagId: Int = 0,
         rawTagName: String = ""
     ) {
+        if (!isOnlineRequestsAllowed()) {
+            _uiState.update { it.copy(isRefreshingSubScreen = false) }
+            return
+        }
         val stateKey = slug.ifBlank { rawTagName.ifBlank { tagName } }
         tagLoadJob?.cancel()
         tagLoadMoreJob?.cancel()
@@ -2438,7 +2537,7 @@ class AuraViewModel(
         val stateKey = slug.ifBlank { rawTagName.ifBlank { tagName } }
         val state = _uiState.value
         val hasMore = state.tagHasMoreBySlug[stateKey] ?: true
-        if (state.isLoadingMoreTag || !hasMore || !repository.isNetworkAvailable()) return
+        if (state.isLoadingMoreTag || !hasMore || !isOnlineRequestsAllowed(state)) return
         val nextPage = (state.tagPageBySlug[stateKey] ?: 1) + 1
         tagLoadMoreJob?.cancel()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -2494,7 +2593,7 @@ class AuraViewModel(
         val explicit = snap.activeEpisodeByVideo[videoId]
         if (explicit != null) return explicit
         val histEp = snap.history.firstOrNull { it.id == videoId }?.ep
-        if (!repository.isNetworkAvailable()) {
+        if (!isOnlineRequestsAllowed(snap)) {
             val offlineEps = playableOfflineEpisodesForVideo(videoId)
             if (offlineEps.isNotEmpty()) {
                 if (histEp != null && offlineEps.contains(histEp)) return histEp
@@ -3068,11 +3167,16 @@ class AuraViewModel(
             markReminderEpisodesSeen(video.id, upToEpisode = clamped, silent = true)
         }
         val isTargetOffline = _uiState.value.verifiedOfflineKeys.contains(video.id to clamped)
-        if (!isTargetOffline && repository.isNetworkAvailable()) {
+        if (!isTargetOffline && isOnlineRequestsAllowed()) {
             ensureVideoDetailLoaded(video.id, clamped)
         }
-        if (prevActiveEp != clamped && !isTargetOffline && !_uiState.value.playbackLocked) {
+        if (prevActiveEp != clamped && !isTargetOffline && !_uiState.value.playbackLocked && !_uiState.value.offlineOnlyMode) {
             com.aurastream.app.data.AuraAdsManager.onEpisodeTransition()
+        }
+        val prevHist = if (_uiState.value.autoDeleteWatched && prevActiveEp != clamped) {
+            _uiState.value.history.firstOrNull { it.id == video.id && it.ep == prevActiveEp }
+        } else {
+            null
         }
         val knownDur = _uiState.value.detailCache[video.id]?.episodes?.firstOrNull { it.epNum == clamped }?.duration
             ?: _uiState.value.playInfoCache["${video.id}:$clamped"]?.duration
@@ -3081,11 +3185,10 @@ class AuraViewModel(
         if (knownDur > 0 && existingResumeSec <= 0) {
             recordWatchProgress(video, clamped, 0, knownDur)
         }
-        if (!isTargetOffline && _uiState.value.nextEpisodePreload && clamped < total && repository.isNetworkAvailable()) {
+        if (!isTargetOffline && _uiState.value.nextEpisodePreload && clamped < total && isOnlineRequestsAllowed()) {
             ensureVideoDetailLoaded(video.id, clamped + 1)
         }
         if (_uiState.value.autoDeleteWatched && prevActiveEp != clamped) {
-            val prevHist = _uiState.value.history.firstOrNull { it.id == video.id && it.ep == prevActiveEp }
             val watchedPrevNearEnd = prevHist != null && prevHist.dur > 0 &&
                 (prevHist.t.toFloat() / prevHist.dur.toFloat()) >= 0.85f
             val shouldDeletePrev = completedPreviousEp || (clamped == prevActiveEp + 1 && watchedPrevNearEnd)

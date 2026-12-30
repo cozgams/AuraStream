@@ -548,6 +548,7 @@ fun AuraBannerAd(
     modifier: Modifier = Modifier
 ) {
     if (!AuraAdsManager.isAdsEnabled) return
+    if (LocalOfflineOnlyMode.current) return
     val isInPip by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
     if (isInPip) return
 
@@ -1247,6 +1248,7 @@ fun AuraForcedAdBreakOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {

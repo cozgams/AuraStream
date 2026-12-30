@@ -54,6 +54,7 @@ import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.TagGroup
 import com.aurastream.app.data.TagItem
+import com.aurastream.app.data.scrollKey
 import com.aurastream.app.data.TopicCard
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.ui.AuraUiState
@@ -1712,7 +1713,7 @@ fun TagDetailScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val coroutineScope = rememberCoroutineScope()
-    val tagStateKey = remember(tag) { tag.slug.ifBlank { tag.rawName.ifBlank { tag.name } } }
+    val tagStateKey = remember(tag) { tag.scrollKey() }
     val listState = rememberPreservedLazyListState("sub:tag:$tagStateKey")
     val loadedTagList = uiState.tagVideos[tagStateKey]
     val isLoading = loadedTagList == null

@@ -60,6 +60,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -110,6 +114,9 @@ import com.aurastream.app.ui.components.AuraForcedAdBreakOverlay
 import com.aurastream.app.ui.components.AuraScrollStateStore
 import com.aurastream.app.ui.components.ExternalKeySetupTracker
 import com.aurastream.app.ui.components.LocalAuraScrollStates
+import com.aurastream.app.ui.components.LocalOfflineOnlyMode
+import com.aurastream.app.ui.components.LocalSuppressModalOverlays
+import com.aurastream.app.data.scrollKey
 import com.aurastream.app.data.AccentColor
 import com.aurastream.app.ui.*
 import com.aurastream.app.ui.components.AuraProfileAvatar
@@ -186,6 +193,7 @@ class MainActivity : FragmentActivity() {
             runCatching { AuraAdsManager.initialize(appCtx) }
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
             runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
+            runCatching { com.aurastream.app.data.AppUpdater.cleanupStaleUpdateApks(appCtx) }
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
             runCatching { com.aurastream.app.data.VoiceSubtitleEngine.warmUpLocalCacheIndexAsync(appCtx) }
         }
@@ -341,7 +349,7 @@ fun AuraStreamRoot() {
     val accountStore = remember(context) { LocalAccountStore(context) }
     val rootScope = rememberCoroutineScope()
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
-    var suppressAutoSignIn by remember { mutableStateOf(false) }
+    var suppressAutoSignIn by rememberSaveable { mutableStateOf(false) }
     var isGoogleAuthInFlight by remember { mutableStateOf(false) }
     var isSignOutInFlight by remember { mutableStateOf(false) }
     val currentLocal = localSession
@@ -352,9 +360,12 @@ fun AuraStreamRoot() {
                 val latestLocal by rememberUpdatedState(currentLocal)
                 val appContext = context.applicationContext
                 val parentOwner = LocalViewModelStoreOwner.current
-                val sessionStore = remember(currentLocal.accountKey) { ViewModelStore() }
-                DisposableEffect(currentLocal.accountKey) {
-                    onDispose { sessionStore.clear() }
+                val sessionHolder: SessionStoreHolderViewModel = viewModel(
+                    viewModelStoreOwner = checkNotNull(parentOwner),
+                    key = "aurastream_session_store_holder"
+                )
+                val sessionStore = remember(sessionHolder, currentLocal.accountKey) {
+                    sessionHolder.getOrCreateStore(currentLocal.accountKey)
                 }
                 val sessionOwner = remember(sessionStore, parentOwner) {
                     object : ViewModelStoreOwner, androidx.lifecycle.HasDefaultViewModelProviderFactory {
@@ -587,7 +598,7 @@ fun AuraStreamApp(
 
     val hostActivity = remember(context) { AppUpdater.findActivity(context) as? MainActivity }
     val appLockManager = remember(context) { AppLockManager(context) }
-    var isAppLocked by remember(appLockManager) { mutableStateOf(appLockManager.shouldLockOnLaunch()) }
+    var isAppLocked by rememberSaveable { mutableStateOf(appLockManager.shouldLockOnLaunch()) }
     var lockSessionNonce by remember { mutableIntStateOf(if (isAppLocked) 1 else 0) }
     var isExternalAuthActive by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -603,6 +614,9 @@ fun AuraStreamApp(
             val pipActiveNow = AuraAdsManager.isInPipModeFlow.value ||
                 (hostActivity?.isInPictureInPictureMode == true)
             when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    ExternalKeySetupTracker.consumeIfActive()
+                }
                 Lifecycle.Event.ON_PAUSE -> {
                     viewModel.onAppEnteringBackground(isInPipMode = pipActiveNow)
                 }
@@ -688,7 +702,7 @@ fun AuraStreamApp(
                     is SubScreen.Topics -> add("sub:topics")
                     is SubScreen.TopicDetail -> add("sub:topic:${sub.topic.slug}")
                     is SubScreen.Tags -> add("sub:tags")
-                    is SubScreen.TagDetail -> add("sub:tag:${sub.tag.slug}")
+                    is SubScreen.TagDetail -> add("sub:tag:${sub.tag.scrollKey()}")
                     is SubScreen.CommunityPosts -> add("sub:community")
                     is SubScreen.PostDetail -> add("sub:post:${sub.post.id}")
                     is SubScreen.Downloads -> add("sub:downloads")
@@ -701,7 +715,11 @@ fun AuraStreamApp(
         scrollStateStore.retainSubKeys(activeKeys)
     }
 
-    CompositionLocalProvider(LocalAuraScrollStates provides scrollStateStore) {
+    CompositionLocalProvider(
+        LocalAuraScrollStates provides scrollStateStore,
+        LocalSuppressModalOverlays provides (isAppLocked || activeForcedAd != null || isInPipMode),
+        LocalOfflineOnlyMode provides uiState.offlineOnlyMode
+    ) {
     AuraStreamTheme(
         themePreference = uiState.themePreference,
         accentColor = uiState.accentColor
@@ -759,9 +777,14 @@ fun AuraStreamApp(
             }
         }
 
+        var isVideoActivelyPlaying by remember { mutableStateOf(false) }
+        LaunchedEffect(isOverVideo) {
+            if (!isOverVideo) isVideoActivelyPlaying = false
+        }
         LaunchedEffect(
             hostActivity,
             isOverVideo,
+            isVideoActivelyPlaying,
             activeForcedAd,
             uiState.pictureInPictureEnabled,
             isAppLocked,
@@ -778,7 +801,7 @@ fun AuraStreamApp(
                 !isAppLocked &&
                 !isMandatoryPublicApiKeyGate &&
                 !externalOverlayActive &&
-                (activeForcedAd != null || (isOverVideo && !uiState.showApiKeyOnboardingSheet && !isOverlaySheetOpen))
+                (activeForcedAd != null || (isOverVideo && isVideoActivelyPlaying && !uiState.showApiKeyOnboardingSheet && !isOverlaySheetOpen))
             hostActivity?.syncPipParams(canPipNow)
         }
         DisposableEffect(hostActivity) {
@@ -851,7 +874,7 @@ fun AuraStreamApp(
                         is SubScreen.Topics -> "sub:topics"
                         is SubScreen.TopicDetail -> "sub:topic:${s.topic.slug}"
                         is SubScreen.Tags -> "sub:tags"
-                        is SubScreen.TagDetail -> "sub:tag:${s.tag.slug}"
+                        is SubScreen.TagDetail -> "sub:tag:${s.tag.scrollKey()}"
                         is SubScreen.CommunityPosts -> "sub:community"
                         is SubScreen.PostDetail -> "sub:post:${s.post.id}"
                         is SubScreen.Settings -> "sub:settings"
@@ -867,7 +890,7 @@ fun AuraStreamApp(
                     LaunchedEffect(sceneKey) {
                         val prev = lastAdTrackedSceneKey
                         lastAdTrackedSceneKey = sceneKey
-                        if (prev != null && prev != sceneKey && !isOverVideo && !isInPipMode && !isAppLocked && !isMandatoryPublicApiKeyGate) {
+                        if (prev != null && prev != sceneKey && !isOverVideo && !uiState.offlineOnlyMode && !isInPipMode && !isAppLocked && !isMandatoryPublicApiKeyGate) {
                             AuraAdsManager.onMeaningfulNavigation(
                                 activity = AuraAdsManager.resolveActiveActivity(context),
                                 isVideoScreen = false,
@@ -1032,7 +1055,8 @@ fun AuraStreamApp(
                                     isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                    onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                                    onCleanViewChanged = { clean -> isCleanViewMode = clean },
+                                    onPlaybackPipEligibleChanged = { eligible -> isVideoActivelyPlaying = eligible }
                                 )
                             }
                         }
@@ -1045,7 +1069,8 @@ fun AuraStreamApp(
                                         initialIndex = uiState.currentHomeIndex,
                                         isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
-                                        onCleanViewChanged = { clean -> isCleanViewMode = clean }
+                                        onCleanViewChanged = { clean -> isCleanViewMode = clean },
+                                        onPlaybackPipEligibleChanged = { eligible -> isVideoActivelyPlaying = eligible }
                                     )
                                 }
                                 PrimaryTab.CATEGORIES -> {
@@ -1164,30 +1189,107 @@ fun AuraStreamApp(
                 )
             }
 
+            if (isInPipMode && !isOverVideo && activeForcedAd == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF07090F)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "AuraStream",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Tap to return",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
             val currentForcedAd = activeForcedAd
             if (currentForcedAd != null && !isAppLocked) {
-                AuraForcedAdBreakOverlay(
-                    state = currentForcedAd,
-                    isInPipMode = isInPipMode
-                )
+                if (isInPipMode) {
+                    AuraForcedAdBreakOverlay(
+                        state = currentForcedAd,
+                        isInPipMode = true
+                    )
+                } else {
+                    Dialog(
+                        onDismissRequest = {},
+                        properties = DialogProperties(
+                            usePlatformDefaultWidth = false,
+                            decorFitsSystemWindows = false,
+                            dismissOnBackPress = false,
+                            dismissOnClickOutside = false
+                        )
+                    ) {
+                        AuraForcedAdBreakOverlay(
+                            state = currentForcedAd,
+                            isInPipMode = false
+                        )
+                    }
+                }
             }
 
             if (isAppLocked) {
-                AppLockOverlay(
-                    lockManager = appLockManager,
-                    lockSessionNonce = lockSessionNonce,
-                    onUnlocked = {
-                        appLockManager.resetBackgroundTimer()
-                        isExternalAuthActive = false
-                        isAppLocked = false
-                    },
-                    onExternalAuthActiveChanged = { active ->
-                        isExternalAuthActive = active
-                    }
-                )
+                Dialog(
+                    onDismissRequest = {},
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        decorFitsSystemWindows = false,
+                        dismissOnBackPress = false,
+                        dismissOnClickOutside = false
+                    )
+                ) {
+                    AppLockOverlay(
+                        lockManager = appLockManager,
+                        lockSessionNonce = lockSessionNonce,
+                        onUnlocked = {
+                            appLockManager.resetBackgroundTimer()
+                            isExternalAuthActive = false
+                            isAppLocked = false
+                        },
+                        onExternalAuthActiveChanged = { active ->
+                            isExternalAuthActive = active
+                        }
+                    )
+                }
             }
         }
     }
+    }
+}
+
+internal class SessionStoreHolderViewModel : ViewModel() {
+    private var activeKey: String? = null
+    private var store: ViewModelStore? = null
+
+    fun getOrCreateStore(accountKey: String): ViewModelStore {
+        val current = store
+        if (current != null && activeKey == accountKey) {
+            return current
+        }
+        current?.clear()
+        val created = ViewModelStore()
+        activeKey = accountKey
+        store = created
+        return created
+    }
+
+    override fun onCleared() {
+        store?.clear()
+        store = null
+        activeKey = null
+        super.onCleared()
     }
 }
 
