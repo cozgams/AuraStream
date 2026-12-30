@@ -1095,7 +1095,7 @@ fun RankingsScreen(
 
     LaunchedEffect(initialType) {
         val targetType = initialType.ifBlank { uiState.rankingType.ifBlank { "hot" } }
-        if (uiState.rankingItems.isEmpty() || uiState.rankingType != targetType) {
+        if (!uiState.isLoadingRankings && (uiState.rankingItems.isEmpty() || uiState.rankingType != targetType)) {
             viewModel.setRankingType(targetType)
         }
     }

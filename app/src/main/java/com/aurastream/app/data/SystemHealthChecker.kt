@@ -41,9 +41,22 @@ object SystemHealthChecker {
     private const val PROBE_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    suspend fun runDiagnostics(context: Context): SystemHealthReport = withContext(Dispatchers.IO) {
+    suspend fun runDiagnostics(
+        context: Context,
+        offlineOnlyMode: Boolean = false
+    ): SystemHealthReport = withContext(Dispatchers.IO) {
         coroutineScope {
-            val cdnDeferred = async { probeCdnSpeed() }
+            val cdnDeferred = async {
+                if (offlineOnlyMode) {
+                    HealthCheckItem(
+                        title = "Streaming CDN",
+                        status = HealthCheckStatus.WARN,
+                        detail = "Offline-Only Mode active · Network probe paused"
+                    )
+                } else {
+                    probeCdnSpeed()
+                }
+            }
             val mirrorDeferred = async { probeMirrorNodes() }
             val storageDeferred = async { probeOfflineMediaVault(context) }
             val vaultDeferred = async { probeLocalAccountVault(context) }

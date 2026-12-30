@@ -123,7 +123,11 @@ private suspend inline fun <T> executeCancellable(call: Call, block: (Response) 
     }
 }
 
-internal suspend fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClient, base: String): Dx150Session? {
+internal suspend fun AuraApiClient.getOrEstablishDx150Session(
+    client: OkHttpClient,
+    base: String,
+    transportFailedOut: BooleanArray? = null
+): Dx150Session? {
     val existing = dxSessions[base]
     if (existing != null && existing.expiresAtMs > System.currentTimeMillis() + 15_000L) {
         return existing
@@ -200,7 +204,10 @@ internal suspend fun AuraApiClient.getOrEstablishDx150Session(client: OkHttpClie
             }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (transportFailedOut != null && transportFailedOut.isNotEmpty() && isTransportTimeoutOrConnectError(e)) {
+                transportFailedOut[0] = true
+            }
             null
         }
     }
@@ -216,7 +223,7 @@ internal suspend fun AuraApiClient.tryDx150Call(
     allowFreshRetry: Boolean = true
 ): Any? {
     val cachedBefore = dxSessions[base]
-    val session = getOrEstablishDx150Session(client, base) ?: return null
+    val session = getOrEstablishDx150Session(client, base, transportFailedOut) ?: return null
     val reusedSession = cachedBefore === session
     var shouldRetryFresh = false
     val result = try {

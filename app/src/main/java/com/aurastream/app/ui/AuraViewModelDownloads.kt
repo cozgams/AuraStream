@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -63,13 +64,19 @@ internal fun AuraViewModel.downloadAllWatchLaterImpl() {
         val key = "${card.id}:$epNum"
         val existing = _uiState.value.offlineEpisodes.firstOrNull { it.videoId == card.id && it.epNum == epNum }
         val alreadyPlayable = existing != null && AuraRepository.isOfflineMediaPlayable(existing.videoUrl)
-        val alreadyQueued = _uiState.value.activeDownloads.containsKey(key)
-        if (!alreadyPlayable && !alreadyQueued) {
-            downloadEpisodeOffline(card, epNum, silentQueue = true)
-            queuedCount++
+        val existingQueueItem = _uiState.value.activeDownloads[key]
+        val needsEnqueueOrResume = existingQueueItem == null ||
+            existingQueueItem.failedReason != null ||
+            existingQueueItem.paused ||
+            pausedDownloadKeys.contains(key)
+        if (!alreadyPlayable && needsEnqueueOrResume) {
+            if (enqueueEpisodeDownload(card, epNum, silentQueue = true, resumeQueue = true)) {
+                queuedCount++
+            }
         }
     }
     if (queuedCount > 0) {
+        _uiState.update { it.copy(manualDownloadRequestCount = it.manualDownloadRequestCount + 1) }
         AuraAdsManager.onDownloadTriggered()
         showToast("Queued $queuedCount Watch Later series for offline download")
     } else {
@@ -84,8 +91,13 @@ internal fun AuraViewModel.deleteOfflineEpisodesImpl(keys: Set<Pair<Int, Int>>) 
         autoQueuedNextKeys.remove(k)
     }
     OfflineMediaPipeline.cancelForKeys(removedStrKeys)
+    val cancelledBatchJob = batchOfflineCcJob?.also { it.cancel() }
+    batchOfflineCcJob = null
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(removedStrKeys)
-    keys.forEach { (vId, ep) -> VoiceSubtitleEngine.evictFromMemory(vId, ep) }
+    keys.forEach { (vId, ep) ->
+        VoiceSubtitleEngine.cancelInFlightGeneration(vId, ep, "Offline episode deleted")
+        VoiceSubtitleEngine.evictFromMemory(vId, ep)
+    }
     _uiState.update { state ->
         state.copy(
             offlineEpisodes = state.offlineEpisodes.filterNot {
@@ -101,6 +113,7 @@ internal fun AuraViewModel.deleteOfflineEpisodesImpl(keys: Set<Pair<Int, Int>>) 
     val appCtx = repository.appContext
     viewModelScope.launch(Dispatchers.IO) {
         withTimeoutOrNull(800L) {
+            cancelledBatchJob?.join()
             cancelledCcJobs.forEach { it.join() }
         }
         keys.forEach { (videoId, epNum) ->
@@ -192,7 +205,8 @@ internal fun AuraViewModel.enqueueEpisodeDownloadImpl(
     video: VideoCard,
     epNum: Int,
     qualityOverride: DownloadQuality? = null,
-    silentQueue: Boolean = false
+    silentQueue: Boolean = false,
+    resumeQueue: Boolean = !silentQueue
 ): Boolean {
     val key = "${video.id}:$epNum"
     val existingOffline = _uiState.value.offlineEpisodes.firstOrNull { it.videoId == video.id && it.epNum == epNum }
@@ -222,7 +236,7 @@ internal fun AuraViewModel.enqueueEpisodeDownloadImpl(
             pausedDownloadKeys.contains(key) ||
             existingQueueItem.paused
         if (isPausedItem) {
-            if (!silentQueue) {
+            if (!silentQueue || resumeQueue) {
                 togglePauseDownload(key)
             }
             return true
@@ -250,8 +264,8 @@ internal fun AuraViewModel.enqueueEpisodeDownloadImpl(
     retryCooldownUntilMs.remove(key)
     retryWakeJobs.remove(key)?.cancel()
 
-    if (!silentQueue) {
-        if (_uiState.value.isDownloadQueuePaused) {
+    if (!silentQueue || resumeQueue) {
+        if (_uiState.value.isDownloadQueuePaused && !resumeQueue) {
             _uiState.value.activeDownloads.keys
                 .filter { it != key }
                 .forEach { pausedDownloadKeys.add(it) }
@@ -277,7 +291,7 @@ internal fun AuraViewModel.enqueueEpisodeDownloadImpl(
             detailMeta?.cover,
             prev?.cover
         ).firstOrNull { !it.isNullOrBlank() }.orEmpty()
-        val queuePausedNow = if (!silentQueue) false else state.isDownloadQueuePaused
+        val queuePausedNow = if (!silentQueue || resumeQueue) false else state.isDownloadQueuePaused
         val itemPausedNow = queuePausedNow || pausedDownloadKeys.contains(key)
         val newItem = ActiveDownload(
             key = key,
@@ -1073,6 +1087,7 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
             }
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             val targetDir = File(repository.offlineMediaDir(), "${video.id}_ep${epNum}")
             val isCorrupt = e is CorruptOfflineDownloadException
             if (isCorrupt && !repository.isEpisodeReferencedByOtherAccounts(video.id, epNum)) {
@@ -1089,6 +1104,14 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                     partialBytes = partialBytes,
                     selfJob = selfJob
                 )
+                return@launch
+            }
+            val stillOwnedAndActive = _uiState.value.activeDownloads.containsKey(key) &&
+                !_uiState.value.offlineOnlyMode &&
+                !_uiState.value.isDownloadQueuePaused &&
+                !pausedDownloadKeys.contains(key) &&
+                synchronized(downloadSchedulerLock) { selfJob == null || downloadJobs[key] === selfJob }
+            if (!stillOwnedAndActive) {
                 return@launch
             }
             val isPermanentMiss = errMsg.contains("HTTP 404", ignoreCase = true) ||
@@ -1155,10 +1178,17 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                     syncBackgroundServiceNotification(_uiState.value)
                     saveLocalOnly()
                     retryWakeJobs.remove(key)?.cancel()
-                    retryWakeJobs[key] = viewModelScope.launch(Dispatchers.IO) {
+                    val wakeJob = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                         val selfWake = currentCoroutineContext()[Job]
                         try {
                             delay(backoffSec * 1000L)
+                            if (!_uiState.value.activeDownloads.containsKey(key) ||
+                                _uiState.value.offlineOnlyMode ||
+                                _uiState.value.isDownloadQueuePaused ||
+                                pausedDownloadKeys.contains(key)
+                            ) {
+                                return@launch
+                            }
                             retryCooldownUntilMs.remove(key)
                             updateActiveDownloadItem(key) { cur ->
                                 if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
@@ -1172,6 +1202,8 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                             }
                         }
                     }
+                    retryWakeJobs[key] = wakeJob
+                    wakeJob.start()
                 }
             } else {
                 val reason = e.message?.take(80)?.ifBlank { null } ?: "Stream unavailable"

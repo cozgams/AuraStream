@@ -1263,8 +1263,12 @@ object AppUpdater {
         }
     }
 
-    fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
-        if (!verifyApkPackageMatches(context, apkFile)) return InstallLaunchResult.FILE_INVALID
+    fun launchApkInstaller(context: Context, apkFile: File, alreadyVerified: Boolean = false): InstallLaunchResult {
+        if (alreadyVerified) {
+            if (!apkFile.isFile || apkFile.length() <= 0L) return InstallLaunchResult.FILE_INVALID
+        } else if (!verifyApkPackageMatches(context, apkFile)) {
+            return InstallLaunchResult.FILE_INVALID
+        }
         return runCatching {
             val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
             val launchContext: Context = hostActivity ?: context.applicationContext

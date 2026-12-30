@@ -310,9 +310,34 @@ fun CcLayoutEditorScreen(
     }
 
     var isEditorForeground by remember { mutableStateOf(true) }
+    val isOverlaySuppressed = com.aurastream.app.ui.components.LocalSuppressModalOverlays.current
+    val effectiveForeground = isEditorForeground && !isOverlaySuppressed
+    val latestEffectiveForeground by rememberUpdatedState(effectiveForeground)
+    var overlayResumePosMs by remember(exoPlayer) { mutableLongStateOf(0L) }
 
-    LaunchedEffect(exoPlayer, resolvedStreamUrl, resolvedHeaders, isEditorForeground) {
-        if (!isEditorForeground) return@LaunchedEffect
+    LaunchedEffect(isOverlaySuppressed, exoPlayer) {
+        val p = exoPlayer ?: return@LaunchedEffect
+        if (isOverlaySuppressed) {
+            runCatching {
+                if (p.mediaItemCount > 0 && p.playbackState != Player.STATE_IDLE) {
+                    overlayResumePosMs = p.currentPosition.coerceAtLeast(0L)
+                    p.pause()
+                    p.stop()
+                }
+            }
+        } else if (isEditorForeground) {
+            runCatching {
+                if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {
+                    if (overlayResumePosMs > 0L) p.seekTo(overlayResumePosMs)
+                    p.prepare()
+                }
+                if (latestIsVideoPlaying && p.mediaItemCount > 0) p.play()
+            }
+        }
+    }
+
+    LaunchedEffect(exoPlayer, resolvedStreamUrl, resolvedHeaders, effectiveForeground) {
+        if (!effectiveForeground) return@LaunchedEffect
         val player = exoPlayer ?: return@LaunchedEffect
         val bundle = playerBundle ?: return@LaunchedEffect
         val url = resolvedStreamUrl ?: return@LaunchedEffect
@@ -328,22 +353,22 @@ fun CcLayoutEditorScreen(
             player.playbackParameters = PlaybackParameters(1.0f)
             player.setMediaSource(mediaSource, 0L)
             player.prepare()
-            player.playWhenReady = latestIsVideoPlaying && isEditorForeground
+            player.playWhenReady = latestIsVideoPlaying && effectiveForeground
         }.onFailure {
             hasVideoError = true
         }
     }
 
-    LaunchedEffect(exoPlayer, isVideoPlaying, isEditorForeground) {
+    LaunchedEffect(exoPlayer, isVideoPlaying, effectiveForeground) {
         exoPlayer?.let { p ->
-            runCatching { p.playWhenReady = isVideoPlaying && isEditorForeground }
+            runCatching { p.playWhenReady = isVideoPlaying && effectiveForeground }
         }
     }
 
-    LaunchedEffect(exoPlayer, firstFrameReady, isScrubbingVideo, isEditorForeground) {
+    LaunchedEffect(exoPlayer, firstFrameReady, isScrubbingVideo, effectiveForeground) {
         val player = exoPlayer ?: return@LaunchedEffect
-        if (!isEditorForeground) return@LaunchedEffect
-        while (isEditorForeground) {
+        if (!effectiveForeground) return@LaunchedEffect
+        while (effectiveForeground) {
             if (!isScrubbingVideo) {
                 val state = runCatching { player.playbackState }.getOrDefault(Player.STATE_IDLE)
                 if (state != Player.STATE_IDLE) {
@@ -378,13 +403,15 @@ fun CcLayoutEditorScreen(
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isEditorForeground = true
-                    runCatching {
-                        val p = exoPlayer ?: return@runCatching
-                        if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {
-                            if (resumePosMs > 0L) p.seekTo(resumePosMs)
-                            p.prepare()
+                    if (latestEffectiveForeground) {
+                        runCatching {
+                            val p = exoPlayer ?: return@runCatching
+                            if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {
+                                if (resumePosMs > 0L) p.seekTo(resumePosMs)
+                                p.prepare()
+                            }
+                            if (latestIsVideoPlaying && p.mediaItemCount > 0) p.play()
                         }
-                        if (latestIsVideoPlaying && p.mediaItemCount > 0) p.play()
                     }
                 }
                 else -> Unit

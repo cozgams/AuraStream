@@ -246,8 +246,11 @@ object AuraAdsManager {
     @Volatile
     private var lastExternalLaunchSkippedByDebounce: Boolean = false
 
+    val isPublicEdition: Boolean
+        get() = testAdsEnabledOverride ?: BuildConfig.ADS_ENABLED
+
     val isAdsEnabled: Boolean
-        get() = !isOfflineOnlyMode && (testAdsEnabledOverride ?: BuildConfig.ADS_ENABLED)
+        get() = !isOfflineOnlyMode && isPublicEdition
 
     val admobAppId: String
         get() = (testAdMobAppIdOverride ?: BuildConfig.ADMOB_APP_ID).trim()
@@ -325,7 +328,7 @@ object AuraAdsManager {
         return pool[idx]
     }
 
-    fun editionShortLabel(adsEnabled: Boolean = isAdsEnabled): String =
+    fun editionShortLabel(adsEnabled: Boolean = isPublicEdition): String =
         if (adsEnabled) "Public Edition" else "Personal Edition"
 
     fun activeAdNetworksSummary(
@@ -338,7 +341,7 @@ object AuraAdsManager {
         else -> "Ad-Supported"
     }
 
-    fun editionBadgeLabel(adsEnabled: Boolean = isAdsEnabled): String =
+    fun editionBadgeLabel(adsEnabled: Boolean = isPublicEdition): String =
         if (adsEnabled) {
             "Public Edition (${activeAdNetworksSummary()})"
         } else {
@@ -1591,7 +1594,8 @@ object AuraAdsManager {
     }
 
     fun adMobDiagnosticsSummary(): String {
-        if (!isAdsEnabled) return "Ad-Free Personal Edition"
+        if (!isPublicEdition) return "Ad-Free Personal Edition"
+        if (isOfflineOnlyMode) return "Ads paused (Offline-Only Mode)"
         val warmLabel = if (isCustomTabsWarmedUp) "Custom Tabs Warm" else "Browser Ready"
         val completed = completedForcedAdsCount.get()
         return if (completed > 0) {

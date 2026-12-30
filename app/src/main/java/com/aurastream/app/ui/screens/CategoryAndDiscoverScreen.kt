@@ -1525,7 +1525,8 @@ fun TopicDetailScreen(
             )
         }
         val loadedTopicList = uiState.topicVideos[topic.slug]
-        val isLoadingTopic = loadedTopicList == null
+        val canLoadTopicOnline = !uiState.offlineOnlyMode && viewModel.isOnlineRequestsAllowed()
+        val isLoadingTopic = loadedTopicList == null && canLoadTopicOnline
         val topicList = loadedTopicList.orEmpty()
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,
@@ -1728,12 +1729,13 @@ fun TagDetailScreen(
     val tagStateKey = remember(tag) { tag.scrollKey() }
     val listState = rememberPreservedLazyListState("sub:tag:$tagStateKey")
     val loadedTagList = uiState.tagVideos[tagStateKey]
-    val isLoading = loadedTagList == null
+    val canLoadTagOnline = !uiState.offlineOnlyMode && viewModel.isOnlineRequestsAllowed()
+    val isLoading = loadedTagList == null && canLoadTagOnline
     // Wait for remote tag response while loading so cards never swap from local fallback to remote list right before a tap
-    val matches = remember(tag, loadedTagList, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {
+    val matches = remember(tag, loadedTagList, isLoading, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {
         when {
-            loadedTagList == null -> emptyList()
-            loadedTagList.isNotEmpty() -> loadedTagList
+            isLoading -> emptyList()
+            !loadedTagList.isNullOrEmpty() -> loadedTagList
             else -> {
                 val targetLabel = formatGenreTagLabel(tag.name)
                 val reversedTerms = (
@@ -1908,6 +1910,12 @@ fun CreatorProfileScreen(
     val isFollowing = uiState.follows.contains(resolvedId)
     val creatorDramas = uiState.creatorVideos[key].orEmpty()
     val creatorPosts = uiState.creatorPosts[key].orEmpty()
+    val translationVersion by com.aurastream.app.data.HybridDramaTranslator.translationVersion.collectAsStateWithLifecycle()
+    LaunchedEffect(creatorPosts) {
+        if (creatorPosts.isNotEmpty()) {
+            viewModel.ensureCommunityPostsTranslated(creatorPosts)
+        }
+    }
     var activeTab by remember(key) { mutableIntStateOf(scrollStore.getString(tabStoreKey, "0").toIntOrNull() ?: 0) }
     val baseFollowers = if (author.followers > 0) author.followers else (120 + (resolvedId % 4800))
     val displayedFollowers = baseFollowers + if (isFollowing) 1 else 0
@@ -2179,11 +2187,11 @@ fun CreatorProfileScreen(
                                 }
                                 .padding(14.dp)
                         ) {
-                            val creatorPostTitle = remember(post.id, post.title) {
+                            val creatorPostTitle = remember(post.id, post.title, post.rawTitle, translationVersion) {
                                 formatCommunityCardTitle(post)
                             }
-                            val creatorPostDesc = remember(post.desc) {
-                                formatCommunityCardDesc(post.desc)
+                            val creatorPostDesc = remember(post.id, post.desc, post.rawDesc, translationVersion) {
+                                formatCommunityCardDesc(post.desc, post.rawDesc)
                             }
                             val creatorGalleryCount = post.galleryImages.size
                             if (post.cover.isNotBlank()) {

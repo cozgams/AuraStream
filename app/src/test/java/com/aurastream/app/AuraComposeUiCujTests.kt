@@ -845,4 +845,138 @@ class AuraComposeUiCujTests {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("2x Speed Hold & Instant 10s Seek", substring = true).assertIsDisplayed()
     }
+
+    @Test
+    fun v01320_interactiveSubtitleOverlayRendersPrecomputedActiveCueWhenActivePosIsZero() {
+        val track = com.aurastream.app.data.EpisodeSubtitleTrack(
+            videoId = 42,
+            epNum = 1,
+            detectedLanguage = "Mandarin",
+            cues = listOf(
+                com.aurastream.app.data.SubtitleCue(
+                    startMs = 5_000L,
+                    endMs = 9_000L,
+                    text = "Hello world"
+                )
+            ),
+            isGenerating = false,
+            isPartial = false
+        )
+        composeRule.setContent {
+            AuraStreamTheme(themePreference = com.aurastream.app.data.ThemePreference.LIGHT) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    com.aurastream.app.ui.components.InteractiveSubtitleOverlay(
+                        subtitleTrack = track,
+                        activePosMs = 0L,
+                        cleanViewMode = false,
+                        cinemaShadow = androidx.compose.ui.graphics.Shadow.None,
+                        ccTextScale = 1.0f,
+                        ccStyle = com.aurastream.app.data.CcStyle.STUDIO,
+                        ccPosX = 0.5f,
+                        ccPosY = 0.8f,
+                        bottomDockOffset = 48.dp,
+                        precomputedActiveCue = track.cues.first(),
+                        usePrecomputedActiveCue = true,
+                        onGestureActiveChanged = {},
+                        onCommitTransform = { _, _, _ -> },
+                        onResetTransform = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Hello world").assertIsDisplayed()
+    }
+
+    @Test
+    fun v01320_interactiveSubtitleOverlayTransitionsCuesDynamicallyWithZeroActivePos() {
+        val cue1 = com.aurastream.app.data.SubtitleCue(5_000L, 8_000L, "First spoken line")
+        val cue2 = com.aurastream.app.data.SubtitleCue(12_000L, 15_000L, "Second spoken line")
+        val track = com.aurastream.app.data.EpisodeSubtitleTrack(
+            videoId = 43,
+            epNum = 1,
+            detectedLanguage = "Mandarin",
+            cues = listOf(cue1, cue2),
+            isGenerating = false,
+            isPartial = false
+        )
+        val liveCue = mutableStateOf<com.aurastream.app.data.SubtitleCue?>(cue1)
+        composeRule.setContent {
+            AuraStreamTheme(themePreference = com.aurastream.app.data.ThemePreference.LIGHT) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    com.aurastream.app.ui.components.InteractiveSubtitleOverlay(
+                        subtitleTrack = track,
+                        activePosMs = 0L,
+                        cleanViewMode = false,
+                        cinemaShadow = androidx.compose.ui.graphics.Shadow.None,
+                        ccTextScale = 1.0f,
+                        ccStyle = com.aurastream.app.data.CcStyle.STUDIO,
+                        ccPosX = 0.5f,
+                        ccPosY = 0.8f,
+                        bottomDockOffset = 48.dp,
+                        precomputedActiveCue = liveCue.value,
+                        usePrecomputedActiveCue = true,
+                        onGestureActiveChanged = {},
+                        onCommitTransform = { _, _, _ -> },
+                        onResetTransform = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("First spoken line").assertIsDisplayed()
+
+        composeRule.runOnIdle { liveCue.value = null }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("youtube_cc_cue_text").assertCountEquals(0)
+
+        composeRule.runOnIdle { liveCue.value = cue2 }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Second spoken line").assertIsDisplayed()
+    }
+
+    @Test
+    fun v01320_forcedAdBreakOverlayRendersFullAndPipModesWithoutClickableBackdrop() {
+        val prevOverride = com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride
+        val prevOffline = com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode
+        try {
+            com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = false
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = true
+            val state = com.aurastream.app.data.ForcedAdBreakState(
+                sessionId = 99L,
+                trigger = com.aurastream.app.data.ForcedAdTrigger.EPISODE_TRANSITION,
+                smartlinkUrl = "https://example.invalid/offer",
+                totalSeconds = 5,
+                remainingSeconds = 4,
+                externalBrowserOpened = true,
+                startedAtMs = System.currentTimeMillis()
+            )
+            val pipState = mutableStateOf(false)
+            composeRule.setContent {
+                AuraStreamTheme(themePreference = com.aurastream.app.data.ThemePreference.DARK) {
+                    com.aurastream.app.ui.components.AuraForcedAdBreakOverlay(
+                        state = state,
+                        isInPipMode = pipState.value
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("aura_forced_ad_overlay").assertIsDisplayed()
+            composeRule.onNodeWithTag("forced_ad_countdown_label").assertIsDisplayed()
+            val overlayNode = composeRule.onNodeWithTag("aura_forced_ad_overlay").fetchSemanticsNode()
+            org.junit.Assert.assertFalse(
+                "Forced ad backdrop must not expose an unlabeled OnClick action to TalkBack",
+                overlayNode.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+            )
+
+            composeRule.runOnIdle { pipState.value = true }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("aura_forced_ad_pip_overlay").assertIsDisplayed()
+            composeRule.onNodeWithText("4s").assertIsDisplayed()
+            composeRule.onNodeWithText("Resuming in 4s").assertIsDisplayed()
+        } finally {
+            com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = prevOffline
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = prevOverride
+        }
+    }
 }

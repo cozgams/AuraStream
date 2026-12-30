@@ -287,10 +287,11 @@ internal fun AuraViewModel.refreshInstallPermissionStateImpl(context: Context) {
     }
     val cachedPath = currentState.downloadedApkPath ?: return
     val expectedSha256 = currentState.availableUpdate?.sha256.orEmpty()
+    val expectedVersionName = currentState.availableUpdate?.versionName.orEmpty()
     val appCtx = context.applicationContext
     viewModelScope.launch {
         val cachedFile = File(cachedPath)
-        val cachedStillValid = verifyCachedUpdateApk(appCtx, cachedFile, expectedSha256)
+        val cachedStillValid = verifyCachedUpdateApk(appCtx, cachedFile, expectedSha256, expectedVersionName)
         if (!cachedStillValid) {
             withContext(Dispatchers.IO) { runCatching { cachedFile.delete() } }
             _uiState.update { cur ->
@@ -306,11 +307,12 @@ internal fun AuraViewModel.retryInstallDownloadedApkImpl(context: Context) {
     val state = _uiState.value.appUpdateState
     val path = state.downloadedApkPath ?: return
     val expectedSha256 = state.availableUpdate?.sha256.orEmpty()
+    val expectedVersionName = state.availableUpdate?.versionName.orEmpty()
     val appCtx = context.applicationContext
     val activityRef = WeakReference(AppUpdater.findActivity(context))
     viewModelScope.launch {
         val file = File(path)
-        val valid = verifyCachedUpdateApk(appCtx, file, expectedSha256)
+        val valid = verifyCachedUpdateApk(appCtx, file, expectedSha256, expectedVersionName)
         val launchCtx: Context = activityRef.get()
             ?.takeUnless { it.isFinishing || it.isDestroyed }
             ?: appCtx
@@ -327,7 +329,7 @@ internal fun AuraViewModel.retryInstallDownloadedApkImpl(context: Context) {
 }
 
 internal fun AuraViewModel.launchVerifiedUpdateInstallerImpl(context: Context, apkFile: File) {
-    when (AppUpdater.launchApkInstaller(context, apkFile)) {
+    when (AppUpdater.launchApkInstaller(context, apkFile, alreadyVerified = true)) {
         InstallLaunchResult.LAUNCHED -> {
             _uiState.update { cur ->
                 cur.copy(appUpdateState = cur.appUpdateState.copy(needsInstallPermission = false, errorMessage = null))
@@ -589,6 +591,10 @@ internal fun AuraViewModel.probeStreamingLinesImpl() {
 }
 
 internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum: Int) {
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to probe mirrors")
+        return
+    }
     if (_uiState.value.isProbingLines) return
     viewModelScope.launch {
         _uiState.update { it.copy(isProbingLines = true) }

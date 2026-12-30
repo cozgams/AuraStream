@@ -1,5 +1,7 @@
 package com.aurastream.app.ui
 
+import com.aurastream.app.data.AesImageDecryptor
+import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.DramaCollection
 import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.HybridDramaTranslator
@@ -150,8 +152,12 @@ internal fun AuraViewModel.removeVideoFromCollectionImpl(collectionId: String, v
 internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
     if (_uiState.value.offlineOnlyMode == enabled) return
     com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = enabled
+    AuraApiClient.setOfflineOnlyMode(enabled)
+    AesImageDecryptor.setOfflinePaused(enabled)
     if (enabled) {
         cancelAllOnlineBrowseJobs()
+        systemHealthJob?.cancel()
+        systemHealthJob = null
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
         prebufferJob?.cancel()
@@ -169,6 +175,12 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         cloudLibraryJob = null
         cloudLibraryUploadJob?.cancel()
         cloudLibraryUploadJob = null
+        deferredCloudLibraryReplayJob?.cancel()
+        deferredCloudLibraryReplayJob = null
+        deferredCloudSettingsReplayJob?.cancel()
+        deferredCloudSettingsReplayJob = null
+        deferredCloudLibrary = null
+        deferredCloudSettings = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
         batchOfflineCcJob?.cancel()
@@ -224,6 +236,23 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
             state.copy(
                 offlineOnlyMode = true,
                 isCloudSyncActive = false,
+                isLoadingFeed = false,
+                isRefreshingHome = false,
+                isLoadingMoreFeed = false,
+                isLoadingChannel = false,
+                isLoadingMoreChannel = false,
+                isLoadingMoreTag = false,
+                isLoadingCreator = false,
+                isRefreshingSubScreen = false,
+                isSearching = false,
+                isLoadingMoreSearchVideos = false,
+                isLoadingMoreSearchPosts = false,
+                isLoadingMoreCommunity = false,
+                isLoadingRankings = false,
+                isLoadingShortDramas = false,
+                isLoadingAnimeDramas = false,
+                isRefreshingCatalog = false,
+                isCheckingEpisodeReminders = false,
                 activeDownloads = updatedDownloads,
                 subtitleTracks = updatedSubtitles
             )

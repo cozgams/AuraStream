@@ -103,6 +103,21 @@ object AuraApiClient {
     var isLivePlaybackActive: Boolean = false
 
     @Volatile
+    var offlineOnlyMode: Boolean = false
+        private set
+
+    fun setOfflineOnlyMode(enabled: Boolean) {
+        if (offlineOnlyMode == enabled) return
+        offlineOnlyMode = enabled
+        if (enabled) {
+            cancelAndClearInFlightRequests()
+        }
+    }
+
+    internal fun isKnownLineUrl(url: String): Boolean =
+        FIXED_LINES.any { it.url == url } || discoveredLines.any { it.url == url }
+
+    @Volatile
     var lastNetworkError: String? = null
         private set
 
@@ -113,7 +128,7 @@ object AuraApiClient {
     var baseLineUrl: String
         get() = currentBase
         set(value) {
-            setLine(value, custom = FIXED_LINES.none { it.url == value })
+            setLine(value, custom = !isKnownLineUrl(value))
         }
 
     private val memoryCache = ConcurrentHashMap<String, Pair<Long, Any>>()
@@ -255,7 +270,10 @@ object AuraApiClient {
 
     fun availableLines(): List<LineItem> {
         val merged = linkedMapOf<String, LineItem>()
-        if (isCustomLine && (currentBase.startsWith("https://") || (!strictSecurity && currentBase.startsWith("http://")))) {
+        if (isCustomLine &&
+            !isKnownLineUrl(currentBase) &&
+            (currentBase.startsWith("https://") || (!strictSecurity && currentBase.startsWith("http://")))
+        ) {
             val host = runCatching { URI(currentBase).host ?: currentBase }.getOrDefault(currentBase)
             merged[currentBase] = LineItem("Custom Line", currentBase, host, "custom")
         }
@@ -756,6 +774,7 @@ object AuraApiClient {
      * matching src-tauri/src/lines.rs mirror discovery.
      */
     suspend fun discoverMirrors(force: Boolean = false): List<LineItem> {
+        if (offlineOnlyMode) return availableLines()
         val now = monotonicMs()
         val prevDiscovery = lastMirrorDiscoveryMonoMs
         if (!force && prevDiscovery != null && (now - prevDiscovery) < 10 * 60 * 1000L && discoveredLines.isNotEmpty()) {
@@ -789,6 +808,7 @@ object AuraApiClient {
                         if (cause != null) call.cancel()
                     }
                     try {
+                        currentCoroutineContext().ensureActive()
                         call.execute().use { resp ->
                         if (resp.isSuccessful) {
                             val respBody = resp.body
@@ -829,6 +849,7 @@ object AuraApiClient {
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
                     // Continue with remaining sources
                 }
             }
@@ -856,6 +877,10 @@ object AuraApiClient {
         bodyJson: JSONObject? = null,
         preferDx150: Boolean = false
     ): Any? {
+        if (offlineOnlyMode) {
+            lastNetworkError = "Offline-Only Mode is active"
+            return null
+        }
         return withContext(Dispatchers.IO) {
             val client = buildHttpClient(7L)
             val startEpoch = lineEpoch.get()
@@ -947,7 +972,7 @@ object AuraApiClient {
                         hostCooldownUntilMs.remove(base)
                         if (base != currentBase && lineEpoch.get() == startEpoch) {
                             currentBase = base
-                            isCustomLine = FIXED_LINES.none { it.url == base }
+                            isCustomLine = !isKnownLineUrl(base)
                         }
                         lastNetworkError = null
                         return result
@@ -1842,6 +1867,17 @@ object AuraApiClient {
 
 
     suspend fun probeLine(line: LineItem): LineProbeResult {
+        if (offlineOnlyMode) {
+            return LineProbeResult(
+                url = line.url,
+                name = line.name,
+                host = line.host,
+                ok = false,
+                ms = 0L,
+                status = null,
+                error = "Offline-Only Mode is active"
+            )
+        }
         return withContext(Dispatchers.IO) {
             val started = monotonicMs()
             val client = buildHttpClient(5L)
@@ -1851,6 +1887,9 @@ object AuraApiClient {
                     if (cause != null) call.cancel()
                 }
                 return try {
+                    if (coroutineContext[kotlinx.coroutines.Job]?.isActive == false) {
+                        throw kotlinx.coroutines.CancellationException("Probe cancelled")
+                    }
                     call.execute().use { resp ->
                         val code = resp.code
                         val body = resp.peekBody(512L * 1024L).string()
@@ -1944,6 +1983,7 @@ object AuraApiClient {
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 val elapsed = (monotonicMs() - started).coerceAtLeast(1L)
                 LineProbeResult(
                     url = line.url,
@@ -1952,7 +1992,7 @@ object AuraApiClient {
                     ok = false,
                     ms = elapsed,
                     status = null,
-                    error = e.message ?: e.javaClass.simpleName
+                    error = AuraSecurityGuard.maskSecretDomains(e.message ?: e.javaClass.simpleName)
                 )
             }
         }
@@ -1969,6 +2009,24 @@ object AuraApiClient {
     }
 
     suspend fun runNetworkDiagnostics(): NetDiagReport {
+        if (offlineOnlyMode) {
+            val base = currentBase
+            return NetDiagReport(
+                verdict = "OFFLINE",
+                summary = "Offline-Only Mode is active · Network diagnostics paused",
+                advice = "Disable Offline-Only Mode to run live DNS, TCP, and API checks.",
+                baseLine = base,
+                dnsOk = false,
+                dnsMs = 0L,
+                tcpOk = false,
+                tcpMs = 0L,
+                httpStatus = 0,
+                httpMs = 0L,
+                proxyMode = proxyMode.label,
+                strictSecurity = strictSecurity,
+                rawText = "Offline-Only Mode is active · Network diagnostics paused"
+            )
+        }
         return withContext(Dispatchers.IO) {
             val base = currentBase
             val parsedUri = runCatching { URI(base) }.getOrNull()
@@ -1982,6 +2040,7 @@ object AuraApiClient {
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 false
             }
             val dnsMs = (monotonicMs() - dnsStart).coerceAtLeast(1L)
@@ -1995,6 +2054,7 @@ object AuraApiClient {
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 false
             }
             val tcpMs = (monotonicMs() - tcpStart).coerceAtLeast(1L)

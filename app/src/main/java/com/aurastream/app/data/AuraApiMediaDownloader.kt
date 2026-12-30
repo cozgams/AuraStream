@@ -491,8 +491,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         if (isRejectedTextErrorContentType(ct) ||
                             (requireExactAesKeyBytes && ct.orEmpty().lowercase(Locale.ROOT).contains("text/plain"))
                         ) {
-                            lastErr = IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
-                            return@executeCancellable null
+                            throw IllegalStateException("Unexpected ${ct.orEmpty()} response while downloading $label")
                         }
                         val body = resp.body
                         if (body != null) {

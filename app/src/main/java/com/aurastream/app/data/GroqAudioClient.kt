@@ -2,6 +2,7 @@ package com.aurastream.app.data
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -116,6 +117,7 @@ internal object GroqAudioClient {
             if (cause != null) call.cancel()
         }
         try {
+            currentCoroutineContext().ensureActive()
             call.execute().use { resp ->
                 val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -138,6 +140,9 @@ internal object GroqAudioClient {
                     latencyMs = latency
                 )
             }
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            throw t
         } finally {
             cancelHandle?.dispose()
         }
@@ -212,6 +217,7 @@ internal object GroqAudioClient {
             if (cause != null) call.cancel()
         }
         try {
+            currentCoroutineContext().ensureActive()
             call.execute().use { resp ->
                 val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty()
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -244,6 +250,9 @@ internal object GroqAudioClient {
                     latencyMs = latency
                 )
             }
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            throw t
         } finally {
             cancelHandle?.dispose()
         }

@@ -255,7 +255,6 @@ fun ProfileScreen(
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { pickedUri ->
-        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
         if (pickedUri != null) {
             onAvatarUriPicked?.invoke(pickedUri)
         }
@@ -1950,6 +1949,7 @@ fun ProfileScreen(
             currentName.ifBlank { uiState.authMode.label }
         }
 
+        val editProfileSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = {
                 if (!isSigningOut) {
@@ -1962,6 +1962,7 @@ fun ProfileScreen(
                     showAccountSheet = false
                 }
             },
+            sheetState = editProfileSheetState,
             containerColor = auraColors.surface1,
             contentColor = auraColors.textPrimary,
             shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),

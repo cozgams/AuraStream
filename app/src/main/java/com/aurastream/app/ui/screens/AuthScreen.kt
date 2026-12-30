@@ -1105,7 +1105,13 @@ fun AuthScreen(
                         }
                         scope.launch {
                             savedAccounts = withContext(Dispatchers.IO) {
-                                accountStore.removeSavedEmailAccount(targetEmail)
+                                val removed = accountStore.removeSavedEmailAccount(targetEmail)
+                                if (removed) {
+                                    com.aurastream.app.data.AuraRepository.deleteAccountVault(
+                                        context,
+                                        LocalAccountStore.computeEmailAccountKey(targetEmail)
+                                    )
+                                }
                                 accountStore.listSavedEmailAccounts()
                             }
                         }

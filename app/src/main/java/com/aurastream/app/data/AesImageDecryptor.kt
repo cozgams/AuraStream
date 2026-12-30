@@ -15,6 +15,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,25 +91,36 @@ object AesImageDecryptor {
     val retrySignal: StateFlow<Int> = _retrySignal.asStateFlow()
 
     @Volatile
-    private var cachedProxySignature: String = ""
+    private var offlinePaused: Boolean = false
 
     @Volatile
-    private var sharedCoverClient: okhttp3.OkHttpClient? = null
+    private var cachedCoverClient: Pair<String, okhttp3.OkHttpClient>? = null
+
+    fun setOfflinePaused(paused: Boolean) {
+        if (offlinePaused == paused) return
+        offlinePaused = paused
+        if (paused) {
+            inFlight.values.toList().forEach { it.cancel() }
+            inFlight.clear()
+            inFlightDownloads.values.toList().forEach { it.cancel() }
+            inFlightDownloads.clear()
+            runCatching { cachedCoverClient?.second?.dispatcher?.cancelAll() }
+        }
+    }
 
     private fun getSharedCoverClient(): okhttp3.OkHttpClient {
         val signature = "${AuraApiClient.proxyMode.name}|${AuraApiClient.customProxyUrl}|${AuraApiClient.wifiTurboMode}"
-        val existing = sharedCoverClient
-        if (existing != null && cachedProxySignature == signature) return existing
+        val existing = cachedCoverClient
+        if (existing != null && existing.first == signature) return existing.second
         var retiredClient: okhttp3.OkHttpClient? = null
         val activeClient = synchronized(this) {
-            val recheck = sharedCoverClient
-            if (recheck != null && cachedProxySignature == signature) {
-                recheck
+            val recheck = cachedCoverClient
+            if (recheck != null && recheck.first == signature) {
+                recheck.second
             } else {
-                retiredClient = recheck
+                retiredClient = recheck?.second
                 AuraApiClient.createCoverHttpClient().also {
-                    sharedCoverClient = it
-                    cachedProxySignature = signature
+                    cachedCoverClient = signature to it
                 }
             }
         }
@@ -485,6 +497,9 @@ object AesImageDecryptor {
 
                     // 2. Coalesced network fetch + decryption shared across sm/lg buckets so the same cover URL
                     // is never downloaded twice concurrently.
+                    if (offlinePaused || AuraApiClient.offlineOnlyMode) {
+                        return@async null
+                    }
                     val plainOrRawBytes = fetchAndDecryptBytesCoalesced(
                         resolved = resolved,
                         refererBase = refererBase,
@@ -566,8 +581,12 @@ object AesImageDecryptor {
                             runCatching { cacheFileFor(resolved)?.delete() }
                         }
                     }
-                    val rawBytes = networkFetchSemaphore.withPermit {
-                        downloadWithFallback(resolved, refererBase)
+                    val rawBytes = if (offlinePaused || AuraApiClient.offlineOnlyMode) {
+                        return@async null
+                    } else {
+                        networkFetchSemaphore.withPermit {
+                            downloadWithFallback(resolved, refererBase)
+                        }
                     } ?: return@async null
                     val decrypted = decryptCoverBytes(rawBytes)
                     val bytesToUse = if (isStandardImageHeader(decrypted)) decrypted else rawBytes
@@ -610,7 +629,7 @@ object AesImageDecryptor {
         requestedMaxDimPx: Int = 360,
         refererBase: String = AuraApiClient.currentBase
     ) {
-        if (urls.isEmpty()) return
+        if (urls.isEmpty() || offlinePaused || AuraApiClient.offlineOnlyMode) return
         val budget = DeviceMemoryProfile.current()
         val limit = if (budget.isLowRamDevice) 4 else 8
         val targets = urls
@@ -657,6 +676,7 @@ object AesImageDecryptor {
         val candidateUrls = buildCandidateCoverUrls(resolvedUrl)
         val refHost = runCatching { URI(refererBase).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull().orEmpty()
         for (targetUrl in candidateUrls) {
+            currentCoroutineContext().ensureActive()
             val targetParsed = runCatching { URI(targetUrl) }.getOrNull()
             val targetHost = targetParsed?.host?.lowercase(Locale.ROOT)?.removePrefix("www.").orEmpty()
             val targetOrigin = if (targetParsed?.scheme != null && targetParsed.host != null) {
@@ -771,6 +791,7 @@ object AesImageDecryptor {
             }
         }
         return try {
+            currentCoroutineContext().ensureActive()
             call.execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body ?: return null
@@ -803,6 +824,7 @@ object AesImageDecryptor {
             call.cancel()
             throw ce
         } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             null
         } finally {
             cancelHandle?.dispose()

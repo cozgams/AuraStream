@@ -846,15 +846,34 @@ object GeminiApiKeyPool {
             )
         }
 
-        val testedResults = coroutineScope {
-            val sem = Semaphore(4)
-            addRes.addedIds.map { id ->
-                async {
-                    sem.withPermit {
-                        id to testSingleKey(id)
+        val startEpoch = accountEpoch.get()
+        val testedResults = try {
+            coroutineScope {
+                val sem = Semaphore(4)
+                addRes.addedIds.map { id ->
+                    async {
+                        sem.withPermit {
+                            id to testSingleKey(id)
+                        }
+                    }
+                }.awaitAll()
+            }
+        } catch (ce: CancellationException) {
+            if (rejectDeadKeys) {
+                synchronized(stateLock) {
+                    if (accountEpoch.get() == startEpoch) {
+                        val removeSet = addRes.addedIds.toSet()
+                        cachedRecords = cachedRecords.filterNot { it.id in removeSet }
+                        addRes.addedIds.forEach {
+                            runtimeHealth.remove(it)
+                            clearKeyModelCooldowns(it)
+                        }
+                        persistToDiskLocked(context)
+                        publishSnapshotLocked()
                     }
                 }
-            }.awaitAll()
+            }
+            throw ce
         }
 
         var liveCount = 0
@@ -2219,6 +2238,7 @@ object GeminiApiKeyPool {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
+                    currentCoroutineContext().ensureActive()
                     RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
                 }
 
@@ -2279,6 +2299,7 @@ object GeminiApiKeyPool {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
+                    currentCoroutineContext().ensureActive()
                     RestCallResult(0, "", redactSecrets(t.message ?: t.javaClass.simpleName), System.currentTimeMillis() - startMs, t)
                 }
                 lastResult = res
@@ -2400,9 +2421,9 @@ object GeminiApiKeyPool {
             completedNormally = true
         } finally {
             val batchToComplete = synchronized(stateLock) {
-                testingAllInProgress = false
                 val done = ownedBatch
                 if (inFlightTestAllDeferred === done) {
+                    testingAllInProgress = false
                     inFlightTestAllDeferred = null
                 }
                 publishSnapshotLocked()

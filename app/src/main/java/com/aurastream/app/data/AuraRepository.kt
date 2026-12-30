@@ -412,9 +412,10 @@ class AuraRepository internal constructor(
                     if (api.wifiTurboMode != parsed.wifiTurboMode) {
                         api.setWifiTurboEnabled(parsed.wifiTurboMode)
                     }
+                    val decodedProxy = AuraSecurityGuard.decodeSecretTokenFromStorage(parsed.customProxyUrl).trim()
                     val loadedProxyMode = runCatching { ProxyMode.valueOf(parsed.proxyMode) }.getOrDefault(ProxyMode.SYSTEM)
-                    if (api.proxyMode != loadedProxyMode || api.customProxyUrl != parsed.customProxyUrl.trim()) {
-                        api.setProxyConfig(loadedProxyMode, parsed.customProxyUrl)
+                    if (api.proxyMode != loadedProxyMode || api.customProxyUrl != decodedProxy) {
+                        api.setProxyConfig(loadedProxyMode, decodedProxy)
                     }
                     if (api.currentBase != targetBase) {
                         api.baseLineUrl = targetBase
@@ -434,20 +435,25 @@ class AuraRepository internal constructor(
                 } else {
                     parsed.themePreference
                 }
+                val decodedProxyForState = AuraSecurityGuard.decodeSecretTokenFromStorage(parsed.customProxyUrl).trim()
                 val cleaned = parsed.copy(
                     offlineEpisodes = validOffline,
                     themePreference = effectiveTheme,
-                    customBaseLineUrl = targetBase
+                    customBaseLineUrl = targetBase,
+                    customProxyUrl = decodedProxyForState
                 )
                 val offlinePruned = validOffline.size != parsed.offlineEpisodes.size
                 if (shouldMigrateLight) {
                     prefs.edit { putBoolean(lightMigratedKey, true) }
                 }
+                val proxyNeedsObfuscation = parsed.customProxyUrl.isNotBlank() &&
+                    !parsed.customProxyUrl.startsWith("obf1:")
                 val needsPersist = shouldMigrateLight ||
                     recoveredFromBackup ||
                     migratingLegacy ||
                     offlinePruned ||
-                    targetBase != decodedBase
+                    targetBase != decodedBase ||
+                    proxyNeedsObfuscation
                 if (needsPersist) {
                     saveVaultState(cleaned)
                 }
@@ -468,7 +474,8 @@ class AuraRepository internal constructor(
     fun saveVaultState(state: PersistedVaultState, commitNow: Boolean = false) {
         runCatching {
             val storageSafeState = state.copy(
-                customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl)
+                customBaseLineUrl = AuraSecurityGuard.encodeNodeAliasForStorage(state.customBaseLineUrl),
+                customProxyUrl = AuraSecurityGuard.encodeSecretTokenForStorage(state.customProxyUrl)
             )
             val encoded = json.encodeToString(storageSafeState)
             synchronized(vaultProcessLock) {
@@ -677,6 +684,67 @@ class AuraRepository internal constructor(
 
     companion object {
         private val vaultProcessLock = Any()
+        private val deleteVaultJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        fun deleteAccountVault(context: Context, accountKey: String) {
+            if (accountKey.isBlank() || accountKey == "default") return
+            val appCtx = context.applicationContext
+            synchronized(vaultProcessLock) {
+                val prefs = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+                val targetKey = "vault_json_v3_$accountKey"
+                val backupKey = "${targetKey}_backup"
+                val migratedKey = "light_theme_migrated_v4_$targetKey"
+                val removedKeys = LinkedHashSet<String>()
+                val removedVideoIds = LinkedHashSet<Int>()
+                listOfNotNull(
+                    prefs.getString(targetKey, null),
+                    prefs.getString(backupKey, null)
+                ).forEach { raw ->
+                    val parsed = runCatching {
+                        deleteVaultJson.decodeFromString<PersistedVaultState>(raw)
+                    }.getOrNull() ?: return@forEach
+                    parsed.offlineEpisodes.forEach { ep ->
+                        removedKeys.add("${ep.videoId}:${ep.epNum}")
+                        removedVideoIds.add(ep.videoId)
+                    }
+                    parsed.pendingDownloads.forEach { task ->
+                        removedKeys.add("${task.videoId}:${task.epNum}")
+                        removedVideoIds.add(task.videoId)
+                    }
+                }
+                prefs.edit()
+                    .remove(targetKey)
+                    .remove(backupKey)
+                    .remove(migratedKey)
+                    .commit()
+                if (removedKeys.isNotEmpty()) {
+                    val tempRepo = AuraRepository(appCtx)
+                    val stillReferenced = tempRepo.collectOfflineAndPendingKeysAcrossAllAccounts(
+                        excludeCurrentAccount = false
+                    )
+                    val mediaRoot = tempRepo.offlineMediaDir()
+                    removedKeys.forEach { key ->
+                        if (key !in stillReferenced) {
+                            val parts = key.split(":")
+                            val vid = parts.getOrNull(0)?.toIntOrNull()
+                            val ep = parts.getOrNull(1)?.toIntOrNull()
+                            if (vid != null && ep != null) {
+                                runCatching { File(mediaRoot, "${vid}_ep$ep").deleteRecursively() }
+                            }
+                        }
+                    }
+                    removedVideoIds.forEach { vid ->
+                        val prefix = "$vid:"
+                        if (stillReferenced.none { it.startsWith(prefix) }) {
+                            runCatching { OfflineMediaPipeline.deleteSeriesCover(mediaRoot, vid) }
+                        }
+                    }
+                }
+            }
+        }
         const val MIN_FREE_STORAGE_RESERVE_BYTES: Long = 50L * 1024L * 1024L // 50 MB safety reserve
         const val DEFAULT_HEVC_EPISODE_BYTES: Long = 14L * 1024L * 1024L // ~14 MB per short drama episode (H.265)
         const val DEFAULT_STANDARD_EPISODE_BYTES: Long = 24L * 1024L * 1024L // ~24 MB per short drama episode (H.264)

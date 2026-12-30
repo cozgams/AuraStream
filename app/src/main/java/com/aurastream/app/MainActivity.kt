@@ -69,18 +69,21 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -360,6 +363,11 @@ fun AuraStreamRoot() {
     val accountStore = remember(context) { LocalAccountStore(context) }
     val rootScope = rememberCoroutineScope()
     var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
+    val appLockManager = remember(context) { AppLockManager(context) }
+    val isAppLockedState = rememberSaveable {
+        mutableStateOf(localSession != null && appLockManager.shouldLockOnLaunch())
+    }
+    val lockSessionNonceState = remember { mutableIntStateOf(if (isAppLockedState.value) 1 else 0) }
     var suppressAutoSignIn by rememberSaveable { mutableStateOf(false) }
     var isGoogleAuthInFlight by remember { mutableStateOf(false) }
     var isSignOutInFlight by remember { mutableStateOf(false) }
@@ -470,6 +478,9 @@ fun AuraStreamRoot() {
                 AuraStreamApp(
                     viewModel = vm,
                     isGoogleSignInActive = isGoogleAuthInFlight,
+                    sharedAppLockManager = appLockManager,
+                    isAppLockedState = isAppLockedState,
+                    lockSessionNonceState = lockSessionNonceState,
                     onConnectGoogleAccount = {
                         if (isGoogleAuthInFlight || isSignOutInFlight) return@AuraStreamApp
                         isGoogleAuthInFlight = true
@@ -532,10 +543,12 @@ fun AuraStreamRoot() {
                         rootScope.launch {
                             try {
                                 withContext(NonCancellable) {
+                                    vm.awaitSignOutCloudFlush(2_500L)
                                     GoogleCredentialAuthHelper.signOutGoogleSafely(context)
                                 }
                                 accountStore.clearActiveSession()
                                 sessionHolder.clearStore()
+                                isAppLockedState.value = false
                                 localSession = null
                             } finally {
                                 isSignOutInFlight = false
@@ -596,6 +609,9 @@ fun AuraStreamRoot() {
 fun AuraStreamApp(
     viewModel: AuraViewModel,
     isGoogleSignInActive: Boolean = false,
+    sharedAppLockManager: AppLockManager? = null,
+    isAppLockedState: MutableState<Boolean>? = null,
+    lockSessionNonceState: MutableIntState? = null,
     onConnectGoogleAccount: () -> Unit = {},
     onSignOutSession: () -> Unit = {}
 ) {
@@ -617,9 +633,15 @@ fun AuraStreamApp(
     }
 
     val hostActivity = remember(context) { AppUpdater.findActivity(context) as? MainActivity }
-    val appLockManager = remember(context) { AppLockManager(context) }
-    var isAppLocked by rememberSaveable { mutableStateOf(appLockManager.shouldLockOnLaunch()) }
-    var lockSessionNonce by remember { mutableIntStateOf(if (isAppLocked) 1 else 0) }
+    val appLockManager = sharedAppLockManager ?: remember(context) { AppLockManager(context) }
+    val fallbackAppLockedState = rememberSaveable {
+        mutableStateOf(if (isAppLockedState == null) appLockManager.shouldLockOnLaunch() else false)
+    }
+    val fallbackLockNonceState = remember {
+        mutableIntStateOf(if (fallbackAppLockedState.value) 1 else 0)
+    }
+    var isAppLocked by (isAppLockedState ?: fallbackAppLockedState)
+    var lockSessionNonce by (lockSessionNonceState ?: fallbackLockNonceState)
     var isExternalAuthActive by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
@@ -642,10 +664,11 @@ fun AuraStreamApp(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     AuraAdsManager.setPipModeState(false)
-                    // Always persist background timestamp once off-screen (unless floating in PiP).
+                    // Always persist background timestamp once off-screen (unless rotating/config change).
+                    // Visible PiP never dispatches ON_STOP; ON_STOP in PiP means dismissal or screen-off.
                     // External ad/auth/key-setup grace windows are evaluated in ON_START instead so
                     // process death during an external flow can never bypass App Lock.
-                    if (!pipActiveNow) {
+                    if (hostActivity?.isChangingConfigurations != true) {
                         appLockManager.onAppBackgrounded()
                     }
                     if (!latestIsExternalAuthActive && !AuraAdsManager.isExternalAdLaunchActive && !ExternalKeySetupTracker.isFlowActive()) {
@@ -872,7 +895,30 @@ fun AuraStreamApp(
                 else -> null
             }
 
-            Row(modifier = Modifier.fillMaxSize()) {
+            val isCoveredByForcedAd = activeForcedAd != null && !isAppLocked
+            val focusManager = LocalFocusManager.current
+            LaunchedEffect(isCoveredByForcedAd) {
+                if (isCoveredByForcedAd) {
+                    focusManager.clearFocus(force = true)
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isCoveredByForcedAd) {
+                            Modifier
+                                .clearAndSetSemantics { }
+                                .focusProperties {
+                                    canFocus = false
+                                    onEnter = { cancelFocusChange() }
+                                }
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
                 // Wide-Screen Sidebar for tablet/foldable layouts
                 if (isWideScreen && !isVideoSceneHidden && !isInPipMode) {
                     AuraWideSidebar(

@@ -99,7 +99,7 @@ object AuraSecurityGuard {
      * detailed cache bucket counters, and network link telemetry are hidden from the UI.
      */
     val isPublicRestrictedUi: Boolean
-        get() = AuraAdsManager.isAdsEnabled
+        get() = AuraAdsManager.isPublicEdition
 
     val isIntegrityVerified: Boolean
         get() = integrityVerified

@@ -510,7 +510,9 @@ fun InteractiveSubtitleOverlay(
                         ccStyle = ccStyle,
                         ccBgOpacity = ccBgOpacity,
                         maxWidthOverride = adaptiveMaxWidth,
-                        overrideCaptionText = if (isTransforming) effectiveCaptionText else null
+                        overrideCaptionText = if (isTransforming) effectiveCaptionText else null,
+                        precomputedActiveCue = activeCue,
+                        usePrecomputedActiveCue = usePrecomputedActiveCue
                     )
                 }
             }
@@ -559,11 +561,17 @@ fun YouTubeStyleSubtitleOverlay(
     ccBgOpacity: Float = 0.80f,
     maxWidthOverride: Dp? = null,
     overrideCaptionText: String? = null,
+    precomputedActiveCue: com.aurastream.app.data.SubtitleCue? = null,
+    usePrecomputedActiveCue: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val auraColors = LocalAuraColors.current
-    val activeCue = remember(subtitleTrack.cues, activePosMs) {
-        VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
+    val activeCue = if (usePrecomputedActiveCue) {
+        precomputedActiveCue
+    } else {
+        remember(subtitleTrack.cues, activePosMs) {
+            VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, activePosMs)
+        }
     }
 
     val captionText: String? = when {

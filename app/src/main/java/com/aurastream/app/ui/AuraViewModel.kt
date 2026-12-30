@@ -89,6 +89,7 @@ class AuraViewModel(
     private var communityRefreshJob: Job? = null
     private var communityLoadMoreJob: Job? = null
     internal var rankingJob: Job? = null
+    internal var systemHealthJob: Job? = null
     private var homeFeedJob: Job? = null
     private var homeLoadMoreJob: Job? = null
     internal var appUpdateCheckJob: Job? = null
@@ -123,6 +124,9 @@ class AuraViewModel(
     internal var cloudSettingsUploadJob: Job? = null
     internal var cloudLibraryJob: Job? = null
     internal var cloudLibraryUploadJob: Job? = null
+    internal var deferredCloudLibraryReplayJob: Job? = null
+    internal var deferredCloudSettingsReplayJob: Job? = null
+    internal var pendingSignOutCloudFlushJob: Job? = null
     @Volatile
     internal var lastLocalSettingsEditMs: Long = 0L
     @Volatile
@@ -154,6 +158,8 @@ class AuraViewModel(
         HybridDramaTranslator.setOfflinePaused(vault.offlineOnlyMode)
         com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(vault.offlineOnlyMode)
         com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = vault.offlineOnlyMode
+        AuraApiClient.setOfflineOnlyMode(vault.offlineOnlyMode)
+        AesImageDecryptor.setOfflinePaused(vault.offlineOnlyMode)
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
@@ -943,8 +949,14 @@ class AuraViewModel(
         }
     }
 
+    suspend fun awaitSignOutCloudFlush(timeoutMs: Long = 2_500L) {
+        val job = pendingSignOutCloudFlushJob ?: return
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { job.join() }
+        if (pendingSignOutCloudFlushJob === job) pendingSignOutCloudFlushJob = null
+    }
+
     fun prepareForSignOut() {
-        flushPendingCloudUploadsForSignOutImpl()
+        pendingSignOutCloudFlushJob = flushPendingCloudUploadsForSignOutImpl()
         isSigningOutForClear = true
         BackgroundDownloadRunner.stopAll(repository.appContext)
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
@@ -960,6 +972,12 @@ class AuraViewModel(
         cloudLibraryJob = null
         cloudLibraryUploadJob?.cancel()
         cloudLibraryUploadJob = null
+        deferredCloudLibraryReplayJob?.cancel()
+        deferredCloudLibraryReplayJob = null
+        deferredCloudSettingsReplayJob?.cancel()
+        deferredCloudSettingsReplayJob = null
+        deferredCloudLibrary = null
+        deferredCloudSettings = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
         downloadWatchdogJob?.cancel()
@@ -1011,9 +1029,13 @@ class AuraViewModel(
         appUpdateDownloadJob = null
         episodeReminderCheckJob?.cancel()
         episodeReminderCheckJob = null
+        systemHealthJob?.cancel()
+        systemHealthJob = null
         HybridDramaTranslator.setOfflinePaused(false)
         com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(false)
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
+        AuraApiClient.setOfflineOnlyMode(false)
+        AesImageDecryptor.setOfflinePaused(false)
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
         activeFirebaseUid = null
@@ -1022,6 +1044,7 @@ class AuraViewModel(
         runCatching { WifiTurboController.release() }
         hasActiveOrQueuedDownloads.set(false)
         runCatching { repository.syncDownloadNotification(emptyMap()) }
+        runCatching { com.aurastream.app.data.EpisodeReleaseNotifier.cancel(repository.appContext) }
         _uiState.update { it.copy(isCloudSyncActive = false) }
         runCatching { repository.saveVaultState(buildPersistedState(), commitNow = true) }
     }
@@ -1051,6 +1074,12 @@ class AuraViewModel(
         cloudLibraryJob = null
         cloudLibraryUploadJob?.cancel()
         cloudLibraryUploadJob = null
+        deferredCloudLibraryReplayJob?.cancel()
+        deferredCloudLibraryReplayJob = null
+        deferredCloudSettingsReplayJob?.cancel()
+        deferredCloudSettingsReplayJob = null
+        deferredCloudLibrary = null
+        deferredCloudSettings = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
@@ -1163,6 +1192,8 @@ class AuraViewModel(
         subtitleJobUrls.clear()
         networkObserverJob?.cancel()
         episodeReminderCheckJob?.cancel()
+        systemHealthJob?.cancel()
+        systemHealthJob = null
     }
 
     private fun buildPersistedState(): PersistedVaultState {
@@ -2804,7 +2835,7 @@ class AuraViewModel(
                 _uiState.update { it.copy(playErrorByKey = it.playErrorByKey - playKey) }
             }
             lateinit var launchedJob: Job
-            launchedJob = viewModelScope.launch {
+            launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     var thrownErr: String? = null
                     var playInfo: PlayInfo? = try {
@@ -2850,6 +2881,7 @@ class AuraViewModel(
                 }
             }
             playFetchJobs[playKey] = launchedJob
+            launchedJob.start()
         }
 
         // 2. Detail metadata loads concurrently to enrich drama cards, episodes, and cached offline metadata
@@ -3792,17 +3824,25 @@ class AuraViewModel(
         video: VideoCard,
         epNum: Int,
         qualityOverride: DownloadQuality? = null,
-        silentQueue: Boolean = false
+        silentQueue: Boolean = false,
+        resumeQueue: Boolean = !silentQueue
     ) {
-        enqueueEpisodeDownload(video = video, epNum = epNum, qualityOverride = qualityOverride, silentQueue = silentQueue)
+        enqueueEpisodeDownload(
+            video = video,
+            epNum = epNum,
+            qualityOverride = qualityOverride,
+            silentQueue = silentQueue,
+            resumeQueue = resumeQueue
+        )
     }
 
     internal fun enqueueEpisodeDownload(
         video: VideoCard,
         epNum: Int,
         qualityOverride: DownloadQuality? = null,
-        silentQueue: Boolean = false
-    ): Boolean = enqueueEpisodeDownloadImpl(video, epNum, qualityOverride, silentQueue)
+        silentQueue: Boolean = false,
+        resumeQueue: Boolean = !silentQueue
+    ): Boolean = enqueueEpisodeDownloadImpl(video, epNum, qualityOverride, silentQueue, resumeQueue)
 
     internal fun canUseDownloadNetwork(): Boolean = canUseDownloadNetworkImpl()
 

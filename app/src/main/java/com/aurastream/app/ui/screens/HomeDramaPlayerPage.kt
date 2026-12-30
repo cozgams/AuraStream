@@ -1046,10 +1046,16 @@ internal fun DramaPlayerPage(
 
     val boundVideo = video
     val boundEpNum = epNum
+    val latestEpNum by rememberUpdatedState(epNum)
     val latestHadManualSeek by rememberUpdatedState(lastManualSeekRealtimeMs > 0L)
     DisposableEffect(boundVideo.id, boundEpNum, isActivePage) {
         onDispose {
-            if (isActivePage && timelineState.durationSec > 0 && (timelineState.positionSec > 1 || latestHadManualSeek)) {
+            if (isActivePage &&
+                latestEpNum == boundEpNum &&
+                (isOfflineOnlyFeed || viewModel.getActiveEpisode(boundVideo.id) == boundEpNum) &&
+                timelineState.durationSec > 0 &&
+                (timelineState.positionSec > 1 || latestHadManualSeek)
+            ) {
                 viewModel.recordWatchProgress(
                     video = boundVideo,
                     epNum = boundEpNum,
@@ -1164,7 +1170,6 @@ internal fun DramaPlayerPage(
     }
 
     val latestVideoId by rememberUpdatedState(video.id)
-    val latestEpNum by rememberUpdatedState(epNum)
     val latestOfflineEpisodeMissing by rememberUpdatedState(offlineEpisodeMissing)
     val latestStreamExhausted by rememberUpdatedState(streamExhausted)
     val latestIsPlaying by rememberUpdatedState(isPlaying)

@@ -1977,8 +1977,10 @@ fun DownloadsStudioScreen(
             folderEps.filter { selectedEpNums.contains(it.epNum) }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
         }
         if (folderEps.isNotEmpty()) {
+            val manageEpisodesSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
                 onDismissRequest = { manageEpisodesVideoId = null },
+                sheetState = manageEpisodesSheetState,
                 containerColor = auraColors.surface1,
                 contentColor = auraColors.textPrimary,
                 shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
@@ -2274,8 +2276,10 @@ fun DownloadsStudioScreen(
     // Phone-First Manage Storage Bottom Sheet
     if (showManageSheet) {
         val freeBytes = storageStats?.freeBytes ?: 0L
+        val manageStorageSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showManageSheet = false },
+            sheetState = manageStorageSheetState,
             containerColor = auraColors.surface1,
             contentColor = auraColors.textPrimary,
             shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),

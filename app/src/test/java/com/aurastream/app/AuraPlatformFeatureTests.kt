@@ -314,8 +314,8 @@ class AuraPlatformFeatureTests {
                 accountDisplayName = "Tester"
             )
             vmStore.put("test_vm", vm)
-            for (attempt in 0 until 20) {
-                if (!orphanDir.exists()) break
+            for (attempt in 0 until 40) {
+                if (!orphanDir.exists() && vm.uiState.value.offlineEpisodes.size == 2) break
                 delay(50)
             }
 

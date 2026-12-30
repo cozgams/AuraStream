@@ -928,8 +928,10 @@ internal fun CommentsBottomSheet(
         if (onDraftChange != null) onDraftChange(next) else internalDraft = next
     }
 
+    val commentsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = commentsSheetState,
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
@@ -2092,7 +2094,6 @@ internal fun MoreControlsSheet(
                     val subtitleImportLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri ->
-                        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                         if (uri != null) {
                             viewModel.importSubtitleFile(video.id, epNum, uri)
                         }

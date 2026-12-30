@@ -55,10 +55,24 @@ object BuiltInSubtitleDetector {
         """^(?:ep|episode|part|season|ch|chapter)\s*\d+(?:\s*/\s*\d+)?$""",
         RegexOption.IGNORE_CASE
     )
-    private val WATERMARK_NOISE_TOKENS = setOf(
-        "huangguo", "huangguoac", "watermark", "copyright", "official",
-        "subscribe", "telegram", "discord", "domain", "backup", "permanent"
-    )
+    private val WATERMARK_NOISE_TOKENS: Set<String> by lazy {
+        val stem = AuraSecurityGuard.resolveUpstreamHost1()
+            .lowercase(Locale.US)
+            .substringBefore('.')
+        buildSet {
+            if (stem.isNotEmpty()) {
+                add(stem)
+                val root = stem.removeSuffix("ac")
+                if (root.isNotEmpty() && root != stem) add(root)
+            }
+            addAll(
+                listOf(
+                    "watermark", "copyright", "official",
+                    "subscribe", "telegram", "discord", "domain", "backup", "permanent"
+                )
+            )
+        }
+    }
     private val ASCII_WORD_REGEX = Regex("""[A-Za-z][A-Za-z']*""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val NON_ALNUM_REGEX = Regex("""[^a-z0-9 ]+""")
@@ -387,6 +401,7 @@ object BuiltInSubtitleDetector {
      * English subtitle lines that pass horizontal-center and anti-watermark filters.
      */
     suspend fun recognizeSubtitleLinesFromCrop(croppedBitmap: Bitmap): List<String> {
+        currentCoroutineContext().ensureActive()
         if (croppedBitmap.isRecycled) return emptyList()
         val recognizer = getOrCreateRecognizer() ?: return emptyList()
         val cropW = croppedBitmap.width
@@ -402,30 +417,35 @@ object BuiltInSubtitleDetector {
             return emptyList()
         }
         return suspendCancellableCoroutine { cont ->
-            recognizer.process(inputImage)
-                .addOnSuccessListener { visionText ->
-                    val matched = ArrayList<String>(4)
-                    for (block in visionText.textBlocks) {
-                        for (line in block.lines) {
-                            val box = line.boundingBox
-                            val centerX = if (box != null) box.exactCenterX() else cropW * 0.5f
-                            val text = line.text
-                            if (isLikelyEnglishSubtitleLine(text, cropW, centerX)) {
-                                matched.add(text)
+            try {
+                recognizer.process(inputImage)
+                    .addOnSuccessListener { visionText ->
+                        val matched = ArrayList<String>(4)
+                        for (block in visionText.textBlocks) {
+                            for (line in block.lines) {
+                                val box = line.boundingBox
+                                val centerX = if (box != null) box.exactCenterX() else cropW * 0.5f
+                                val text = line.text
+                                if (isLikelyEnglishSubtitleLine(text, cropW, centerX)) {
+                                    matched.add(text)
+                                }
                             }
                         }
+                        if (cont.isActive) cont.resume(matched)
                     }
-                    if (cont.isActive) cont.resume(matched)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-                .addOnCanceledListener {
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-                .addOnCompleteListener {
-                    if (!ownedBitmap.isRecycled) ownedBitmap.recycle()
-                }
+                    .addOnFailureListener {
+                        if (cont.isActive) cont.resume(emptyList())
+                    }
+                    .addOnCanceledListener {
+                        if (cont.isActive) cont.resume(emptyList())
+                    }
+                    .addOnCompleteListener {
+                        if (!ownedBitmap.isRecycled) ownedBitmap.recycle()
+                    }
+            } catch (_: Throwable) {
+                if (!ownedBitmap.isRecycled) ownedBitmap.recycle()
+                if (cont.isActive) cont.resume(emptyList())
+            }
         }
     }
 
@@ -473,6 +493,9 @@ object BuiltInSubtitleDetector {
             lowerUrl.startsWith("/") -> cleanUrl
             offlineMp4File != null -> offlineMp4File.absolutePath
             else -> null
+        }
+        if (localPath.isNullOrBlank() && AuraApiClient.offlineOnlyMode) {
+            return@withContext null
         }
 
         val retriever = MediaMetadataRetriever()

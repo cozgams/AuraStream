@@ -475,6 +475,7 @@ object BackgroundDownloadRunner {
     ): Job = runnerScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
         val selfJob = kotlinx.coroutines.currentCoroutineContext()[Job]
         val workerEpoch = runnerEpoch.get()
+        val workerAccountKey = repo.activeAccountKey
         val key = item.key
         val chosenQuality = qualityByKey[key] ?: defaultQuality
         val qualityLabel = when (chosenQuality) {
@@ -675,16 +676,26 @@ object BackgroundDownloadRunner {
                 downloadedAt = System.currentTimeMillis(),
                 hasOfflineSubtitles = hasInstantCachedCc
             )
-            val completionAccountKey = activeAccountKey
-            synchronized(stateLock) {
+            val completionAccountKey = workerAccountKey
+            val stillSameEpochOnComplete = synchronized(stateLock) {
                 pendingCompletedByAccount.getOrPut(completionAccountKey) { mutableListOf() }.add(completed)
-                activeItems.remove(key)
-                qualityByKey.remove(key)
-                cachedPlayInfoByKey.remove(key)
-                if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+                val sameEpoch = runnerEpoch.get() == workerEpoch
+                if (sameEpoch) {
+                    activeItems.remove(key)
+                    qualityByKey.remove(key)
+                    cachedPlayInfoByKey.remove(key)
+                    if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+                }
+                sameEpoch
             }
             try {
-                persistQueueStateBlocking(completedEpisode = completed)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    persistQueueStateBlocking(
+                        completedEpisode = completed,
+                        targetAccountKey = workerAccountKey,
+                        expectedEpoch = workerEpoch
+                    )
+                }
             } finally {
                 synchronized(stateLock) {
                     val list = pendingCompletedByAccount[completionAccountKey]
@@ -707,14 +718,16 @@ object BackgroundDownloadRunner {
             val allowAi = allowCovers && (!effectiveWifiOnly || repo.isOnWifi())
             OfflineMediaPipeline.enqueuePostDownload(
                 context = ctx,
-                accountKey = activeAccountKey,
+                accountKey = workerAccountKey,
                 offlineMediaRoot = repo.offlineMediaDir(),
                 episode = completed,
                 offlineEpisodeDir = targetDir,
                 allowAiGeneration = allowAi,
                 allowNetworkForCovers = allowCovers
             )
-            syncNotification(force = true)
+            if (stillSameEpochOnComplete && runnerEpoch.get() == workerEpoch) {
+                syncNotification(force = true)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: AuraApiClient.DownloadSlotYieldedException) {
@@ -729,58 +742,93 @@ object BackgroundDownloadRunner {
             if (AuraRepository.isStorageFullException(e)) {
                 val free = (e as? StorageFullException)?.freeBytes ?: repo.availableStorageBytes()
                 val freeText = AuraApiClient.formatBytes(free)
-                val otherJobs: List<Job>
-                synchronized(stateLock) {
-                    queuePaused = true
-                    otherJobs = workerJobs.filterKeys { it != key }.values.toList()
-                    workerJobs.clear()
-                    activeItems.keys.toList().forEach { k ->
-                        activeItems[k]?.let { cur ->
-                            activeItems[k] = cur.copy(
-                                paused = true,
-                                isActivelyDownloading = false,
-                                speedBytesPerSec = 0L,
-                                waitingReason = null,
-                                failedReason = if (k == key) "Storage full ($freeText free)" else cur.failedReason
-                            )
+                val otherJobs: List<Job>? = synchronized(stateLock) {
+                    if (runnerEpoch.get() != workerEpoch) {
+                        null
+                    } else {
+                        queuePaused = true
+                        val toCancel = workerJobs.filterKeys { it != key }.values.toList()
+                        workerJobs.clear()
+                        activeItems.keys.toList().forEach { k ->
+                            activeItems[k]?.let { cur ->
+                                activeItems[k] = cur.copy(
+                                    paused = true,
+                                    isActivelyDownloading = false,
+                                    speedBytesPerSec = 0L,
+                                    waitingReason = null,
+                                    failedReason = if (k == key) "Storage full ($freeText free)" else cur.failedReason
+                                )
+                            }
+                        }
+                        toCancel
+                    }
+                }
+                if (otherJobs != null) {
+                    otherJobs.forEach { it.cancel() }
+                    persistQueueStateBlocking(
+                        completedEpisode = null,
+                        targetAccountKey = workerAccountKey,
+                        expectedEpoch = workerEpoch
+                    )
+                    syncNotification(force = true)
+                }
+            } else {
+                val shouldRetry = synchronized(stateLock) {
+                    if (runnerEpoch.get() != workerEpoch) {
+                        false
+                    } else {
+                        cachedPlayInfoByKey.remove(key)
+                        val nextRetry = (activeItems[key]?.retryCount ?: 0) + 1
+                        val maxRetries = (activeItems[key]?.maxRetries ?: 5).coerceAtLeast(1)
+                        if (nextRetry <= maxRetries && isTakingOver.get() && !queuePaused) {
+                            activeItems[key]?.let { cur ->
+                                activeItems[key] = cur.copy(
+                                    isActivelyDownloading = false,
+                                    speedBytesPerSec = 0L,
+                                    retryCount = nextRetry,
+                                    waitingReason = "Retry $nextRetry/$maxRetries"
+                                )
+                            }
+                            true
+                        } else {
+                            false
                         }
                     }
                 }
-                otherJobs.forEach { it.cancel() }
-                persistQueueStateBlocking(completedEpisode = null)
-                syncNotification(force = true)
-            } else {
-                cachedPlayInfoByKey.remove(key)
-                val nextRetry = (activeItems[key]?.retryCount ?: 0) + 1
-                val maxRetries = (activeItems[key]?.maxRetries ?: 5).coerceAtLeast(1)
-                if (nextRetry <= maxRetries && isTakingOver.get() && !queuePaused) {
-                    synchronized(stateLock) {
-                        activeItems[key]?.let { cur ->
-                            activeItems[key] = cur.copy(
-                                isActivelyDownloading = false,
-                                speedBytesPerSec = 0L,
-                                retryCount = nextRetry,
-                                waitingReason = "Retry $nextRetry/$maxRetries"
-                            )
-                        }
+                if (shouldRetry) {
+                    val delayAttempt = synchronized(stateLock) {
+                        if (runnerEpoch.get() == workerEpoch) activeItems[key]?.retryCount ?: 1 else 0
                     }
-                    syncNotification(force = true)
-                    delay(2_000L * nextRetry)
+                    if (delayAttempt > 0) {
+                        syncNotification(force = true)
+                        delay(2_000L * delayAttempt)
+                    }
                 } else if (currentCoroutineContext().isActive && !queuePaused && runnerEpoch.get() == workerEpoch && isTakingOver.get()) {
                     val friendlyReason = com.aurastream.app.ui.AuraViewModel.formatFriendlyDownloadError(e.message)
-                    synchronized(stateLock) {
-                        if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
-                        activeItems[key]?.let { cur ->
-                            activeItems[key] = cur.copy(
-                                isActivelyDownloading = false,
-                                speedBytesPerSec = 0L,
-                                waitingReason = null,
-                                failedReason = friendlyReason
-                            )
+                    val mutated = synchronized(stateLock) {
+                        if (runnerEpoch.get() != workerEpoch) {
+                            false
+                        } else {
+                            if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
+                            activeItems[key]?.let { cur ->
+                                activeItems[key] = cur.copy(
+                                    isActivelyDownloading = false,
+                                    speedBytesPerSec = 0L,
+                                    waitingReason = null,
+                                    failedReason = friendlyReason
+                                )
+                            }
+                            true
                         }
                     }
-                    persistQueueStateBlocking(completedEpisode = null)
-                    syncNotification(force = true)
+                    if (mutated) {
+                        persistQueueStateBlocking(
+                            completedEpisode = null,
+                            targetAccountKey = workerAccountKey,
+                            expectedEpoch = workerEpoch
+                        )
+                        syncNotification(force = true)
+                    }
                 }
             }
         } finally {
@@ -873,37 +921,45 @@ object BackgroundDownloadRunner {
         }
     }
 
-    private suspend fun persistQueueStateBlocking(completedEpisode: OfflineEpisode?) {
+    private suspend fun persistQueueStateBlocking(
+        completedEpisode: OfflineEpisode?,
+        targetAccountKey: String? = null,
+        expectedEpoch: Long? = null
+    ) {
         val epochAtCapture: Long
         val ctx: Context
         val account: String
-        val pendingSnapshot: List<PendingDownloadTask>
+        val capturedPendingSnapshot: List<PendingDownloadTask>?
         synchronized(stateLock) {
             val activeCtx = appContext ?: return
             val pausedAll = queuePaused
-            epochAtCapture = runnerEpoch.get()
+            epochAtCapture = expectedEpoch ?: runnerEpoch.get()
             ctx = activeCtx
-            account = activeAccountKey
-            pendingSnapshot = activeItems.values.map { dl ->
-                val isPaused = dl.paused || pausedAll
-                PendingDownloadTask(
-                    videoId = dl.videoId,
-                    epNum = dl.epNum,
-                    title = dl.title.substringBefore(" - EP").ifBlank { dl.title },
-                    cover = dl.cover,
-                    qualityName = (qualityByKey[dl.key] ?: defaultQuality).name,
-                    paused = isPaused,
-                    userPaused = isPaused,
-                    failedReason = dl.failedReason,
-                    downloadedBytes = dl.downloadedBytes,
-                    totalBytes = dl.totalBytes
-                )
+            account = targetAccountKey ?: activeAccountKey
+            capturedPendingSnapshot = if (runnerEpoch.get() == epochAtCapture) {
+                activeItems.values.map { dl ->
+                    val isPaused = dl.paused || pausedAll
+                    PendingDownloadTask(
+                        videoId = dl.videoId,
+                        epNum = dl.epNum,
+                        title = dl.title.substringBefore(" - EP").ifBlank { dl.title },
+                        cover = dl.cover,
+                        qualityName = (qualityByKey[dl.key] ?: defaultQuality).name,
+                        paused = isPaused,
+                        userPaused = isPaused,
+                        failedReason = dl.failedReason,
+                        downloadedBytes = dl.downloadedBytes,
+                        totalBytes = dl.totalBytes
+                    )
+                }
+            } else {
+                null
             }
         }
         vaultMutex.withLock {
             // Skip stale background writes if ViewModel already reclaimed or stopped this runner epoch
             // unless we are committing an already-completed offline episode on disk.
-            val epochChanged = runnerEpoch.get() != epochAtCapture
+            val epochChanged = runnerEpoch.get() != epochAtCapture || capturedPendingSnapshot == null
             if (epochChanged && completedEpisode == null) return@withLock
             runCatching {
                 val repo = AuraRepository(ctx, accountKey = account)
@@ -920,7 +976,7 @@ object BackgroundDownloadRunner {
                             completedEpisode != null && it.videoId == completedEpisode.videoId && it.epNum == completedEpisode.epNum
                         }
                     } else {
-                        pendingSnapshot
+                        capturedPendingSnapshot ?: current.pendingDownloads
                     }
                     current.copy(
                         offlineEpisodes = updatedOffline,

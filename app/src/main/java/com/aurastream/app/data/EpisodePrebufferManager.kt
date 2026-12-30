@@ -25,6 +25,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -118,11 +119,13 @@ object EpisodePrebufferManager {
         block: suspend (emitProgress: (Float) -> Unit) -> Boolean
     ): Boolean {
         while (true) {
+            currentCoroutineContext().ensureActive()
             val existing = registry[key]
-            if (existing != null && existing.deferred.isActive && existing.tryAcquireWaiter()) {
+            if (existing != null && !existing.deferred.isCompleted && !existing.deferred.isCancelled && existing.tryAcquireWaiter()) {
                 if (onProgress != null) existing.progressListeners.add(onProgress)
                 var released = false
                 return try {
+                    existing.deferred.start()
                     existing.deferred.await()
                 } catch (ce: CancellationException) {
                     released = true
@@ -175,6 +178,11 @@ object EpisodePrebufferManager {
                 }
             } else {
                 createdDeferred.cancel()
+                if (prev.deferred.isCompleted || prev.deferred.isCancelled) {
+                    registry.remove(key, prev)
+                } else {
+                    kotlinx.coroutines.yield()
+                }
             }
         }
     }
@@ -820,7 +828,16 @@ object EpisodePrebufferManager {
             listOf(keysToCheck.first(), keysToCheck[keysToCheck.size / 2], keysToCheck.last())
         }
         val allPresent = probeKeys.all { key ->
-            runCatching { cache.getCachedBytes(key, 0L, 1L) > 0L }.getOrDefault(false)
+            runCatching {
+                val contentLen = androidx.media3.datasource.cache.ContentMetadata.getContentLength(
+                    cache.getContentMetadata(key)
+                )
+                if (contentLen > 0L) {
+                    cache.isCached(key, 0L, contentLen)
+                } else {
+                    cache.getCachedBytes(key, 0L, 1L) > 0L
+                }
+            }.getOrDefault(false)
         }
         if (!allPresent) {
             synchronized(prebufferedUrls) {

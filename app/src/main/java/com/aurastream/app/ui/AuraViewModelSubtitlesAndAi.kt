@@ -187,6 +187,10 @@ internal fun AuraViewModel.setApiKeyRoutingModeImpl(mode: ApiKeyRoutingMode) {
 }
 
 internal fun AuraViewModel.testGeminiApiKeyImpl(keyId: String) {
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to test API keys")
+        return
+    }
     viewModelScope.launch(Dispatchers.IO) {
         try {
             val entry = GeminiApiKeyPool.testSingleKey(keyId) ?: return@launch
@@ -213,6 +217,10 @@ internal fun AuraViewModel.testGeminiApiKeyImpl(keyId: String) {
 }
 
 internal fun AuraViewModel.testAllGeminiApiKeysImpl() {
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to test API keys")
+        return
+    }
     viewModelScope.launch(Dispatchers.IO) {
         try {
             GeminiApiKeyPool.testAllKeys()
@@ -406,6 +414,20 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
     if (activeJob != null && activeJob.isActive) {
         activeJob.cancel()
     }
+    if ((forceRegenerate || effectiveRetryMissingOnly) &&
+        (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) &&
+        existingState != null &&
+        (existingState.cues.isNotEmpty() || existingState.hasBuiltInEnglishCc)
+    ) {
+        showToast(
+            if (_uiState.value.offlineOnlyMode) {
+                "Disable Offline-Only Mode to regenerate English CC"
+            } else {
+                "Connect to internet to regenerate English CC"
+            }
+        )
+        return
+    }
     if (effectiveRetryMissingOnly && existingState != null) {
         val retryLoading = existingState.copy(
             isGenerating = true,
@@ -524,17 +546,23 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 }
             }
             if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) {
-                val offlineErr = EpisodeSubtitleTrack(
-                    videoId = videoId,
-                    epNum = epNum,
-                    isGenerating = false,
-                    errorMessage = if (_uiState.value.offlineOnlyMode) {
-                        "Disable Offline-Only Mode to generate English CC for this episode."
-                    } else {
-                        "Connect to internet to generate English CC for this episode."
-                    }
-                )
+                val errMsg = if (_uiState.value.offlineOnlyMode) {
+                    "Disable Offline-Only Mode to generate English CC for this episode."
+                } else {
+                    "Connect to internet to generate English CC for this episode."
+                }
                 _uiState.update { st ->
+                    val existingNow = st.subtitleTracks[key]
+                    val offlineErr = if (existingNow != null && existingNow.cues.isNotEmpty()) {
+                        existingNow.copy(isGenerating = false, errorMessage = errMsg)
+                    } else {
+                        EpisodeSubtitleTrack(
+                            videoId = videoId,
+                            epNum = epNum,
+                            isGenerating = false,
+                            errorMessage = errMsg
+                        )
+                    }
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, offlineErr, 24))
                 }
                 return@launch
@@ -1001,7 +1029,9 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
         return
     }
     batchOfflineCcJob?.cancel()
-    batchOfflineCcJob = viewModelScope.launch(Dispatchers.IO) {
+    val batchJob = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        val selfBatchJob = currentCoroutineContext()[Job]
+        try {
         if (!_uiState.value.offlineOnlyMode &&
             repository.isNetworkAvailable() &&
             CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
@@ -1104,6 +1134,20 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
+            } finally {
+                _uiState.update { st ->
+                    val cur = st.subtitleTracks[key]
+                    if (cur != null && cur.isGenerating) {
+                        st.copy(
+                            subtitleTracks = boundedMapPut(
+                                st.subtitleTracks,
+                                key,
+                                cur.copy(isGenerating = false, isPartial = cur.cues.isNotEmpty()),
+                                24
+                            )
+                        )
+                    } else st
+                }
             }
         }
         computeAndPublishCacheBreakdown(appCtx)
@@ -1113,7 +1157,14 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
         } else {
             showToast("Could not generate offline CC right now")
         }
+        } finally {
+            if (batchOfflineCcJob === selfBatchJob) {
+                batchOfflineCcJob = null
+            }
+        }
     }
+    batchOfflineCcJob = batchJob
+    batchJob.start()
 }
 
 internal fun AuraViewModel.onBuiltInEnglishCcDetectedImpl(videoId: Int, epNum: Int) {

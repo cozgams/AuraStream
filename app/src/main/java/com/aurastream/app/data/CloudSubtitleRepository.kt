@@ -318,12 +318,14 @@ object CloudSubtitleRepository {
             return@withContext try {
                 existing.await()
             } catch (ce: CancellationException) {
-                throw ce
+                currentCoroutineContext().ensureActive()
+                manifestLoaded.get()
             } catch (_: Throwable) {
                 manifestLoaded.get()
             }
         }
         var result = false
+        var cancelled = false
         try {
             val prefs = appCtx.getSharedPreferences(MANIFEST_PREFS_NAME, Context.MODE_PRIVATE)
             val manifestFile = File(appCtx.filesDir, MANIFEST_FILE_NAME)
@@ -347,9 +349,16 @@ object CloudSubtitleRepository {
                 result = manifestLoaded.get()
                 return@withContext result
             }
-            manifestLastAttemptMs = nowMs
 
-            val rawJson = fetchManifestJson()
+            val rawJson = try {
+                fetchManifestJson()
+            } catch (ce: CancellationException) {
+                cancelled = true
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+            manifestLastAttemptMs = System.currentTimeMillis()
             if (!rawJson.isNullOrBlank() && applyManifestJson(rawJson)) {
                 val fetchedNow = System.currentTimeMillis()
                 manifestFetchedAtMs = fetchedNow
@@ -372,9 +381,16 @@ object CloudSubtitleRepository {
                 result = manifestLoaded.get()
             }
             result
+        } catch (ce: CancellationException) {
+            cancelled = true
+            throw ce
         } finally {
             inFlightManifestJob.compareAndSet(candidate, null)
-            candidate.complete(result)
+            if (cancelled) {
+                candidate.cancel(CancellationException("Cloud subtitle manifest load cancelled"))
+            } else {
+                candidate.complete(result)
+            }
         }
     }
 
@@ -440,7 +456,7 @@ object CloudSubtitleRepository {
             call.execute().use { resp ->
                 if (resp.code == 404) return@use R2FetchResult(null, isDefinitiveMiss = true)
                 if (!resp.isSuccessful) return@use R2FetchResult(null, isDefinitiveMiss = false)
-                val body = resp.body?.readUtf8Bounded(4L * 1024L * 1024L).orEmpty()
+                val body = resp.body?.readUtf8Bounded(maxChars.toLong().coerceAtLeast(1L)).orEmpty()
                 if (body.isBlank() || body.length > maxChars) {
                     R2FetchResult(null, isDefinitiveMiss = false)
                 } else {

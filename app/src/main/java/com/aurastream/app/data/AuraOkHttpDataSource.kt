@@ -117,6 +117,9 @@ class AuraOkHttpDataSource private constructor(
         requestProperties.clear()
     }
 
+    @Volatile
+    private var serverDeclaredBytesToRead: Boolean = false
+
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun open(dataSpec: DataSpec): Long {
         closeConnectionQuietly()
@@ -125,6 +128,14 @@ class AuraOkHttpDataSource private constructor(
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L
+        this.serverDeclaredBytesToRead = false
+        if (AuraApiClient.offlineOnlyMode) {
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                InterruptedIOException("Offline-Only Mode is active"),
+                dataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
         transferInitializing(dataSpec)
         if (dataSpec.length == 0L) {
             opened = true
@@ -238,7 +249,7 @@ class AuraOkHttpDataSource private constructor(
         }
         val bytesToSkip = when {
             code == 200 && dataSpec.position != 0L -> dataSpec.position
-            code == 206 && dataSpec.position > 0L -> {
+            code == 206 -> {
                 val startOffset = parseContentRangeStartOffset(executedResponse.header("Content-Range"))
                 when {
                     startOffset in 0L until dataSpec.position -> dataSpec.position - startOffset
@@ -261,6 +272,7 @@ class AuraOkHttpDataSource private constructor(
         } else {
             C.LENGTH_UNSET.toLong()
         }
+        serverDeclaredBytesToRead = remainingFromContent != C.LENGTH_UNSET.toLong()
         bytesToRead = when {
             dataSpec.length != C.LENGTH_UNSET.toLong() && remainingFromContent != C.LENGTH_UNSET.toLong() ->
                 minOf(dataSpec.length, remainingFromContent)
@@ -418,7 +430,7 @@ class AuraOkHttpDataSource private constructor(
         val read = ins.read(buffer, offset, length)
         if (read == -1) {
             if (cancelled) throw InterruptedIOException("Stream read cancelled")
-            if (bytesToRead != C.LENGTH_UNSET.toLong() && bytesRead < bytesToRead) {
+            if (serverDeclaredBytesToRead && bytesToRead != C.LENGTH_UNSET.toLong() && bytesRead < bytesToRead) {
                 throw EOFException("Premature end of stream: read $bytesRead of $bytesToRead bytes")
             }
             return C.RESULT_END_OF_INPUT

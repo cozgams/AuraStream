@@ -394,7 +394,14 @@ object VoiceSubtitleEngine {
         }
     }
 
-    private fun dispatchInFlightProgress(key: String, track: EpisodeSubtitleTrack) {
+    private fun dispatchInFlightProgress(
+        key: String,
+        track: EpisodeSubtitleTrack,
+        owner: CompletableDeferred<EpisodeSubtitleTrack>? = null
+    ) {
+        if (owner != null && inFlightGenerations[key] !== owner) {
+            return
+        }
         if (track.isGenerating) {
             inFlightLatestTracks[key] = track
         } else {
@@ -1004,7 +1011,7 @@ object VoiceSubtitleEngine {
                     unregisterProgressListener(key, onProgress)
                 }
                 if (sharedResult != null) {
-                    if (offlineEpisodeDir != null && sharedResult.cues.isNotEmpty()) {
+                    if (offlineEpisodeDir != null && sharedResult.cues.isNotEmpty() && !sharedResult.isPartial) {
                         val copied = copyCachedSubtitleToOfflineDir(context, videoId, epNum, offlineEpisodeDir) ||
                             saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), sharedResult.detectedLanguage, sharedResult.cues)
                         val offlineTrack = if (copied) sharedResult.copy(isFromOfflineBundle = true) else sharedResult
@@ -1049,7 +1056,7 @@ object VoiceSubtitleEngine {
             isPartial = true,
             sourceLabel = "Analyzing voice..."
         )
-        dispatchInFlightProgress(key, initialState)
+        dispatchInFlightProgress(key, initialState, ownedDeferred)
 
         val stateLock = Any()
         val cuesByChunk = TreeMap<Int, List<SubtitleCue>>()
@@ -1114,7 +1121,7 @@ object VoiceSubtitleEngine {
                     sourceLabel = if (dominantLang.isNotBlank()) "Auto ($dominantLang)" else "Auto English CC"
                 )
             }
-            dispatchInFlightProgress(key, partialTrack)
+            dispatchInFlightProgress(key, partialTrack, ownedDeferred)
         }
 
         fun recordChunkCompletion(chunk: ExtractedAudioChunk, lang: String, chunkCues: List<SubtitleCue>) {
@@ -1466,9 +1473,7 @@ object VoiceSubtitleEngine {
                     ownedDeferred?.cancel(t)
                     throw t
                 }
-                if (t is TimeoutCancellationException) {
-                    currentCoroutineContext().ensureActive()
-                }
+                currentCoroutineContext().ensureActive()
                 Log.e(TAG, "Episode voice CC pipeline failed for $key", t)
                 val errTrack = synchronized(stateLock) {
                     val cuesNow = snapshotMergedCuesLocked()
@@ -1503,7 +1508,7 @@ object VoiceSubtitleEngine {
                     )
                 }
                 ownedDeferred?.complete(errTrack)
-                dispatchInFlightProgress(key, errTrack)
+                dispatchInFlightProgress(key, errTrack, ownedDeferred)
                 return@withContext errTrack
             }
 
@@ -1524,12 +1529,7 @@ object VoiceSubtitleEngine {
                     emptySet()
                 }
                 val baseMissing = ((failedChunkIndices + pendingSeededMissing + extractorDroppedChunkIndices + undispatchedOrIncomplete + abortedTail) - completedChunkIndices).toSet()
-                val missingAll = if (extractionIncomplete && baseMissing.isEmpty()) {
-                    setOf(maxOf(extractedChunkCount, maxKnownTotalChunks))
-                } else {
-                    baseMissing
-                }
-                Triple(missingAll, completedChunkIndices.size, extractionIncomplete)
+                Triple(baseMissing, completedChunkIndices.size, extractionIncomplete)
             }
             val finalFailedCount = missingIndicesSnapshot.size
             if (finalCues.isEmpty()) {
@@ -1548,7 +1548,7 @@ object VoiceSubtitleEngine {
                     errorMessage = errMsg
                 )
                 ownedDeferred?.complete(emptyTrack)
-                dispatchInFlightProgress(key, emptyTrack)
+                dispatchInFlightProgress(key, emptyTrack, ownedDeferred)
                 return@withContext emptyTrack
             }
 
@@ -1575,6 +1575,8 @@ object VoiceSubtitleEngine {
                         cues = finalCues
                     )
                 }
+            } else if (extractionIncompleteNow || missingIndicesSnapshot.isEmpty()) {
+                partialCheckpoints.remove(key)
             } else {
                 val checkpoint = synchronized(stateLock) {
                     PartialSubtitleCheckpoint(
@@ -1608,7 +1610,7 @@ object VoiceSubtitleEngine {
                 putMemoryCache(key, completedTrack)
             }
             ownedDeferred.complete(completedTrack)
-            dispatchInFlightProgress(key, completedTrack)
+            dispatchInFlightProgress(key, completedTrack, ownedDeferred)
             completedTrack
         } finally {
             unregisterProgressListener(key, onProgress)

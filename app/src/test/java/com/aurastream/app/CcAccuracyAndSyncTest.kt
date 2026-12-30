@@ -13,6 +13,8 @@ import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.ExtractedAudioChunk
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.Mp4ExtractionResult
+import com.aurastream.app.ui.applyCloudUserLibraryImpl
+import com.aurastream.app.ui.applyCloudUserSettingsImpl
 import com.aurastream.app.data.SubtitleCue
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.ui.components.ExternalKeySetupTracker
@@ -6499,6 +6501,609 @@ class CcAccuracyAndSyncTest {
             )
         } finally {
             com.aurastream.app.data.BuiltInSubtitleDetector.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01320_ensureVideoDetailLoadedSynchronousCompletionDoesNotThrowUninitializedJob() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevBase = com.aurastream.app.data.AuraApiClient.currentBase
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v01320_sync_${System.nanoTime()}")
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Test Viewer"
+        )
+        try {
+            com.aurastream.app.data.AuraApiClient.setLine("http://127.0.0.1:1", custom = true)
+            vm.ensureVideoDetailLoaded(videoId = 999123, epNum = 1, forceRefreshPlay = true)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            // Also verify repeated forced refreshes replace and cleanly remove prior jobs
+            vm.ensureVideoDetailLoaded(videoId = 999123, epNum = 1, forceRefreshPlay = true)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setLine(prevBase, custom = false)
+            com.aurastream.app.data.AuraApiClient.resetLine()
+            vm.prepareForSignOut()
+        }
+    }
+
+    @Test
+    fun v01320_voiceSubtitleEngineDoesNotPersistPhantomCheckpointOnIncompleteExtraction() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val videoId = 999320
+        val epNum = 1
+        val prevChunks = VoiceSubtitleEngine.testAudioChunksOverride
+        val prevTranscriber = VoiceSubtitleEngine.testChunkTranscriberOverride
+        try {
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+            VoiceSubtitleEngine.testChunkTranscriberOverride = { chunk ->
+                "Mandarin" to listOf(SubtitleCue(chunk.offsetMs + 500L, chunk.offsetMs + 2_500L, "Line ${chunk.index}"))
+            }
+            VoiceSubtitleEngine.testAudioChunksOverride = {
+                throw java.io.IOException("Simulated extraction abort")
+            }
+            val track = VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = videoId,
+                epNum = epNum,
+                mediaUrl = "https://example.invalid/ep1.m3u8",
+                offlineEpisodeDir = null,
+                forceRegenerate = true
+            )
+            assertFalse(
+                "Incomplete extraction with zero cues must not persist partial checkpoint",
+                VoiceSubtitleEngine.hasPartialCheckpoint(videoId, epNum)
+            )
+            assertTrue("Track must not be marked complete on extraction abort", track.cues.isEmpty())
+        } finally {
+            VoiceSubtitleEngine.testAudioChunksOverride = prevChunks
+            VoiceSubtitleEngine.testChunkTranscriberOverride = prevTranscriber
+            VoiceSubtitleEngine.resetForTesting()
+            VoiceSubtitleEngine.clearOnlineCache(ctx)
+        }
+    }
+
+    @Test
+    fun v01320_hybridDramaTranslatorDetectsJapaneseAndKoreanSourceLanguages() {
+        assertEquals("ko", com.aurastream.app.data.HybridDramaTranslator.detectSourceLanguage("사랑의 시작"))
+        assertEquals("ko", com.aurastream.app.data.HybridDramaTranslator.detectSourceLanguage("秘密の계약"))
+        assertEquals("ja", com.aurastream.app.data.HybridDramaTranslator.detectSourceLanguage("秘密の恋"))
+        assertEquals("ja", com.aurastream.app.data.HybridDramaTranslator.detectSourceLanguage("ラブストーリー"))
+        assertEquals("zh-CN", com.aurastream.app.data.HybridDramaTranslator.detectSourceLanguage("霸道总裁爱上我"))
+    }
+
+    @Test
+    fun v01320_cloudSubtitleRepositoryFallsBackToStaleDiskManifestOnFetchException() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevEdition = com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride
+        val prevManifestOverride = com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride
+        val prevOffline = com.aurastream.app.data.CloudSubtitleRepository.isOfflinePaused()
+        val manifestFile = File(ctx.filesDir, "aura_r2_cc_manifest.json")
+        val prefs = ctx.getSharedPreferences("aura_r2_cc_manifest", Context.MODE_PRIVATE)
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(false)
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+            manifestFile.writeText("""{"series":{"554321":[1,2,3]}}""", Charsets.UTF_8)
+            prefs.edit().putLong("manifest_fetched_at_ms", 1L).commit()
+            com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = {
+                throw java.io.IOException("Simulated transient timeout")
+            }
+            val loaded = com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx, forceRefresh = true)
+            assertTrue("Stale disk manifest fallback must succeed on fetch exception", loaded)
+            assertTrue(com.aurastream.app.data.CloudSubtitleRepository.hasSeriesInManifest(554321))
+            assertEquals(true, com.aurastream.app.data.CloudSubtitleRepository.isEpisodeListedInManifest(554321, 2))
+        } finally {
+            com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = prevManifestOverride
+            com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(prevOffline)
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = prevEdition
+            runCatching { manifestFile.delete() }
+        }
+    }
+
+    @Test
+    fun v01320_auraRepositoryObfuscatesCustomProxyUrlAndDeletesAccountVault() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevProxyUrl = com.aurastream.app.data.AuraApiClient.customProxyUrl
+        val prevProxyMode = com.aurastream.app.data.AuraApiClient.proxyMode
+        val accA = "v01320_del_a_${System.nanoTime()}"
+        val accB = "v01320_keep_b_${System.nanoTime()}"
+        val prefs = ctx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+        try {
+            val repoA = com.aurastream.app.data.AuraRepository(ctx, accountKey = accA)
+            val repoB = com.aurastream.app.data.AuraRepository(ctx, accountKey = accB)
+            repoA.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(
+                    customProxyUrl = "http://user:pass@127.0.0.1:8080",
+                    likes = setOf(101)
+                ),
+                commitNow = true
+            )
+            repoB.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(likes = setOf(202)),
+                commitNow = true
+            )
+            val rawJson = prefs.getString("vault_json_v3_$accA", "").orEmpty()
+            assertTrue("Persisted customProxyUrl must be obfuscated with obf1:", rawJson.contains("obf1:"))
+            assertFalse("Persisted customProxyUrl must not contain plaintext credentials", rawJson.contains("user:pass"))
+
+            val loadedA = repoA.loadVaultState(verifyOfflineFiles = false, applyApiConfig = false)
+            assertEquals("http://user:pass@127.0.0.1:8080", loadedA.customProxyUrl)
+
+            com.aurastream.app.data.AuraRepository.deleteAccountVault(ctx, accA)
+            org.junit.Assert.assertNull(prefs.getString("vault_json_v3_$accA", null))
+            org.junit.Assert.assertNull(prefs.getString("vault_json_v3_${accA}_backup", null))
+            assertEquals(setOf(202), repoB.loadVaultState(verifyOfflineFiles = false, applyApiConfig = false).likes)
+        } finally {
+            com.aurastream.app.data.AuraRepository.deleteAccountVault(ctx, accA)
+            com.aurastream.app.data.AuraRepository.deleteAccountVault(ctx, accB)
+            com.aurastream.app.data.AuraApiClient.setProxyConfig(prevProxyMode, prevProxyUrl)
+        }
+    }
+
+    @Test
+    fun v01320_deferredCloudSettingsAndLibraryReplayAfterUploadCooldown() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v01320_replay_${System.nanoTime()}")
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GOOGLE,
+            accountDisplayName = "Replay Tester",
+            firebaseUid = "uid_replay_test"
+        )
+        try {
+            val now = System.currentTimeMillis()
+            vm.lastLocalLibraryEditMs = now - com.aurastream.app.ui.AuraViewModel.INBOUND_CLOUD_DEFER_WINDOW_MS + 120L
+            vm.lastLocalSettingsEditMs = now - com.aurastream.app.ui.AuraViewModel.INBOUND_CLOUD_DEFER_WINDOW_MS + 120L
+            val remoteLib = com.aurastream.app.data.CloudUserSyncRepository.encodeLibrarySnapshot(
+                "uid_replay_test",
+                com.aurastream.app.data.DecodedUserLibrary(
+                    likes = setOf(777),
+                    favs = emptySet(),
+                    watchLater = emptySet(),
+                    follows = emptySet(),
+                    history = emptyList(),
+                    reminders = emptyList(),
+                    collections = emptyList(),
+                    libraryUpdatedAtMs = now + 10_000L
+                )
+            )
+            val remoteSettings = com.aurastream.app.data.CloudUserSettings(
+                uid = "uid_replay_test",
+                ccStyle = com.aurastream.app.data.CcStyle.CINEMA.name
+            )
+            vm.applyCloudUserLibraryImpl(remoteLib)
+            vm.applyCloudUserSettingsImpl(ctx, remoteSettings)
+            assertNotNull("Library snapshot within defer window must be buffered", vm.deferredCloudLibrary)
+            assertNotNull("Settings snapshot within defer window must be buffered", vm.deferredCloudSettings)
+            assertFalse(vm.uiState.value.likes.contains(777))
+
+            val deadline = System.currentTimeMillis() + 3_500L
+            while (System.currentTimeMillis() < deadline &&
+                (vm.deferredCloudLibrary != null || vm.deferredCloudSettings != null || !vm.uiState.value.likes.contains(777) || vm.uiState.value.ccStyle != CcStyle.CINEMA)
+            ) {
+                Thread.sleep(60L)
+                org.robolectric.shadows.ShadowLooper.idleMainLooper(100L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+            org.junit.Assert.assertNull("Deferred cloud library snapshot must replay and clear", vm.deferredCloudLibrary)
+            org.junit.Assert.assertNull("Deferred cloud settings snapshot must replay and clear", vm.deferredCloudSettings)
+            assertTrue("Deferred cloud library likes must be applied", vm.uiState.value.likes.contains(777))
+            assertEquals("Deferred cloud settings ccStyle must be applied", CcStyle.CINEMA, vm.uiState.value.ccStyle)
+        } finally {
+            vm.prepareForSignOut()
+        }
+    }
+
+    @Test
+    fun v01320_publicEditionStaysRestrictedAndLabeledPublicWhenOfflineOnlyEnabled() {
+        val prevOverride = com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride
+        val prevOffline = com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode
+        try {
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = true
+            com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = true
+            assertFalse("Ads must be disabled during Offline-Only Mode", com.aurastream.app.data.AuraAdsManager.isAdsEnabled)
+            assertTrue("Edition must remain Public during Offline-Only Mode", com.aurastream.app.data.AuraAdsManager.isPublicEdition)
+            assertTrue(
+                "Public restricted UI flag must remain true during Offline-Only Mode",
+                com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi
+            )
+            assertEquals("Public Edition", com.aurastream.app.data.AuraAdsManager.editionShortLabel())
+            assertTrue(
+                "Diagnostics summary must report paused offline state instead of Personal Edition",
+                com.aurastream.app.data.AuraAdsManager.adMobDiagnosticsSummary().contains("Offline-Only")
+            )
+        } finally {
+            com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = prevOffline
+            com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = prevOverride
+        }
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun v01320_auraOkHttpDataSourceAllowsCleanEofOnChunkedUnknownLengthShorterThanDataSpec() {
+        val payload = ByteArray(128) { (it and 0x7F).toByte() }
+        val mockFactory = okhttp3.Call.Factory { req ->
+            object : okhttp3.Call {
+                private var executed = false
+                private var canceled = false
+                override fun request(): okhttp3.Request = req
+                override fun execute(): okhttp3.Response {
+                    executed = true
+                    val body = object : okhttp3.ResponseBody() {
+                        override fun contentType(): okhttp3.MediaType? = null
+                        override fun contentLength(): Long = -1L // chunked / unknown Content-Length
+                        override fun source(): okio.BufferedSource = okio.Buffer().write(payload)
+                    }
+                    return okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body)
+                        .build()
+                }
+                override fun enqueue(responseCallback: okhttp3.Callback) = throw UnsupportedOperationException()
+                override fun cancel() { canceled = true }
+                override fun isExecuted(): Boolean = executed
+                override fun isCanceled(): Boolean = canceled
+                override fun timeout(): okio.Timeout = okio.Timeout.NONE
+                override fun clone(): okhttp3.Call = this
+            }
+        }
+        val prevOffline = com.aurastream.app.data.AuraApiClient.offlineOnlyMode
+        try {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
+            val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(mockFactory).createDataSource()
+            val spec = androidx.media3.datasource.DataSpec.Builder()
+                .setUri(android.net.Uri.parse("https://cdn.example.com/chunked_ep.mp4"))
+                .setLength(1024L)
+                .build()
+            ds.open(spec)
+            val buf = ByteArray(256)
+            val totalRead = ds.read(buf, 0, buf.size)
+            assertEquals(128, totalRead)
+            val eof = ds.read(buf, 0, buf.size)
+            assertEquals(androidx.media3.common.C.RESULT_END_OF_INPUT, eof)
+            ds.close()
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOffline)
+        }
+    }
+
+    @Test
+    fun v01320_offlineOnlyModeBlocksApiClientAndSystemHealthNetworkProbes() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevOffline = com.aurastream.app.data.AuraApiClient.offlineOnlyMode
+        try {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(true)
+            val probe = com.aurastream.app.data.AuraApiClient.probeLine(
+                com.aurastream.app.data.LineItem("Test Line", "https://127.0.0.1:1", "127.0.0.1")
+            )
+            assertFalse(probe.ok)
+            assertEquals("Offline-Only Mode is active", probe.error)
+
+            val report = com.aurastream.app.data.SystemHealthChecker.runDiagnostics(ctx, offlineOnlyMode = true)
+            val cdnItem = report.items.firstOrNull { it.title == "Streaming CDN" }
+            assertNotNull(cdnItem)
+            assertEquals(com.aurastream.app.data.HealthCheckStatus.WARN, cdnItem?.status)
+            assertTrue(cdnItem?.detail.orEmpty().contains("Offline-Only Mode active"))
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOffline)
+        }
+    }
+
+    @Test
+    fun v01320_discoveredMirrorRemainsMirrorNotCustomLine() {
+        val prevLine = com.aurastream.app.data.AuraApiClient.currentBase
+        val field = com.aurastream.app.data.AuraApiClient::class.java.getDeclaredField("discoveredLines")
+        field.isAccessible = true
+        val prevDiscovered = field.get(com.aurastream.app.data.AuraApiClient)
+        try {
+            val mirrorUrl = "https://mirror-test.example.invalid"
+            val mirrorItem = com.aurastream.app.data.LineItem("Aura Cloud Mirror 1", mirrorUrl, "Aura Cloud Mirror 1", "mirror")
+            field.set(com.aurastream.app.data.AuraApiClient, listOf(mirrorItem))
+            assertTrue(com.aurastream.app.data.AuraApiClient.isKnownLineUrl(mirrorUrl))
+            com.aurastream.app.data.AuraApiClient.baseLineUrl = mirrorUrl
+            assertFalse("Discovered mirror must not be marked as custom line", com.aurastream.app.data.AuraApiClient.isCustomLine)
+            val listed = com.aurastream.app.data.AuraApiClient.availableLines().firstOrNull { it.url == mirrorUrl }
+            assertEquals("Aura Cloud Mirror 1", listed?.name)
+            assertEquals("mirror", listed?.tier)
+        } finally {
+            field.set(com.aurastream.app.data.AuraApiClient, prevDiscovered)
+            com.aurastream.app.data.AuraApiClient.setLine(prevLine, custom = false)
+            com.aurastream.app.data.AuraApiClient.resetLine()
+        }
+    }
+
+    @Test
+    fun v01320_appLockPipDismissalAndExternalPickerSingleUseSuppression() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("app_lock_v01320_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val mgr = com.aurastream.app.data.AppLockManager(context = null, prefs = prefs)
+        try {
+            assertTrue(mgr.setCustomPin("2580"))
+            mgr.setLockTimeout(com.aurastream.app.data.AppLockTimeout.IMMEDIATE)
+            val t0 = 1_700_000_000_000L
+
+            // Returning while PiP stays visible suppresses lock.
+            mgr.onAppBackgrounded(nowMs = t0)
+            assertFalse(mgr.shouldLockOnForegroundResume(nowMs = t0 + 5_000L, isInPip = true))
+
+            // ON_STOP fired when PiP is dismissed or screen turns off must record background timestamp and lock on fullscreen resume.
+            mgr.onAppBackgrounded(nowMs = t0 + 6_000L)
+            assertTrue(mgr.shouldLockOnForegroundResume(nowMs = t0 + 7_000L, isInPip = false))
+
+            // ExternalKeySetupTracker must be strictly single-use across picker return.
+            ExternalKeySetupTracker.consumeIfActive()
+            ExternalKeySetupTracker.markExternalFlowStarted()
+            assertTrue("First consume after external flow start must succeed", ExternalKeySetupTracker.consumeIfActive())
+            assertFalse("Second consume must return false to prevent lock bypass leak", ExternalKeySetupTracker.consumeIfActive())
+        } finally {
+            ExternalKeySetupTracker.consumeIfActive()
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun v01320_offlineOnlyModeFullLockdownClearsAllLoadingFlagsAndBlocksDataLayer() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevOffline = com.aurastream.app.data.AuraApiClient.offlineOnlyMode
+        val prevAdsOffline = com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v01320_lockdown_${System.nanoTime()}")
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GOOGLE,
+            accountDisplayName = "Offline Tester",
+            firebaseUid = "uid_offline_test"
+        )
+        try {
+            vm.deferredCloudLibrary = CloudUserSyncRepository.encodeLibrarySnapshot(
+                "uid_offline_test",
+                DecodedUserLibrary(emptySet(), emptySet(), emptySet(), emptySet(), emptyList(), emptyList(), emptyList(), 1L)
+            )
+            vm.deferredCloudSettings = CloudUserSettings(uid = "uid_offline_test")
+            val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(
+                isLoadingFeed = true,
+                isLoadingRankings = true,
+                isSearching = true,
+                isCheckingEpisodeReminders = true
+            )
+
+            vm.setOfflineOnlyMode(true)
+            val st = vm.uiState.value
+            assertTrue(st.offlineOnlyMode)
+            assertFalse(st.isLoadingFeed)
+            assertFalse(st.isLoadingRankings)
+            assertFalse(st.isSearching)
+            assertFalse(st.isCheckingEpisodeReminders)
+            org.junit.Assert.assertNull(vm.deferredCloudLibrary)
+            org.junit.Assert.assertNull(vm.deferredCloudSettings)
+            assertTrue(com.aurastream.app.data.AuraApiClient.offlineOnlyMode)
+
+            // DataSource must refuse remote HTTP open in Offline-Only Mode.
+            val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(okhttp3.OkHttpClient()).createDataSource()
+            var thrown: Throwable? = null
+            try {
+                ds.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://example.invalid/ep1.mp4")))
+            } catch (e: androidx.media3.datasource.HttpDataSource.HttpDataSourceException) {
+                thrown = e
+            } finally {
+                ds.close()
+            }
+            assertNotNull("Offline-Only Mode must reject HTTP open", thrown)
+            assertTrue(thrown?.cause?.message.orEmpty().contains("Offline-Only Mode"))
+
+            // BuiltInSubtitleDetector must return null for remote MP4 without opening a network connection.
+            val ocrVerdict = com.aurastream.app.data.BuiltInSubtitleDetector.detectOrGetCached(
+                context = ctx,
+                videoId = 1001,
+                epNum = 1,
+                mediaUrl = "https://example.invalid/ep1.mp4"
+            )
+            org.junit.Assert.assertNull(ocrVerdict)
+
+            // ViewModel network triggers must exit safely offline.
+            vm.testGeminiApiKey("k1")
+            vm.testAllGeminiApiKeys()
+            vm.switchToFastestMirrorAndRetry(1, 1)
+            vm.retryPostTranslation(
+                com.aurastream.app.data.PostItem(
+                    id = 1,
+                    title = "Sample",
+                    desc = "",
+                    content = "",
+                    cover = "",
+                    tags = emptyList(),
+                    hot = 0,
+                    rawTitle = "测试"
+                )
+            )
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertFalse(vm.uiState.value.isProbingLines)
+        } finally {
+            vm.setOfflineOnlyMode(false)
+            vm.prepareForSignOut()
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOffline)
+            com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = prevAdsOffline
+        }
+    }
+
+    @Test
+    fun v01320_geminiApiKeyPoolRollsBackUnverifiedKeysOnMidProbeCancellation() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prevEdition = GeminiApiKeyPool.testEditionOverride
+        val prevExecutor = GeminiApiKeyPool.testHttpExecutorOverride
+        val probeStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val neverCompletes = kotlinx.coroutines.CompletableDeferred<Unit>()
+        try {
+            GeminiApiKeyPool.resetForTesting(ctx)
+            GeminiApiKeyPool.testEditionOverride = true
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                probeStarted.complete(Unit)
+                neverCompletes.await()
+                GeminiApiKeyPool.RestCallResult(200, "OK")
+            }
+            val addJob = launch {
+                GeminiApiKeyPool.addAndVerifyKeys(
+                    context = ctx,
+                    rawInput = "AIzaSyTestCancelKey0000000000000000001",
+                    rejectDeadKeys = true
+                )
+            }
+            probeStarted.await()
+            addJob.cancel()
+            addJob.join()
+            assertTrue(
+                "Unverified key added before mid-probe cancellation must be rolled back",
+                GeminiApiKeyPool.stateFlow.value.keys.isEmpty()
+            )
+        } finally {
+            GeminiApiKeyPool.testHttpExecutorOverride = prevExecutor
+            GeminiApiKeyPool.testEditionOverride = prevEdition
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01320_mediaDownloaderFastFailsOnFirstHtmlErrorResponseWithoutRetrying() = runBlocking {
+        val prevStrict = com.aurastream.app.data.AuraApiClient.strictSecurity
+        val prevOffline = com.aurastream.app.data.AuraApiClient.offlineOnlyMode
+        val segHits = AtomicInteger(0)
+        val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: java.io.IOException) {
+                    break
+                }
+                runCatching {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader(Charsets.US_ASCII)
+                        val requestLine = reader.readLine().orEmpty()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val resp = if (requestLine.contains("master.m3u8")) {
+                            val playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${playlist.length}\r\nConnection: close\r\n\r\n$playlist"
+                        } else {
+                            segHits.incrementAndGet()
+                            val body = "<html>denied</html>"
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                        }
+                        s.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val tmpDir = File(ApplicationProvider.getApplicationContext<Context>().cacheDir, "v01320_dl_html_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
+            com.aurastream.app.data.AuraApiClient.setStrictSecurityEnabled(false)
+            var thrown: Throwable? = null
+            try {
+                com.aurastream.app.data.AuraApiClient.downloadEpisodeMedia(
+                    streamUrl = "http://127.0.0.1:${server.localPort}/master.m3u8",
+                    headers = emptyMap(),
+                    targetDir = tmpDir,
+                    onProgress = { _, _, _, _ -> }
+                )
+            } catch (t: Throwable) {
+                thrown = t
+            }
+            assertNotNull("HTML segment response must fail download", thrown)
+            val errMsg = thrown?.message.orEmpty()
+            assertTrue("Expected fast-fail message containing Unexpected, got: $errMsg", errMsg.contains("Unexpected"))
+            assertEquals("HTML segment response must fast-fail on attempt 1 without retrying 5 times", 1, segHits.get())
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        } finally {
+            runCatching { server.close() }
+            runCatching { acceptThread.join(500L) }
+            runCatching { tmpDir.deleteRecursively() }
+            com.aurastream.app.data.AuraApiClient.setStrictSecurityEnabled(prevStrict)
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOffline)
+        }
+    }
+
+    @Test
+    fun v01320_offlineForceRegenerateSubtitlesPreservesExistingCaptions() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "v01320_sub_keep_${System.nanoTime()}")
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Subtitle Tester"
+        )
+        try {
+            val savedCues = listOf(SubtitleCue(1_000L, 4_000L, "Existing English line"))
+            val existingTrack = EpisodeSubtitleTrack(
+                videoId = 77001,
+                epNum = 1,
+                detectedLanguage = "Mandarin",
+                cues = savedCues,
+                isGenerating = false,
+                isPartial = false
+            )
+            val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(subtitleTracks = mapOf("77001:1" to existingTrack))
+
+            vm.setOfflineOnlyMode(true)
+            vm.ensureEpisodeSubtitles(77001, 1, "https://example.invalid/ep1.m3u8", forceRegenerate = true)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            assertEquals(savedCues, vm.uiState.value.subtitleTracks["77001:1"]?.cues)
+            assertFalse(vm.uiState.value.subtitleTracks["77001:1"]?.isGenerating == true)
+        } finally {
+            vm.setOfflineOnlyMode(false)
+            vm.prepareForSignOut()
+        }
+    }
+
+    @Test
+    fun v01320_watchLaterBatchDownloadUnpausesQueueAndEnqueuesItems() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = ctx.getSharedPreferences("v01320_wl_${System.nanoTime()}", Context.MODE_PRIVATE)
+        )
+        repo.testAvailableStorageBytesOverride = 2L * 1024L * 1024L * 1024L
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Queue Tester"
+        )
+        try {
+            val card = com.aurastream.app.data.VideoCard(id = 88099, title = "Queue Test Drama", cover = "", episodeCount = 2)
+            vm.toggleWatchLater(card)
+            val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(isDownloadQueuePaused = true, offlineOnlyMode = false)
+
+            vm.downloadAllWatchLater()
+            val queued = vm.uiState.value.activeDownloads["88099:1"]
+            assertNotNull("Watch Later item must be enqueued", queued)
+            assertFalse("Batch Watch Later download must unpause the queue", vm.uiState.value.isDownloadQueuePaused)
+            assertFalse("Queued Watch Later item must not stay paused", queued?.paused == true)
+            assertTrue("manualDownloadRequestCount must increment once", vm.uiState.value.manualDownloadRequestCount >= 1)
+        } finally {
+            vm.cancelAllActiveDownloads()
+            vm.prepareForSignOut()
         }
     }
 }

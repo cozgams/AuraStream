@@ -540,6 +540,8 @@ object OfflineMediaPipeline {
         val ctx = lastAppContext
         val toStart = mutableListOf<Job>()
         var wakeDelayMs: Long? = null
+        var oldWake: Job? = null
+        var newWake: Job? = null
 
         synchronized(queueLock) {
             val now = System.currentTimeMillis()
@@ -579,18 +581,20 @@ object OfflineMediaPipeline {
                     else -> null
                 }
             }
+            oldWake = schedulerWakeJob
+            newWake = wakeDelayMs?.let { delayMs ->
+                schedulerScope.launch(start = CoroutineStart.LAZY) {
+                    delay(delayMs)
+                    pumpCcScheduler()
+                }
+            }
+            schedulerWakeJob = newWake
         }
 
         toStart.forEach { it.start() }
         refreshActiveCcKeysAndNotification(ctx)
-
-        schedulerWakeJob?.cancel()
-        if (wakeDelayMs != null) {
-            schedulerWakeJob = schedulerScope.launch {
-                delay(wakeDelayMs!!)
-                pumpCcScheduler()
-            }
-        }
+        oldWake?.cancel()
+        newWake?.start()
     }
 
     private fun createRegisteredCcJobLocked(task: PendingOfflineCcTask, context: Context?): Job? {

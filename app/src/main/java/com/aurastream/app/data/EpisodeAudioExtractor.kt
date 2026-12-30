@@ -15,6 +15,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -1205,7 +1206,7 @@ object EpisodeAudioExtractor {
                     val bytes = readAssetWithRetry(seg.uri)
                     if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
                         val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
-                        if (demuxed.bytes.isNotEmpty()) {
+                        if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
                             Triple(seg, null, demuxed)
                         } else {
                             Triple(seg, bytes, null)
@@ -1223,7 +1224,7 @@ object EpisodeAudioExtractor {
                                 val bytes = readAssetWithRetry(seg.uri)
                                 if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
                                     val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
-                                    if (demuxed.bytes.isNotEmpty()) {
+                                    if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
                                         Triple(seg, null, demuxed)
                                     } else {
                                         Triple(seg, bytes, null)
@@ -2455,6 +2456,7 @@ object EpisodeAudioExtractor {
             }
         }
         for ((codecName, format) in attempts) {
+            currentCoroutineContext().ensureActive()
             runCatching { extractor.unselectTrack(audioTrackIndex) }
             extractor.selectTrack(audioTrackIndex)
             runCatching { extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC) }
@@ -2540,8 +2542,11 @@ object EpisodeAudioExtractor {
                     }
                     if (madeProgress) idleRetries = 0 else idleRetries++
                 }
+                currentCoroutineContext().ensureActive()
                 val wav = downsampler.toWavBytes()
                 if (wav != null) return@withLock wav
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 // Try next software/sanitized decoder candidate cleanly
             } finally {
@@ -2575,6 +2580,7 @@ object EpisodeAudioExtractor {
 
         val codecCandidates = orderAudioDecoderCandidates(findAudioDecoderNames(MediaFormat.MIMETYPE_AUDIO_AAC))
         for (codecName in codecCandidates) {
+            currentCoroutineContext().ensureActive()
             var decoder: MediaCodec? = null
             var codecStarted = false
             try {
@@ -2661,8 +2667,11 @@ object EpisodeAudioExtractor {
                     }
                     if (madeProgress) idleRetries = 0 else idleRetries++
                 }
+                currentCoroutineContext().ensureActive()
                 val wav = downsampler.toWavBytes()
                 if (wav != null) return@withLock wav
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 // Try next decoder candidate
             } finally {
@@ -2848,6 +2857,7 @@ object EpisodeAudioExtractor {
                 }
                 if (madeProgress) idleRetries = 0 else idleRetries++
             }
+            currentCoroutineContext().ensureActive()
             flushDirectWavChunk(chunkLastUs)
             Mp4ExtractionResult(emitted, outputDone, lastSampleTimeMs, 0L)
         } catch (ce: CancellationException) {
@@ -2904,6 +2914,8 @@ object EpisodeAudioExtractor {
                     if (wav != null) return wav
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             // Fall through to raw ADTS fallback below when MediaExtractor rejects ADTS files
         } finally {
@@ -3178,6 +3190,8 @@ object EpisodeAudioExtractor {
         return try {
             tmpFile.writeBytes(inputBytes)
             decodeMediaFileToWav16kMono(context, tmpFile, inputMimeType)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         } finally {

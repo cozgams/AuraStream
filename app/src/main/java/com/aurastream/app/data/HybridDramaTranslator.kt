@@ -6,11 +6,13 @@ import android.util.Log
 import androidx.core.content.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -136,6 +138,7 @@ object HybridDramaTranslator {
     private var scheduledBatchJob: Job? = null
     private var scheduledPersistJob: Job? = null
     private val dirtyPersistRequested = AtomicBoolean(false)
+    private val diskCacheLoaded = AtomicBoolean(false)
 
     private val versionCounter = AtomicLong(0L)
     private val _translationVersion = MutableStateFlow(0L)
@@ -165,6 +168,9 @@ object HybridDramaTranslator {
         scope.launch {
             loadCacheFromDisk()
             reconcilePendingAgainstDiskCache()
+            if (dirtyPersistRequested.get()) {
+                schedulePersistToDisk()
+            }
         }
     }
 
@@ -439,9 +445,11 @@ object HybridDramaTranslator {
 
     private fun scheduleBatchFlush() {
         val gen = resetGeneration.get()
+        var jobToStart: Job? = null
         synchronized(batchSchedulerLock) {
             if (scheduledBatchJob?.isActive == true) return
-            scheduledBatchJob = scope.launch {
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                val selfJob = currentCoroutineContext()[Job]
                 var completedNormally = false
                 try {
                     delay(BATCH_DEBOUNCE_MS)
@@ -450,7 +458,7 @@ object HybridDramaTranslator {
                     completedNormally = resetGeneration.get() == gen
                 } finally {
                     synchronized(batchSchedulerLock) {
-                        if (resetGeneration.get() == gen) {
+                        if (resetGeneration.get() == gen && scheduledBatchJob === selfJob) {
                             scheduledBatchJob = null
                             if (completedNormally && pendingQueue.isNotEmpty() &&
                                 (testBatchTranslatorOverride != null || (onlineTranslationEnabled && !offlinePaused))
@@ -461,7 +469,10 @@ object HybridDramaTranslator {
                     }
                 }
             }
+            scheduledBatchJob = job
+            jobToStart = job
         }
+        jobToStart?.start()
     }
 
     private suspend fun processPendingBatches(gen: Long = resetGeneration.get()) {
@@ -549,42 +560,56 @@ object HybridDramaTranslator {
         }
     }
 
+    internal fun detectSourceLanguage(text: String): String {
+        for (ch in text) {
+            if (ch in '\uAC00'..'\uD7AF') return "ko"
+        }
+        for (ch in text) {
+            if (ch in '\u3040'..'\u30FF') return "ja"
+        }
+        return "zh-CN"
+    }
+
     private suspend fun translateBatchOnline(batch: List<PendingEntry>): Map<String, String> {
         if (batch.isEmpty()) return emptyMap()
-        val now = System.currentTimeMillis()
         val results = linkedMapOf<String, String>()
+        val byLang = batch.groupBy { detectSourceLanguage(it.rawText) }
 
-        // 1. Primary: Google Translate mobile endpoint (POST form body, handles batched & multi-paragraph cleanly)
-        if (now >= googleAtCooldownUntilMs) {
-            val googleAt = translateViaGoogleBatch(
-                endpointUrl = "https://translate.google.com/translate_a/single?client=at&dt=t&sl=zh-CN&tl=en",
-                userAgent = "AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1",
-                batch = batch,
-                onRateLimited = { googleAtCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS }
-            )
-            results.putAll(googleAt)
-        }
+        for ((srcLang, langBatch) in byLang) {
+            val now = System.currentTimeMillis()
 
-        // 2. Secondary: Google Translate gtx endpoint for any untranslated items
-        val afterAt = batch.filter { !results.containsKey(it.cacheKey) }
-        if (afterAt.isNotEmpty() && System.currentTimeMillis() >= googleGtxCooldownUntilMs) {
-            val googleGtx = translateViaGoogleBatch(
-                endpointUrl = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=zh-CN&tl=en",
-                userAgent = AuraApiClient.USER_AGENT,
-                batch = afterAt,
-                onRateLimited = { googleGtxCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS }
-            )
-            results.putAll(googleGtx)
-        }
+            // 1. Primary: Google Translate mobile endpoint (POST form body, handles batched & multi-paragraph cleanly)
+            if (now >= googleAtCooldownUntilMs) {
+                val googleAt = translateViaGoogleBatch(
+                    endpointUrl = "https://translate.google.com/translate_a/single?client=at&dt=t&sl=$srcLang&tl=en",
+                    userAgent = "AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1",
+                    batch = langBatch,
+                    onRateLimited = { googleAtCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS }
+                )
+                results.putAll(googleAt)
+            }
 
-        // 3. Tertiary: MyMemory public REST endpoint (reliable fallback when Google rate-limits shared IPs)
-        val remaining = batch.filter { !results.containsKey(it.cacheKey) }
-        if (remaining.isNotEmpty() && System.currentTimeMillis() >= myMemoryCooldownUntilMs) {
-            for (entry in remaining) {
-                if (System.currentTimeMillis() < myMemoryCooldownUntilMs) break
-                val translated = translateViaMyMemory(entry.rawText)
-                if (!translated.isNullOrBlank()) {
-                    results[entry.cacheKey] = translated
+            // 2. Secondary: Google Translate gtx endpoint for any untranslated items
+            val afterAt = langBatch.filter { !results.containsKey(it.cacheKey) }
+            if (afterAt.isNotEmpty() && System.currentTimeMillis() >= googleGtxCooldownUntilMs) {
+                val googleGtx = translateViaGoogleBatch(
+                    endpointUrl = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=$srcLang&tl=en",
+                    userAgent = AuraApiClient.USER_AGENT,
+                    batch = afterAt,
+                    onRateLimited = { googleGtxCooldownUntilMs = System.currentTimeMillis() + PROVIDER_COOLDOWN_MS }
+                )
+                results.putAll(googleGtx)
+            }
+
+            // 3. Tertiary: MyMemory public REST endpoint (reliable fallback when Google rate-limits shared IPs)
+            val remaining = langBatch.filter { !results.containsKey(it.cacheKey) }
+            if (remaining.isNotEmpty() && System.currentTimeMillis() >= myMemoryCooldownUntilMs) {
+                for (entry in remaining) {
+                    if (System.currentTimeMillis() < myMemoryCooldownUntilMs) break
+                    val translated = translateViaMyMemory(entry.rawText, srcLang)
+                    if (!translated.isNullOrBlank()) {
+                        results[entry.cacheKey] = translated
+                    }
                 }
             }
         }
@@ -656,7 +681,7 @@ object HybridDramaTranslator {
                     return null
                 }
                 if (!resp.isSuccessful) return null
-                val rawBody = resp.body?.string()?.trim().orEmpty()
+                val rawBody = resp.body?.readUtf8Bounded(1L * 1024L * 1024L)?.trim().orEmpty()
                 if (rawBody.isEmpty()) return null
                 parseGoogleTranslateJson(rawBody)
             }
@@ -664,6 +689,7 @@ object HybridDramaTranslator {
             call.cancel()
             throw ce
         } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             null
         } finally {
             cancelHandle?.dispose()
@@ -697,13 +723,13 @@ object HybridDramaTranslator {
 
     private val FLEXIBLE_BATCH_SEP_REGEX = Regex("""<<<\s*AURA[\s_]*SEP\s*>>>""", RegexOption.IGNORE_CASE)
 
-    private suspend fun translateViaMyMemory(rawText: String): String? {
+    private suspend fun translateViaMyMemory(rawText: String, srcLang: String = "zh-CN"): String? {
         val chunks = chunkTextForMyMemory(rawText)
         if (chunks.isEmpty()) return null
         val translatedChunks = ArrayList<String>(chunks.size)
         for (chunk in chunks) {
             val encoded = URLEncoder.encode(chunk, "UTF-8")
-            val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=zh-CN|en"
+            val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=$srcLang|en"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", AuraApiClient.USER_AGENT)
@@ -720,7 +746,7 @@ object HybridDramaTranslator {
                         return null
                     }
                     if (!resp.isSuccessful) return null
-                    val rawBody = resp.body?.string()?.trim().orEmpty()
+                    val rawBody = resp.body?.readUtf8Bounded(1L * 1024L * 1024L)?.trim().orEmpty()
                     if (rawBody.isEmpty()) return null
                     parseMyMemoryJson(rawBody)
                 }
@@ -728,6 +754,7 @@ object HybridDramaTranslator {
                 call.cancel()
                 throw ce
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 null
             } finally {
                 cancelHandle?.dispose()
@@ -867,43 +894,52 @@ object HybridDramaTranslator {
     }
 
     private fun loadCacheFromDisk() {
-        val p = prefs ?: return
-        val rawJson = p.getString(KEY_CACHE_JSON, null) ?: return
-        runCatching {
-            val root = JSONObject(rawJson)
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val obj = root.optJSONObject(k) ?: continue
-                val text = obj.optString("v", "").trim()
-                val tier = obj.optInt("t", TIER_LOCAL)
-                val at = obj.optLong("a", 0L)
-                if (text.isNotEmpty() && !DramaTranslator.containsCjk(text)) {
-                    val diskEntry = CachedTranslation(text, tier, at)
-                    cache.compute(k) { _, existing ->
-                        if (existing == null) {
-                            diskEntry
-                        } else if (existing.tier > diskEntry.tier ||
-                            (existing.tier == diskEntry.tier && existing.updatedAt >= diskEntry.updatedAt)
-                        ) {
-                            existing
-                        } else {
-                            diskEntry
+        val p = prefs ?: run {
+            diskCacheLoaded.set(true)
+            return
+        }
+        try {
+            val rawJson = p.getString(KEY_CACHE_JSON, null) ?: return
+            runCatching {
+                val root = JSONObject(rawJson)
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = root.optJSONObject(k) ?: continue
+                    val text = obj.optString("v", "").trim()
+                    val tier = obj.optInt("t", TIER_LOCAL)
+                    val at = obj.optLong("a", 0L)
+                    if (text.isNotEmpty() && !DramaTranslator.containsCjk(text)) {
+                        val diskEntry = CachedTranslation(text, tier, at)
+                        cache.compute(k) { _, existing ->
+                            if (existing == null) {
+                                diskEntry
+                            } else if (existing.tier > diskEntry.tier ||
+                                (existing.tier == diskEntry.tier && existing.updatedAt >= diskEntry.updatedAt)
+                            ) {
+                                existing
+                            } else {
+                                diskEntry
+                            }
                         }
                     }
                 }
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to load translation cache from disk: ${e.message}")
             }
-        }.onFailure { e ->
-            Log.w(TAG, "Failed to load translation cache from disk: ${e.message}")
+        } finally {
+            diskCacheLoaded.set(true)
         }
     }
 
     private fun schedulePersistToDisk() {
         if (prefs == null) return
         dirtyPersistRequested.set(true)
+        var jobToStart: Job? = null
         synchronized(batchSchedulerLock) {
             if (scheduledPersistJob?.isActive == true) return
-            scheduledPersistJob = scope.launch {
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                val selfJob = currentCoroutineContext()[Job]
                 var completedNormally = false
                 try {
                     delay(1_200L)
@@ -912,18 +948,27 @@ object HybridDramaTranslator {
                     completedNormally = true
                 } finally {
                     synchronized(batchSchedulerLock) {
-                        scheduledPersistJob = null
-                        if (completedNormally && dirtyPersistRequested.get()) {
-                            schedulePersistToDisk()
+                        if (scheduledPersistJob === selfJob) {
+                            scheduledPersistJob = null
+                            if (completedNormally && dirtyPersistRequested.get()) {
+                                schedulePersistToDisk()
+                            }
                         }
                     }
                 }
             }
+            scheduledPersistJob = job
+            jobToStart = job
         }
+        jobToStart?.start()
     }
 
     private fun persistCacheNow() {
         val p = prefs ?: return
+        if (!diskCacheLoaded.get()) {
+            dirtyPersistRequested.set(true)
+            return
+        }
         runCatching {
             val snapshot = cache.entries.toList()
             val trimmed = if (snapshot.size > MAX_CACHE_ENTRIES) {

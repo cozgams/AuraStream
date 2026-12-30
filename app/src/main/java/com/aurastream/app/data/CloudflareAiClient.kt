@@ -123,6 +123,11 @@ internal object CloudflareAiClient {
         }
         val url = urlBuilder.build()
         return workerConcurrencyGate.withPermit {
+            if (isCoolingDown()) {
+                throw CloudflareQuotaExhaustedException(
+                    "Cloudflare AI daily neuron quota cooling down; failing over immediately."
+                )
+            }
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 executeTranscribeRequest(url = url, bytes = chunk.bytes, mime = mime)
             }

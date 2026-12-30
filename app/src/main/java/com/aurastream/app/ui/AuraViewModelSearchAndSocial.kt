@@ -19,6 +19,7 @@ import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.VideoScaleMode
 import com.aurastream.app.data.runSuspendCatching
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -345,7 +346,8 @@ internal fun AuraViewModel.checkEpisodeRemindersImpl(manual: Boolean = false) {
         if (manual) showToast("All reminded dramas are already completed")
         return
     }
-    episodeReminderCheckJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+        val currentJob = currentCoroutineContext()[Job]
         _uiState.update { it.copy(isCheckingEpisodeReminders = true) }
         try {
             val semaphore = Semaphore(3)
@@ -438,9 +440,13 @@ internal fun AuraViewModel.checkEpisodeRemindersImpl(manual: Boolean = false) {
                 }
             }
         } finally {
-            _uiState.update { it.copy(isCheckingEpisodeReminders = false) }
+            if (episodeReminderCheckJob === currentJob) {
+                _uiState.update { it.copy(isCheckingEpisodeReminders = false) }
+            }
         }
     }
+    episodeReminderCheckJob = job
+    job.start()
 }
 
 internal fun buildKnownAndOfflinePoolImpl(state: AuraUiState): List<VideoCard> {
@@ -1050,7 +1056,8 @@ internal fun AuraViewModel.setRankingTypeImpl(type: String) {
             rankingItems = if (switching) emptyList() else cur.rankingItems
         )
     }
-    rankingJob = viewModelScope.launch {
+    val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+        val currentJob = currentCoroutineContext()[Job]
         try {
             val items = api.fetchRankings(type)
             _uiState.update { cur ->
@@ -1067,18 +1074,31 @@ internal fun AuraViewModel.setRankingTypeImpl(type: String) {
             _uiState.update { cur ->
                 if (cur.rankingType == type) cur.copy(isLoadingRankings = false) else cur
             }
+        } finally {
+            if (rankingJob === currentJob) {
+                _uiState.update { cur ->
+                    if (cur.rankingType == type) cur.copy(isLoadingRankings = false) else cur
+                }
+            }
         }
     }
+    rankingJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.runSystemHealthDiagnosticsImpl() {
     val appCtx = repository.appContext ?: return
     if (_uiState.value.isRunningSystemHealthCheck) return
-    viewModelScope.launch(Dispatchers.IO) {
+    val isOfflineOnly = _uiState.value.offlineOnlyMode
+    systemHealthJob?.cancel()
+    val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        val currentJob = currentCoroutineContext()[Job]
         _uiState.update { it.copy(isRunningSystemHealthCheck = true) }
         try {
-            val report = SystemHealthChecker.runDiagnostics(appCtx)
-            _uiState.update { it.copy(systemHealthReport = report, isRunningSystemHealthCheck = false) }
+            val report = SystemHealthChecker.runDiagnostics(appCtx, offlineOnlyMode = isOfflineOnly)
+            if (systemHealthJob === currentJob) {
+                _uiState.update { it.copy(systemHealthReport = report, isRunningSystemHealthCheck = false) }
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -1087,9 +1107,14 @@ internal fun AuraViewModel.runSystemHealthDiagnosticsImpl() {
                 .ifBlank { "unknown error" }
             showToast("Health check failed: $safeMsg")
         } finally {
-            _uiState.update { it.copy(isRunningSystemHealthCheck = false) }
+            if (systemHealthJob === currentJob) {
+                _uiState.update { it.copy(isRunningSystemHealthCheck = false) }
+                systemHealthJob = null
+            }
         }
     }
+    systemHealthJob = job
+    job.start()
 }
 
 internal fun AuraViewModel.applyTranslationDeltaImpl(delta: TranslationBatchDelta) {
@@ -1358,6 +1383,14 @@ internal fun mergePostDetailsImpl(base: PostItem, remote: PostItem): PostItem {
 }
 
 internal fun AuraViewModel.retryPostTranslationImpl(post: PostItem) {
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to translate")
+        return
+    }
+    if (!repository.isNetworkAvailable()) {
+        showToast("Offline · Connect to the internet to translate")
+        return
+    }
     val resolved = _uiState.value.postDetailCache[post.id] ?: post
     var queued = false
     if (resolved.rawTitle.isNotBlank()) {
@@ -1409,12 +1442,15 @@ internal fun AuraViewModel.loadPostDetailImpl(post: PostItem) {
     if (post.id <= 0 || !isOnlineRequestsAllowed()) return
     viewModelScope.launch {
         val remote = runSuspendCatching { api.fetchPostDetail(post.id) }.getOrNull()
-        val merged = if (remote != null) mergePostDetailsImpl(post, remote) else post
+        var mergedResult: PostItem = post
         _uiState.update { state ->
+            val base = state.postDetailCache[post.id] ?: post
+            val merged = if (remote != null) mergePostDetailsImpl(base, remote) else base
+            mergedResult = merged
             state.copy(postDetailCache = state.postDetailCache + (post.id to merged))
         }
-        if (merged.videoId > 0) {
-            ensureVideoDetailLoaded(merged.videoId, 1)
+        if (mergedResult.videoId > 0) {
+            ensureVideoDetailLoaded(mergedResult.videoId, 1)
         }
     }
 }
@@ -1484,6 +1520,10 @@ internal fun AuraViewModel.watchCommunityPostVideoImpl(post: PostItem) {
     if (offlineSaved != null && _uiState.value.verifiedOfflineKeys.contains(targetVideoId to 1)) {
         val card = buildCommunityVideoCardImpl(resolved, targetVideoId)
         openDramaInFeed(card, listOf(card), epNum = 1)
+        return
+    }
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to watch online")
         return
     }
     viewModelScope.launch {

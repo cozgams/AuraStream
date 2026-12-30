@@ -111,9 +111,15 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
     val repo = cloudSyncRepo ?: return
     cloudSettingsUploadJob?.cancel()
     cloudSettingsUploadJob = viewModelScope.launch {
-        delay(450L)
-        repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
-            .onFailure { handleCloudSyncFailureImpl(it) }
+        try {
+            delay(450L)
+            repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+                .onFailure { handleCloudSyncFailureImpl(it) }
+        } finally {
+            if (deferredCloudSettings != null && cloudSettingsUploadJob === currentCoroutineContext()[Job]) {
+                repository.appContext?.let { scheduleDeferredCloudSettingsReplayImpl(it) }
+            }
+        }
     }
 }
 
@@ -151,12 +157,62 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
             repo.saveUserLibrary(uid, encoded)
                 .onFailure { handleCloudSyncFailureImpl(it) }
         } finally {
-            val buffered = deferredCloudLibrary
-            if (buffered != null && cloudLibraryUploadJob === currentCoroutineContext()[Job]) {
+            if (deferredCloudLibrary != null && cloudLibraryUploadJob === currentCoroutineContext()[Job]) {
+                scheduleDeferredCloudLibraryReplayImpl()
+            }
+        }
+    }
+}
+
+internal fun AuraViewModel.scheduleDeferredCloudLibraryReplayImpl() {
+    deferredCloudLibraryReplayJob?.cancel()
+    deferredCloudLibraryReplayJob = viewModelScope.launch {
+        while (deferredCloudLibrary != null) {
+            val activeUpload = cloudLibraryUploadJob
+            if (activeUpload?.isActive == true) {
+                activeUpload.join()
+            }
+            val remaining = (lastLocalLibraryEditMs + AuraViewModel.INBOUND_CLOUD_DEFER_WINDOW_MS) - System.currentTimeMillis()
+            if (remaining > 0L) {
+                delay(remaining + 50L)
+                continue
+            }
+            if (activeFirebaseUid == null) {
                 deferredCloudLibrary = null
-                viewModelScope.launch {
-                    applyCloudUserLibraryImpl(buffered)
-                }
+                break
+            }
+            val next = deferredCloudLibrary ?: break
+            deferredCloudLibrary = null
+            applyCloudUserLibraryImpl(next)
+            if (deferredCloudLibrary != null) {
+                break
+            }
+        }
+    }
+}
+
+internal fun AuraViewModel.scheduleDeferredCloudSettingsReplayImpl(appCtx: Context) {
+    deferredCloudSettingsReplayJob?.cancel()
+    deferredCloudSettingsReplayJob = viewModelScope.launch {
+        while (deferredCloudSettings != null) {
+            val activeUpload = cloudSettingsUploadJob
+            if (activeUpload?.isActive == true) {
+                activeUpload.join()
+            }
+            val remaining = (lastLocalSettingsEditMs + AuraViewModel.INBOUND_CLOUD_DEFER_WINDOW_MS) - System.currentTimeMillis()
+            if (remaining > 0L) {
+                delay(remaining + 50L)
+                continue
+            }
+            if (activeFirebaseUid == null) {
+                deferredCloudSettings = null
+                break
+            }
+            val next = deferredCloudSettings ?: break
+            deferredCloudSettings = null
+            applyCloudUserSettingsImpl(appCtx, next)
+            if (deferredCloudSettings != null) {
+                break
             }
         }
     }
@@ -170,6 +226,7 @@ internal fun AuraViewModel.applyCloudUserLibraryImpl(cloud: CloudUserLibrary) {
         )
     ) {
         deferredCloudLibrary = cloud
+        scheduleDeferredCloudLibraryReplayImpl()
         return
     }
     deferredCloudLibrary = null
@@ -216,6 +273,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
         )
     ) {
         deferredCloudSettings = cloud
+        scheduleDeferredCloudSettingsReplayImpl(appCtx)
         return
     }
     deferredCloudSettings = null
@@ -480,20 +538,20 @@ internal fun AuraViewModel.syncSingleApiKeyToCloudIfSignedInImpl(keyId: String) 
     }
 }
 
-internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl() {
-    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
-    val repo = cloudSyncRepo ?: return
-    if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) return
+internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl(): Job? {
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return null
+    val repo = cloudSyncRepo ?: return null
+    if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) return null
     val needLibraryFlush = cloudLibraryUploadJob?.isActive == true
     val needSettingsFlush = cloudSettingsUploadJob?.isActive == true
-    if (!needLibraryFlush && !needSettingsFlush) return
+    if (!needLibraryFlush && !needSettingsFlush) return null
     val libSnapshot = if (needLibraryFlush) {
         CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
     } else null
     val settingsSnapshot = if (needSettingsFlush) {
         buildCloudSettingsSnapshot(uid)
     } else null
-    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+    return kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
         if (libSnapshot != null) {
             runCatching { repo.saveUserLibrary(uid, libSnapshot) }
         }
