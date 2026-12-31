@@ -145,7 +145,6 @@ fun ApiKeyOnboardingDialog(
         }
     }
 
-    val auraColors = LocalAuraColors.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     Dialog(
         onDismissRequest = {

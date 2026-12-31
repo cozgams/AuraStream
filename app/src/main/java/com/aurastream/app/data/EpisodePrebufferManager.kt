@@ -984,9 +984,6 @@ object EpisodePrebufferManager {
         } finally {
             cancelHandle?.dispose()
             runCatching { cacheDataSource.close() }
-            if (hitCap && ctx.isActive) {
-                sourceBundle.resetCancellationForReuse()
-            }
         }
     }
 
@@ -1084,9 +1081,6 @@ object EpisodePrebufferManager {
         } finally {
             cancelHandle?.dispose()
             runCatching { cacheDataSource.close() }
-            if (hitCap && ctx.isActive) {
-                sourceBundle.resetCancellationForReuse()
-            }
         }
     }
 

@@ -717,8 +717,6 @@ fun DownloadsStudioScreen(
                                                     )
                                                     Text(
                                                         text = "Clean (${watchedKeys.size})",
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
                                                         style = MaterialTheme.typography.labelMedium,
                                                         fontWeight = FontWeight.Bold,
                                                         color = auraColors.textPrimary,
@@ -2461,7 +2459,7 @@ fun DownloadsStudioScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCancelAllConfirm = false }) {
-                    Text(stringResource(R.string.action_keep_downloading))
+                    Text("Keep Downloading", maxLines = 1)
                 }
             }
         )
