@@ -8738,5 +8738,15 @@ class CcAccuracyAndSyncTest {
         com.aurastream.app.data.OfflineMediaPipeline.clearNetworkWaitBackoff()
         assertFalse(com.aurastream.app.data.OfflineMediaPipeline.isNetworkWaitBackoffActive())
     }
+
+    @Test
+    fun v01360_genreTagLabelUnifiesDramaTranslatorAliases() {
+        assertEquals("Liberation", com.aurastream.app.ui.components.formatGenreTagLabel("jie fang"))
+        assertEquals("Elopement", com.aurastream.app.ui.components.formatGenreTagLabel("si ben"))
+        assertEquals("Younger Partner", com.aurastream.app.ui.components.formatGenreTagLabel("nian xia"))
+        assertEquals("Older Partner", com.aurastream.app.ui.components.formatGenreTagLabel("nian shang"))
+        assertEquals("Urban", com.aurastream.app.ui.components.formatGenreTagLabel("du shi"))
+        assertEquals("", com.aurastream.app.ui.components.formatGenreTagLabel("   "))
+    }
 }
 

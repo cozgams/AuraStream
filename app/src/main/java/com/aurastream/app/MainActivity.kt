@@ -940,9 +940,9 @@ fun AuraStreamApp(
             val isCcEditorOpen = activeSubScreen is SubScreen.CcLayoutEditor
             val isVideoSceneHidden = isInPipMode || isCcEditorOpen || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showCompactLandscapeRail = isCompactLandscape && !isOverVideo && !isVideoSceneHidden &&
-                (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+                activeSubScreen == null
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isCompactLandscape && !isOverlaySheetOpen && !isVideoSceneHidden &&
-                (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+                activeSubScreen == null
             val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && !isMandatoryPublicApiKeyGate && activeForcedAd == null
             LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar, isCompactLandscape, uiState.playbackLocked, isCleanViewMode, isOverlaySheetOpen) {
                 runCatching {

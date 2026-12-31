@@ -412,7 +412,9 @@ object CloudSubtitleRepository {
             val indexObj = runCatching {
                 r2HttpClient.newCall(indexReq).execute().use { resp ->
                     if (!resp.isSuccessful) null
-                    else resp.body?.string()?.takeIf { it.length <= MAX_MANIFEST_BYTES }?.let(::JSONObject)
+                    else resp.body?.readUtf8Bounded(MAX_MANIFEST_BYTES.toLong())
+                        ?.takeIf { it.isNotBlank() && it.length <= MAX_MANIFEST_BYTES }
+                        ?.let(::JSONObject)
                 }
             }.getOrNull() ?: return@withContext result.copy(errorMessage = "Could not check R2 CC index")
 
@@ -1144,7 +1146,7 @@ object CloudSubtitleRepository {
         val previous = activeBackupSweepJob.get()
         if (previous != null && previous.isActive) return
 
-        val job = uploadScope.launch {
+        val job = uploadScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 if (initialDelayMs > 0L) delay(initialDelayMs)
                 if (!isCloudCcNetworkAllowed()) return@launch
@@ -1193,7 +1195,9 @@ object CloudSubtitleRepository {
                 activeBackupSweepJob.compareAndSet(coroutineContext[Job], null)
             }
         }
-        if (!activeBackupSweepJob.compareAndSet(previous, job)) {
+        if (activeBackupSweepJob.compareAndSet(previous, job)) {
+            job.start()
+        } else {
             job.cancel()
         }
     }

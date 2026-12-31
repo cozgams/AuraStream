@@ -269,7 +269,13 @@ object PersonalCcBackupManager {
                 } else {
                     null
                 }
-            } ?: return
+            }
+            if (outStream == null) {
+                if (createdFreshRow) {
+                    runCatching { resolver.delete(destUri, null, null) }
+                }
+                return
+            }
 
             try {
                 outStream.use { out ->

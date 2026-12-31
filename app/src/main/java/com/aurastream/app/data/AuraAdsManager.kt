@@ -1007,7 +1007,11 @@ object AuraAdsManager {
         val connection = object : CustomTabsServiceConnection() {
             override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
                 customTabsBindingInFlight.set(false)
-                if (!isAdsEnabled) return
+                if (!isAdsEnabled) {
+                    clearCustomTabsBindingState()
+                    runCatching { ctx.unbindService(this) }
+                    return
+                }
                 customTabsClient = client
                 customTabsBoundPackage = pkg
                 runCatching { client.warmup(0L) }

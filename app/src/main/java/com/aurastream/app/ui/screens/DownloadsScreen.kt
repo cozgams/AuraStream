@@ -557,7 +557,7 @@ fun DownloadsStudioScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 6.dp,
-                        bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 128.dp
+                        bottom = navBottomPadding + 24.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -1097,51 +1097,53 @@ fun DownloadsStudioScreen(
                         }
                     }
 
-                    // Filter & Sort Toolbar
-                    item(key = "filter_sort_bar") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterPillChip(
-                                    selected = filterMode == "all",
-                                    icon = Icons.Default.FolderOpen,
-                                    label = "All",
-                                    onClick = { filterMode = "all" }
-                                )
-                                FilterPillChip(
-                                    selected = filterMode == "multi",
-                                    icon = Icons.Default.Layers,
-                                    label = "Multi-Ep",
-                                    onClick = { filterMode = "multi" }
-                                )
-                            }
-                            Surface(
-                                onClick = { sortDescending = !sortDescending },
-                                shape = RoundedCornerShape(50),
-                                color = auraColors.surface1,
-                                border = BorderStroke(0.8.dp, auraColors.borderSubtle),
-                                modifier = Modifier.heightIn(min = 48.dp)
+                    // Filter & Sort Toolbar (shown once at least one folder or active filter/search exists)
+                    if (allOfflineGroups.isNotEmpty() || searchQuery.isNotBlank() || filterMode != "all") {
+                        item(key = "filter_sort_bar") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterPillChip(
+                                        selected = filterMode == "all",
+                                        icon = Icons.Default.FolderOpen,
+                                        label = "All",
+                                        onClick = { filterMode = "all" }
+                                    )
+                                    FilterPillChip(
+                                        selected = filterMode == "multi",
+                                        icon = Icons.Default.Layers,
+                                        label = "Multi-Ep",
+                                        onClick = { filterMode = "multi" }
+                                    )
+                                }
+                                Surface(
+                                    onClick = { sortDescending = !sortDescending },
+                                    shape = RoundedCornerShape(50),
+                                    color = auraColors.surface1,
+                                    border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Sort,
-                                        contentDescription = null,
-                                        tint = auraColors.textSecondary,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = if (sortDescending) "Recent" else "A-Z",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = auraColors.textPrimary
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Sort,
+                                            contentDescription = null,
+                                            tint = auraColors.textSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = if (sortDescending) "Recent" else "A-Z",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.textPrimary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1151,7 +1153,7 @@ fun DownloadsStudioScreen(
                         item {
                             EmptyStateBox(
                                 icon = Icons.Default.FolderOff,
-                                modifier = Modifier.padding(bottom = if (isCompactLandscape) 16.dp else 96.dp),
+                                modifier = Modifier.padding(bottom = 16.dp),
                                 title = if (searchQuery.isNotBlank()) "No Matching Folders" else "Download Folder Is Empty",
                                 compactVerticalPadding = true,
                                 subtitle = if (searchQuery.isNotBlank()) {
@@ -1685,7 +1687,7 @@ fun DownloadsStudioScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 6.dp,
-                        bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 128.dp
+                        bottom = navBottomPadding + 24.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {

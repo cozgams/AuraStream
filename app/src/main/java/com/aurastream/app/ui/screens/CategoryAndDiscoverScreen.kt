@@ -862,10 +862,17 @@ private fun HeroInfoBlock(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (card.tags.isNotEmpty()) {
+        val displayTags = remember(card.tags) {
+            card.tags
+                .map { formatGenreTagLabel(it) }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase(Locale.ROOT) }
+                .take(3)
+        }
+        if (displayTags.isNotEmpty()) {
             Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = card.tags.take(3).joinToString(" · "),
+                text = displayTags.joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
                 color = subFg,
                 maxLines = 1,
@@ -1423,7 +1430,11 @@ fun TopicsScreen(
             onRefresh = { viewModel.refreshDiscoveryCatalog() },
             modifier = Modifier.fillMaxSize()
         ) {
-            if (uiState.topics.isEmpty()) {
+            if (uiState.topics.isEmpty() && (uiState.isRefreshingCatalog || uiState.isLoadingFeed)) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = auraColors.accent)
+                }
+            } else if (uiState.topics.isEmpty()) {
                 EmptyStateBox(
                     icon = Icons.Default.CollectionsBookmark,
                     title = "No Collections Loaded",
@@ -1655,7 +1666,11 @@ fun TagsDirectoryScreen(
             onRefresh = { viewModel.refreshDiscoveryCatalog() },
             modifier = Modifier.fillMaxSize()
         ) {
-            if (uiState.tagGroups.isEmpty()) {
+            if (uiState.tagGroups.isEmpty() && (uiState.isRefreshingCatalog || uiState.isLoadingFeed)) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = auraColors.accent)
+                }
+            } else if (uiState.tagGroups.isEmpty()) {
                 EmptyStateBox(
                     icon = Icons.Default.LocalOffer,
                     title = "No Genres Loaded",

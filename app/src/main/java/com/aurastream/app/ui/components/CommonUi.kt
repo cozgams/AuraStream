@@ -529,41 +529,10 @@ fun formatCountLabel(count: Int, singular: String, plural: String = "${singular}
 fun formatEpisodeCountLabel(episodeCount: Int): String =
     formatCountLabel(episodeCount.coerceAtLeast(1), "Episode")
 
-private val PINYIN_GENRE_TAG_LABELS = mapOf(
-    "yu le quan" to "Entertainment",
-    "sang shi" to "Zombie",
-    "du shi" to "Urban",
-    "xian xia" to "Fantasy",
-    "xuan huan" to "Mythic",
-    "yan qing" to "Romance",
-    "gu zhuang" to "Costume",
-    "re xue" to "Action",
-    "hou gong" to "Harem",
-    "chuan yue" to "Time Travel",
-    "xi tong" to "System",
-    "zhong sheng" to "Rebirth",
-    "ni xi" to "Comeback",
-    "gao xiao" to "Comedy",
-    "kong bu" to "Horror",
-    "xuan yi" to "Mystery",
-    "ke huan" to "Sci-Fi",
-    "xiao yuan" to "Campus",
-    "mao xian" to "Adventure",
-    "jie fang" to "Action",
-    "zhi bo lu dian" to "Live Stream",
-    "lu dian" to "Highlight",
-    "doctor courtyard" to "Medical",
-    "great lord master" to "Male Lead",
-    "strong female lead" to "Female Lead",
-    "ntr" to "NTR",
-    "bl" to "Boys' Love",
-    "gl" to "Girls' Love"
-)
-
 fun formatGenreTagLabel(raw: String): String {
     val cleaned = raw.trim().replace(Regex("\\s+"), " ")
     if (cleaned.isEmpty()) return ""
-    return PINYIN_GENRE_TAG_LABELS[cleaned.lowercase(Locale.ROOT)] ?: cleaned
+    return com.aurastream.app.data.DramaTranslator.TAG_DISPLAY_ALIASES[cleaned.lowercase(Locale.ROOT)] ?: cleaned
 }
 
 @Composable
@@ -730,7 +699,7 @@ fun DramaPosterCard(
         Spacer(modifier = Modifier.height(2.dp))
         val cleanTags = remember(video.tags) {
             video.tags
-                .map { it.trim() }
+                .map { formatGenreTagLabel(it) }
                 .filter { it.isNotBlank() }
                 .distinctBy { it.lowercase(Locale.ROOT) }
                 .take(2)

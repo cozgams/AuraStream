@@ -555,7 +555,7 @@ object DramaTranslator {
         "寡妇" to "Widow"
     )
 
-    private val TAG_DISPLAY_ALIASES = mapOf(
+    internal val TAG_DISPLAY_ALIASES = mapOf(
         "yu le quan" to "Entertainment",
         "sang shi" to "Zombie",
         "du shi" to "Urban",
