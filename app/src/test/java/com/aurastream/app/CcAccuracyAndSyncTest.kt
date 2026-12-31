@@ -8226,7 +8226,7 @@ class CcAccuracyAndSyncTest {
         val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "default")
         val prevOfflineOnly = com.aurastream.app.data.AuraApiClient.offlineOnlyMode
         try {
-            com.aurastream.app.data.AuraApiClient.offlineOnlyMode = false
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
             // 1. Persisted subtitle timing offsets and default-account offlineOnlyMode lookup
             val savedOffsets = mapOf("97301:1" to 750L, "97302:3" to -500L)
             repo.saveVaultState(
@@ -8256,7 +8256,11 @@ class CcAccuracyAndSyncTest {
             )
 
             // 2. AuraOkHttpDataSource.resetForNextRequest clears cancelled latch after cancelActiveCall()
-            val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(okhttp3.OkHttpClient()).createDataSource()
+            val testHttpClient = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(testHttpClient).createDataSource()
             ds.cancelActiveCall()
             val spec = androidx.media3.datasource.DataSpec.Builder()
                 .setUri(android.net.Uri.parse("http://127.0.0.1:1/test.mp4"))
@@ -8278,7 +8282,7 @@ class CcAccuracyAndSyncTest {
                         afterResetErr.cause?.message?.contains("Stream open cancelled", ignoreCase = true) != true)
             )
         } finally {
-            com.aurastream.app.data.AuraApiClient.offlineOnlyMode = prevOfflineOnly
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOfflineOnly)
             ctx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE).edit().clear().commit()
         }
     }
