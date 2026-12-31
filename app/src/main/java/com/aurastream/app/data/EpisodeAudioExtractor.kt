@@ -1223,19 +1223,33 @@ object EpisodeAudioExtractor {
             // Demux MPEG-TS audio inside each async worker so 15-60 MB of raw video TS bytes never accumulate on heap.
             val fallbackPidSnapshot = carriedAudioPid
             val fallbackStreamTypeSnapshot = carriedAudioStreamType
-            val fetchedSegments: List<Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?>> = if (window.size <= 1) {
-                window.map { seg ->
-                    val bytes = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
-                    if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
-                        val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
-                        if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
-                            Triple(seg, null, demuxed)
-                        } else {
-                            Triple(seg, bytes, null)
-                        }
-                    } else {
-                        Triple(seg, bytes, null)
+            fun maybePreDemuxSegment(seg: HlsMediaSegment, rawBytes: ByteArray?): Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?> {
+                if (rawBytes == null) return Triple(seg, null, null)
+                val keyUri = seg.keyUri
+                val workingBytes = if (keyUri.isNullOrBlank()) {
+                    rawBytes
+                } else {
+                    val keyBytes = keyCache[keyUri] ?: return Triple(seg, rawBytes, null)
+                    resolveDecryptedHlsSegmentBytes(
+                        rawBytes = rawBytes,
+                        keyUri = keyUri,
+                        keyBytes = keyBytes,
+                        ivHex = seg.keyIvHex,
+                        sequenceNumber = seg.sequenceNumber
+                    ) ?: return Triple(seg, rawBytes, null)
+                }
+                if (isMpegTsPacketStream(workingBytes)) {
+                    val demuxed = extractAudioFromMpegTs(workingBytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
+                    if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
+                        return Triple(seg, null, demuxed)
                     }
+                }
+                return Triple(seg, workingBytes, null)
+            }
+            val fetchedSegments: MutableList<Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?>?> = if (window.size <= 1) {
+                window.mapTo(ArrayList(window.size)) { seg ->
+                    val bytes = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
+                    maybePreDemuxSegment(seg, bytes)
                 }
             } else {
                 val gate = Semaphore(permits = 5)
@@ -1244,19 +1258,10 @@ object EpisodeAudioExtractor {
                         async(Dispatchers.IO) {
                             gate.withPermit {
                                 val bytes = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
-                                if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
-                                    val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
-                                    if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
-                                        Triple(seg, null, demuxed)
-                                    } else {
-                                        Triple(seg, bytes, null)
-                                    }
-                                } else {
-                                    Triple(seg, bytes, null)
-                                }
+                                maybePreDemuxSegment(seg, bytes)
                             }
                         }
-                    }.awaitAll()
+                    }.awaitAll().toMutableList()
                 }
             }
 
@@ -1491,7 +1496,10 @@ object EpisodeAudioExtractor {
             }
 
             try {
-            for ((seg, rawFetched, preDemuxedTs) in fetchedSegments) {
+            for (segIdx in fetchedSegments.indices) {
+                val entry = fetchedSegments[segIdx] ?: continue
+                fetchedSegments[segIdx] = null
+                val (seg, rawFetched, preDemuxedTs) = entry
                 if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
                 if (seg.hasDiscontinuity) {
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {

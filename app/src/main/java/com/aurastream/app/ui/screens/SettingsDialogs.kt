@@ -246,7 +246,7 @@ internal fun SettingsNavigationRow(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.widthIn(max = 175.dp)
+            modifier = Modifier.widthIn(max = 140.dp)
         ) {
             if (statusDotColor != null) {
                 Box(
@@ -302,30 +302,17 @@ internal fun SettingsCacheActionRow(
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = auraColors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Text(
-                    text = sizeLabel,
-                    fontFamily = JetBrainsMono,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = auraColors.accent
-                )
-            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = auraColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Spacer(modifier = Modifier.height(1.dp))
             Text(
-                text = subtitle,
+                text = "$sizeLabel · $subtitle",
                 style = MaterialTheme.typography.bodySmall,
                 color = auraColors.textMuted,
                 maxLines = 1,
@@ -548,10 +535,13 @@ internal fun SettingsAboutDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
                     text = if (AuraSecurityGuard.isPublicRestrictedUi) {
-                        "AuraStream · Created by AAA"
+                        "AuraStream Public Edition"
                     } else {
                         "${AuraAdsManager.editionBadgeLabel()} · ${BuildConfig.APPLICATION_ID}"
                     },
@@ -563,7 +553,7 @@ internal fun SettingsAboutDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = auraColors.textMuted
                 )
-                if (AuraAdsManager.isAdsEnabled) {
+                if (AuraAdsManager.isAdsEnabled && !AuraSecurityGuard.isPublicRestrictedUi) {
                     Text(
                         text = "Ad Status: ${AuraAdsManager.adMobDiagnosticsSummary()}",
                         style = MaterialTheme.typography.labelSmall,
@@ -716,6 +706,7 @@ internal fun SettingsUpdateDialog(
                             viewModel.downloadAndInstallAppUpdate(context)
                         }
                     },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = auraColors.accent,
                         contentColor = auraColors.onAccent
@@ -729,7 +720,9 @@ internal fun SettingsUpdateDialog(
                             if (isReadyToInstall) R.string.action_install_update
                             else R.string.action_download_and_install
                         ),
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -739,19 +732,26 @@ internal fun SettingsUpdateDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = { AppUpdater.openOfficialDownloadPage(context) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         colors = ButtonDefaults.textButtonColors(contentColor = auraColors.accent),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("settings_update_store_button")
                     ) {
-                        Text(stringResource(R.string.action_store_page), fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = stringResource(R.string.action_store_page),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     TextButton(
                         onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         colors = ButtonDefaults.textButtonColors(contentColor = auraColors.textSecondary),
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
-                        Text(stringResource(R.string.action_later))
+                        Text(stringResource(R.string.action_later), maxLines = 1)
                     }
                 }
             }

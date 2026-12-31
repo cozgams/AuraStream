@@ -907,6 +907,10 @@ object EpisodePrebufferManager {
         fun cancelUpstream() {
             upstreamDataSource.cancelActiveCall()
         }
+
+        fun resetCancellationForReuse() {
+            upstreamDataSource.resetForNextRequest()
+        }
     }
 
     private fun buildPrebufferCacheDataSource(
@@ -980,6 +984,9 @@ object EpisodePrebufferManager {
         } finally {
             cancelHandle?.dispose()
             runCatching { cacheDataSource.close() }
+            if (hitCap && ctx.isActive) {
+                sourceBundle.resetCancellationForReuse()
+            }
         }
     }
 
@@ -1031,6 +1038,9 @@ object EpisodePrebufferManager {
         } finally {
             cancelHandle?.dispose()
             runCatching { cacheDataSource.close() }
+            if (hitCap && ctx.isActive) {
+                sourceBundle.resetCancellationForReuse()
+            }
         }
     }
 
@@ -1074,6 +1084,9 @@ object EpisodePrebufferManager {
         } finally {
             cancelHandle?.dispose()
             runCatching { cacheDataSource.close() }
+            if (hitCap && ctx.isActive) {
+                sourceBundle.resetCancellationForReuse()
+            }
         }
     }
 

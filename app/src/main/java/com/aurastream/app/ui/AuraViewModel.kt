@@ -392,7 +392,11 @@ class AuraViewModel(
                 libraryUpdatedAtMs = vault.libraryUpdatedAtMs.coerceAtLeast(0L),
                 settingsUpdatedAtMs = vault.settingsUpdatedAtMs.coerceAtLeast(0L),
                 settingsDirtyForCloud = vault.settingsDirtyForCloud,
-                playbackSpeed = vault.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
+                playbackSpeed = vault.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f,
+                subtitleOffsetMsByKey = vault.subtitleOffsetMsByKey.entries
+                    .take(48)
+                    .associate { (k, v) -> k to VoiceSubtitleEngine.clampSubtitleOffsetMs(v) }
+                    .filterValues { it != 0L }
             )
         }
 
@@ -1350,7 +1354,8 @@ class AuraViewModel(
             libraryUpdatedAtMs = s.libraryUpdatedAtMs.coerceAtLeast(0L),
             settingsUpdatedAtMs = s.settingsUpdatedAtMs.coerceAtLeast(0L),
             settingsDirtyForCloud = s.settingsDirtyForCloud,
-            playbackSpeed = s.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
+            playbackSpeed = s.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f,
+            subtitleOffsetMsByKey = s.subtitleOffsetMsByKey.filterValues { it != 0L }
         )
     }
 

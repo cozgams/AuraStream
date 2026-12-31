@@ -1324,6 +1324,7 @@ internal fun AuraViewModel.setSubtitleTimingOffsetImpl(
         }
         st.copy(subtitleOffsetMsByKey = nextOffsets)
     }
+    saveLocalOnly()
 }
 
 internal fun AuraViewModel.saveEditedSubtitlesImpl(

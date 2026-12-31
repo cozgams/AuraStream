@@ -489,9 +489,9 @@ fun SearchScreen(
                                             else -> Color.Transparent
                                         }
                                         val rankColor = when (rank) {
-                                            1 -> Color(0xFFD97706)
+                                            1 -> if (auraColors.isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
                                             2 -> if (auraColors.isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
-                                            3 -> Color(0xFFB45309)
+                                            3 -> if (auraColors.isDark) Color(0xFFF59E0B) else Color(0xFF92400E)
                                             else -> auraColors.textMuted
                                         }
                                         val cleanPlays = hot.plays.trim()
@@ -780,6 +780,7 @@ fun SearchScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -1008,9 +1009,11 @@ fun SearchScreen(
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = auraColors.accent,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier
+                                                        .weight(1f, fill = false)
                                                         .clip(RoundedCornerShape(6.dp))
-                                                        .minimumInteractiveComponentSize()
                                                         .clickable {
                                                             focusManager.clearFocus()
                                                             keyboardController?.hide()

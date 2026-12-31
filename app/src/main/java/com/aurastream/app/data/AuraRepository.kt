@@ -83,7 +83,8 @@ data class PersistedVaultState(
     val libraryUpdatedAtMs: Long = 0L,
     val settingsUpdatedAtMs: Long = 0L,
     val settingsDirtyForCloud: Boolean = false,
-    val playbackSpeed: Float = 1.0f
+    val playbackSpeed: Float = 1.0f,
+    val subtitleOffsetMsByKey: Map<String, Long> = emptyMap()
 )
 
 class AuraRepository internal constructor(
@@ -698,8 +699,9 @@ class AuraRepository internal constructor(
         fun isActiveAccountOfflineOnly(context: Context): Boolean = runCatching {
             val appCtx = context.applicationContext ?: context
             val accountKey = LocalAccountStore(appCtx).loadActiveSession()?.accountKey?.ifBlank { "default" } ?: "default"
-            val raw = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
-                .getString("vault_json_v3_$accountKey", null) ?: return@runCatching false
+            val key = if (accountKey.isBlank() || accountKey == "default") "vault_json_v3" else "vault_json_v3_$accountKey"
+            val prefs = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+            val raw = prefs.getString(key, null) ?: prefs.getString("${key}_backup", null) ?: return@runCatching false
             deleteVaultJson.decodeFromString<PersistedVaultState>(raw).offlineOnlyMode
         }.getOrDefault(false)
 

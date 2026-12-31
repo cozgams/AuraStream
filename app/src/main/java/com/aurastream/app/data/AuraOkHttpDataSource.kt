@@ -92,6 +92,11 @@ class AuraOkHttpDataSource private constructor(
         runCatching { response?.close() }
     }
 
+    internal fun resetForNextRequest() {
+        cancelled = false
+        closed = false
+    }
+
     override fun getUri(): Uri? {
         return response?.request?.url?.toString()?.let(Uri::parse) ?: dataSpec?.uri
     }

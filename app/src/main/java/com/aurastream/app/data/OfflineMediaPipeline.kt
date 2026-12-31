@@ -94,6 +94,7 @@ object OfflineMediaPipeline {
 
     private val inFlightThumbJobs = ConcurrentHashMap<String, Job>()
     private val inFlightCcJobs = ConcurrentHashMap<String, Job>()
+    private val inFlightCcAllowAi = ConcurrentHashMap<String, Boolean>()
     private val pendingCcTasks = LinkedHashMap<String, PendingOfflineCcTask>()
     private val activeCcLabels = ConcurrentHashMap<String, String>()
     private var historyByVideoSnapshot: Map<Int, WatchProgress> = emptyMap()
@@ -468,7 +469,9 @@ object OfflineMediaPipeline {
         val ctx = context ?: lastAppContext
         val mergedKeys = synchronized(queueLock) {
             LinkedHashSet<String>(inFlightCcJobs.size + pendingCcTasks.size).apply {
-                addAll(inFlightCcJobs.keys)
+                inFlightCcJobs.keys.forEach { k ->
+                    if (inFlightCcAllowAi[k] == true) add(k)
+                }
                 pendingCcTasks.forEach { (k, task) ->
                     if (task.allowAiGeneration) add(k)
                 }
@@ -498,7 +501,9 @@ object OfflineMediaPipeline {
         val appCtx = context.applicationContext ?: context
         lastAppContext = appCtx
         synchronized(queueLock) {
-            if (inFlightCcJobs[key]?.isActive == true) return
+            if (inFlightCcJobs[key]?.isActive == true && (!allowAiGeneration || inFlightCcAllowAi[key] == true)) {
+                return
+            }
             val existingPending = pendingCcTasks[key]
             val seq = existingPending?.enqueuedSeq ?: enqueueSeqCounter.incrementAndGet()
             pendingCcTasks[key] = PendingOfflineCcTask(
@@ -618,9 +623,13 @@ object OfflineMediaPipeline {
                 // Fast path 1: Already saved inside offline episode folder (0 network)
                 if (offlineFile.isFile && offlineFile.length() > 12L) {
                     val loaded = VoiceSubtitleEngine.loadCachedSubtitles(appCtx, task.videoId, task.epNum, task.offlineEpisodeDir)
-                    persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
-                    _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded, task.accountKey))
-                    return@launch
+                    if (loaded != null && loaded.cues.isNotEmpty()) {
+                        persistOfflineCcFlag(appCtx, task.accountKey, task.videoId, task.epNum)
+                        _ccCompletedEvents.tryEmit(OfflineCcCompletedEvent(task.videoId, task.epNum, loaded, task.accountKey))
+                        return@launch
+                    } else {
+                        runCatching { offlineFile.delete() }
+                    }
                 }
 
                 // Fast path 2: Already exists in local app CC cache -> instant offline copy (0 network)
@@ -662,9 +671,13 @@ object OfflineMediaPipeline {
                     return@launch
                 }
 
-                if (!task.allowAiGeneration || _isPausedByUser.value) return@launch
-
-                if (!networkUp) return@launch
+                if (!task.allowAiGeneration) return@launch
+                if (_isPausedByUser.value || !networkUp) {
+                    synchronized(queueLock) {
+                        pendingCcTasks.putIfAbsent(key, task)
+                    }
+                    return@launch
+                }
 
                 if (GeminiApiKeyPool.currentIsPublicEdition()) {
                     if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
@@ -743,6 +756,7 @@ object OfflineMediaPipeline {
             } finally {
                 val removed = inFlightCcJobs.remove(key, job)
                 if (removed) {
+                    inFlightCcAllowAi.remove(key)
                     val stillPending = synchronized(queueLock) { pendingCcTasks.containsKey(key) }
                     if (!stillPending) {
                         activeCcLabels.remove(key)
@@ -764,6 +778,7 @@ object OfflineMediaPipeline {
                 return null
             }
         }
+        inFlightCcAllowAi[key] = task.allowAiGeneration
         return job
     }
 
@@ -774,6 +789,7 @@ object OfflineMediaPipeline {
                 pendingCcTasks.remove(key)
                 inFlightThumbJobs.remove(key)?.cancel()
                 inFlightCcJobs.remove(key)?.cancel()
+                inFlightCcAllowAi.remove(key)
                 activeCcLabels.remove(key)
             }
         }
@@ -790,6 +806,7 @@ object OfflineMediaPipeline {
             pendingCcTasks.clear()
             ccJobs = inFlightCcJobs.values.toList()
             inFlightCcJobs.clear()
+            inFlightCcAllowAi.clear()
             schedulerWakeJob?.cancel()
             schedulerWakeJob = null
         }

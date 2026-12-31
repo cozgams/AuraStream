@@ -127,6 +127,11 @@ fun CcLayoutEditorScreen(
 ) {
     val context = LocalContext.current
     val auraColors = LocalAuraColors.current
+    val dockAccent = remember(auraColors.accent) {
+        androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.44f)
+    }
+    val initialLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+        android.content.res.Configuration.ORIENTATION_LANDSCAPE
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -144,7 +149,11 @@ fun CcLayoutEditorScreen(
     }
     var history by remember(config) { mutableStateOf(CcLayoutHistory(current = initialDraft)) }
     var activeDraft by remember(config) { mutableStateOf(initialDraft) }
-    var activeOrientation by remember(config) { mutableStateOf(CcOrientationProfile.PORTRAIT) }
+    var activeOrientation by remember(config) {
+        mutableStateOf(
+            if (initialLandscape) CcOrientationProfile.LANDSCAPE else CcOrientationProfile.PORTRAIT
+        )
+    }
     var showPlayerGuides by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf<CcEditorTab?>(null) }
     var isDraggingCc by remember { mutableStateOf(false) }
@@ -863,7 +872,7 @@ fun CcLayoutEditorScreen(
                     contentDescription = stringResource(R.string.cc_editor_toggle_guides),
                     testTag = "cc_editor_guides_toggle",
                     active = showPlayerGuides,
-                    tint = if (showPlayerGuides) auraColors.accent else Color.White,
+                    tint = if (showPlayerGuides) dockAccent else Color.White,
                     onClick = { showPlayerGuides = !showPlayerGuides }
                 )
                 if (exoPlayer != null && firstFrameReady && !hasVideoError) {
@@ -935,6 +944,7 @@ fun CcLayoutEditorScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .zIndex(2f)
+                .graphicsLayer { alpha = if (isInteractingWithCc) 0.14f else 1f }
                 .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
                 .widthIn(max = 540.dp)
@@ -974,8 +984,8 @@ fun CcLayoutEditorScreen(
                                 isScrubbingVideo = false
                             },
                             colors = SliderDefaults.colors(
-                                thumbColor = auraColors.accent,
-                                activeTrackColor = auraColors.accent,
+                                thumbColor = dockAccent,
+                                activeTrackColor = dockAccent,
                                 inactiveTrackColor = Color.White.copy(alpha = 0.22f)
                             ),
                             modifier = Modifier
@@ -1061,7 +1071,7 @@ fun CcLayoutEditorScreen(
                                                     text = stringResource(R.string.cc_editor_sample_live),
                                                     fontSize = 11.sp,
                                                     fontWeight = if (useLiveEpisodeText) FontWeight.Bold else FontWeight.Medium,
-                                                    color = if (useLiveEpisodeText) auraColors.accent else Color.White.copy(alpha = 0.72f),
+                                                    color = if (useLiveEpisodeText) dockAccent else Color.White.copy(alpha = 0.72f),
                                                     maxLines = 1
                                                 )
                                             }
@@ -1312,7 +1322,7 @@ fun CcLayoutEditorScreen(
                                                 color = if (selected) auraColors.accent.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f),
                                                 border = BorderStroke(
                                                     0.8.dp,
-                                                    if (selected) auraColors.accent else Color.White.copy(alpha = 0.14f)
+                                                    if (selected) dockAccent else Color.White.copy(alpha = 0.14f)
                                                 ),
                                                 modifier = Modifier
                                                     .heightIn(min = 48.dp)
@@ -1326,13 +1336,23 @@ fun CcLayoutEditorScreen(
                                                         text = presetLabel,
                                                         fontSize = 11.5.sp,
                                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (selected) auraColors.accent else Color.White.copy(alpha = 0.88f),
+                                                        color = if (selected) dockAccent else Color.White.copy(alpha = 0.88f),
                                                         maxLines = 1
                                                     )
                                                 }
                                             }
                                         }
                                     }
+                                }
+                                if (activeOrientation == CcOrientationProfile.PORTRAIT && activeDraft.portraitY > 0.57f) {
+                                    Text(
+                                        text = "Full height in Clean View; stays above title when UI shown",
+                                        fontSize = 10.sp,
+                                        color = Color.White.copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    )
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1427,7 +1447,7 @@ fun CcLayoutEditorScreen(
                                     contentDescription = label,
                                     tint = when {
                                         selected -> auraColors.onAccent
-                                        highlightCover -> auraColors.accent
+                                        highlightCover -> dockAccent
                                         else -> Color.White.copy(alpha = 0.88f)
                                     },
                                     modifier = Modifier.size(16.dp)
@@ -1438,7 +1458,7 @@ fun CcLayoutEditorScreen(
                                     fontWeight = if (selected || highlightCover) FontWeight.Bold else FontWeight.Medium,
                                     color = when {
                                         selected -> auraColors.onAccent
-                                        highlightCover -> auraColors.accent
+                                        highlightCover -> dockAccent
                                         else -> Color.White.copy(alpha = 0.80f)
                                     },
                                     maxLines = 1,

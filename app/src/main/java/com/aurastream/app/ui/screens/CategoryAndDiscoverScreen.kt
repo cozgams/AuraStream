@@ -448,7 +448,10 @@ fun CategoriesScreen(
                         Text(
                             text = "Community threads unavailable right now.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = auraColors.textMuted
+                            color = auraColors.textMuted,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         )
                         Box(
                             contentAlignment = Alignment.Center,
@@ -1065,7 +1068,10 @@ private fun ChannelCarouselSection(
                 Text(
                     text = "Unable to load $title",
                     style = MaterialTheme.typography.bodySmall,
-                    color = auraColors.textMuted
+                    color = auraColors.textMuted,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 )
                 Box(
                     contentAlignment = Alignment.Center,
@@ -1997,15 +2003,20 @@ fun CreatorProfileScreen(
                                 text = displayName,
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
-                                color = auraColors.textPrimary
+                                color = auraColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "@${displayName.lowercase(Locale.ROOT).replace(" ", "_")}",
                                 fontFamily = JetBrainsMono,
                                 fontSize = 12.sp,
-                                color = auraColors.textMuted
+                                color = auraColors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(modifier = Modifier.width(10.dp))
                         if (isFollowing) {
                             OutlinedButton(
                                 onClick = { viewModel.toggleFollowAuthor(resolvedId, displayName) },
@@ -2013,17 +2024,20 @@ fun CreatorProfileScreen(
                                     .heightIn(min = 48.dp)
                                     .testTag("creator_follow_button")
                             ) {
-                                Text(stringResource(R.string.action_following))
+                                Text(stringResource(R.string.action_following), maxLines = 1)
                             }
                         } else {
                             Button(
                                 onClick = { viewModel.toggleFollowAuthor(resolvedId, displayName) },
-                                colors = ButtonDefaults.buttonColors(containerColor = auraColors.accent),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = auraColors.accent,
+                                    contentColor = auraColors.onAccent
+                                ),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("creator_follow_button")
                             ) {
-                                Text(stringResource(R.string.action_follow), color = Color.White)
+                                Text(stringResource(R.string.action_follow), color = auraColors.onAccent, maxLines = 1)
                             }
                         }
                     }
@@ -2085,7 +2099,9 @@ fun CreatorProfileScreen(
 
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     FilterChip(
@@ -2094,7 +2110,19 @@ fun CreatorProfileScreen(
                             activeTab = 0
                             scrollStore.saveString(tabStoreKey, "0")
                         },
-                        label = { Text(stringResource(R.string.tab_dramas_count, creatorDramas.size)) },
+                        label = { Text(stringResource(R.string.tab_dramas_count, creatorDramas.size), maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = auraColors.surface1,
+                            labelColor = auraColors.textSecondary,
+                            selectedContainerColor = auraColors.accent,
+                            selectedLabelColor = auraColors.onAccent
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = activeTab == 0,
+                            borderColor = auraColors.borderSubtle,
+                            selectedBorderColor = auraColors.accent
+                        ),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("creator_tab_dramas")
@@ -2105,7 +2133,19 @@ fun CreatorProfileScreen(
                             activeTab = 1
                             scrollStore.saveString(tabStoreKey, "1")
                         },
-                        label = { Text(stringResource(R.string.tab_community_threads_count, creatorPosts.size)) },
+                        label = { Text(stringResource(R.string.tab_community_threads_count, creatorPosts.size), maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = auraColors.surface1,
+                            labelColor = auraColors.textSecondary,
+                            selectedContainerColor = auraColors.accent,
+                            selectedLabelColor = auraColors.onAccent
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = activeTab == 1,
+                            borderColor = auraColors.borderSubtle,
+                            selectedBorderColor = auraColors.accent
+                        ),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("creator_tab_threads")

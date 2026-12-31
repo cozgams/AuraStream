@@ -736,7 +736,7 @@ object BackgroundDownloadRunner {
                 repo.isNetworkAvailable()
             }.getOrDefault(false)
             val allowCovers = isOnline && !offlineOnly
-            val allowAi = allowCovers && (!effectiveWifiOnly || repo.isOnWifi())
+            val allowAi = allowCovers && (persisted?.aiCcEnabled != false) && (!effectiveWifiOnly || repo.isOnWifi())
             OfflineMediaPipeline.enqueuePostDownload(
                 context = ctx,
                 accountKey = workerAccountKey,
@@ -889,7 +889,7 @@ object BackgroundDownloadRunner {
                             repo.refreshNetworkStatusNow()
                             val isOnline = repo.isNetworkAvailable()
                             val effectiveWifiOnly = persisted.wifiOnlyDownload
-                            val allowAi = isOnline && (!effectiveWifiOnly || repo.isOnWifi())
+                            val allowAi = isOnline && persisted.aiCcEnabled && (!effectiveWifiOnly || repo.isOnWifi())
                             OfflineMediaPipeline.backfillOfflineEpisodes(
                                 context = finishedCtx,
                                 accountKey = finishedAccount,

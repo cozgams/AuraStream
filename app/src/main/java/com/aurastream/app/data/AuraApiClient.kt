@@ -955,11 +955,11 @@ object AuraApiClient {
                             null
                         } else {
                             val directRes = tryDirectCall(client, base, method, path, bodyJson, lastStatus, transportFailed)
-                            if (directRes == null && lastStatus[0] == 400) {
-                                deterministicBadRequest = true
-                            }
                             if (directRes != null) {
                                 directRes
+                            } else if (lastStatus[0] == 400) {
+                                deterministicBadRequest = true
+                                null
                             } else if (transportFailed[0]) {
                                 null
                             } else {

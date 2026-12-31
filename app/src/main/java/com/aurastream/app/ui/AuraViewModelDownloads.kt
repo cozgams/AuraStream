@@ -1062,7 +1062,7 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                 val st = _uiState.value
                 val isOnline = repository.isNetworkAvailable()
                 val allowNetForCovers = isOnline && !st.offlineOnlyMode
-                val allowAi = allowNetForCovers && (!st.wifiOnlyDownload || repository.isOnWifi())
+                val allowAi = allowNetForCovers && st.aiCcEnabled && (!st.wifiOnlyDownload || repository.isOnWifi())
                 OfflineMediaPipeline.enqueuePostDownload(
                     context = appCtxForCc,
                     accountKey = repository.activeAccountKey,

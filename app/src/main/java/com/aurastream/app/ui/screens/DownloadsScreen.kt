@@ -125,6 +125,7 @@ fun DownloadsStudioScreen(
     var manageEpisodesVideoId by remember { mutableStateOf<Int?>(null) }
     var showManageSheet by remember { mutableStateOf(false) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
+    var showCancelAllConfirm by remember { mutableStateOf(false) }
 
     val latestOnSheetVisibilityChanged by rememberUpdatedState(onSheetVisibilityChanged)
     LaunchedEffect(
@@ -133,7 +134,8 @@ fun DownloadsStudioScreen(
         deleteSeriesConfirm,
         deleteEpisodeConfirm,
         manageEpisodesVideoId,
-        showClearAllConfirm
+        showClearAllConfirm,
+        showCancelAllConfirm
     ) {
         latestOnSheetVisibilityChanged(
             batchTargetVideo != null ||
@@ -141,7 +143,8 @@ fun DownloadsStudioScreen(
                 deleteSeriesConfirm != null ||
                 deleteEpisodeConfirm != null ||
                 manageEpisodesVideoId != null ||
-                showClearAllConfirm
+                showClearAllConfirm ||
+                showCancelAllConfirm
         )
     }
     DisposableEffect(Unit) {
@@ -702,7 +705,7 @@ fun DownloadsStudioScreen(
                                                     .testTag("downloads_clean_watched_button")
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                                 ) {
@@ -713,7 +716,9 @@ fun DownloadsStudioScreen(
                                                         modifier = Modifier.size(16.dp)
                                                     )
                                                     Text(
-                                                        text = "Clean (${watchedKeys.size} · ${formatBytes(watchedBytes)})",
+                                                        text = "Clean (${watchedKeys.size})",
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                         style = MaterialTheme.typography.labelMedium,
                                                         fontWeight = FontWeight.Bold,
                                                         color = auraColors.textPrimary,
@@ -1328,7 +1333,15 @@ fun DownloadsStudioScreen(
                                                         fontWeight = FontWeight.Bold,
                                                         color = auraColors.accent,
                                                         maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(2.dp))
+                                                    Icon(
+                                                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                                        contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                                        tint = auraColors.textMuted,
+                                                        modifier = Modifier.size(16.dp)
                                                     )
                                                 } else {
                                                     Icon(
@@ -1343,7 +1356,8 @@ fun DownloadsStudioScreen(
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = auraColors.success,
                                                         maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
                                                     )
                                                     Spacer(modifier = Modifier.width(2.dp))
                                                     Icon(
@@ -1850,7 +1864,7 @@ fun DownloadsStudioScreen(
                                             label = "Cancel All",
                                             tint = auraColors.danger,
                                             container = auraColors.danger.copy(alpha = 0.12f),
-                                            onClick = { viewModel.cancelAllActiveDownloads() },
+                                            onClick = { showCancelAllConfirm = true },
                                             modifier = Modifier.testTag("cancel_all_downloads_button")
                                         )
                                     }
@@ -2193,7 +2207,7 @@ fun DownloadsStudioScreen(
                                     }
                                 }
                                 IconButton(
-                                    onClick = { viewModel.deleteOfflineEpisode(ep.videoId, ep.epNum) },
+                                    onClick = { deleteEpisodeConfirm = ep },
                                     modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
@@ -2422,6 +2436,36 @@ fun DownloadsStudioScreen(
             }
         )
     }
+
+    if (showCancelAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showCancelAllConfirm = false },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
+            title = { Text("Cancel all queued downloads?") },
+            text = {
+                Text("This stops active downloads and removes queued items. Already saved episodes stay untouched.")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = auraColors.danger),
+                    onClick = {
+                        viewModel.cancelAllActiveDownloads()
+                        showCancelAllConfirm = false
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_all_downloads_button")
+                ) {
+                    Text("Cancel All", color = Color.White, maxLines = 1)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelAllConfirm = false }) {
+                    Text(stringResource(R.string.action_keep_downloading))
+                }
+            }
+        )
+    }
     }
 }
 
@@ -2589,7 +2633,7 @@ private fun SegmentedDownloadPill(
         modifier = modifier.heightIn(min = 48.dp)
     ) {
         Row(
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2733,7 +2777,8 @@ private fun QueueItemCard(
         totalBytes = item.totalBytes,
         reportedPercent = item.progressPercent
     )
-    val isActive = item.isActivelyDownloading && !isFailed && !isPaused && waiting == null
+    val isGeneratingCc = waiting?.startsWith("Generating", ignoreCase = true) == true
+    val isActive = item.isActivelyDownloading && !isFailed && !isPaused && (waiting == null || isGeneratingCc)
     val cleanTitle = resolvedTitle.ifBlank { item.title.substringBefore(" - EP").ifBlank { item.title } }
     val etaLabel = if (isActive && item.speedBytesPerSec > 0L && displayTotal > displayDownloaded) {
         formatDownloadEtaLabel(displayTotal - displayDownloaded, item.speedBytesPerSec)
@@ -2824,7 +2869,7 @@ private fun QueueItemCard(
                         fontWeight = FontWeight.Bold,
                         color = when {
                             isFailed -> auraColors.danger
-                            isActive -> auraColors.accent
+                            isActive || isGeneratingCc -> auraColors.accent
                             else -> auraColors.warning
                         },
                         maxLines = 1,
@@ -2945,6 +2990,7 @@ private fun QueueItemCard(
                     .clip(RoundedCornerShape(50)),
                 color = when {
                     isFailed -> auraColors.danger
+                    isGeneratingCc -> auraColors.accent
                     isPaused || waiting != null -> auraColors.warning
                     else -> auraColors.accent
                 },

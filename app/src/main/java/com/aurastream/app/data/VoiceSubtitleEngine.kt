@@ -1840,7 +1840,7 @@ object VoiceSubtitleEngine {
                         cues = finalCues
                     )
                 }
-            } else if (extractionIncompleteNow || missingIndicesSnapshot.isEmpty()) {
+            } else if (missingIndicesSnapshot.isEmpty() || finalCompletedCount == 0) {
                 partialCheckpoints.remove(key)
             } else {
                 val checkpoint = synchronized(stateLock) {
@@ -2131,6 +2131,7 @@ object VoiceSubtitleEngine {
                 usedFallback = true
                 Log.w(TAG, "Primary CC model timed out after ${primaryTimeout}ms; falling back", e)
                 runCatching { runFallbackModels() }.getOrElse { fbErr ->
+                    if (fbErr is CancellationException) throw fbErr
                     firebaseFailureCountAtomic.incrementAndGet()
                     firebaseLastErrorMsg = (fbErr.message ?: fbErr::class.java.simpleName).take(120)
                     throw fbErr
@@ -2155,6 +2156,7 @@ object VoiceSubtitleEngine {
                     e
                 )
                 runCatching { runFallbackModels() }.getOrElse { fbErr ->
+                    if (fbErr is CancellationException) throw fbErr
                     if (isAppCheckOrAuthFailure(fbErr)) firebaseAppCheckIssueCountAtomic.incrementAndGet()
                     firebaseFailureCountAtomic.incrementAndGet()
                     firebaseLastErrorMsg = (fbErr.message ?: fbErr::class.java.simpleName).take(120)

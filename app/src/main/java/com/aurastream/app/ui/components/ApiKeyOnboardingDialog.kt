@@ -145,6 +145,8 @@ fun ApiKeyOnboardingDialog(
         }
     }
 
+    val auraColors = LocalAuraColors.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     Dialog(
         onDismissRequest = {
             if (!isMandatory) onDismiss()
@@ -155,6 +157,9 @@ fun ApiKeyOnboardingDialog(
             usePlatformDefaultWidth = false
         )
     ) {
+        androidx.activity.compose.BackHandler(enabled = isMandatory) {
+            (context as? Activity)?.moveTaskToBack(true)
+        }
         Surface(
             shape = RoundedCornerShape(26.dp),
             color = auraColors.surface1,
@@ -164,6 +169,7 @@ fun ApiKeyOnboardingDialog(
             shadowElevation = 12.dp,
             modifier = Modifier
                 .fillMaxWidth()
+                .systemBarsPadding()
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 520.dp)
@@ -480,8 +486,18 @@ fun ApiKeyOnboardingDialog(
                 OutlinedTextField(
                     value = labelInput,
                     onValueChange = { labelInput = it.take(28) },
-                    label = { Text(stringResource(R.string.label_apikey_optional_groq)) },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.label_apikey_optional_groq),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Next),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                        onNext = { focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Down) }
+                    ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -494,13 +510,21 @@ fun ApiKeyOnboardingDialog(
                         rawKeyInput = it
                         if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
                     },
-                    label = { Text(stringResource(R.string.label_apikey_paste_prompt), maxLines = 1) },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.label_apikey_paste_prompt),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     placeholder = {
                         Text(
-                            text = "AIza... / AQ.... / gsk_...",
+                            text = "AIza... / gsk_...",
                             fontFamily = JetBrainsMono,
                             fontSize = 12.sp,
-                            color = auraColors.textMuted
+                            color = auraColors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     minLines = 1,
@@ -512,7 +536,18 @@ fun ApiKeyOnboardingDialog(
                     },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Ascii,
-                        autoCorrectEnabled = false
+                        autoCorrectEnabled = false,
+                        imeAction = androidx.compose.ui.text.input.ImeAction.Done
+                    ),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                        onDone = {
+                            val cleaned = rawKeyInput.trim()
+                            if (cleaned.isNotEmpty() && !isVerifyingKeys) {
+                                focusManager.clearFocus()
+                                pendingClearAfterVerify = true
+                                onAddAndVerifyKeys(cleaned, labelInput.trim())
+                            }
+                        }
                     ),
                     trailingIcon = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -529,6 +564,12 @@ fun ApiKeyOnboardingDialog(
                                     if (pasted.isNotEmpty()) {
                                         rawKeyInput = pasted
                                         if (!verifyFeedbackError.isNullOrBlank()) onClearVerifyError()
+                                    } else {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Clipboard is empty",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
                                     }
                                 },
                                 modifier = Modifier.testTag("onboarding_paste_btn")
@@ -649,6 +690,7 @@ fun ApiKeyOnboardingDialog(
                         },
                         enabled = rawKeyInput.isNotBlank() && !isVerifyingKeys,
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = auraColors.accent,
                             contentColor = auraColors.onAccent
@@ -665,7 +707,13 @@ fun ApiKeyOnboardingDialog(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(stringResource(R.string.action_verifying), fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Text(
+                                text = stringResource(R.string.action_verifying),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         } else {
                             Icon(
                                 imageVector = if (isMandatory) Icons.Default.VerifiedUser else Icons.Default.Add,
@@ -680,7 +728,9 @@ fun ApiKeyOnboardingDialog(
                                     stringResource(R.string.action_verify_save_key)
                                 },
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.5.sp
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -733,7 +783,11 @@ private fun ProviderGuideCard(
     onOpenSite: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val badgeColor = if (provider == AiKeyProvider.GROQ) Color(0xFFF97316) else auraColors.accent
+    val badgeColor = if (provider == AiKeyProvider.GROQ) {
+        if (auraColors.isDark) Color(0xFFFB923C) else Color(0xFFC2410C)
+    } else {
+        auraColors.accent
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
