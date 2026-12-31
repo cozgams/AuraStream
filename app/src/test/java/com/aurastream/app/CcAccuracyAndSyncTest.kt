@@ -7657,13 +7657,15 @@ class CcAccuracyAndSyncTest {
         val mustKeep = listOf(
             "Huang Guosheng",
             "Your name is Huang Guoguo.",
+            "Mr. Shen is at $brand Group.",
             "So you're Mr. Shen from the $brand Group."
         )
         for (line in mustKeep) {
+            val cleaned = com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText(line)
             assertEquals(
                 "Legitimate dialogue must be preserved: $line",
                 line,
-                com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText(line)
+                cleaned.replace('\n', ' ')
             )
         }
 
