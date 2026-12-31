@@ -254,8 +254,10 @@ internal fun AuraViewModel.testAllGeminiApiKeysImpl() {
 
 internal fun AuraViewModel.clearGeminiApiKeyCooldownsImpl() {
     GeminiApiKeyPool.clearAllCooldowns()
-    com.aurastream.app.data.CloudflareAiClient.clearAllCooldowns()
-    VoiceSubtitleEngine.clearFirebaseTelemetry()
+    if (!com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+        com.aurastream.app.data.CloudflareAiClient.clearAllCooldowns()
+        VoiceSubtitleEngine.clearFirebaseTelemetry()
+    }
     OfflineMediaPipeline.clearRateLimitBackoff()
     clearErrorOnlySubtitleTracks()
     showToast("Cleared all AI cooldowns and quota counters")

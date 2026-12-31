@@ -1217,16 +1217,7 @@ fun RankingsScreen(
             }
         }
 
-        if (AuraAdsManager.isAdsEnabled) {
-            Spacer(modifier = Modifier.height(8.dp))
-            AuraBannerAd(
-                placementKey = "rankings",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-        } else {
-            Spacer(modifier = Modifier.height(8.dp))
-        }
+        Spacer(modifier = Modifier.height(6.dp))
 
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingCatalog || uiState.isLoadingRankings,
@@ -1237,19 +1228,27 @@ fun RankingsScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             if (uiState.rankingItems.isEmpty()) {
-                if (uiState.isLoadingRankings || uiState.isLoadingFeed || uiState.isRefreshingCatalog) {
-                    ShimmerRankSkeletonList(
-                        count = 6,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-                } else {
-                    EmptyStateBox(
-                        icon = Icons.Default.EmojiEvents,
-                        title = "Charts Unavailable",
-                        subtitle = "Unable to load live rankings from the current streaming source.",
-                        ctaLabel = "Retry",
-                        onCtaClick = { viewModel.setRankingType(uiState.rankingType) }
-                    )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (AuraAdsManager.isAdsEnabled) {
+                        AuraBannerAd(
+                            placementKey = "rankings",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (uiState.isLoadingRankings || uiState.isLoadingFeed || uiState.isRefreshingCatalog) {
+                        ShimmerRankSkeletonList(
+                            count = 6,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                    } else {
+                        EmptyStateBox(
+                            icon = Icons.Default.EmojiEvents,
+                            title = "Charts Unavailable",
+                            subtitle = "Unable to load live rankings from the current streaming source.",
+                            ctaLabel = "Retry",
+                            onCtaClick = { viewModel.setRankingType(uiState.rankingType) }
+                        )
+                    }
                 }
             } else {
                 val rankingCards = remember(uiState.rankingItems, uiState.knownVideos) {
@@ -1284,6 +1283,11 @@ fun RankingsScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (AuraAdsManager.isAdsEnabled) {
+                        item(key = "rankings_banner_ad") {
+                            AuraBannerAd(placementKey = "rankings")
+                        }
+                    }
                     if (podiumItems.size == 3) {
                         item(key = "rank_podium_${uiState.rankingType}") {
                             RankPodiumShowcase(

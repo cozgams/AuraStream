@@ -2807,34 +2807,36 @@ fun ProfileCollectionDetailScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(
                             onClick = { showRenameDialog = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("collection_rename_button")
                         ) {
-                            Text("Rename", color = auraColors.accent, fontWeight = FontWeight.Bold)
+                            Text("Rename", color = auraColors.accent, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                         TextButton(
                             onClick = { confirmClearSection = section },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("collection_delete_button")
                         ) {
-                            Text("Delete", color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                            Text("Delete", color = auraColors.danger, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
                 }
                 section == "favorites" -> if (favoriteCards.isNotEmpty()) {
-                    TextButton(onClick = { confirmClearSection = "favorites" }) {
-                        Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { confirmClearSection = "favorites" }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
                 section == "watch_later" -> if (watchLaterCards.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { viewModel.downloadAllWatchLater() }) {
-                            Text(stringResource(R.string.action_download_all), color = auraColors.accent, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = { viewModel.downloadAllWatchLater() }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text(stringResource(R.string.action_download_all), color = auraColors.accent, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
-                        TextButton(onClick = { confirmClearSection = "watch_later" }) {
-                            Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = { confirmClearSection = "watch_later" }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -2843,43 +2845,41 @@ fun ProfileCollectionDetailScreen(
                         if (totalNewReminderEps > 0) {
                             TextButton(
                                 onClick = { viewModel.markAllReminderEpisodesSeen() },
+                                contentPadding = PaddingValues(horizontal = 8.dp),
                                 modifier = Modifier.testTag("reminders_mark_all_seen_button")
                             ) {
-                                Text(stringResource(R.string.action_mark_seen), color = auraColors.accent, fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.action_mark_seen), color = auraColors.accent, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                         } else {
                             TextButton(
                                 onClick = { viewModel.checkEpisodeReminders(manual = true) },
                                 enabled = !uiState.isCheckingEpisodeReminders,
+                                contentPadding = PaddingValues(horizontal = 8.dp),
                                 modifier = Modifier.testTag("reminders_check_now_button")
                             ) {
                                 Text(
                                     text = if (uiState.isCheckingEpisodeReminders) "Checking..." else "Check",
                                     color = auraColors.accent,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
-                        TextButton(onClick = { confirmClearSection = "reminders" }) {
-                            Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = { confirmClearSection = "reminders" }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
                 }
                 else -> if (uiState.history.isNotEmpty()) {
-                    TextButton(onClick = { confirmClearSection = "history" }) {
-                        Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { confirmClearSection = "history" }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(stringResource(R.string.action_clear), color = auraColors.danger, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
             }
         }
 
         HorizontalDivider(color = auraColors.borderSubtle, thickness = 0.7.dp)
-        if (AuraAdsManager.isAdsEnabled) {
-            AuraBannerAd(
-                placementKey = "profile",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-            )
-        }
 
         val collectionListState = rememberPreservedLazyListState("sub:collection:$section")
         PullToRefreshBox(
@@ -2909,6 +2909,11 @@ fun ProfileCollectionDetailScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (AuraAdsManager.isAdsEnabled) {
+                    item(key = "collection_banner_ad") {
+                        AuraBannerAd(placementKey = "profile")
+                    }
+                }
                 when {
                     customCollectionId != null -> {
                         if (customCollection == null || customCollectionCards.isEmpty()) {

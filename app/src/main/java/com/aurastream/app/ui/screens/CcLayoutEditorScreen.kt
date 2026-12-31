@@ -163,6 +163,7 @@ fun CcLayoutEditorScreen(
     }
     var showPlayerGuides by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf<CcEditorTab?>(null) }
+    var dockAtTop by remember { mutableStateOf(false) }
     var isDraggingCc by remember { mutableStateOf(false) }
     var isResizingCc by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -519,17 +520,22 @@ fun CcLayoutEditorScreen(
             )
         }
 
-        // Layer 3: Full-screen interactive CC safe area
-        val bottomDockInset = if (activeOrientation == CcOrientationProfile.LANDSCAPE) 24.dp else 56.dp
+        // Layer 3: Full-screen interactive CC safe area (kept above inspector zIndex so bottom captions stay draggable)
+        val bottomDockInset = when {
+            dockAtTop -> 4.dp
+            activeOrientation == CcOrientationProfile.LANDSCAPE -> 24.dp
+            else -> 56.dp
+        }
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .zIndex(2f)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(
                     start = 14.dp,
                     end = 14.dp,
-                    top = 12.dp,
+                    top = if (dockAtTop) 56.dp else 12.dp,
                     bottom = bottomDockInset + 12.dp
                 )
         ) {
@@ -894,6 +900,14 @@ fun CcLayoutEditorScreen(
                         onClick = { isVideoPlaying = !isVideoPlaying }
                     )
                 }
+                EditorCircleButton(
+                    icon = if (dockAtTop) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                    contentDescription = if (dockAtTop) "Move inspector dock to bottom" else "Move inspector dock to top",
+                    testTag = "cc_editor_flip_dock",
+                    active = dockAtTop,
+                    tint = if (dockAtTop) dockAccent else Color.White,
+                    onClick = { dockAtTop = !dockAtTop }
+                )
             }
 
             Row(
@@ -945,18 +959,28 @@ fun CcLayoutEditorScreen(
             }
         }
 
-        // Layer 5: Compact Non-Blocking Tabbed Inspector Dock (keeps 80%+ of video clear while aligning over hardsubs)
+        // Layer 5: Compact Non-Blocking Tabbed Inspector Dock (flippable between Bottom & Top so bottom hardsubs stay clear)
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = Color(0xEB0A0F1A),
             border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.16f)),
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .zIndex(2f)
+                .align(if (dockAtTop) Alignment.TopCenter else Alignment.BottomCenter)
+                .zIndex(1.5f)
                 .graphicsLayer { alpha = if (isInteractingWithCc) 0.14f else 1f }
-                .displayCutoutPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .then(
+                    if (dockAtTop) {
+                        Modifier
+                            .statusBarsPadding()
+                            .displayCutoutPadding()
+                            .padding(start = 12.dp, end = 12.dp, top = 62.dp, bottom = 6.dp)
+                    } else {
+                        Modifier
+                            .displayCutoutPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    }
+                )
                 .widthIn(max = 540.dp)
                 .fillMaxWidth()
         ) {
@@ -1147,8 +1171,8 @@ fun CcLayoutEditorScreen(
                                         },
                                         valueRange = VoiceSubtitleEngine.MIN_CC_TEXT_SCALE..VoiceSubtitleEngine.MAX_CC_TEXT_SCALE,
                                         colors = SliderDefaults.colors(
-                                            thumbColor = auraColors.accent,
-                                            activeTrackColor = auraColors.accent,
+                                            thumbColor = dockAccent,
+                                            activeTrackColor = dockAccent,
                                             inactiveTrackColor = Color.White.copy(alpha = 0.2f)
                                         ),
                                         modifier = Modifier
@@ -1255,8 +1279,8 @@ fun CcLayoutEditorScreen(
                                         valueRange = MIN_CC_BG_OPACITY..MAX_CC_BG_OPACITY,
                                         enabled = activeDraft.style != CcStyle.CINEMA,
                                         colors = SliderDefaults.colors(
-                                            thumbColor = auraColors.accent,
-                                            activeTrackColor = auraColors.accent,
+                                            thumbColor = dockAccent,
+                                            activeTrackColor = dockAccent,
                                             inactiveTrackColor = Color.White.copy(alpha = 0.2f)
                                         ),
                                         modifier = Modifier
@@ -1296,7 +1320,11 @@ fun CcLayoutEditorScreen(
                                             Surface(
                                                 onClick = { activeOrientation = profile },
                                                 shape = RoundedCornerShape(10.dp),
-                                                color = if (selected) auraColors.accent else Color.White.copy(alpha = 0.08f),
+                                                color = if (selected) dockAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
+                                                border = BorderStroke(
+                                                    0.8.dp,
+                                                    if (selected) dockAccent else Color.White.copy(alpha = 0.14f)
+                                                ),
                                                 modifier = Modifier
                                                     .heightIn(min = 48.dp)
                                                     .testTag("cc_editor_orientation_${profile.name.lowercase(Locale.ROOT)}")
@@ -1309,7 +1337,7 @@ fun CcLayoutEditorScreen(
                                                         text = label,
                                                         fontSize = 11.5.sp,
                                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (selected) auraColors.onAccent else Color.White.copy(alpha = 0.84f),
+                                                        color = if (selected) dockAccent else Color.White.copy(alpha = 0.84f),
                                                         maxLines = 1
                                                     )
                                                 }

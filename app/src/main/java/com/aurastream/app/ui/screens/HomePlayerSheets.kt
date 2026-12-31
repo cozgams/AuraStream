@@ -3345,7 +3345,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                                         border = BorderStroke(0.7.dp, auraColors.borderSubtle),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .heightIn(min = 34.dp)
+                                            .heightIn(min = 42.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Text(

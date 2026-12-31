@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
@@ -136,6 +137,8 @@ internal fun DramaPlayerPage(
     var videoAspectRatio by remember(video.id, epNum) { mutableFloatStateOf(9f / 16f) }
     val bakedLetterboxZoom = 1f
     var userPinchZoom by remember(video.id, epNum) { mutableFloatStateOf(1f) }
+    var userPanX by remember(video.id, epNum) { mutableFloatStateOf(0f) }
+    var userPanY by remember(video.id, epNum) { mutableFloatStateOf(0f) }
     var zoomHudTick by remember(video.id, epNum) { mutableIntStateOf(0) }
     LaunchedEffect(activeBridge, videoAspectRatio) {
         activeBridge?.videoAspectRatioState?.floatValue = videoAspectRatio
@@ -152,6 +155,8 @@ internal fun DramaPlayerPage(
     LaunchedEffect(activeBridge, video.id, epNum) {
         activeBridge?.onResetVideoZoom = {
             userPinchZoom = 1f
+            userPanX = 0f
+            userPanY = 0f
             activeBridge?.videoZoomHudVisibleState?.value = true
             zoomHudTick++
         }
@@ -161,8 +166,10 @@ internal fun DramaPlayerPage(
     LaunchedEffect(currentOrientation) {
         if (lastZoomOrientation != currentOrientation) {
             lastZoomOrientation = currentOrientation
-            if (userPinchZoom != 1f) {
+            if (userPinchZoom != 1f || userPanX != 0f || userPanY != 0f) {
                 userPinchZoom = 1f
+                userPanX = 0f
+                userPanY = 0f
                 activeBridge?.videoPinchZoomState?.floatValue = 1f
                 activeBridge?.videoZoomHudVisibleState?.value = false
             }
@@ -1354,6 +1361,8 @@ internal fun DramaPlayerPage(
                     var sawThreePlusFingers = false
                     var engagedTwoFingerPinch = false
                     var pinchZoomAccum = userPinchZoom
+                    var panXAccum = userPanX
+                    var panYAccum = userPanY
                     var wasZoomed = userPinchZoom > 1.02f
                     try {
                         do {
@@ -1372,6 +1381,7 @@ internal fun DramaPlayerPage(
                                 if (engagedTwoFingerPinch || !anyConsumed) {
                                     engagedTwoFingerPinch = true
                                     val stepZoom = event.calculateZoom()
+                                    val stepPan = event.calculatePan()
                                     val nextZoom = applyTwoFingerZoomStep(
                                         currentZoom = pinchZoomAccum,
                                         pressedCount = pressedCount,
@@ -1379,18 +1389,35 @@ internal fun DramaPlayerPage(
                                         stepZoom = stepZoom
                                     )
                                     pinchZoomAccum = nextZoom
-                                    if (kotlin.math.abs(nextZoom - userPinchZoom) > 0.0005f) {
+                                    val (clampedX, clampedY) = clampVideoPanOffset(
+                                        panX = if (nextZoom <= 1.01f) 0f else panXAccum + stepPan.x,
+                                        panY = if (nextZoom <= 1.01f) 0f else panYAccum + stepPan.y,
+                                        viewWidth = size.width,
+                                        viewHeight = size.height,
+                                        rawVideoAspectRatio = videoAspectRatio,
+                                        scaleMode = VideoScaleMode.FIT,
+                                        bakedLetterboxZoom = bakedLetterboxZoom,
+                                        userPinchZoom = nextZoom
+                                    )
+                                    panXAccum = clampedX
+                                    panYAccum = clampedY
+                                    val zoomChanged = kotlin.math.abs(nextZoom - userPinchZoom) > 0.0005f
+                                    val panChanged = kotlin.math.abs(clampedX - userPanX) > 0.5f ||
+                                        kotlin.math.abs(clampedY - userPanY) > 0.5f
+                                    if (zoomChanged || panChanged) {
                                         if (wasZoomed && nextZoom == 1f) {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
                                         wasZoomed = nextZoom > 1.02f
                                         userPinchZoom = nextZoom
+                                        userPanX = clampedX
+                                        userPanY = clampedY
                                         activeBridge?.videoPinchZoomState?.floatValue = nextZoom
                                         activeBridge?.videoZoomHudVisibleState?.value = true
                                         zoomHudTick++
                                         userInteractionTick++
                                     }
-                                    // Unconditionally consume 2-finger pinch frames so VerticalPager never steals the gesture
+                                    // Unconditionally consume 2-finger pinch/pan frames so VerticalPager never steals the gesture
                                     event.changes.forEach { if (it.pressed) it.consume() }
                                 }
                             } else if (engagedTwoFingerPinch && pressedCount == 1 && !sawThreePlusFingers) {
@@ -1635,7 +1662,9 @@ internal fun DramaPlayerPage(
                         videoAspectRatio = videoAspectRatio,
                         scaleMode = VideoScaleMode.FIT,
                         bakedLetterboxZoom = bakedLetterboxZoom,
-                        userPinchZoom = if (isInPipMode) 1f else userPinchZoom
+                        userPinchZoom = if (isInPipMode) 1f else userPinchZoom,
+                        userPanX = if (isInPipMode) 0f else userPanX,
+                        userPanY = if (isInPipMode) 0f else userPanY
                     )
                     textureView.addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
                         val w = right - left
@@ -1662,6 +1691,8 @@ internal fun DramaPlayerPage(
                     holder.scaleMode = VideoScaleMode.FIT
                     holder.bakedLetterboxZoom = bakedLetterboxZoom
                     holder.userPinchZoom = if (isInPipMode) 1f else userPinchZoom
+                    holder.userPanX = if (isInPipMode) 0f else userPanX
+                    holder.userPanY = if (isInPipMode) 0f else userPanY
                     holder.applyTransformIfNeeded(
                         viewWidth = textureView.width.takeIf { it > 0 } ?: container.width,
                         viewHeight = textureView.height.takeIf { it > 0 } ?: container.height

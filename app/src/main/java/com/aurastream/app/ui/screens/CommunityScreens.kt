@@ -126,19 +126,36 @@ fun CommunityPostsScreen(
             subtitle = "Viewer reviews, episode breakdowns & recommendations",
             onBack = onBack
         )
-        if (AuraAdsManager.isAdsEnabled) {
-            AuraBannerAd(
-                placementKey = "community",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-            )
-        }
         PullToRefreshBox(
             isRefreshing = uiState.isRefreshingSubScreen,
             onRefresh = { viewModel.refreshCommunityPosts() },
             modifier = Modifier.fillMaxSize()
         ) {
             if (uiState.communityPosts.isEmpty()) {
-                if (uiState.isRefreshingSubScreen) {
+                if (AuraAdsManager.isAdsEnabled) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        AuraBannerAd(
+                            placementKey = "community",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                        )
+                        if (uiState.isRefreshingSubScreen) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(color = auraColors.accent)
+                            }
+                        } else {
+                            EmptyStateBox(
+                                icon = Icons.Default.ChatBubbleOutline,
+                                title = "No Community Threads",
+                                subtitle = "Viewer reviews and discussions are unavailable right now.",
+                                ctaLabel = "Retry",
+                                onCtaClick = { viewModel.refreshCommunityPosts() }
+                            )
+                        }
+                    }
+                } else if (uiState.isRefreshingSubScreen) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
@@ -162,6 +179,11 @@ fun CommunityPostsScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    if (AuraAdsManager.isAdsEnabled) {
+                        item(key = "community_banner_ad") {
+                            AuraBannerAd(placementKey = "community")
+                        }
+                    }
                     items(uniquePosts, key = { it.id }) { post ->
                         Column(
                             modifier = Modifier

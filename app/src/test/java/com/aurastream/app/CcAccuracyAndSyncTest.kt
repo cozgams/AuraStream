@@ -8471,5 +8471,53 @@ class CcAccuracyAndSyncTest {
         val sanitizedName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(rawAuthor.name)
         assertEquals(vm.creatorKey(rawAuthor), vm.creatorKey(rawAuthor.copy(name = sanitizedName)))
     }
+
+    @Test
+    fun v01347_videoPanClampingAndTransformTranslation() {
+        // At 1.0x unzoomed FIT, pan is always clamped to (0f, 0f)
+        val (zeroX, zeroY) = com.aurastream.app.ui.screens.clampVideoPanOffset(
+            panX = 240f,
+            panY = -180f,
+            viewWidth = 1080,
+            viewHeight = 1920,
+            rawVideoAspectRatio = 9f / 16f,
+            scaleMode = com.aurastream.app.data.VideoScaleMode.FIT,
+            userPinchZoom = 1.0f
+        )
+        assertEquals(0f, zeroX, 0.001f)
+        assertEquals(0f, zeroY, 0.001f)
+
+        // At 2.0x on a matching 9:16 frame in 1080x1920, maxPanX=540f and maxPanY=960f
+        val (clampedX, clampedY) = com.aurastream.app.ui.screens.clampVideoPanOffset(
+            panX = 999f,
+            panY = -1200f,
+            viewWidth = 1080,
+            viewHeight = 1920,
+            rawVideoAspectRatio = 9f / 16f,
+            scaleMode = com.aurastream.app.data.VideoScaleMode.FIT,
+            userPinchZoom = 2.0f
+        )
+        assertEquals(540f, clampedX, 1f)
+        assertEquals(-960f, clampedY, 1f)
+
+        // Transform matrix preserves clamped translation alongside scale
+        val tv = android.view.TextureView(ApplicationProvider.getApplicationContext<Context>())
+        com.aurastream.app.ui.screens.applyVideoTextureTransform(
+            textureView = tv,
+            viewWidth = 1080,
+            viewHeight = 1920,
+            rawVideoAspectRatio = 9f / 16f,
+            scaleMode = com.aurastream.app.data.VideoScaleMode.FIT,
+            userPinchZoom = 2.0f,
+            userPanX = 120f,
+            userPanY = -80f
+        )
+        val vals = FloatArray(9).also { tv.getTransform(null).getValues(it) }
+        assertEquals(2.0f, vals[android.graphics.Matrix.MSCALE_X], 0.01f)
+        assertEquals(2.0f, vals[android.graphics.Matrix.MSCALE_Y], 0.01f)
+        // Expected MTRANS_X = (1 - 2.0)*540 + 120 = -420; MTRANS_Y = (1 - 2.0)*960 - 80 = -1040
+        assertEquals(-420f, vals[android.graphics.Matrix.MTRANS_X], 2f)
+        assertEquals(-1040f, vals[android.graphics.Matrix.MTRANS_Y], 2f)
+    }
 }
 

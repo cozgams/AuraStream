@@ -45,7 +45,9 @@ internal class VideoTextureHolder(
     var videoAspectRatio: Float = 9f / 16f,
     var scaleMode: VideoScaleMode = VideoScaleMode.FIT,
     var bakedLetterboxZoom: Float = 1f,
-    var userPinchZoom: Float = 1f
+    var userPinchZoom: Float = 1f,
+    var userPanX: Float = 0f,
+    var userPanY: Float = 0f
 ) {
     private var lastW: Int = -1
     private var lastH: Int = -1
@@ -53,6 +55,8 @@ internal class VideoTextureHolder(
     private var lastScaleMode: VideoScaleMode? = null
     private var lastLetterboxZoom: Float = Float.NaN
     private var lastPinchZoom: Float = Float.NaN
+    private var lastPanX: Float = Float.NaN
+    private var lastPanY: Float = Float.NaN
 
     fun applyTransformIfNeeded(viewWidth: Int, viewHeight: Int) {
         if (viewWidth <= 0 || viewHeight <= 0) return
@@ -61,7 +65,9 @@ internal class VideoTextureHolder(
             lastAspect == videoAspectRatio &&
             lastScaleMode == scaleMode &&
             lastLetterboxZoom == bakedLetterboxZoom &&
-            lastPinchZoom == userPinchZoom
+            lastPinchZoom == userPinchZoom &&
+            lastPanX == userPanX &&
+            lastPanY == userPanY
         ) {
             return
         }
@@ -71,6 +77,8 @@ internal class VideoTextureHolder(
         lastScaleMode = scaleMode
         lastLetterboxZoom = bakedLetterboxZoom
         lastPinchZoom = userPinchZoom
+        lastPanX = userPanX
+        lastPanY = userPanY
         applyVideoTextureTransform(
             textureView = textureView,
             viewWidth = viewWidth,
@@ -78,7 +86,9 @@ internal class VideoTextureHolder(
             rawVideoAspectRatio = videoAspectRatio,
             scaleMode = scaleMode,
             bakedLetterboxZoom = bakedLetterboxZoom,
-            userPinchZoom = userPinchZoom
+            userPinchZoom = userPinchZoom,
+            userPanX = userPanX,
+            userPanY = userPanY
         )
     }
 }
@@ -117,6 +127,49 @@ internal fun applyTwoFingerZoomStep(
     return if (stepZoom < 1f && rawNext < 1.02f) minZoom else rawNext
 }
 
+internal fun clampVideoPanOffset(
+    panX: Float,
+    panY: Float,
+    viewWidth: Int,
+    viewHeight: Int,
+    rawVideoAspectRatio: Float,
+    scaleMode: VideoScaleMode = VideoScaleMode.FIT,
+    bakedLetterboxZoom: Float = 1f,
+    userPinchZoom: Float = 1f
+): Pair<Float, Float> {
+    if (viewWidth <= 0 || viewHeight <= 0) return 0f to 0f
+    val safePinchZoom = if (userPinchZoom.isFinite()) userPinchZoom.coerceIn(1f, 2.5f) else 1f
+    if (safePinchZoom <= 1.01f) return 0f to 0f
+    val videoAspect = if (rawVideoAspectRatio.isFinite() && rawVideoAspectRatio > 0.08f) {
+        rawVideoAspectRatio
+    } else {
+        9f / 16f
+    }
+    val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+    val fitScaleX = if (videoAspect > viewAspect) 1f else videoAspect / viewAspect
+    val fitScaleY = if (videoAspect > viewAspect) viewAspect / videoAspect else 1f
+    val safeLetterboxZoom = bakedLetterboxZoom.coerceIn(1f, 1.85f)
+    val zoomMultiplier: Float = when (scaleMode) {
+        VideoScaleMode.FIT -> 1f
+        VideoScaleMode.FILL -> maxOf(1f / fitScaleX, 1f / fitScaleY) * safeLetterboxZoom
+        VideoScaleMode.SHORTS -> {
+            val fillMultiplier = maxOf(1f / fitScaleX, 1f / fitScaleY)
+            when {
+                videoAspect <= 0.85f -> minOf(fillMultiplier, 1.08f) * safeLetterboxZoom
+                videoAspect <= 1.15f -> minOf(fillMultiplier, 1.32f) * safeLetterboxZoom
+                else -> minOf(fillMultiplier, 1.28f) * safeLetterboxZoom
+            }
+        }
+    }
+    val finalScaleX = fitScaleX * zoomMultiplier * safePinchZoom
+    val finalScaleY = fitScaleY * zoomMultiplier * safePinchZoom
+    val maxPanX = (((finalScaleX - 1f) * viewWidth) / 2f).coerceAtLeast(0f)
+    val maxPanY = (((finalScaleY - 1f) * viewHeight) / 2f).coerceAtLeast(0f)
+    val safePanX = if (panX.isFinite()) panX.coerceIn(-maxPanX, maxPanX) else 0f
+    val safePanY = if (panY.isFinite()) panY.coerceIn(-maxPanY, maxPanY) else 0f
+    return safePanX to safePanY
+}
+
 internal fun applyVideoTextureTransform(
     textureView: TextureView,
     viewWidth: Int,
@@ -124,7 +177,9 @@ internal fun applyVideoTextureTransform(
     rawVideoAspectRatio: Float,
     scaleMode: VideoScaleMode,
     bakedLetterboxZoom: Float = 1f,
-    userPinchZoom: Float = 1f
+    userPinchZoom: Float = 1f,
+    userPanX: Float = 0f,
+    userPanY: Float = 0f
 ) {
     if (viewWidth <= 0 || viewHeight <= 0) return
     val videoAspect = if (rawVideoAspectRatio.isFinite() && rawVideoAspectRatio > 0.08f) {
@@ -168,10 +223,23 @@ internal fun applyVideoTextureTransform(
     if (!finalScaleX.isFinite() || !finalScaleY.isFinite() || finalScaleX <= 0f || finalScaleY <= 0f) return
     val pivotX = viewWidth / 2f
     val pivotY = viewHeight / 2f
+    val (clampedPanX, clampedPanY) = clampVideoPanOffset(
+        panX = userPanX,
+        panY = userPanY,
+        viewWidth = viewWidth,
+        viewHeight = viewHeight,
+        rawVideoAspectRatio = videoAspect,
+        scaleMode = scaleMode,
+        bakedLetterboxZoom = safeLetterboxZoom,
+        userPinchZoom = safePinchZoom
+    )
 
     runCatching {
         val matrix = android.graphics.Matrix()
         matrix.setScale(finalScaleX, finalScaleY, pivotX, pivotY)
+        if (clampedPanX != 0f || clampedPanY != 0f) {
+            matrix.postTranslate(clampedPanX, clampedPanY)
+        }
         textureView.setTransform(matrix)
         textureView.invalidate()
     }
