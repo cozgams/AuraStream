@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.358",
-  "version": "0.1.358",
-  "name": "AuraStream v0.1.358",
+  "tag_name": "v0.1.359",
+  "version": "0.1.359",
+  "name": "AuraStream v0.1.359",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.358 eliminates default portrait CC overlap with the drama title via compact cinema metadata spacing and a sleek 28dp scrubber, upgrades CC Layout Studio active toolbar button contrast, lowers CC Studio bottom safe padding so captions reach directly over bottom hardsubs, and auto-hides the preview scrubber whenever an inspector tab is expanded.",
+  "notes": "AuraStream v0.1.359 fixes offline CC network-drop busy-spin, double AES-128 decryption on encrypted fMP4/ADTS HLS streams, Regenerate CC discarding newly generated captions on edited/imported episodes, codec mutex backpressure stalls, timing-only offset baking on Save & Share, sign-out cloud dirty-flag sync, CC Studio root-coordinate corner resize & compact landscape dock scrolling, uniform episode grid tiles, bright Light Mode Download Folder card, lower compact-landscape CC placement, high-contrast dark HUD pills, and Clean View pull-to-refresh.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.358_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.358/AuraStream_v0.1.358_personal_release.apk",
-      "size": 22395813,
-      "sha256": "d824c2547289461a9b28bfd245f23236c8d6722102a86e5c777417e2ddc52aaa"
+      "name": "AuraStream_v0.1.359_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.359/AuraStream_v0.1.359_personal_release.apk",
+      "size": 22399969,
+      "sha256": "a170c475c7b57f473c03d410f7e2b5933e83ffd7f15510127d287b152ed417cd"
     },
     {
-      "name": "AuraStream_v0.1.358_public_ads_release.apk",
+      "name": "AuraStream_v0.1.359_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22402229,
-      "sha256": "73f9d73bb2c32dfe4f922dcb6e77401955daad29e94faa6f3746127022cd7ff0"
+      "size": 22405153,
+      "sha256": "86300df0cc6d2b2389a9b8ab3d11f27fe35ac6bf0f2eaf526d7c22ded6cf5943"
     }
   ]
 }
