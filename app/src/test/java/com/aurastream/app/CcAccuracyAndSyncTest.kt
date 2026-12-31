@@ -13,6 +13,12 @@ import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.ExtractedAudioChunk
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.Mp4ExtractionResult
+import com.aurastream.app.data.forceRefreshAppCheckToken
+import com.aurastream.app.data.getOrEstablishDx150Session
+import com.aurastream.app.data.tryDirectCall
+import com.aurastream.app.data.tryDx150Call
+import com.aurastream.app.data.tryEdgeEnvelopeCall
+import com.aurastream.app.ui.components.savePickedAvatarToLocalFile
 import com.aurastream.app.ui.applyCloudUserLibraryImpl
 import com.aurastream.app.ui.applyCloudUserSettingsImpl
 import com.aurastream.app.ui.autoRetryFailedDownloadsOnNetworkRestoreImpl
@@ -7466,6 +7472,71 @@ class CcAccuracyAndSyncTest {
         } finally {
             com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
             vm.prepareForSignOut()
+        }
+    }
+
+    @Test
+    fun v01324_appCheckDx150OfflineGuardsAndAvatarCleanupSafety() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(true)
+            runBlocking {
+                // 1. forceRefreshAppCheckToken returns false immediately when offlineOnlyMode is true
+                assertFalse(
+                    "forceRefreshAppCheckToken must short-circuit offline",
+                    forceRefreshAppCheckToken(ctx, timeoutMs = 1_000L)
+                )
+
+                // 2. All DX150 / Edge Envelope / Direct tunnel helpers return null immediately offline
+                val client = okhttp3.OkHttpClient()
+                assertEquals(
+                    null,
+                    com.aurastream.app.data.AuraApiClient.getOrEstablishDx150Session(client, "https://example.invalid")
+                )
+                assertEquals(
+                    null,
+                    com.aurastream.app.data.AuraApiClient.tryDx150Call(
+                        client = client,
+                        base = "https://example.invalid",
+                        method = "GET",
+                        path = "/api/videos",
+                        bodyJson = null
+                    )
+                )
+                assertEquals(
+                    null,
+                    com.aurastream.app.data.AuraApiClient.tryEdgeEnvelopeCall(
+                        client = client,
+                        base = "https://example.invalid",
+                        method = "GET",
+                        path = "/api/videos",
+                        bodyJson = null
+                    )
+                )
+                assertEquals(
+                    null,
+                    com.aurastream.app.data.AuraApiClient.tryDirectCall(
+                        client = client,
+                        base = "https://example.invalid",
+                        method = "GET",
+                        path = "/api/videos",
+                        bodyJson = null
+                    )
+                )
+
+                // 3. savePickedAvatarToLocalFile returns null safely on unreadable URI and leaves no .tmp files
+                val saved = savePickedAvatarToLocalFile(
+                    context = ctx,
+                    sourceUri = android.net.Uri.parse("file:///nonexistent_avatar_v01324.jpg"),
+                    accountKey = "v01324_cleanup"
+                )
+                assertEquals(null, saved)
+                val avatarsDir = java.io.File(ctx.filesDir, "avatars")
+                val leftoverTmp = avatarsDir.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
+                assertTrue("No leftover .tmp files should remain in avatars dir", leftoverTmp.isEmpty())
+            }
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
         }
     }
 }

@@ -47,7 +47,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurastream.app.R
 import com.aurastream.app.ui.theme.LocalAuraColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -235,7 +238,7 @@ suspend fun savePickedAvatarToLocalFile(
     preserveAvatarSpec: String? = null
 ): String? = withContext(Dispatchers.IO) {
     var stagedSourceFile: File? = null
-    runCatching {
+    try {
         val resolver = context.applicationContext.contentResolver
         val dir = File(context.applicationContext.filesDir, "avatars").apply {
             if (exists() && !isDirectory) runCatching { delete() }
@@ -253,8 +256,10 @@ suspend fun savePickedAvatarToLocalFile(
                 val buf = ByteArray(8192)
                 var total = 0L
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val read = input.read(buf)
-                    if (read <= 0) break
+                    if (read < 0) break
+                    if (read == 0) continue
                     total += read
                     if (total > maxPickedBytes) return@use false
                     output.write(buf, 0, read)
@@ -263,7 +268,7 @@ suspend fun savePickedAvatarToLocalFile(
                 total > 32L
             }
         } ?: false
-        if (!copiedOk || !tempIn.isFile) return@runCatching null
+        if (!copiedOk || !tempIn.isFile) return@withContext null
 
         val orientation = runCatching {
             ExifInterface(tempIn.absolutePath).getAttributeInt(
@@ -274,7 +279,7 @@ suspend fun savePickedAvatarToLocalFile(
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(tempIn.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
 
         val maxSide = 384
         var sampleSize = 1
@@ -287,7 +292,7 @@ suspend fun savePickedAvatarToLocalFile(
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeFile(tempIn.absolutePath, decodeOpts)
-            ?: return@runCatching null
+            ?: return@withContext null
 
         var oriented: Bitmap = decoded
         var square: Bitmap = decoded
@@ -295,7 +300,7 @@ suspend fun savePickedAvatarToLocalFile(
         try {
             oriented = applyExifOrientationTransform(decoded, orientation)
             val minDim = minOf(oriented.width, oriented.height)
-            if (minDim <= 0) return@runCatching null
+            if (minDim <= 0) return@withContext null
             val startX = ((oriented.width - minDim) / 2).coerceAtLeast(0)
             val startY = ((oriented.height - minDim) / 2).coerceAtLeast(0)
             square = if (oriented.width != oriented.height) {
@@ -318,7 +323,7 @@ suspend fun savePickedAvatarToLocalFile(
             }
             if (!compressedOk || !tempFile.isFile || tempFile.length() <= 32L) {
                 runCatching { tempFile.delete() }
-                return@runCatching null
+                return@withContext null
             }
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.copyTo(targetFile, overwrite = true)
@@ -326,7 +331,7 @@ suspend fun savePickedAvatarToLocalFile(
             }
             if (!targetFile.isFile || targetFile.length() <= 32L) {
                 runCatching { targetFile.delete() }
-                return@runCatching null
+                return@withContext null
             }
 
             // Preserve the committed avatar while the user is previewing in the sheet so Cancel never blanks out their existing photo
@@ -348,9 +353,13 @@ suspend fun savePickedAvatarToLocalFile(
             if (oriented !== decoded && !oriented.isRecycled) oriented.recycle()
             if (!decoded.isRecycled) decoded.recycle()
         }
-    }.also {
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    } finally {
         stagedSourceFile?.let { file -> runCatching { file.delete() } }
-    }.getOrNull()
+    }
 }
 
 @Composable

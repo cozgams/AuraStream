@@ -779,8 +779,10 @@ private fun AdsterraWebBannerCard(
                                     ): Boolean {
                                         val popupUrl = request?.url?.toString().orEmpty()
                                         val resolved = AuraAdsManager.resolveNonHttpOfferUrl(popupUrl) ?: popupUrl
-                                        if (resolved.startsWith("https://", ignoreCase = true) ||
-                                            resolved.startsWith("http://", ignoreCase = true)
+                                        if ((resolved.startsWith("https://", ignoreCase = true) ||
+                                            resolved.startsWith("http://", ignoreCase = true)) &&
+                                            !AuraAdsManager.isOfflineOnlyMode &&
+                                            !com.aurastream.app.data.AuraApiClient.offlineOnlyMode
                                         ) {
                                             AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
                                         }
@@ -849,7 +851,10 @@ private fun AdsterraWebBannerCard(
                         val isHttpScheme = lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://")
                         val resolved = AuraAdsManager.resolveNonHttpOfferUrl(targetUrl) ?: targetUrl
                         if (request?.isForMainFrame == true || !isHttpScheme) {
-                            if (request?.hasGesture() == true) {
+                            if (request?.hasGesture() == true &&
+                                !AuraAdsManager.isOfflineOnlyMode &&
+                                !com.aurastream.app.data.AuraApiClient.offlineOnlyMode
+                            ) {
                                 AuraAdsManager.openExternalAdUrl(context = context, rawUrl = resolved)
                             }
                             return true
@@ -1052,6 +1057,7 @@ internal fun DirectLinkNativeBannerCard(
     modifier: Modifier = Modifier
 ) {
     if (!AuraAdsManager.isAdsterraSmartlinkConfigured) return
+    if (LocalOfflineOnlyMode.current || AuraAdsManager.isOfflineOnlyMode) return
 
     val context = LocalContext.current
     val copy = remember(placementKey) {
@@ -1150,6 +1156,7 @@ fun AuraForcedAdBreakOverlay(
     modifier: Modifier = Modifier
 ) {
     if (!AuraAdsManager.isAdsEnabled) return
+    if (LocalOfflineOnlyMode.current || AuraAdsManager.isOfflineOnlyMode) return
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current

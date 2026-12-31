@@ -448,6 +448,9 @@ fun AuraStreamRoot() {
                                 val expectedKey = LocalAccountStore.computeGoogleAccountKey(recovered.uid)
                                 if (expectedKey != currentLocal.accountKey) {
                                     vm.prepareForSignOut()
+                                    withContext(NonCancellable) {
+                                        vm.awaitSignOutCloudFlush(2_500L)
+                                    }
                                     sessionHolder.clearStore()
                                     localSession = accountStore.signInGoogleAccount(
                                         uid = recovered.uid,
@@ -462,6 +465,9 @@ fun AuraStreamRoot() {
                             val expectedKey = LocalAccountStore.computeGoogleAccountKey(fbUid)
                             if (expectedKey != currentLocal.accountKey) {
                                 vm.prepareForSignOut()
+                                withContext(NonCancellable) {
+                                    vm.awaitSignOutCloudFlush(2_500L)
+                                }
                                 sessionHolder.clearStore()
                                 localSession = accountStore.signInGoogleAccount(
                                     uid = fbUid,
@@ -496,6 +502,9 @@ fun AuraStreamRoot() {
                                         // Flush debounced vault edits and stop outgoing workers before merging
                                         // and switching key(currentLocal.accountKey) to the Google session.
                                         vm.prepareForSignOut()
+                                        withContext(NonCancellable) {
+                                            vm.awaitSignOutCloudFlush(2_500L)
+                                        }
                                         val googleSession = accountStore.signInGoogleAccount(
                                             uid = outcome.identity.uid,
                                             email = outcome.identity.email,

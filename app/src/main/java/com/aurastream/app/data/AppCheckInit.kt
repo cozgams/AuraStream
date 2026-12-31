@@ -82,6 +82,7 @@ internal fun resetAppCheckStateForTests() {
  * reCAPTCHA Enterprise cold-start races, network transitions, or stale attestation tokens.
  */
 suspend fun forceRefreshAppCheckToken(context: Context, timeoutMs: Long = 5_000L): Boolean {
+    if (AuraApiClient.offlineOnlyMode) return false
     val appCtx = context.applicationContext ?: context
     ensureAppCheckConfigured(appCtx)
     val app = runCatching {

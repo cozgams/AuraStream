@@ -128,6 +128,7 @@ internal suspend fun AuraApiClient.getOrEstablishDx150Session(
     base: String,
     transportFailedOut: BooleanArray? = null
 ): Dx150Session? {
+    if (offlineOnlyMode) return null
     val existing = dxSessions[base]
     if (existing != null && existing.expiresAtMs > System.currentTimeMillis() + 15_000L) {
         return existing
@@ -222,6 +223,7 @@ internal suspend fun AuraApiClient.tryDx150Call(
     transportFailedOut: BooleanArray? = null,
     allowFreshRetry: Boolean = true
 ): Any? {
+    if (offlineOnlyMode) return null
     val cachedBefore = dxSessions[base]
     val session = getOrEstablishDx150Session(client, base, transportFailedOut) ?: return null
     val reusedSession = cachedBefore === session
@@ -340,6 +342,7 @@ internal suspend fun AuraApiClient.tryEdgeEnvelopeCall(
     httpStatusOut: IntArray? = null,
     transportFailedOut: BooleanArray? = null
 ): Any? {
+    if (offlineOnlyMode) return null
     return try {
         val encodedBody = if (bodyJson != null) {
             Base64.encodeToString(bodyJson.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
@@ -387,6 +390,7 @@ internal suspend fun AuraApiClient.tryDirectCall(
     httpStatusOut: IntArray? = null,
     transportFailedOut: BooleanArray? = null
 ): Any? {
+    if (offlineOnlyMode) return null
     return try {
         val reqBuilder = Request.Builder()
             .url("$base$path")

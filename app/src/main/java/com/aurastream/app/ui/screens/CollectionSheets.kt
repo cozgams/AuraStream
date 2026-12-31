@@ -80,6 +80,7 @@ fun SaveToCollectionSheet(
     onCreateCollection: (name: String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    if (com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) return
     val auraColors = LocalAuraColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var newName by remember { mutableStateOf("") }
@@ -315,6 +316,7 @@ fun CreateOrRenameCollectionDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    if (com.aurastream.app.ui.components.LocalSuppressModalOverlays.current) return
     val auraColors = LocalAuraColors.current
     var name by remember(initialName) { mutableStateOf(initialName) }
     AlertDialog(

@@ -144,12 +144,32 @@ jobs:
           print(f"Verified app/google-services.json for packages: {sorted(required_pkgs)}.")
           PY
 
-      - name: Run Unit Tests and Assemble Personal Debug APK
+      - name: Run Unit Tests, Lint, and Assemble Personal Debug APK
         env:
           AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
           AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
           AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug --no-daemon
+          python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          report = "app/build/reports/lint-results-debug.xml"
+          if not os.path.isfile(report):
+              print(f"Lint report not found at {report}; skipping XML error check.")
+              raise SystemExit(0)
+          root = ET.parse(report).getroot()
+          issues = root.findall("issue")
+          errors = [i for i in issues if i.attrib.get("severity") in ("Fatal", "Error")]
+          warnings = [i for i in issues if i.attrib.get("severity") == "Warning"]
+          print(f"Android Lint summary: fatal_or_error={len(errors)} warnings={len(warnings)}")
+          for i in errors[:20]:
+              loc = i.find("location")
+              loc_str = f"{loc.attrib.get('file','')}:{loc.attrib.get('line','')}" if loc is not None else ""
+              print(f"  [{i.attrib.get('severity')}] {i.attrib.get('id')}: {i.attrib.get('message')} ({loc_str})")
+          if errors:
+              raise SystemExit(1)
+          PY
 
       - name: Run Unit Tests and Assemble Public Debug APK
         env:

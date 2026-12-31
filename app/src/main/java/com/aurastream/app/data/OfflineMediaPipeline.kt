@@ -391,7 +391,10 @@ object OfflineMediaPipeline {
                     // 1. Ensure permanent series cover in offline_media/covers/series_<videoId>.img
                     if (!seriesFile.isFile || seriesFile.length() < MIN_VALID_IMAGE_BYTES) {
                         val coverBytes = if (remoteCover.isNotBlank()) {
-                            AesImageDecryptor.exportDecryptedCoverBytes(remoteCover, allowNetwork = allowNetwork)
+                            AesImageDecryptor.exportDecryptedCoverBytes(
+                                remoteCover,
+                                allowNetwork = allowNetwork && !AuraApiClient.offlineOnlyMode
+                            )
                         } else {
                             null
                         }
