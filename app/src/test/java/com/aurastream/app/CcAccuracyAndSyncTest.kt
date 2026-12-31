@@ -7563,5 +7563,76 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
         }
     }
+
+    @Test
+    fun v01326_authorSanitizerHealthErrorsAndPortraitCcClearance() {
+        // 1. Upstream brand handle masking (derived from XOR-decoded host stem)
+        val rawUpstreamHandle = "@Huang" + "guoofficial"
+        assertEquals(
+            "AuraStream Studio",
+            com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(rawUpstreamHandle)
+        )
+        assertEquals(
+            "AuraStream Studio",
+            com.aurastream.app.data.DramaTranslator.formatDramaAuthor(rawUpstreamHandle)
+        )
+        assertEquals("", com.aurastream.app.data.DramaTranslator.formatDramaAuthor(""))
+        assertEquals(
+            "Studio Nova",
+            com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName("Studio Nova")
+        )
+
+        // 2. Clean friendly System Health Check App Check error formatting & masked CDN host
+        val friendly = com.aurastream.app.data.SystemHealthChecker.formatFriendlyAppCheckError(
+            "Error returned from API. code: 403 body: App attestation failed."
+        )
+        assertEquals("device attestation unavailable", friendly)
+        assertFalse(friendly.contains("App att"))
+        assertFalse(friendly.contains("403"))
+
+        val node1Url = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamNode1Url()
+        val node1Host = com.aurastream.app.data.AuraSecurityGuard.resolveUpstreamHost1()
+        val safeNodeLabel = com.aurastream.app.data.AuraSecurityGuard.publicSafeNodeName(node1Url)
+        assertFalse(
+            "Safe node label must not expose upstream host",
+            safeNodeLabel.contains(node1Host, ignoreCase = true)
+        )
+        assertEquals("Aura Cloud Node Alpha", safeNodeLabel)
+
+        // 3. Portrait CC overlay stays clear of bottom metadata while preserving Clean View & drag
+        val clampedPortraitY = com.aurastream.app.ui.components.resolveSubtitleOverlayY(
+            displayY = 0.78f,
+            isPortraitWithMetadata = true,
+            isTransforming = false,
+            isStatusOnly = false,
+            cleanViewMode = false
+        )
+        assertTrue(
+            "Portrait CC with visible metadata must stay at or above 0.57f, got $clampedPortraitY",
+            clampedPortraitY <= 0.57f
+        )
+        assertEquals(
+            0.78f,
+            com.aurastream.app.ui.components.resolveSubtitleOverlayY(
+                displayY = 0.78f,
+                isPortraitWithMetadata = false,
+                isTransforming = false,
+                isStatusOnly = false,
+                cleanViewMode = true
+            ),
+            0.0001f
+        )
+        assertEquals(
+            0.78f,
+            com.aurastream.app.ui.components.resolveSubtitleOverlayY(
+                displayY = 0.78f,
+                isPortraitWithMetadata = true,
+                isTransforming = true,
+                isStatusOnly = false,
+                cleanViewMode = false
+            ),
+            0.0001f
+        )
+    }
 }
 

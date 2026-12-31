@@ -79,11 +79,7 @@ object SystemHealthChecker {
     private suspend fun probeCdnSpeed(): HealthCheckItem {
         val targetUrl = AuraApiClient.currentBase.ifBlank { AuraApiClient.DEFAULT_BASE }
         val startNs = System.nanoTime()
-        val nodeDisplay = if (AuraSecurityGuard.isPublicRestrictedUi) {
-            AuraSecurityGuard.publicSafeNodeName(targetUrl)
-        } else {
-            targetUrl
-        }
+        val nodeDisplay = AuraSecurityGuard.publicSafeNodeName(targetUrl)
         return try {
             val client = AuraApiClient.buildHttpClient(7L)
             val req = Request.Builder()
@@ -236,6 +232,7 @@ object SystemHealthChecker {
                 else -> "Firebase AI Logic"
             }
             val appCheckError = lastAppCheckInitError()?.takeIf { it.isNotBlank() }
+            val friendlyAppCheck = appCheckError?.let(::formatFriendlyAppCheckError)
             val appCheckStatus = if (isAppCheckConfigured()) "App Check ready" else "App Check pending"
             when {
                 snap.isPublicEdition && verifiedLive == 0 -> HealthCheckItem(
@@ -248,15 +245,15 @@ object SystemHealthChecker {
                     status = HealthCheckStatus.PASS,
                     detail = "Public Edition · $verifiedLive live API key(s) verified ($enabled enabled)"
                 )
-                !snap.isPublicEdition && appCheckError != null && ready == 0 -> HealthCheckItem(
+                !snap.isPublicEdition && friendlyAppCheck != null && ready == 0 -> HealthCheckItem(
                     title = "AI Closed Captions",
                     status = HealthCheckStatus.WARN,
-                    detail = "Firebase App Check issue (${appCheckError.take(48)}) · Add backup API key in Settings"
+                    detail = "Firebase App Check issue ($friendlyAppCheck) · Add backup API key in Settings"
                 )
-                !snap.isPublicEdition && appCheckError != null -> HealthCheckItem(
+                !snap.isPublicEdition && friendlyAppCheck != null -> HealthCheckItem(
                     title = "AI Closed Captions",
                     status = HealthCheckStatus.WARN,
-                    detail = "Firebase App Check issue (${appCheckError.take(48)}) · $ready/$enabled backup API keys ready"
+                    detail = "Firebase App Check issue ($friendlyAppCheck) · $ready/$enabled backup API keys ready"
                 )
                 enabled > 0 && ready == 0 -> HealthCheckItem(
                     title = "AI Closed Captions",
@@ -280,6 +277,32 @@ object SystemHealthChecker {
                 status = HealthCheckStatus.WARN,
                 detail = "Could not inspect AI pool (${err.message?.take(48) ?: "init error"})"
             )
+        }
+    }
+
+    internal fun formatFriendlyAppCheckError(rawError: String): String {
+        val low = rawError.lowercase(java.util.Locale.US)
+        return when {
+            low.contains("403") || low.contains("attestation") ||
+                low.contains("play integrity") || low.contains("app att") ->
+                "device attestation unavailable"
+            low.contains("too many attempts") || low.contains("429") || low.contains("quota") ->
+                "rate limit cooling down"
+            low.contains("network") || low.contains("timeout") || low.contains("unable to resolve") ->
+                "network unreachable"
+            else -> {
+                val scrubbed = AuraSecurityGuard.maskSecretDomains(rawError)
+                    .replace(Regex("(?i)^error returned from api\\.?\\s*"), "")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                if (scrubbed.length <= 42) {
+                    scrubbed.ifBlank { "check temporarily unavailable" }
+                } else {
+                    val slice = scrubbed.take(42)
+                    val cutAt = slice.lastIndexOf(' ')
+                    if (cutAt >= 12) slice.substring(0, cutAt).trimEnd(',', ';', ':', '.', '-') else slice
+                }
+            }
         }
     }
 }

@@ -799,19 +799,25 @@ object DramaTranslator {
         if (rawAuthor.isNullOrBlank()) return ""
         val author = stripEmojis(rawAuthor).removePrefix("@").trim()
         if (author.isEmpty()) return ""
-        if (!CJK_REGEX.containsMatchIn(author)) return cleanPunctuation(author)
+        if (!CJK_REGEX.containsMatchIn(author)) {
+            return AuraSecurityGuard.sanitizeAuthorDisplayName(cleanPunctuation(author))
+        }
 
-        HybridDramaTranslator.getCached(TranslationFieldKind.AUTHOR, author)?.let { return it }
-        KNOWN_AUTHORS[author]?.let { return it }
+        HybridDramaTranslator.getCached(TranslationFieldKind.AUTHOR, author)?.let {
+            return AuraSecurityGuard.sanitizeAuthorDisplayName(it)
+        }
+        KNOWN_AUTHORS[author]?.let {
+            return AuraSecurityGuard.sanitizeAuthorDisplayName(it)
+        }
 
         fallbackAuthorMemo[author]?.let { memo ->
             HybridDramaTranslator.enqueue(TranslationFieldKind.AUTHOR, author, memo)
-            return memo
+            return AuraSecurityGuard.sanitizeAuthorDisplayName(memo)
         }
         val base = buildInstantAuthorFallback(author)
         memoPut(fallbackAuthorMemo, author, base)
         HybridDramaTranslator.enqueue(TranslationFieldKind.AUTHOR, author, base)
-        return base
+        return AuraSecurityGuard.sanitizeAuthorDisplayName(base)
     }
 
     const val UNTRANSLATED_ARTICLE_NOTICE =

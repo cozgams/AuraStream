@@ -126,9 +126,9 @@ internal val PLAYER_TOP_SCRIM_BRUSH = Brush.verticalGradient(
 
 private val PLAYER_BOTTOM_SCRIM_BRUSH = Brush.verticalGradient(
     0.0f to Color.Transparent,
-    0.38f to Color.Black.copy(alpha = 0.14f),
-    0.72f to Color.Black.copy(alpha = 0.44f),
-    1.0f to Color.Black.copy(alpha = 0.74f)
+    0.38f to Color.Black.copy(alpha = 0.18f),
+    0.72f to Color.Black.copy(alpha = 0.52f),
+    1.0f to Color.Black.copy(alpha = 0.80f)
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -780,7 +780,7 @@ internal fun ActivePlayerOverlayLayer(
                 ) {
                     val resolvedAuthor = remember(video.author, detail?.author) {
                         val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
-                        base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
+                        base.copy(name = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(base.name))
                     }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

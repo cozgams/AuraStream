@@ -135,6 +135,10 @@ object AuraSecurityGuard {
     private val cachedPublishJsUrl: String by lazy { decodeXorString(OBF_PUBLISH_JS_URL) }
     private val cachedPublishHtmlUrl: String by lazy { decodeXorString(OBF_PUBLISH_HTML_URL) }
     private val cachedHost1: String by lazy { decodeXorString(OBF_HOST_1) }
+    private val cachedUpstreamBrandStem: String by lazy {
+        val stem = cachedHost1.substringBefore('.').lowercase(Locale.US)
+        stem.removeSuffix("ai").ifBlank { stem }
+    }
     private val cachedHost2: String by lazy { decodeXorString(OBF_HOST_2) }
     private val cachedHost3: String by lazy { decodeXorString(OBF_HOST_3) }
     private val cachedHostPages: String by lazy { decodeXorString(OBF_HOST_PAGES) }
@@ -185,6 +189,21 @@ object AuraSecurityGuard {
             cleaned.contains(host3) || cleaned.contains("node 3") || cleaned.contains("line 3") -> "Aura Cloud Node Gamma"
             else -> "Aura Cloud Node"
         }
+    }
+
+    /**
+     * Masks any creator/author handle containing the upstream brand stem so upstream branding
+     * never appears in player overlays, sheets, or creator headers.
+     */
+    fun sanitizeAuthorDisplayName(
+        rawName: String?,
+        fallback: String = "AuraStream Studio"
+    ): String {
+        val cleaned = rawName?.trim()?.removePrefix("@")?.trim().orEmpty()
+        if (cleaned.isEmpty()) return fallback
+        val compact = cleaned.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        val brandStem = cachedUpstreamBrandStem
+        return if (brandStem.length >= 6 && compact.contains(brandStem)) fallback else cleaned
     }
 
     /**

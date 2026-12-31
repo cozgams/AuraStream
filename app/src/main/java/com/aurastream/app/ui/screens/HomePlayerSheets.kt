@@ -216,7 +216,7 @@ internal fun EpisodesBottomSheet(
     var activeTab by remember(video.id) { mutableIntStateOf(0) } // 0 = Episodes, 1 = Seasons & More
     val sheetCreator = remember(video.author, detail?.author) {
         val base = detail?.author?.takeIf { it.name.isNotBlank() } ?: video.author
-        base.copy(name = base.name.trim().ifBlank { "AuraStream Studio" })
+        base.copy(name = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(base.name))
     }
     val epDurationByNum = remember(detail?.episodes) {
         detail?.episodes?.associate { it.epNum to it.duration }.orEmpty()
@@ -274,7 +274,7 @@ internal fun EpisodesBottomSheet(
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = auraColors.textPrimary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     val isDramaFinished = video.isFinished || (detail?.isFinished == true)
@@ -1714,7 +1714,6 @@ internal fun MoreControlsSheet(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(trackBg)
-                            .horizontalScroll(rememberScrollState())
                             .padding(3.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
@@ -1730,7 +1729,7 @@ internal fun MoreControlsSheet(
                                 selected = selected,
                                 monospace = true,
                                 onClick = { viewModel.setPlaybackSpeed(speed) },
-                                modifier = Modifier.widthIn(min = 52.dp)
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
@@ -2495,7 +2494,7 @@ internal fun MoreControlsSheet(
                                     color = auraColors.textPrimary
                                 )
                                 Text(
-                                    text = AuraApiClient.currentBase.removePrefix("https://").take(32),
+                                    text = com.aurastream.app.data.AuraSecurityGuard.publicSafeNodeName(AuraApiClient.currentBase),
                                     fontFamily = JetBrainsMono,
                                     fontSize = 10.sp,
                                     color = auraColors.textSecondary,
@@ -2557,12 +2556,12 @@ private fun MoreSegmentedOption(
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 3.dp, vertical = 8.dp)
+            modifier = Modifier.padding(horizontal = if (monospace) 2.dp else 3.dp, vertical = 8.dp)
         ) {
             Text(
                 text = label,
                 fontFamily = if (monospace) JetBrainsMono else MaterialTheme.typography.labelMedium.fontFamily,
-                fontSize = if (monospace && label.length >= 5) 10.5.sp else 11.5.sp,
+                fontSize = if (monospace && label.length >= 5) 10.sp else if (monospace) 11.sp else 11.5.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = when {
                     selected && auraColors.isDark -> auraColors.onAccent

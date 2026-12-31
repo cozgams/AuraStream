@@ -84,6 +84,21 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+internal const val PORTRAIT_METADATA_SAFE_MAX_Y = 0.57f
+
+internal fun resolveSubtitleOverlayY(
+    displayY: Float,
+    isPortraitWithMetadata: Boolean,
+    isTransforming: Boolean,
+    isStatusOnly: Boolean,
+    cleanViewMode: Boolean
+): Float {
+    if (isTransforming) return displayY
+    if (isStatusOnly && !cleanViewMode) return displayY.coerceAtMost(PORTRAIT_METADATA_SAFE_MAX_Y)
+    if (isPortraitWithMetadata) return displayY.coerceAtMost(PORTRAIT_METADATA_SAFE_MAX_Y)
+    return displayY
+}
+
 /**
  * Direct-touch broadcast-grade closed-caption overlay.
  * Supports simultaneous pinch-to-zoom resizing, free drag positioning with magnetic snap guides,
@@ -232,7 +247,11 @@ fun InteractiveSubtitleOverlay(
         }
 
         val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
-        val effectiveDefaultPosY = latestDefaultPosY
+        val effectiveDefaultPosY = if (isPortraitWithMetadata) {
+            minOf(latestDefaultPosY, PORTRAIT_METADATA_SAFE_MAX_Y)
+        } else {
+            latestDefaultPosY
+        }
         val latestEffectiveDefaultPosY by rememberUpdatedState(effectiveDefaultPosY)
 
         // Whisper-thin magnetic snap guides visible strictly while dragging or pinching
@@ -282,11 +301,13 @@ fun InteractiveSubtitleOverlay(
 
         if (!effectiveCaptionText.isNullOrBlank()) {
             val resolvedX = if (isStatusOnly && !isTransforming && !cleanViewMode) 0.44f else displayX
-            val resolvedY = if (isStatusOnly && !isTransforming && !cleanViewMode && displayY > 0.62f) {
-                0.60f
-            } else {
-                displayY
-            }
+            val resolvedY = resolveSubtitleOverlayY(
+                displayY = displayY,
+                isPortraitWithMetadata = isPortraitWithMetadata,
+                isTransforming = isTransforming,
+                isStatusOnly = isStatusOnly,
+                cleanViewMode = cleanViewMode
+            )
             val latestResolvedY by rememberUpdatedState(resolvedY)
             val currentAlignment = BiasAlignment(
                 horizontalBias = (resolvedX * 2f - 1f).coerceIn(-1f, 1f),

@@ -159,7 +159,7 @@ fun SearchScreen(
                     onValueChange = { viewModel.updateSearchQuery(it) },
                     placeholder = {
                         Text(
-                            text = "Search dramas, tags, creators...",
+                            text = "Search dramas or tags",
                             style = MaterialTheme.typography.bodyLarge,
                             color = auraColors.textMuted,
                             maxLines = 1,

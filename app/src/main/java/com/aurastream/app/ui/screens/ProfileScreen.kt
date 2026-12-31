@@ -522,7 +522,7 @@ fun ProfileScreen(
                     val subtitleText = customBio ?: when (uiState.authMode) {
                         AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
                         AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
-                        AuthMode.GUEST -> "Tap to edit profile & avatar"
+                        AuthMode.GUEST -> "Edit local profile"
                     }
                     val isSignedInBadge = uiState.authMode != AuthMode.GUEST
                     val statusColor = when (uiState.authMode) {
@@ -927,7 +927,7 @@ fun ProfileScreen(
                         downloadsCount > 0 ->
                             "$downloadsCount ${if (downloadsCount == 1) "episode" else "episodes"} offline · ${formatBytes(totalOfflineBytes)}"
                         else ->
-                            "Offline viewing · Batch downloads"
+                            "Offline viewing & batch"
                     }
                     val vaultCtaLabel = when {
                         hasOnlyFailed -> "Retry"

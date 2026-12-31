@@ -229,6 +229,39 @@ WHISPER_HALLUCINATION_REGEXES = [
         re.IGNORECASE,
     ),
     re.compile(r"^translator'?s\s+note[.!:\s]*$", re.IGNORECASE),
+    # Pirate-site ad-bumper / mirror-address watermark leaks (0% false positives on character/company names)
+    re.compile(r"\bhuang\s*guo\s*duan\s*ju\b|\bhuangguoduanju\b|\bhuang\s*guo\s*duan\b", re.IGNORECASE),
+    re.compile(
+        r"\bhuan[g]?\s*guo(?:'s|\s+ai)?\s*(?:short\s*(?:drama|film|tv|play|video|term|clip)s?|duanju|official\s*(?:site|website|address)|secret\s*edition|version|edition)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:latest|newest)\s+(?:version|edition|three-?storied\s+secret)\s+of\s+huan[g]?\s*guo\b", re.IGNORECASE),
+    re.compile(r"\b(?:sos|soso)\d{3,6}\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:get|donate|access|check|obtain|find|visit|follow|collect|acquire|scan|add)\s+(?:the\s+)?(?:latest|newest)\s+(?:(?:and|free|fan|online|internet|transfer|translation|anti-?block|year-over-the-wall|\d+-wall|wall|no-?wall|unbreakable|cross-?border|three-?channel|three-?stor(?:ey|y|ied)|most\s+powerful|permanent|backup|official|mirror|direct|working|new|real)\b[\s,/-]*){0,5}address\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:the\s+)?(?:latest|newest)[\s,]+(?:(?:and|free|fan|online|internet|transfer|translation|anti-?block|year-over-the-wall|\d+-wall|wall|no-?wall|unbreakable|cross-?border|three-?channel|three-?stor(?:ey|y|ied)|most\s+powerful|permanent|backup)\b[\s,/-]*){1,5}address\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:free|online|internet|transfer|translation|latest|newest)\s+address\s+(?:of|for|to|without)\s+(?:the\s+)?(?:latest\s+)?(?:huan[g]?\s*guo|chinese\s+short|korean\s+short|modern\s+mandarin|short\s+drama|kingdom|imperial\s+college|turning\s+over|yellow\s+fire)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:get|obtain|find|acquire)\s+(?:the\s+)?address\s+of\s+(?:huan[g]?\s*guo|the\s+short\s+drama|the\s+kingdom)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:without\s+(?:turning\s+over|climbing|crossing|bypassing|jumping)\s+the\s+wall|latest\s+(?:place|way|link|site|address)\s+to\s+turn(?:\s+over)?\s+the\s+wall)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bshort\s+(?:drama|film)s?\s+of\s+(?:the\s+)?(?:huan[g]?\s*guo|kingdom|yellow\s+(?:fruit|fire))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:latest|newest)\s+huan[g]?\s*guo\s+short\s+(?:drama|film)\b", re.IGNORECASE),
 ]
 
 FULLWIDTH_CJK_PUNCT_RE = re.compile(r"[\u3000-\u303F\uFF01-\uFF60]")
@@ -568,6 +601,11 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
         if end_ms <= start_ms:
             continue
         norm = re.sub(r"[^\w]+", " ", t.lower(), flags=re.UNICODE).strip()
+        if out and norm and norm == last_norm and (end_ms - start_ms) < 150 and (start_ms - out[-1][1]) <= 300:
+            prev_st, prev_en, prev_txt = out[-1]
+            out[-1] = (prev_st, max(prev_en, end_ms), prev_txt)
+            prev_end = out[-1][1]
+            continue
         max_repeat = 2 if (norm and len(norm) <= 6) else 3
         if norm and norm == last_norm:
             repeat_run += 1
@@ -580,6 +618,31 @@ def sanitize_cues(raw_cues: List[Tuple[int, int, str, Optional[float]]]) -> List
         prev_end = end_ms
         if len(out) >= MAX_CUE_COUNT:
             break
+
+    # Idempotent readability pass: rescue genuinely flashing micro-cues (<250ms) into silence gaps only.
+    for i in range(len(out)):
+        st, en, txt = out[i]
+        dur = en - st
+        if dur >= 250:
+            continue
+        if i > 0:
+            prev_cue_end = out[i - 1][1]
+            lead_gap = st - prev_cue_end
+            if lead_gap >= 120:
+                shift = min(250 - dur, lead_gap - 40)
+                if shift > 0:
+                    st = max(0, st - shift)
+                    dur = en - st
+        target_dur = 550
+        if dur < target_dur:
+            if i + 1 < len(out):
+                max_end = out[i + 1][0] - 40
+            else:
+                max_end = st + target_dur
+            new_end = min(st + target_dur, max_end)
+            if new_end > en:
+                en = new_end
+        out[i] = (st, en, txt)
     return out
 
 

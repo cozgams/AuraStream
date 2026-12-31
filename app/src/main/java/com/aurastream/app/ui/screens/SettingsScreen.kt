@@ -611,7 +611,11 @@ fun SettingsScreen(
                         SettingsToggleRow(
                             icon = Icons.Default.PictureInPictureAlt,
                             title = "Picture-in-Picture",
-                            subtitle = "Float video and ad breaks when switching apps",
+                            subtitle = if (AuraAdsManager.isAdsEnabled) {
+                                "Float video & ad breaks when switching apps"
+                            } else {
+                                "Float video when switching apps"
+                            },
                             checked = uiState.pictureInPictureEnabled,
                             iconTint = Color(0xFF0EA5E9),
                             testTag = "settings_pip_switch",
@@ -631,7 +635,7 @@ fun SettingsScreen(
                         SettingsNavigationRow(
                             icon = Icons.Default.HealthAndSafety,
                             title = "System Health Check",
-                            subtitle = "Check CDN mirrors, failover & local storage",
+                            subtitle = "Check CDN, mirrors & storage",
                             trailingText = when {
                                 uiState.isRunningSystemHealthCheck -> "Testing..."
                                 uiState.systemHealthReport?.allHealthy == true -> "All Good"
@@ -679,7 +683,7 @@ fun SettingsScreen(
                             icon = Icons.Default.Folder,
                             title = "Saved Downloads",
                             subtitle = if (hasMeasuredStorage && estCapacityEps != null) {
-                                "Protected · Room for approx. $estCapacityEps more eps"
+                                "Protected · ~$estCapacityEps eps free"
                             } else {
                                 "Protected offline library"
                             },
@@ -712,11 +716,11 @@ fun SettingsScreen(
                                 )
                                 Text(
                                     text = if (totalTempCacheBytes > 0L) {
-                                        "${formatBytes(totalTempCacheBytes)} reclaimable · Downloads stay safe"
+                                        "${formatBytes(totalTempCacheBytes)} cache · Downloads safe"
                                     } else if (uiState.ramCacheFreedMb > 0f) {
-                                        String.format(java.util.Locale.US, "Cleared %.1f MB · Downloads stay safe", uiState.ramCacheFreedMb)
+                                        String.format(java.util.Locale.US, "Cleared %.1f MB · Downloads safe", uiState.ramCacheFreedMb)
                                     } else {
-                                        "Frees temporary cache · Downloads stay safe"
+                                        "Frees temp cache · Downloads safe"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = auraColors.textMuted,
@@ -763,9 +767,9 @@ fun SettingsScreen(
                                 )
                                 Text(
                                     text = if (showAdvancedSettings) {
-                                        "Tap to hide network routing, download rules & cache buckets"
+                                        "Tap to hide network & cache tools"
                                     } else {
-                                        "Download rules, Wi-Fi routing & granular cache buckets"
+                                        "Wi-Fi routing, downloads & cache"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = auraColors.textMuted,
@@ -1538,7 +1542,7 @@ private fun SettingsHeroOverviewCard(
                 )
                 HeroStatTile(
                     icon = Icons.Default.Storage,
-                    label = "Storage",
+                    label = "App Data",
                     value = storageLabel,
                     dotColor = auraColors.accent,
                     accentTint = auraColors.accent,
