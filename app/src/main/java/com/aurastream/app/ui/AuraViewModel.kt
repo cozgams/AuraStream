@@ -101,6 +101,7 @@ class AuraViewModel(
     internal var localCcBackfillJob: Job? = null
     internal var personalBackupRefreshJob: Job? = null
     internal var personalLibraryCcSyncJob: Job? = null
+    internal var r2PackSyncJob: Job? = null
     internal val prefetchingSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val autoRecoveredPartialSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val subtitleJobsLock = Any()
@@ -371,6 +372,8 @@ class AuraViewModel(
                 episodeReleaseNotificationsEnabled = vault.episodeReleaseNotificationsEnabled,
                 pictureInPictureEnabled = vault.pictureInPictureEnabled,
                 ccEnabled = vault.ccEnabled,
+                aiCcEnabled = vault.aiCcEnabled,
+                autoSyncR2CcPack = if (BuildConfig.ADS_ENABLED) false else vault.autoSyncR2CcPack,
                 ccTextSize = runCatching { CcTextSize.valueOf(vault.ccTextSize) }.getOrDefault(CcTextSize.MEDIUM),
                 ccStyle = runCatching { CcStyle.valueOf(vault.ccStyle) }.getOrDefault(CcStyle.STUDIO),
                 ccPosX = VoiceSubtitleEngine.clampCcPosition(vault.ccPosX, vault.ccPosY).first,
@@ -470,13 +473,29 @@ class AuraViewModel(
             repository.appContext?.let { appCtx ->
                 EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx)
                 val backupSnap = PersonalCcBackupManager.readBackupSnapshot(appCtx)
-                _uiState.update { it.copy(personalBackupSnapshot = backupSnap) }
+                val r2Status = CloudSubtitleRepository.readSavedR2PackSyncStatus(appCtx)
+                _uiState.update {
+                    it.copy(
+                        personalBackupSnapshot = backupSnap,
+                        r2PackSyncState = R2PackSyncState(
+                            syncedEpisodes = r2Status.syncedEpisodes,
+                            totalR2Episodes = r2Status.totalR2Episodes,
+                            totalR2Series = r2Status.totalR2Series,
+                            packBytes = r2Status.packBytes,
+                            lastSyncedAtMs = r2Status.lastSyncedAtMs,
+                            updatedAtTag = r2Status.updatedAtTag
+                        )
+                    )
+                }
                 val liveNow = _uiState.value
                 val isLoopback = api.currentBase.contains("127.0.0.1") || api.currentBase.contains("localhost")
                 if (!BuildConfig.ADS_ENABLED && !liveNow.offlineOnlyMode) {
                     if (repository.isNetworkAvailable() && !isLoopback) {
                         CloudSubtitleRepository.scheduleAutoBackupAllLocalIfPersonal(appCtx, initialDelayMs = 6_000L)
                         schedulePersonalLibraryCcPreSyncImpl(initialDelayMs = 5_000L)
+                        if (liveNow.autoSyncR2CcPack) {
+                            scheduleR2FullPackSyncImpl(initialDelayMs = 3_500L)
+                        }
                     }
                     if (!backupSnap.hasBackupZip ||
                         backupSnap.favCount != liveNow.favs.size ||
@@ -594,15 +613,15 @@ class AuraViewModel(
         val isOnline = repository.isNetworkAvailable()
         val allowNet = isOnline && !snap.offlineOnlyMode
         val canUseNetForCc = allowNet && (!snap.wifiOnlyDownload || repository.isOnWifi())
-        val allowParallelCcNow = canUseNetForCc && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
+        val allowAiNow = canUseNetForCc && snap.aiCcEnabled && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
         com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
             context = appCtx,
             accountKey = repository.activeAccountKey,
             offlineMediaRoot = repository.offlineMediaDir(),
             episodes = episodes,
             allowNetworkForCovers = allowNet,
-            allowParallelCc = allowParallelCcNow,
-            allowAiGeneration = canUseNetForCc,
+            allowParallelCc = allowAiNow,
+            allowAiGeneration = canUseNetForCc && snap.aiCcEnabled,
             history = snap.history
         )
     }
@@ -1030,6 +1049,8 @@ class AuraViewModel(
         personalBackupRefreshJob = null
         personalLibraryCcSyncJob?.cancel()
         personalLibraryCcSyncJob = null
+        r2PackSyncJob?.cancel()
+        r2PackSyncJob = null
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
         synchronized(localSaveLock) {
@@ -1139,6 +1160,8 @@ class AuraViewModel(
         personalBackupRefreshJob = null
         personalLibraryCcSyncJob?.cancel()
         personalLibraryCcSyncJob = null
+        r2PackSyncJob?.cancel()
+        r2PackSyncJob = null
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
@@ -1203,7 +1226,7 @@ class AuraViewModel(
         ) {
         val isOnline = isOnlineRequestsAllowed(snap)
         val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
-        val allowParallelCcNow = canUseNetForCc && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
+        val allowParallelCcNow = canUseNetForCc && snap.aiCcEnabled && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
         com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
             context = appCtx,
             accountKey = repository.activeAccountKey,
@@ -1211,7 +1234,7 @@ class AuraViewModel(
             episodes = missingCcEpisodes,
             allowNetworkForCovers = isOnline,
             allowParallelCc = allowParallelCcNow,
-            allowAiGeneration = canUseNetForCc,
+            allowAiGeneration = canUseNetForCc && snap.aiCcEnabled,
             history = snap.history
         )
         }
@@ -1310,6 +1333,8 @@ class AuraViewModel(
             episodeReleaseNotificationsEnabled = s.episodeReleaseNotificationsEnabled,
             pictureInPictureEnabled = s.pictureInPictureEnabled,
             ccEnabled = s.ccEnabled,
+            aiCcEnabled = s.aiCcEnabled,
+            autoSyncR2CcPack = s.autoSyncR2CcPack,
             ccTextSize = s.ccTextSize.name,
             ccStyle = s.ccStyle.name,
             ccPosX = s.ccPosX,
@@ -4088,10 +4113,45 @@ class AuraViewModel(
         }
         saveLocalOnly()
         scheduleCloudSettingsSync()
-        if (enabled && GeminiApiKeyPool.currentIsPublicEdition() && !GeminiApiKeyPool.hasVerifiedLiveKeys()) {
-            showToast("Add a live Gemini or Groq API key to use AI Closed Captions")
+        if (enabled && _uiState.value.aiCcEnabled && GeminiApiKeyPool.currentIsPublicEdition() && !GeminiApiKeyPool.hasVerifiedLiveKeys()) {
+            showToast("Add a live Gemini or Groq API key for AI CC, or turn Live AI OFF")
         }
     }
+
+    fun setAiCcEnabled(enabled: Boolean) {
+        if (_uiState.value.aiCcEnabled == enabled) return
+        _uiState.update { it.copy(aiCcEnabled = enabled) }
+        if (enabled) {
+            clearErrorOnlySubtitleTracks()
+        } else {
+            val activeJobs = synchronized(subtitleJobsLock) {
+                subtitleJobs.values.toList().also {
+                    subtitleJobs.clear()
+                    subtitleJobUrls.clear()
+                }
+            }
+            activeJobs.forEach { it.cancel() }
+            nextEpisodeCcPreGenJob?.cancel()
+            nextEpisodeCcPreGenJob = null
+        }
+        saveLocalOnly()
+        showToast(
+            if (enabled) "Live AI CC enabled (fills missing episodes)"
+            else "Live AI CC turned off (playing curated & saved CCs only)"
+        )
+    }
+
+    fun setAutoSyncR2CcPack(enabled: Boolean) {
+        val effective = if (BuildConfig.ADS_ENABLED) false else enabled
+        _uiState.update { it.copy(autoSyncR2CcPack = effective) }
+        saveLocalOnly()
+        if (effective && !_uiState.value.offlineOnlyMode && repository.isNetworkAvailable()) {
+            scheduleR2FullPackSyncImpl(initialDelayMs = 200L)
+        }
+    }
+
+    fun syncAllR2SubtitlesNow(forceSync: Boolean = true) =
+        syncAllR2SubtitlesNowImpl(forceSync)
 
     fun setCcTextSize(size: CcTextSize) {
         val nextScale = VoiceSubtitleEngine.ccTextScaleFromLegacySize(size)

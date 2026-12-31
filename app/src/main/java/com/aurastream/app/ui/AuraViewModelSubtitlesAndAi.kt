@@ -254,9 +254,11 @@ internal fun AuraViewModel.testAllGeminiApiKeysImpl() {
 
 internal fun AuraViewModel.clearGeminiApiKeyCooldownsImpl() {
     GeminiApiKeyPool.clearAllCooldowns()
+    com.aurastream.app.data.CloudflareAiClient.clearAllCooldowns()
+    VoiceSubtitleEngine.clearFirebaseTelemetry()
     OfflineMediaPipeline.clearRateLimitBackoff()
     clearErrorOnlySubtitleTracks()
-    showToast("Cleared API key cooldowns")
+    showToast("Cleared all AI cooldowns and quota counters")
 }
 
 internal fun AuraViewModel.removeInvalidGeminiApiKeysImpl() {
@@ -578,7 +580,8 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 }
                 return@launch
             }
-            if (GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+            val allowAiNow = _uiState.value.aiCcEnabled
+            if (allowAiNow && GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
                 if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
                     val hasUntested = GeminiApiKeyPool.stateFlow.value.keys.any {
                         it.enabled && it.status == ApiKeyHealthStatus.UNTESTED
@@ -592,7 +595,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                         videoId = videoId,
                         epNum = epNum,
                         isGenerating = false,
-                        errorMessage = "Public Edition needs a live verified Gemini or Groq API key. Open Guide or AI API Keys."
+                        errorMessage = "Public Edition needs a live verified Gemini or Groq API key. Open AI API Keys or turn Live AI OFF."
                     )
                     _uiState.update { st ->
                         st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, publicKeyErr, 24))
@@ -609,14 +612,16 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 offlineEpisodeDir = offlineDir,
                 forceRegenerate = forceRegenerate,
                 retryMissingOnly = effectiveRetryMissingOnly,
-                isForegroundPriority = true
+                isForegroundPriority = true,
+                allowAiGeneration = allowAiNow
             ) { progressTrack ->
                 _uiState.update { st ->
                     st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
                 }
             }
             var finalTrack = resultTrack
-            if (!effectiveRetryMissingOnly &&
+            if (allowAiNow &&
+                !effectiveRetryMissingOnly &&
                 finalTrack.isPartial &&
                 repository.isNetworkAvailable() &&
                 !_uiState.value.offlineOnlyMode &&
@@ -631,7 +636,8 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     offlineEpisodeDir = offlineDir,
                     forceRegenerate = false,
                     retryMissingOnly = finalTrack.missingChunkIndices.isNotEmpty(),
-                    isForegroundPriority = true
+                    isForegroundPriority = true,
+                    allowAiGeneration = true
                 ) { progressTrack ->
                     _uiState.update { st ->
                         st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
@@ -937,6 +943,11 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 ?: playInfo?.fallbackVideoUrl?.takeIf { it.isNotBlank() }
                 ?: return@launch
 
+            val allowAiPreGen = liveState.aiCcEnabled &&
+                (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
+            if (!allowAiPreGen && !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
+                return@launch
+            }
             val nextTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
                 context = appCtx,
                 videoId = targetVideoId,
@@ -944,7 +955,8 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 mediaUrl = nextUrl,
                 headers = playInfo?.headers.orEmpty(),
                 offlineEpisodeDir = nextOfflineDir,
-                forceRegenerate = false
+                forceRegenerate = false,
+                allowAiGeneration = allowAiPreGen
             )
             if (nextTrack.hasBuiltInEnglishCc && nextTrack.cues.isEmpty()) {
                 _uiState.update { st ->
@@ -1648,6 +1660,115 @@ internal fun AuraViewModel.sharePersonalCcPackImpl(
             }
         } finally {
             _uiState.update { it.copy(isTransferringCcPack = false) }
+        }
+    }
+}
+
+internal fun AuraViewModel.scheduleR2FullPackSyncImpl(initialDelayMs: Long = 3_500L) {
+    val appCtx = repository.appContext ?: return
+    if (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) return
+    if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) return
+    r2PackSyncJob?.cancel()
+    r2PackSyncJob = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
+            val live = _uiState.value
+            if (!live.autoSyncR2CcPack || live.offlineOnlyMode || !repository.isNetworkAvailable()) return@launch
+            runR2PackSyncInternal(appCtx, forceSync = false, showResultToast = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+internal fun AuraViewModel.syncAllR2SubtitlesNowImpl(forceSync: Boolean = true) {
+    val appCtx = repository.appContext ?: return
+    if (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
+        showToast("Full R2 CC sync is exclusive to Personal Edition")
+        return
+    }
+    if (_uiState.value.offlineOnlyMode) {
+        showToast("Disable Offline-Only Mode to sync R2 CC library")
+        return
+    }
+    if (!repository.isNetworkAvailable()) {
+        showToast("Connect to internet to sync R2 CC library")
+        return
+    }
+    if (_uiState.value.r2PackSyncState.isSyncing) return
+    r2PackSyncJob?.cancel()
+    r2PackSyncJob = viewModelScope.launch(Dispatchers.IO) {
+        runR2PackSyncInternal(appCtx, forceSync = forceSync, showResultToast = true)
+    }
+}
+
+private suspend fun AuraViewModel.runR2PackSyncInternal(
+    appCtx: Context,
+    forceSync: Boolean,
+    showResultToast: Boolean
+) {
+    _uiState.update { st ->
+        st.copy(r2PackSyncState = st.r2PackSyncState.copy(isSyncing = true, progressPercent = 2))
+    }
+    try {
+        val prevCount = _uiState.value.r2PackSyncState.syncedEpisodes
+        val status = CloudSubtitleRepository.syncFullR2CcPackIfPersonal(
+            context = appCtx,
+            forceSync = forceSync,
+            onProgress = { pct, _, _ ->
+                _uiState.update { st ->
+                    if (st.r2PackSyncState.progressPercent == pct) st
+                    else st.copy(r2PackSyncState = st.r2PackSyncState.copy(isSyncing = true, progressPercent = pct))
+                }
+            }
+        )
+        _uiState.update { st ->
+            st.copy(
+                r2PackSyncState = R2PackSyncState(
+                    syncedEpisodes = status.syncedEpisodes,
+                    totalR2Episodes = status.totalR2Episodes,
+                    totalR2Series = status.totalR2Series,
+                    packBytes = status.packBytes,
+                    isSyncing = false,
+                    progressPercent = if (status.upToDate) 100 else 0,
+                    lastSyncedAtMs = status.lastSyncedAtMs,
+                    updatedAtTag = status.updatedAtTag
+                )
+            )
+        }
+        if (status.errorMessage != null) {
+            if (showResultToast) {
+                withContext(Dispatchers.Main) {
+                    showToast(status.errorMessage)
+                }
+            }
+        } else {
+            // Hydrate offline bundles that gained CCs from the newly synced curated pack
+            val offlineWithoutCc = _uiState.value.offlineEpisodes.filter { !it.hasOfflineSubtitles }
+            var copiedOffline = 0
+            for (ep in offlineWithoutCc) {
+                val dir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl) ?: continue
+                if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, ep.videoId, ep.epNum, dir)) {
+                    markOfflineEpisodeHasSubtitlesImpl(ep.videoId, ep.epNum)
+                    copiedOffline++
+                }
+            }
+            if (showResultToast || status.syncedEpisodes > prevCount || copiedOffline > 0) {
+                computeAndPublishCacheBreakdown(appCtx)
+            }
+            if (showResultToast) {
+                withContext(Dispatchers.Main) {
+                    val mb = String.format(java.util.Locale.US, "%.1f MB", status.packBytes / (1024.0 * 1024.0))
+                    showToast("R2 CC library synced: ${status.syncedEpisodes} eps ($mb)")
+                }
+            }
+        }
+    } finally {
+        _uiState.update { st ->
+            if (st.r2PackSyncState.isSyncing) {
+                st.copy(r2PackSyncState = st.r2PackSyncState.copy(isSyncing = false))
+            } else st
         }
     }
 }

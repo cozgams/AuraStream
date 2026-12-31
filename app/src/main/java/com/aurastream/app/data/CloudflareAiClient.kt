@@ -24,6 +24,16 @@ import java.util.concurrent.TimeUnit
  */
 internal class CloudflareQuotaExhaustedException(message: String) : IOException(message)
 
+internal data class CloudflareAiStatusSnapshot(
+    val isCoolingDown: Boolean = false,
+    val cooldownRemainingSec: Long = 0L,
+    val successCount: Int = 0,
+    val quotaExhaustedCount: Int = 0,
+    val errorCount: Int = 0,
+    val lastLatencyMs: Long? = null,
+    val lastError: String? = null
+)
+
 /**
  * Personal-Edition-only Cloudflare Workers AI client for free closed-caption generation
  * backed by Whisper (`@cf/openai/whisper-large-v3-turbo`) + LLM English subtitle translation.
@@ -47,6 +57,16 @@ internal object CloudflareAiClient {
     @Volatile
     private var quotaCooldownUntilMs: Long = 0L
 
+    private val successCountAtomic = java.util.concurrent.atomic.AtomicInteger(0)
+    private val quotaExhaustedCountAtomic = java.util.concurrent.atomic.AtomicInteger(0)
+    private val errorCountAtomic = java.util.concurrent.atomic.AtomicInteger(0)
+
+    @Volatile
+    private var lastLatencyMsVal: Long? = null
+
+    @Volatile
+    private var lastErrorMsg: String? = null
+
     private val workerConcurrencyGate = Semaphore(permits = 1)
 
     fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean =
@@ -54,6 +74,25 @@ internal object CloudflareAiClient {
 
     internal fun clearCooldownForTesting() {
         quotaCooldownUntilMs = 0L
+        lastErrorMsg = null
+    }
+
+    internal fun clearAllCooldowns() {
+        quotaCooldownUntilMs = 0L
+        lastErrorMsg = null
+    }
+
+    internal fun getStatusSnapshot(nowMs: Long = System.currentTimeMillis()): CloudflareAiStatusSnapshot {
+        val remMs = (quotaCooldownUntilMs - nowMs).coerceAtLeast(0L)
+        return CloudflareAiStatusSnapshot(
+            isCoolingDown = remMs > 0L,
+            cooldownRemainingSec = (remMs + 999L) / 1000L,
+            successCount = successCountAtomic.get(),
+            quotaExhaustedCount = quotaExhaustedCountAtomic.get(),
+            errorCount = errorCountAtomic.get(),
+            lastLatencyMs = lastLatencyMsVal,
+            lastError = lastErrorMsg
+        )
     }
 
     private val CODE_4006_REGEX = Regex("""\b4006\b""")
@@ -157,6 +196,7 @@ internal object CloudflareAiClient {
                 .post(bytes.toRequestBody(mime.toMediaType()))
                 .build()
 
+            val startMs = System.currentTimeMillis()
             val call = httpClient.newCall(req)
             val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) call.cancel()
@@ -165,16 +205,23 @@ internal object CloudflareAiClient {
                 call.execute().use { resp ->
                     val bodyStr = resp.body?.readUtf8Bounded(2L * 1024L * 1024L).orEmpty().trim()
                     if (resp.isSuccessful && bodyStr.isNotEmpty()) {
+                        successCountAtomic.incrementAndGet()
+                        lastLatencyMsVal = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                        lastErrorMsg = null
                         return bodyStr
                     }
                     val code = resp.code
                     if (isQuotaExhaustedError(code, bodyStr)) {
                         quotaCooldownUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
+                        quotaExhaustedCountAtomic.incrementAndGet()
+                        lastErrorMsg = "Daily neuron quota cooling down (HTTP $code)"
                         throw CloudflareQuotaExhaustedException(
                             "Cloudflare AI quota exhausted (HTTP $code): ${bodyStr.take(180)}"
                         )
                     }
                     val msg = "Cloudflare AI HTTP $code: ${bodyStr.take(180).ifBlank { resp.message }}"
+                    errorCountAtomic.incrementAndGet()
+                    lastErrorMsg = msg.take(120)
                     if (code in 400..499 && code != 408 && code != 429) {
                         throw NonRetryableCloudflareException(msg)
                     }
@@ -193,6 +240,8 @@ internal object CloudflareAiClient {
             } catch (e: Throwable) {
                 currentCoroutineContext().ensureActive()
                 lastError = e
+                errorCountAtomic.incrementAndGet()
+                lastErrorMsg = (e.message ?: e::class.java.simpleName).take(120)
                 Log.w(TAG, "Attempt $attempt/$MAX_ATTEMPTS failed: ${e::class.java.simpleName}: ${e.message}")
                 if (attempt >= MAX_ATTEMPTS) throw e
             } finally {

@@ -7899,5 +7899,115 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun v01334_curatedR2PackInstallLookupAndOfflineCopy() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        GeminiApiKeyPool.testEditionOverride = false
+        val offlineDir = File(ctx.cacheDir, "test_v334_offline_${System.nanoTime()}").apply { mkdirs() }
+
+        try {
+            com.aurastream.app.data.CloudSubtitleRepository.testR2PackDownloaderOverride = { dstTmp ->
+                java.util.zip.ZipOutputStream(dstTmp.outputStream()).use { zos ->
+                    zos.putNextEntry(java.util.zip.ZipEntry("95001_ep1_en.vtt"))
+                    zos.write(
+                        ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Mandarin\n\n" +
+                            "1\n00:00:00.500 --> 00:00:02.000\nCurated pack line one.\n\n")
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                    zos.closeEntry()
+                    zos.putNextEntry(java.util.zip.ZipEntry("95002_ep2_en.vtt"))
+                    zos.write(
+                        ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Korean\n\n" +
+                            "1\n00:00:01.000 --> 00:00:02.800\nCurated pack line two.\n\n")
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                    zos.closeEntry()
+                }
+                "2026-12-31T09:00:00Z"
+            }
+
+            val syncStatus = com.aurastream.app.data.CloudSubtitleRepository.syncFullR2CcPackIfPersonal(
+                context = ctx,
+                forceSync = true
+            )
+            assertTrue(syncStatus.upToDate)
+            assertEquals(2, syncStatus.syncedEpisodes)
+
+            // Instant O(1) lookup without inflating filesDir/aura_subtitles
+            val loaded1 = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 95001, 1)
+            assertNotNull(loaded1)
+            assertEquals("Curated pack line one.", loaded1!!.cues.first().text)
+
+            // Manual user edit takes priority over curated R2 pack
+            com.aurastream.app.data.VoiceSubtitleEngine.saveEditedEpisodeSubtitles(
+                context = ctx,
+                videoId = 95002,
+                epNum = 2,
+                detectedLanguage = "Korean",
+                cues = listOf(SubtitleCue(1000L, 2800L, "User fixed override."))
+            )
+            val loaded2 = com.aurastream.app.data.VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(ctx, 95002, 2)
+            assertNotNull(loaded2)
+            assertEquals("User fixed override.", loaded2!!.second.first().text)
+
+            // Copy directly from curated R2 pack to an offline downloaded episode directory
+            assertTrue(com.aurastream.app.data.VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(ctx, 95001, 1, offlineDir))
+            assertTrue(com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir).isFile)
+        } finally {
+            offlineDir.deleteRecursively()
+            GeminiApiKeyPool.testEditionOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun v01334_aiCcOffSkipsExtractionAndAiWhileServingCuratedCc() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        var detectorCalled = false
+        var extractorCalled = false
+        var aiCalled = false
+        try {
+            com.aurastream.app.data.BuiltInSubtitleDetector.testDetectorOverride = { _, _, _ ->
+                detectorCalled = true
+                false
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testAudioChunksOverride = {
+                extractorCalled = true
+                emptyList()
+            }
+            com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { _ ->
+                aiCalled = true
+                ""
+            }
+            val track = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
+                context = ctx,
+                videoId = 96001,
+                epNum = 1,
+                mediaUrl = "https://example.com/video.mp4",
+                allowAiGeneration = false
+            )
+            assertFalse(track.isGenerating)
+            assertEquals("Curated CC Only", track.sourceLabel)
+            assertFalse("OCR detector must be skipped when AI CC is Off", detectorCalled)
+            assertFalse("Audio extractor must be skipped when AI CC is Off", extractorCalled)
+            assertFalse("AI model must be skipped when AI CC is Off", aiCalled)
+
+            val budget = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
+            assertTrue("Tuned startup buffer <= 250ms", budget.playerBufferForPlaybackMs <= 250)
+        } finally {
+            com.aurastream.app.data.BuiltInSubtitleDetector.testDetectorOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        }
+    }
 }
 

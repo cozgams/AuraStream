@@ -17,6 +17,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import com.aurastream.app.BuildConfig
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -67,6 +68,8 @@ data class PersistedVaultState(
     val episodeReleaseNotificationsEnabled: Boolean = true,
     val pictureInPictureEnabled: Boolean = true,
     val ccEnabled: Boolean = true,
+    val aiCcEnabled: Boolean = true,
+    val autoSyncR2CcPack: Boolean = !BuildConfig.ADS_ENABLED,
     val ccTextSize: String = CcTextSize.MEDIUM.name,
     val ccStyle: String = CcStyle.STUDIO.name,
     val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,

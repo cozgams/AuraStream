@@ -55,6 +55,14 @@ data class EpisodeSubtitleTrack(
     val hasBuiltInEnglishCc: Boolean = false
 )
 
+internal data class FirebaseAiStatusSnapshot(
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val appCheckIssueCount: Int = 0,
+    val lastLatencyMs: Long? = null,
+    val lastError: String? = null
+)
+
 private data class PartialSubtitleCheckpoint(
     val cuesByChunk: Map<Int, List<SubtitleCue>>,
     val languageCounts: Map<String, Int>,
@@ -112,6 +120,125 @@ object VoiceSubtitleEngine {
                 Log.w(TAG, "Local subtitle cache warmup failed: ${t.message}")
             }
     )
+    private val curatedPackLock = Any()
+    private val firebaseSuccessCountAtomic = java.util.concurrent.atomic.AtomicInteger(0)
+    private val firebaseFailureCountAtomic = java.util.concurrent.atomic.AtomicInteger(0)
+    private val firebaseAppCheckIssueCountAtomic = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var firebaseLastLatencyMsVal: Long? = null
+    @Volatile
+    private var firebaseLastErrorMsg: String? = null
+    @Volatile
+    private var cachedCuratedPackZip: java.util.zip.ZipFile? = null
+    @Volatile
+    private var cachedCuratedPackMtimeMs: Long = -1L
+    @Volatile
+    private var cachedCuratedPackSizeBytes: Long = -1L
+    private const val CURATED_R2_PACK_DIR = "r2_curated_pack"
+    internal const val CURATED_R2_PACK_FILENAME = "aurastream-cc-pack-all.zip"
+
+    internal fun getFirebaseStatusSnapshot(): FirebaseAiStatusSnapshot = FirebaseAiStatusSnapshot(
+        successCount = firebaseSuccessCountAtomic.get(),
+        failureCount = firebaseFailureCountAtomic.get(),
+        appCheckIssueCount = firebaseAppCheckIssueCountAtomic.get(),
+        lastLatencyMs = firebaseLastLatencyMsVal,
+        lastError = firebaseLastErrorMsg
+    )
+
+    internal fun clearFirebaseTelemetry() {
+        firebaseSuccessCountAtomic.set(0)
+        firebaseFailureCountAtomic.set(0)
+        firebaseAppCheckIssueCountAtomic.set(0)
+        firebaseLastLatencyMsVal = null
+        firebaseLastErrorMsg = null
+    }
+
+    internal fun curatedR2PackFile(context: Context): File =
+        File(File(context.applicationContext.filesDir, CURATED_R2_PACK_DIR), CURATED_R2_PACK_FILENAME)
+
+    internal fun installCuratedR2PackZipFile(context: Context, sourceTmpZip: File): Int {
+        if (!sourceTmpZip.isFile || sourceTmpZip.length() <= 22L) return 0
+        var validEntries = 0
+        runCatching {
+            java.util.zip.ZipFile(sourceTmpZip).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
+                    if (!e.isDirectory && e.name.endsWith(".vtt", ignoreCase = true)) {
+                        validEntries++
+                    }
+                }
+            }
+        }.getOrElse { return 0 }
+        if (validEntries <= 0) return 0
+        val appCtx = context.applicationContext
+        val dst = curatedR2PackFile(appCtx)
+        synchronized(curatedPackLock) {
+            runCatching { cachedCuratedPackZip?.close() }
+            cachedCuratedPackZip = null
+            cachedCuratedPackMtimeMs = -1L
+            cachedCuratedPackSizeBytes = -1L
+            dst.parentFile?.mkdirs()
+            if (dst.exists()) dst.delete()
+            val moved = sourceTmpZip.renameTo(dst) || runCatching {
+                sourceTmpZip.copyTo(dst, overwrite = true)
+                true
+            }.getOrDefault(false)
+            if (!moved || !dst.isFile || dst.length() <= 22L) {
+                return 0
+            }
+        }
+        return validEntries
+    }
+
+    internal fun loadFromCuratedR2PackZip(
+        context: Context,
+        videoId: Int,
+        epNum: Int
+    ): EpisodeSubtitleTrack? {
+        if (videoId <= 0 || epNum <= 0) return null
+        val packFile = curatedR2PackFile(context)
+        if (!packFile.isFile || packFile.length() <= 22L) return null
+        val rawVtt = synchronized(curatedPackLock) {
+            val mtime = packFile.lastModified()
+            val sz = packFile.length()
+            if (cachedCuratedPackZip == null || cachedCuratedPackMtimeMs != mtime || cachedCuratedPackSizeBytes != sz) {
+                runCatching { cachedCuratedPackZip?.close() }
+                cachedCuratedPackZip = runCatching { java.util.zip.ZipFile(packFile) }.getOrNull()
+                cachedCuratedPackMtimeMs = mtime
+                cachedCuratedPackSizeBytes = sz
+            }
+            val zf = cachedCuratedPackZip ?: return@synchronized null
+            val entry = zf.getEntry("${videoId}_ep${epNum}_en.vtt")
+                ?: zf.getEntry("${videoId}_${epNum}.vtt")
+                ?: return@synchronized null
+            runCatching {
+                zf.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+        } ?: return null
+        val parsed = runCatching { parseLocalCachedWebVtt(rawVtt) }.getOrNull() ?: return null
+        if (parsed.second.isEmpty()) return null
+        return EpisodeSubtitleTrack(
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = parsed.first.ifBlank { "English" },
+            cues = parsed.second,
+            isGenerating = false,
+            isPartial = false,
+            sourceLabel = "Curated CC"
+        )
+    }
+
+    internal fun clearCuratedR2Pack(context: Context) {
+        synchronized(curatedPackLock) {
+            runCatching { cachedCuratedPackZip?.close() }
+            cachedCuratedPackZip = null
+            cachedCuratedPackMtimeMs = -1L
+            cachedCuratedPackSizeBytes = -1L
+            val dst = curatedR2PackFile(context)
+            if (dst.exists()) runCatching { dst.delete() }
+        }
+    }
     internal const val MAX_LINE_CHARS = 34
     internal const val MAX_CUE_CHARS = 54
     private const val MULTI_SENTENCE_SPLIT_THRESHOLD = 40
@@ -764,7 +891,15 @@ object VoiceSubtitleEngine {
                 localDiskIndex.remove(key)
             }
         }
-        return if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial) mem else null
+        return if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating && !mem.isPartial) {
+            mem
+        } else {
+            val packTrack = loadFromCuratedR2PackZip(context, videoId, epNum)
+            if (packTrack != null) {
+                putMemoryCache(key, packTrack)
+            }
+            packTrack
+        }
     }
 
     internal fun readSubtitleFileSourceNote(file: File): String {
@@ -873,13 +1008,26 @@ object VoiceSubtitleEngine {
             if (readSubtitleFileSourceNote(offlineFile) == SOURCE_NOTE_MANUAL) return true
         }
         val onlineFile = onlineSubtitleFileReadOnly(context, videoId, epNum)
-        if (!onlineFile.exists() || onlineFile.length() <= 12L) return false
-        return runCatching {
-            offlineEpisodeDir.mkdirs()
-            onlineFile.copyTo(offlineFile, overwrite = true)
-            evictFromMemory(videoId, epNum)
-            true
-        }.getOrDefault(false)
+        if (onlineFile.exists() && onlineFile.length() > 12L) {
+            return runCatching {
+                offlineEpisodeDir.mkdirs()
+                onlineFile.copyTo(offlineFile, overwrite = true)
+                evictFromMemory(videoId, epNum)
+                true
+            }.getOrDefault(false)
+        }
+        val packTrack = loadFromCuratedR2PackZip(context, videoId, epNum)
+        if (packTrack != null && packTrack.cues.isNotEmpty()) {
+            val saved = saveSubtitlesToFile(
+                file = offlineFile,
+                detectedLanguage = packTrack.detectedLanguage,
+                cues = packTrack.cues,
+                sourceNote = SOURCE_NOTE_CLOUD_CURATED
+            )
+            if (saved) evictFromMemory(videoId, epNum)
+            return saved
+        }
+        return false
     }
 
     /**
@@ -897,6 +1045,7 @@ object VoiceSubtitleEngine {
         forceRegenerate: Boolean = false,
         retryMissingOnly: Boolean = false,
         isForegroundPriority: Boolean = false,
+        allowAiGeneration: Boolean = true,
         onProgress: ((EpisodeSubtitleTrack) -> Unit)? = null
     ): EpisodeSubtitleTrack = withContext(Dispatchers.IO) {
         val key = cacheKey(videoId, epNum)
@@ -955,6 +1104,17 @@ object VoiceSubtitleEngine {
                     onProgress?.invoke(cloudTrack)
                     return@withContext cloudTrack
                 }
+            }
+            if (!allowAiGeneration) {
+                val noAiTrack = EpisodeSubtitleTrack(
+                    videoId = videoId,
+                    epNum = epNum,
+                    isGenerating = false,
+                    isPartial = false,
+                    sourceLabel = "Curated CC Only"
+                )
+                onProgress?.invoke(noAiTrack)
+                return@withContext noAiTrack
             }
             if (testChunkTranscriberOverride == null || BuiltInSubtitleDetector.testDetectorOverride != null) {
                 val hasBuiltIn = BuiltInSubtitleDetector.detectOrGetCached(
@@ -1800,6 +1960,7 @@ object VoiceSubtitleEngine {
             targetChunk: ExtractedAudioChunk = activeChunk,
             promptOverride: String? = null
         ): EngineCallResponse {
+            val fbCallStartMs = System.currentTimeMillis()
             ensureAppCheckConfigured(context)
             val fbOverride = testFirebaseStreamOverride
             if (fbOverride != null) {
@@ -1885,22 +2046,36 @@ object VoiceSubtitleEngine {
                 currentCoroutineContext().ensureActive()
                 usedFallback = true
                 Log.w(TAG, "Primary CC model timed out after ${primaryTimeout}ms; falling back", e)
-                runFallbackModels()
+                runCatching { runFallbackModels() }.getOrElse { fbErr ->
+                    firebaseFailureCountAtomic.incrementAndGet()
+                    firebaseLastErrorMsg = (fbErr.message ?: fbErr::class.java.simpleName).take(120)
+                    throw fbErr
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (isAppCheckOrAuthFailure(e)) firebaseAppCheckIssueCountAtomic.incrementAndGet()
                 val canTryFallback = !appCheckRefreshedAndFailed && (
                     shouldFailoverFirebaseModelError(e) ||
                         isAppCheckOrAuthFailure(e)
                     )
-                if (!canTryFallback) throw e
+                if (!canTryFallback) {
+                    firebaseFailureCountAtomic.incrementAndGet()
+                    firebaseLastErrorMsg = (e.message ?: e::class.java.simpleName).take(120)
+                    throw e
+                }
                 usedFallback = true
                 Log.w(
                     TAG,
                     "Primary CC model failed (${e.javaClass.simpleName}: ${GeminiApiKeyPool.redactSecrets(e.message)}, cause=${e.cause?.javaClass?.simpleName}: ${GeminiApiKeyPool.redactSecrets(e.cause?.message)}); trying fallback models",
                     e
                 )
-                runFallbackModels()
+                runCatching { runFallbackModels() }.getOrElse { fbErr ->
+                    if (isAppCheckOrAuthFailure(fbErr)) firebaseAppCheckIssueCountAtomic.incrementAndGet()
+                    firebaseFailureCountAtomic.incrementAndGet()
+                    firebaseLastErrorMsg = (fbErr.message ?: fbErr::class.java.simpleName).take(120)
+                    throw fbErr
+                }
             }
             // Only fail over when primary returned 0 cues or unparseable JSON; NEVER discard
             // non-empty primary (gemini-4-hydrogen) cues in favor of weaker lite fallback models.
@@ -1934,6 +2109,9 @@ object VoiceSubtitleEngine {
                 raw
             }
             clearAppCheckInitError()
+            firebaseSuccessCountAtomic.incrementAndGet()
+            firebaseLastLatencyMsVal = (System.currentTimeMillis() - fbCallStartMs).coerceAtLeast(1L)
+            firebaseLastErrorMsg = null
             GeminiApiKeyPool.recordFirebaseBackendUsed()
             return EngineCallResponse(rawJson = finalRaw, backend = SubtitleEngineBackend.FIREBASE)
         }
@@ -3640,6 +3818,10 @@ object VoiceSubtitleEngine {
                 return withOffset(parsed.first.ifBlank { "English" }, parsed.second)
             }
         }
+        val packTrack = loadFromCuratedR2PackZip(appCtx, videoId, epNum)
+        if (packTrack != null && packTrack.cues.isNotEmpty()) {
+            return withOffset(packTrack.detectedLanguage.ifBlank { "English" }, packTrack.cues)
+        }
         return null
     }
 
@@ -4432,6 +4614,8 @@ object VoiceSubtitleEngine {
         testAppCheckRefreshOverride = null
         testWavTranscodeOverride = null
         CloudflareAiClient.testEndpointOverride = null
+        CloudflareAiClient.clearCooldownForTesting()
+        clearFirebaseTelemetry()
         CloudSubtitleRepository.clearSessionDedupForTesting()
         EpisodeAudioExtractor.testMaxSinglePassDurationMsOverride = null
     }

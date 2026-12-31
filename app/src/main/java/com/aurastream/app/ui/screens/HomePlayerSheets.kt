@@ -1677,6 +1677,35 @@ internal fun MoreControlsSheet(
                 }
             }
 
+            var selectedMoreTab by rememberSaveable { mutableIntStateOf(0) }
+            // Clean 2-Tab More Switcher (Playback | Captions) keeps the player sheet focused and uncluttered
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(trackBg)
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                MoreSegmentedOption(
+                    label = "Playback",
+                    selected = selectedMoreTab == 0,
+                    onClick = { selectedMoreTab = 0 },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("more_tab_playback")
+                )
+                MoreSegmentedOption(
+                    label = if (uiState.ccEnabled) "Captions · On" else "Captions · Off",
+                    selected = selectedMoreTab == 1,
+                    onClick = { selectedMoreTab = 1 },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("more_tab_captions")
+                )
+            }
+
+            if (selectedMoreTab == 0) {
             // 2. Unified Playback & Display Card (single-row segmented tracks — zero orphan wraps)
             Column(
                 modifier = Modifier
@@ -1810,6 +1839,7 @@ internal fun MoreControlsSheet(
                     }
                 }
             }
+            } else {
 
             // 3. Dedicated English Closed Captions Card (clean segmented Size & Style + crisp utility row)
             Column(
@@ -1913,6 +1943,48 @@ internal fun MoreControlsSheet(
                         checked = uiState.ccEnabled,
                         onCheckedChange = { enabled -> viewModel.setCcEnabled(enabled) },
                         modifier = Modifier.testTag("more_cc_toggle")
+                    )
+                }
+
+                // Live AI Auto-Generation Toggle (Run curated R2/saved CCs even with AI switched Off)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(auraColors.surface2)
+                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Live AI Fallback",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary
+                        )
+                        Text(
+                            text = if (uiState.aiCcEnabled) {
+                                "On · Generate AI CC when missing"
+                            } else {
+                                "Off · Use curated & saved CC only"
+                            },
+                            fontSize = 11.sp,
+                            color = auraColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = uiState.aiCcEnabled,
+                        onCheckedChange = { viewModel.setAiCcEnabled(it) },
+                        modifier = Modifier.testTag("more_ai_cc_toggle")
                     )
                 }
 
@@ -2642,8 +2714,7 @@ internal fun MoreControlsSheet(
                             Text(
                                 text = when {
                                     needsPublicLiveKey -> "Add Live Gemini / Groq Key"
-                                    apiKeyPool.isPublicEdition -> "AI API Keys & Guide"
-                                    else -> "Backup AI API Keys & Guide"
+                                    else -> "AI Quota & API Keys"
                                 },
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2688,7 +2759,9 @@ internal fun MoreControlsSheet(
                     }
                 }
             }
+            }
 
+            if (selectedMoreTab == 0) {
             // 4. Collapsible Advanced Section
             val activeSummary = remember(
                 uiState.stopAfterOneEp,
@@ -2982,6 +3055,7 @@ internal fun MoreControlsSheet(
                         }
                     }
                 }
+            }
             }
         }
     }

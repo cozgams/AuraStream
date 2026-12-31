@@ -178,6 +178,14 @@ fun ApiKeyManagerSheet(
         else -> "Main: Firebase AI + Cloudflare AI  |  Backup: API Key Pool (${snapshot.enabledCount} saved)"
     }
 
+    val totalSuccess = snapshot.keys.sumOf { it.successCount }
+    val totalFailures = snapshot.keys.sumOf { it.failureCount }
+    val avgKeyLatencyMs = snapshot.keys
+        .mapNotNull { it.lastLatencyMs?.takeIf { ms -> ms > 0L } }
+        .takeIf { it.isNotEmpty() }
+        ?.average()
+        ?.toLong()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -203,13 +211,13 @@ fun ApiKeyManagerSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "AI API Keys & Live Tester",
+                        text = "AI Engines & Quota Dashboard",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = auraColors.textPrimary
                     )
                     Text(
-                        text = "$editionLabel · Gemini & Groq Whisper auto-rotation",
+                        text = "$editionLabel · Live engine & key telemetry",
                         style = MaterialTheme.typography.labelSmall,
                         color = auraColors.textSecondary
                     )
@@ -478,6 +486,138 @@ fun ApiKeyManagerSheet(
                             color = speedColor,
                             maxLines = 1,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                // Live Quota & Engine Telemetry Breakdown Card
+                val cfStatus = remember(snapshot, nowTick) {
+                    com.aurastream.app.data.CloudflareAiClient.getStatusSnapshot()
+                }
+                val fbStatus = remember(snapshot, nowTick) {
+                    com.aurastream.app.data.VoiceSubtitleEngine.getFirebaseStatusSnapshot()
+                }
+                LaunchedEffect(cfStatus.isCoolingDown) {
+                    if (cfStatus.isCoolingDown) {
+                        while (com.aurastream.app.data.CloudflareAiClient.isCoolingDown()) {
+                            delay(1000L)
+                        }
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(auraColors.surface1.copy(alpha = 0.9f))
+                        .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(14.dp))
+                        .padding(12.dp)
+                        .testTag("ai_quota_dashboard_card"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Quota & Health Breakdown",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.textPrimary
+                        )
+                        Text(
+                            text = snapshot.lastActiveBackendLabel.ifBlank {
+                                if (snapshot.isPublicEdition) "Keys Pool" else "Auto Cascade"
+                            },
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.accent
+                        )
+                    }
+                    if (!snapshot.isPublicEdition) {
+                        // Row 1: Firebase AI Telemetry
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Firebase AI",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            val fbBadge = buildString {
+                                append("${fbStatus.successCount} ok")
+                                if (fbStatus.failureCount > 0) append(" · ${fbStatus.failureCount} err")
+                                fbStatus.lastLatencyMs?.let { append(" · ${it}ms") }
+                            }
+                            Text(
+                                text = fbBadge,
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.5.sp,
+                                color = if (fbStatus.appCheckIssueCount > 0 && fbStatus.successCount == 0) {
+                                    auraColors.warning
+                                } else {
+                                    auraColors.textSecondary
+                                }
+                            )
+                        }
+                        // Row 2: Cloudflare Workers AI Telemetry
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Cloudflare AI",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            val cfText = when {
+                                cfStatus.isCoolingDown -> {
+                                    val mins = cfStatus.cooldownRemainingSec / 60L
+                                    val secs = cfStatus.cooldownRemainingSec % 60L
+                                    "Cooldown ${mins}m ${secs}s · ${cfStatus.quotaExhaustedCount}x 429"
+                                }
+                                else -> buildString {
+                                    append("Ready · ${cfStatus.successCount} ok")
+                                    if (cfStatus.quotaExhaustedCount > 0) append(" · ${cfStatus.quotaExhaustedCount}x 429")
+                                    cfStatus.lastLatencyMs?.let { append(" · ${it}ms") }
+                                }
+                            }
+                            Text(
+                                text = cfText,
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.5.sp,
+                                color = if (cfStatus.isCoolingDown) auraColors.warning else auraColors.success
+                            )
+                        }
+                    }
+                    // Row 3: API Key Pool Telemetry
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Gemini / Groq Pool",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary
+                        )
+                        val poolSummary = buildString {
+                            append("$totalSuccess ok")
+                            if (totalFailures > 0) append(" · $totalFailures err")
+                            if (avgKeyLatencyMs != null) append(" · ~${avgKeyLatencyMs}ms")
+                        }
+                        Text(
+                            text = poolSummary,
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.5.sp,
+                            color = if (snapshot.activeHealthyCount > 0) auraColors.textSecondary else auraColors.textMuted
                         )
                     }
                 }

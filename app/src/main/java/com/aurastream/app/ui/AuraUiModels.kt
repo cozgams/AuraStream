@@ -173,6 +173,8 @@ data class AuraUiState(
     val episodeReleaseNotificationsEnabled: Boolean = true,
     val pictureInPictureEnabled: Boolean = true,
     val ccEnabled: Boolean = true,
+    val aiCcEnabled: Boolean = true,
+    val autoSyncR2CcPack: Boolean = !com.aurastream.app.BuildConfig.ADS_ENABLED,
     val ccTextSize: CcTextSize = CcTextSize.MEDIUM,
     val ccStyle: CcStyle = CcStyle.STUDIO,
     val ccPosX: Float = VoiceSubtitleEngine.DEFAULT_CC_POS_X,
@@ -190,6 +192,7 @@ data class AuraUiState(
     val isTransferringCcPack: Boolean = false,
     val personalBackupSnapshot: PersonalBackupSnapshot = PersonalBackupSnapshot(),
     val isRestoringPersonalLibrary: Boolean = false,
+    val r2PackSyncState: R2PackSyncState = R2PackSyncState(),
     val showApiKeyOnboardingSheet: Boolean = false,
     val isVerifyingNewApiKeys: Boolean = false,
     val lastApiKeyVerifyError: String? = null,
@@ -201,6 +204,18 @@ data class AuraUiState(
     val settingsDirtyForCloud: Boolean = false,
     val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
+)
+
+@Immutable
+data class R2PackSyncState(
+    val syncedEpisodes: Int = 0,
+    val totalR2Episodes: Int = 0,
+    val totalR2Series: Int = 0,
+    val packBytes: Long = 0L,
+    val isSyncing: Boolean = false,
+    val progressPercent: Int = 0,
+    val lastSyncedAtMs: Long = 0L,
+    val updatedAtTag: String = ""
 )
 
 @Immutable

@@ -70,15 +70,23 @@ object CloudSubtitleRepository {
     internal const val R2_CC_PUBLIC_BASE_URL = "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc"
     internal const val R2_CC_SERIES_BASE_URL = "$R2_CC_PUBLIC_BASE_URL/series"
     internal const val R2_CC_MANIFEST_URL = "$R2_CC_PUBLIC_BASE_URL/manifest.json"
+    internal const val R2_CC_INDEX_URL = "$R2_CC_PUBLIC_BASE_URL/index.json"
+    internal const val R2_CC_PACK_ZIP_URL = "$R2_CC_PUBLIC_BASE_URL/packs/aurastream-cc-pack-all.zip"
     internal const val R2_CC_UPLOAD_BASE_URL = "https://aurastream-cc-store.aaateam2.workers.dev/v1/cc"
     internal const val MAX_VTT_BYTES = 120_000
     internal const val MAX_CUE_COUNT = 2_000
     private const val DOWNLOAD_TIMEOUT_MS = 4_000L
     private const val UPLOAD_TIMEOUT_MS = 10_000L
+    private const val PACK_DOWNLOAD_TIMEOUT_MS = 90_000L
     private const val BACKUP_PREFS_NAME = "aura_cloud_cc_backup"
     private const val MANIFEST_PREFS_NAME = "aura_r2_cc_manifest"
     private const val MANIFEST_FILE_NAME = "aura_r2_cc_manifest.json"
     private const val KEY_MANIFEST_FETCHED_AT = "manifest_fetched_at_ms"
+    private const val KEY_PACK_SYNCED_UPDATED_AT = "r2_pack_synced_updated_at"
+    private const val KEY_PACK_SYNCED_EPISODES = "r2_pack_synced_episodes"
+    private const val KEY_PACK_SYNCED_SERIES = "r2_pack_synced_series"
+    private const val KEY_PACK_SYNCED_BYTES = "r2_pack_synced_bytes"
+    private const val KEY_PACK_SYNCED_AT_MS = "r2_pack_synced_at_ms"
     private const val MANIFEST_TTL_MS = 5L * 60L * 1_000L
     private const val MANIFEST_FAIL_RETRY_MS = 120_000L
     private const val MAX_SERIES_BUNDLE_BYTES = 2 * 1024 * 1024
@@ -102,6 +110,20 @@ object CloudSubtitleRepository {
 
     @Volatile
     internal var testR2SeriesDownloaderOverride: (suspend (videoId: Int) -> String?)? = null
+
+    @Volatile
+    internal var testR2PackDownloaderOverride: (suspend (destTmpFile: File) -> String?)? = null
+
+    internal data class R2PackSyncStatus(
+        val syncedEpisodes: Int = 0,
+        val totalR2Episodes: Int = 0,
+        val totalR2Series: Int = 0,
+        val packBytes: Long = 0L,
+        val lastSyncedAtMs: Long = 0L,
+        val updatedAtTag: String = "",
+        val upToDate: Boolean = false,
+        val errorMessage: String? = null
+    )
 
     @Volatile
     private var offlinePaused: Boolean = false
@@ -151,6 +173,7 @@ object CloudSubtitleRepository {
     private val inFlightManifestJob = AtomicReference<CompletableDeferred<Boolean>?>(null)
     private val fetchedSeriesInSession = ConcurrentHashMap.newKeySet<Int>()
     private val inFlightSeriesJobs = ConcurrentHashMap<Int, CompletableDeferred<Int>>()
+    private val inFlightPackSyncJob = AtomicReference<CompletableDeferred<R2PackSyncStatus>?>(null)
     @Volatile
     private var ledgerLoadedFromDisk = false
     private val ledgerLock = Any()
@@ -284,6 +307,214 @@ object CloudSubtitleRepository {
         val note = VoiceSubtitleEngine.readLocalSubtitleSourceNote(context, videoId, epNum, offlineEpisodeDir)
         return note != VoiceSubtitleEngine.SOURCE_NOTE_MANUAL &&
             note != VoiceSubtitleEngine.SOURCE_NOTE_CLOUD_CURATED
+    }
+
+    internal fun readSavedR2PackSyncStatus(context: Context): R2PackSyncStatus {
+        val appCtx = context.applicationContext
+        val packFile = VoiceSubtitleEngine.curatedR2PackFile(appCtx)
+        val hasPack = packFile.isFile && packFile.length() > 22L
+        val prefs = appCtx.getSharedPreferences(MANIFEST_PREFS_NAME, Context.MODE_PRIVATE)
+        val syncedEps = if (hasPack) prefs.getInt(KEY_PACK_SYNCED_EPISODES, 0) else 0
+        val syncedSeries = if (hasPack) prefs.getInt(KEY_PACK_SYNCED_SERIES, 0) else 0
+        val updatedAtTag = if (hasPack) prefs.getString(KEY_PACK_SYNCED_UPDATED_AT, "").orEmpty() else ""
+        val syncedAtMs = if (hasPack) prefs.getLong(KEY_PACK_SYNCED_AT_MS, 0L) else 0L
+        val bytes = if (hasPack) packFile.length() else 0L
+        val knownSeries = seriesCatalogRef.get().size
+        val knownEps = seriesCatalogRef.get().values.sumOf { it.size }
+        return R2PackSyncStatus(
+            syncedEpisodes = syncedEps,
+            totalR2Episodes = maxOf(knownEps, syncedEps),
+            totalR2Series = maxOf(knownSeries, syncedSeries),
+            packBytes = bytes,
+            lastSyncedAtMs = syncedAtMs,
+            updatedAtTag = updatedAtTag,
+            upToDate = hasPack && updatedAtTag.isNotEmpty()
+        )
+    }
+
+    /**
+     * Downloads or incrementally updates the full curated R2 CC pack (`aurastream-cc-pack-all.zip`)
+     * into `filesDir/r2_curated_pack/aurastream-cc-pack-all.zip` on Personal Edition only.
+     * Single ZIP storage keeps ~14,000+ captions offline in <25 MB with zero cache-prune collisions.
+     */
+    suspend fun syncFullR2CcPackIfPersonal(
+        context: Context,
+        forceSync: Boolean = false,
+        onProgress: (percent: Int, bytesRead: Long, totalBytes: Long) -> Unit = { _, _, _ -> }
+    ): R2PackSyncStatus = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        if (!isCloudCcNetworkAllowed()) {
+            return@withContext readSavedR2PackSyncStatus(appCtx)
+        }
+        val candidate = CompletableDeferred<R2PackSyncStatus>()
+        var existing: CompletableDeferred<R2PackSyncStatus>? = null
+        while (true) {
+            val current = inFlightPackSyncJob.get()
+            if (current != null) {
+                existing = current
+                break
+            }
+            if (inFlightPackSyncJob.compareAndSet(null, candidate)) break
+        }
+        if (existing != null) {
+            return@withContext try {
+                existing.await()
+            } catch (_: Throwable) {
+                readSavedR2PackSyncStatus(appCtx)
+            }
+        }
+
+        var result = readSavedR2PackSyncStatus(appCtx)
+        var cancelled = false
+        val tmpZip = File(appCtx.cacheDir, "r2_curated_pack_dl_${System.nanoTime()}.tmp")
+        try {
+            val prefs = appCtx.getSharedPreferences(MANIFEST_PREFS_NAME, Context.MODE_PRIVATE)
+            val savedUpdatedAt = prefs.getString(KEY_PACK_SYNCED_UPDATED_AT, "").orEmpty()
+            val packFile = VoiceSubtitleEngine.curatedR2PackFile(appCtx)
+            val hasPackNow = packFile.isFile && packFile.length() > 22L
+
+            val packOverride = testR2PackDownloaderOverride
+            if (packOverride != null) {
+                val updatedTag = packOverride(tmpZip).orEmpty().ifBlank { "test-pack" }
+                val installedCount = VoiceSubtitleEngine.installCuratedR2PackZipFile(appCtx, tmpZip)
+                if (installedCount > 0) {
+                    val syncedAt = System.currentTimeMillis()
+                    val finalLen = VoiceSubtitleEngine.curatedR2PackFile(appCtx).length()
+                    prefs.edit {
+                        putString(KEY_PACK_SYNCED_UPDATED_AT, updatedTag)
+                        putInt(KEY_PACK_SYNCED_EPISODES, installedCount)
+                        putInt(KEY_PACK_SYNCED_SERIES, maxOf(seriesCatalogRef.get().size, 1))
+                        putLong(KEY_PACK_SYNCED_BYTES, finalLen)
+                        putLong(KEY_PACK_SYNCED_AT_MS, syncedAt)
+                    }
+                    result = R2PackSyncStatus(
+                        syncedEpisodes = installedCount,
+                        totalR2Episodes = installedCount,
+                        totalR2Series = maxOf(seriesCatalogRef.get().size, 1),
+                        packBytes = finalLen,
+                        lastSyncedAtMs = syncedAt,
+                        updatedAtTag = updatedTag,
+                        upToDate = true
+                    )
+                }
+                return@withContext result
+            }
+
+            if (isRunningUnderUnitTest()) return@withContext result
+
+            val indexReq = Request.Builder()
+                .url(R2_CC_INDEX_URL)
+                .header("Accept", "application/json")
+                .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+                .build()
+            val indexObj = runCatching {
+                r2HttpClient.newCall(indexReq).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else resp.body?.string()?.takeIf { it.length <= MAX_MANIFEST_BYTES }?.let(::JSONObject)
+                }
+            }.getOrNull() ?: return@withContext result.copy(errorMessage = "Could not check R2 CC index")
+
+            val remoteUpdatedAt = indexObj.optString("updatedAt", "").trim()
+            val remoteTotalEps = indexObj.optInt("totalEpisodes", 0).coerceAtLeast(0)
+            val remotePackBytes = indexObj.optLong("packBytes", 0L).coerceAtLeast(0L)
+            val remotePackUrl = indexObj.optString("packUrl", R2_CC_PACK_ZIP_URL)
+                .takeIf { it.startsWith("$R2_CC_PUBLIC_BASE_URL/") } ?: R2_CC_PACK_ZIP_URL
+
+            if (!forceSync && hasPackNow && remoteUpdatedAt.isNotEmpty() && remoteUpdatedAt == savedUpdatedAt) {
+                result = result.copy(
+                    totalR2Episodes = maxOf(remoteTotalEps, result.syncedEpisodes),
+                    upToDate = true
+                )
+                return@withContext result
+            }
+
+            onProgress(5, 0L, remotePackBytes)
+            val packClient = r2HttpClient.newBuilder()
+                .readTimeout(PACK_DOWNLOAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .callTimeout(PACK_DOWNLOAD_TIMEOUT_MS * 2L, TimeUnit.MILLISECONDS)
+                .build()
+            val packReq = Request.Builder()
+                .url(remotePackUrl)
+                .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
+                .build()
+            val downloadedOk = packClient.newCall(packReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val body = resp.body ?: return@use false
+                val total = body.contentLength().takeIf { it > 0L } ?: remotePackBytes
+                var readTotal = 0L
+                var lastReportedPct = 5
+                val buf = ByteArray(16 * 1024)
+                tmpZip.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            readTotal += n.toLong()
+                            if (readTotal > 95L * 1024L * 1024L) {
+                                throw java.io.IOException("R2 pack exceeds max size")
+                            }
+                            if (total > 0L) {
+                                val pct = ((readTotal * 90L) / total).toInt().coerceIn(5, 95)
+                                if (pct >= lastReportedPct + 4) {
+                                    lastReportedPct = pct
+                                    onProgress(pct, readTotal, total)
+                                }
+                            }
+                        }
+                    }
+                    out.flush()
+                }
+                readTotal > 22L
+            }
+            if (!downloadedOk) {
+                return@withContext result.copy(errorMessage = "Could not download R2 CC pack")
+            }
+
+            onProgress(97, tmpZip.length(), tmpZip.length())
+            val installedCount = VoiceSubtitleEngine.installCuratedR2PackZipFile(appCtx, tmpZip)
+            if (installedCount <= 0) {
+                return@withContext result.copy(errorMessage = "Downloaded R2 CC pack was invalid")
+            }
+
+            ensureManifestLoaded(appCtx, forceRefresh = false)
+            val seriesCnt = maxOf(seriesCatalogRef.get().size, indexObj.optJSONArray("ids")?.length() ?: 0, 1)
+            val syncedAt = System.currentTimeMillis()
+            val finalLen = VoiceSubtitleEngine.curatedR2PackFile(appCtx).length()
+            prefs.edit {
+                putString(KEY_PACK_SYNCED_UPDATED_AT, remoteUpdatedAt.ifBlank { syncedAt.toString() })
+                putInt(KEY_PACK_SYNCED_EPISODES, maxOf(remoteTotalEps, installedCount))
+                putInt(KEY_PACK_SYNCED_SERIES, seriesCnt)
+                putLong(KEY_PACK_SYNCED_BYTES, finalLen)
+                putLong(KEY_PACK_SYNCED_AT_MS, syncedAt)
+            }
+            onProgress(100, finalLen, finalLen)
+            result = R2PackSyncStatus(
+                syncedEpisodes = installedCount,
+                totalR2Episodes = maxOf(remoteTotalEps, installedCount),
+                totalR2Series = seriesCnt,
+                packBytes = finalLen,
+                lastSyncedAtMs = syncedAt,
+                updatedAtTag = remoteUpdatedAt,
+                upToDate = true
+            )
+            result
+        } catch (ce: CancellationException) {
+            cancelled = true
+            throw ce
+        } catch (e: Throwable) {
+            result = result.copy(errorMessage = e.message ?: "R2 sync failed")
+            result
+        } finally {
+            if (tmpZip.exists()) runCatching { tmpZip.delete() }
+            inFlightPackSyncJob.compareAndSet(candidate, null)
+            if (cancelled) {
+                candidate.cancel(CancellationException("R2 CC pack sync cancelled"))
+            } else {
+                candidate.complete(result)
+            }
+        }
     }
 
     fun ensureManifestLoadedAsync(context: Context) {
@@ -1060,6 +1291,7 @@ object CloudSubtitleRepository {
 
     internal fun clearManifestCacheForTesting(context: Context) {
         val appCtx = context.applicationContext
+        VoiceSubtitleEngine.clearCuratedR2Pack(appCtx)
         runCatching { File(appCtx.filesDir, MANIFEST_FILE_NAME).delete() }
         runCatching { appCtx.getSharedPreferences(MANIFEST_PREFS_NAME, Context.MODE_PRIVATE).edit(commit = true) { clear() } }
     }
@@ -1070,12 +1302,14 @@ object CloudSubtitleRepository {
         testR2UploaderOverride = null
         testR2ManifestDownloaderOverride = null
         testR2SeriesDownloaderOverride = null
+        testR2PackDownloaderOverride = null
         uploadedHashByKey.clear()
         seriesCatalogRef.set(emptyMap())
         manifestLoaded.set(false)
         manifestFetchedAtMs = 0L
         manifestLastAttemptMs = 0L
         inFlightManifestJob.getAndSet(null)?.cancel()
+        inFlightPackSyncJob.getAndSet(null)?.cancel()
         fetchedSeriesInSession.clear()
         inFlightSeriesJobs.values.forEach { it.cancel() }
         inFlightSeriesJobs.clear()
