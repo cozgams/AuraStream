@@ -223,12 +223,24 @@ class MainActivity : FragmentActivity() {
     }
 
     internal var activePipAspectRatio: Rational = Rational(9, 16)
+    private var pendingOrientationUnlockRunnable: Runnable? = null
 
-    internal fun setVideoLandscapeLocked(locked: Boolean) {
-        requestedOrientation = if (locked) {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    internal fun setVideoLandscapeLocked(locked: Boolean, returnToPortrait: Boolean = true) {
+        pendingOrientationUnlockRunnable?.let { window?.decorView?.removeCallbacks(it) }
+        pendingOrientationUnlockRunnable = null
+        val target = resolveOrientationTarget(locked = locked, returnToPortrait = returnToPortrait)
+        requestedOrientation = target
+        if (!locked && returnToPortrait) {
+            val unlock = Runnable {
+                pendingOrientationUnlockRunnable = null
+                if (!isFinishing && !isDestroyed &&
+                    requestedOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                ) {
+                    requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+            pendingOrientationUnlockRunnable = unlock
+            window?.decorView?.postDelayed(unlock, 900L)
         }
     }
 
@@ -305,6 +317,8 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        pendingOrientationUnlockRunnable?.let { window?.decorView?.removeCallbacks(it) }
+        pendingOrientationUnlockRunnable = null
         onMediaKeyAction = null
         if (WifiTurboController.shouldReleaseOnActivityDestroy(isChangingConfigurations)) {
             WifiTurboController.release()
@@ -827,7 +841,7 @@ fun AuraStreamApp(
             if (!isOverVideo || isInPipMode || isAppLocked || isMandatoryPublicApiKeyGate) {
                 if (isForcedLandscape) {
                     isForcedLandscape = false
-                    hostActivity?.setVideoLandscapeLocked(false)
+                    hostActivity?.setVideoLandscapeLocked(locked = false, returnToPortrait = true)
                 }
             }
         }
@@ -839,7 +853,7 @@ fun AuraStreamApp(
                 isOverVideo && isCleanViewMode -> isCleanViewMode = false
                 isForcedLandscape -> {
                     isForcedLandscape = false
-                    hostActivity?.setVideoLandscapeLocked(false)
+                    hostActivity?.setVideoLandscapeLocked(locked = false, returnToPortrait = true)
                 }
                 viewModel.popSubScreen() -> Unit
                 uiState.activeTab != PrimaryTab.HOME -> viewModel.selectTab(PrimaryTab.HOME)
@@ -918,8 +932,9 @@ fun AuraStreamApp(
             val isWideScreen = maxWidth >= 720.dp && maxHeight >= 500.dp && !isInPipMode
             val isCcEditorOpen = activeSubScreen is SubScreen.CcLayoutEditor
             val isVideoSceneHidden = isInPipMode || isCcEditorOpen || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
-            val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
-                !(isCompactLandscape && isOverVideo) &&
+            val showCompactLandscapeRail = isCompactLandscape && !isOverVideo && !isVideoSceneHidden &&
+                !isOverlaySheetOpen && (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+            val showMobileBottomBar = !isInPipMode && !isWideScreen && !isCompactLandscape && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && !isMandatoryPublicApiKeyGate && activeForcedAd == null
             LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar, isCompactLandscape, uiState.playbackLocked, isCleanViewMode) {
@@ -980,7 +995,7 @@ fun AuraStreamApp(
                         }
                     )
             ) {
-                // Wide-Screen Sidebar for tablet/foldable layouts
+                // Wide-Screen Sidebar for tablet/foldable layouts; slim left rail on compact landscape browse tabs
                 if (isWideScreen && !isVideoSceneHidden && !isInPipMode) {
                     AuraWideSidebar(
                         activeTab = if (activeSubScreen is SubScreen.Downloads) PrimaryTab.PROFILE else uiState.activeTab,
@@ -992,6 +1007,13 @@ fun AuraStreamApp(
                         activeDownloadCount = activeDownloads.size,
                         onSelectTab = { tab -> viewModel.selectTab(tab) },
                         onOpenRankings = { viewModel.pushSubScreen(SubScreen.Rankings("hot")) }
+                    )
+                } else if (showCompactLandscapeRail) {
+                    AuraCompactLandscapeRail(
+                        activeTab = if (activeSubScreen is SubScreen.Downloads) PrimaryTab.PROFILE else uiState.activeTab,
+                        profileBadgeColor = profileBadgeColor,
+                        activeDownloadCount = activeDownloads.size,
+                        onSelectTab = { tab -> viewModel.selectTab(tab) }
                     )
                 }
 
@@ -1191,7 +1213,7 @@ fun AuraStreamApp(
                                     onToggleRotate = {
                                         val next = !isLandscapeNow
                                         isForcedLandscape = next
-                                        hostActivity?.setVideoLandscapeLocked(next)
+                                        hostActivity?.setVideoLandscapeLocked(locked = next, returnToPortrait = !next)
                                     },
                                     onVideoAspectRatioChanged = { ratio -> hostActivity?.updatePipAspectRatio(ratio) },
                                     onBackFromContext = { viewModel.popSubScreen() },
@@ -1214,7 +1236,7 @@ fun AuraStreamApp(
                                         onToggleRotate = {
                                             val next = !isLandscapeNow
                                             isForcedLandscape = next
-                                            hostActivity?.setVideoLandscapeLocked(next)
+                                            hostActivity?.setVideoLandscapeLocked(locked = next, returnToPortrait = !next)
                                         },
                                         onVideoAspectRatioChanged = { ratio -> hostActivity?.updatePipAspectRatio(ratio) },
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
@@ -1752,6 +1774,104 @@ private fun AuraBottomNavBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AuraCompactLandscapeRail(
+    activeTab: PrimaryTab,
+    onSelectTab: (PrimaryTab) -> Unit,
+    profileBadgeColor: Color? = null,
+    activeDownloadCount: Int = 0
+) {
+    val auraColors = LocalAuraColors.current
+    val haptic = LocalHapticFeedback.current
+    Row(modifier = Modifier.fillMaxHeight()) {
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .background(auraColors.surface1)
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start))
+                .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+                .width(68.dp)
+                .padding(vertical = 8.dp, horizontal = 4.dp),
+            verticalArrangement = Arrangement.SpaceEvenly,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            BOTTOM_NAV_ITEMS.forEach { item ->
+                val selected = activeTab == item.tab
+                val contentTint = if (selected) auraColors.accent else auraColors.textSecondary
+                val itemLabel = stringResource(item.labelRes)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .then(
+                            if (selected) {
+                                Modifier
+                                    .background(auraColors.accentSoft)
+                                    .border(0.8.dp, auraColors.accent.copy(alpha = 0.40f), RoundedCornerShape(14.dp))
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .semantics {
+                            role = Role.Tab
+                            this.selected = selected
+                        }
+                        .clickable {
+                            if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectTab(item.tab)
+                        }
+                        .padding(vertical = 6.dp, horizontal = 2.dp)
+                        .testTag(item.testTag),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Icon(
+                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                            contentDescription = itemLabel,
+                            tint = contentTint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        if (item.tab == PrimaryTab.PROFILE && profileBadgeColor != null) {
+                            NavTabBadgeOverlay(
+                                badgeColor = profileBadgeColor,
+                                downloadCount = activeDownloadCount,
+                                borderColor = if (selected) auraColors.accentSoft else auraColors.surface1
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = itemLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = contentTint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .width(0.8.dp)
+                .fillMaxHeight()
+                .background(auraColors.borderSubtle)
+        )
+    }
+}
+
+internal fun resolveOrientationTarget(locked: Boolean, returnToPortrait: Boolean): Int {
+    return when {
+        locked -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        returnToPortrait -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 }
 

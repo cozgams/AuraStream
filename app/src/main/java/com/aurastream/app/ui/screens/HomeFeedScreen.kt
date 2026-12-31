@@ -1260,7 +1260,11 @@ fun HomeFeedScreen(
         // Single-Row Minimal Cinema Top Bar (TikTok / DramaBox style) — hidden in PiP mode
         if (!isInPipMode && !uiState.playbackLocked) {
             val topShadow = Shadow(color = Color(0xB8000000), offset = Offset(0f, 1.5f), blurRadius = 6f)
-            val topActionsReservedEnd = if (onToggleRotate != null) 144.dp else 96.dp
+            val isNarrowTopBar = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 400
+            val showTopBarRotate = onToggleRotate != null && !isLandscapeMode
+            val actionSlotWidth = if (isNarrowTopBar) 38.dp else 44.dp
+            val actionCount = if (showTopBarRotate) 3 else 2
+            val topActionsReservedEnd = actionSlotWidth * actionCount + 4.dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1268,7 +1272,7 @@ fun HomeFeedScreen(
                     .statusBarsPadding()
                     .displayCutoutPadding()
                     .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(horizontal = if (isNarrowTopBar) 6.dp else 10.dp, vertical = 6.dp)
                     .height(48.dp)
             ) {
                 if (onBackFromContext != null) {
@@ -1348,14 +1352,14 @@ fun HomeFeedScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(
-                                    start = if (isNarrowViewport) 8.dp else topActionsReservedEnd,
+                                    start = if (isNarrowViewport) 6.dp else topActionsReservedEnd,
                                     end = topActionsReservedEnd
                                 ),
                             contentAlignment = if (isNarrowViewport) Alignment.CenterStart else Alignment.Center
                         ) {
                             Row(
                                 modifier = Modifier.horizontalScroll(tabsScrollState),
-                                horizontalArrangement = Arrangement.spacedBy(if (isNarrowViewport) 12.dp else 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(if (isNarrowViewport) 8.dp else 16.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 HomeFeedFilter.entries.forEach { filterOption ->
@@ -1371,14 +1375,19 @@ fun HomeFeedScreen(
                                                     viewModel.setHomeFilter(filterOption)
                                                 }
                                             }
-                                            .padding(horizontal = 4.dp)
+                                            .padding(horizontal = if (isNarrowViewport) 2.dp else 4.dp)
                                             .testTag("home_filter_${filterOption.name.lowercase(Locale.ROOT)}"),
                                         verticalArrangement = Arrangement.Center
                                     ) {
                                         Text(
                                             text = filterOption.label,
                                             style = TextStyle(
-                                                fontSize = if (selected) 15.5.sp else 14.5.sp,
+                                                fontSize = when {
+                                                    isNarrowViewport && selected -> 14.5.sp
+                                                    isNarrowViewport -> 13.5.sp
+                                                    selected -> 15.5.sp
+                                                    else -> 14.5.sp
+                                                },
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                                 color = if (selected) Color.White else Color.White.copy(alpha = 0.68f),
                                                 shadow = topShadow
@@ -1401,22 +1410,22 @@ fun HomeFeedScreen(
                     }
                 }
 
-                // Top-Right Action Group: Rotate/Fullscreen + Clean View + Volume / Mute
+                // Top-Right Action Group: Rotate (portrait only; landscape exit lives in cinema bottom bar) + Clean View + Volume / Mute
                 Row(
                     modifier = Modifier.align(Alignment.CenterEnd),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (onToggleRotate != null) {
-                        val rotateIcon = if (isLandscapeMode) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation
+                    if (showTopBarRotate && onToggleRotate != null) {
                         IconButton(
                             onClick = onToggleRotate,
                             modifier = Modifier
-                                .size(48.dp)
+                                .width(actionSlotWidth)
+                                .height(48.dp)
                                 .testTag("rotate_video_button")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = rotateIcon,
+                                    imageVector = Icons.Default.ScreenRotation,
                                     contentDescription = null,
                                     tint = Color.Black.copy(alpha = 0.70f),
                                     modifier = Modifier
@@ -1424,8 +1433,8 @@ fun HomeFeedScreen(
                                         .size(20.dp)
                                 )
                                 Icon(
-                                    imageVector = rotateIcon,
-                                    contentDescription = if (isLandscapeMode) "Exit Full Screen" else "Rotate Video",
+                                    imageVector = Icons.Default.ScreenRotation,
+                                    contentDescription = "Rotate Video",
                                     tint = chromePillFg.copy(alpha = 0.92f),
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -1435,7 +1444,8 @@ fun HomeFeedScreen(
                     IconButton(
                         onClick = { viewModel.togglePlaybackLock() },
                         modifier = Modifier
-                            .size(48.dp)
+                            .width(actionSlotWidth)
+                            .height(48.dp)
                             .testTag("top_clean_lock_button")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -1459,7 +1469,8 @@ fun HomeFeedScreen(
                     IconButton(
                         onClick = { viewModel.toggleMute() },
                         modifier = Modifier
-                            .size(48.dp)
+                            .width(actionSlotWidth)
+                            .height(48.dp)
                             .testTag("mute_toggle_button")
                     ) {
                         val muteIcon = if (uiState.isMuted) {

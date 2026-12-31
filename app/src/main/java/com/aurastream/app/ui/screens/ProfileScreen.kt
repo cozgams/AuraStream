@@ -393,6 +393,7 @@ fun ProfileScreen(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
+            val isCompactProfileLandscape = LocalConfiguration.current.screenHeightDp < 500
             LazyColumn(
                 state = profileListState,
                 modifier = Modifier
@@ -403,7 +404,7 @@ fun ProfileScreen(
                     start = 16.dp,
                     end = 16.dp,
                     top = 8.dp,
-                    bottom = navBottomPadding + 148.dp
+                    bottom = navBottomPadding + if (isCompactProfileLandscape) 20.dp else 148.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {

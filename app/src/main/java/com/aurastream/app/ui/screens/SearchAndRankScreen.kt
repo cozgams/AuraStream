@@ -283,7 +283,7 @@ fun SearchScreen(
                 LazyColumn(
                     state = exploreListState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 140.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                 // Recent Searches (shown only when non-empty)
@@ -873,7 +873,7 @@ fun SearchScreen(
                             LazyColumn(
                                 state = resultListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 140.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(
@@ -969,7 +969,7 @@ fun SearchScreen(
                             LazyColumn(
                                 state = postListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 140.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(uniqueSearchPosts, key = { it.id }) { post ->

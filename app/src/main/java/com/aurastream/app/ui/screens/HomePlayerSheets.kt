@@ -268,7 +268,7 @@ internal fun EpisodesBottomSheet(
                 .navigationBarsPadding()
                 .then(if (isCompactSheetLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp)
+                .padding(bottom = if (isCompactSheetLandscape) 12.dp else 24.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -278,10 +278,10 @@ internal fun EpisodesBottomSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = video.title,
-                        style = MaterialTheme.typography.titleLarge,
+                        style = if (isCompactSheetLandscape) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = auraColors.textPrimary,
-                        maxLines = 2,
+                        maxLines = if (isCompactSheetLandscape) 1 else 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     val isDramaFinished = video.isFinished || (detail?.isFinished == true)
@@ -297,14 +297,14 @@ internal fun EpisodesBottomSheet(
                         color = auraColors.textMuted
                     )
                     if (onOpenCreator != null) {
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(if (isCompactSheetLandscape) 0.dp else 2.dp))
                         Box(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .heightIn(min = if (isCompactSheetLandscape) 32.dp else 48.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { onOpenCreator(sheetCreator) }
-                                .padding(horizontal = 2.dp, vertical = 4.dp)
+                                .padding(horizontal = 2.dp, vertical = if (isCompactSheetLandscape) 2.dp else 4.dp)
                                 .testTag("episodes_sheet_creator_link")
                         ) {
                             Text(
@@ -356,7 +356,7 @@ internal fun EpisodesBottomSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(if (isCompactSheetLandscape) 6.dp else 12.dp))
 
             // Clean 2-Tab Switcher: Episodes | Seasons & Related
             Row(

@@ -157,12 +157,13 @@ fun CategoriesScreen(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
+        val isCompactCatLandscape = LocalConfiguration.current.screenHeightDp < 500
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .widthIn(max = 640.dp)
                 .fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + if (isCompactCatLandscape) 20.dp else 140.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // Large Editorial Header ("Categories" + "Updated weekly with new series")

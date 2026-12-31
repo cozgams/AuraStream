@@ -8424,5 +8424,25 @@ class CcAccuracyAndSyncTest {
         assertEquals(1.5f, vals[android.graphics.Matrix.MSCALE_X], 0.01f)
         assertEquals(1.5f, vals[android.graphics.Matrix.MSCALE_Y], 0.01f)
     }
+
+    @Test
+    fun v01344_orientationTargetAndLandscapeRailContracts() {
+        assertEquals(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            com.aurastream.app.resolveOrientationTarget(locked = true, returnToPortrait = false)
+        )
+        assertEquals(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            com.aurastream.app.resolveOrientationTarget(locked = true, returnToPortrait = true)
+        )
+        assertEquals(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            com.aurastream.app.resolveOrientationTarget(locked = false, returnToPortrait = true)
+        )
+        assertEquals(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            com.aurastream.app.resolveOrientationTarget(locked = false, returnToPortrait = false)
+        )
+    }
 }
 
