@@ -2909,7 +2909,7 @@ fun ProfileCollectionDetailScreen(
                         } else {
                             items(
                                 customCollectionRows,
-                                key = { row -> row.joinToString("_") { it.id } }
+                                key = { row -> row.joinToString("_") { it.id.toString() } }
                             ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2943,7 +2943,7 @@ fun ProfileCollectionDetailScreen(
                         } else {
                             items(
                                 favoriteRows,
-                                key = { row -> row.joinToString("_") { it.id } }
+                                key = { row -> row.joinToString("_") { it.id.toString() } }
                             ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2977,7 +2977,7 @@ fun ProfileCollectionDetailScreen(
                         } else {
                             items(
                                 watchLaterRows,
-                                key = { row -> row.joinToString("_") { it.id } }
+                                key = { row -> row.joinToString("_") { it.id.toString() } }
                             ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),

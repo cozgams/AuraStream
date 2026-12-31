@@ -1309,7 +1309,7 @@ fun ChannelDetailScreen(
                     ) {
                         items(
                             rows,
-                            key = { row -> row.joinToString("_") { it.id } }
+                            key = { row -> row.joinToString("_") { it.id.toString() } }
                         ) { rowCards ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1588,7 +1588,7 @@ fun TopicDetailScreen(
                 ) {
                     items(
                         topicRows,
-                        key = { row -> row.joinToString("_") { it.id } }
+                        key = { row -> row.joinToString("_") { it.id.toString() } }
                     ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1891,7 +1891,7 @@ fun TagDetailScreen(
                 ) {
                     items(
                         rows,
-                        key = { row -> row.joinToString("_") { it.id } }
+                        key = { row -> row.joinToString("_") { it.id.toString() } }
                     ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2234,7 +2234,7 @@ fun CreatorProfileScreen(
                     val rows = creatorDramas.distinctBy { it.id }.chunked(creatorGridCols)
                     items(
                         rows,
-                        key = { row -> row.joinToString("_") { it.id } }
+                        key = { row -> row.joinToString("_") { it.id.toString() } }
                     ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

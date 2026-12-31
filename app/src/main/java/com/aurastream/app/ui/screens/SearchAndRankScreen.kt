@@ -878,7 +878,7 @@ fun SearchScreen(
                             ) {
                                 items(
                                     rows,
-                                    key = { row -> row.joinToString("_") { it.id } }
+                                    key = { row -> row.joinToString("_") { it.id.toString() } }
                                 ) { rowCards ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
