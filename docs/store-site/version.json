@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.356",
-  "version": "0.1.356",
-  "name": "AuraStream v0.1.356",
+  "tag_name": "v0.1.358",
+  "version": "0.1.358",
+  "name": "AuraStream v0.1.358",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.356 places vertical portrait captions in the professional lower third (0.78f), expands downward CC drag all the way to 0.98f without bouncing back to the middle, auto-flips the CC Layout Studio inspector dock opposite to the subtitle with a clean non-clipping Move tab, tracks live timing offset in the Sync & Cue Editor, and removes all non-null assertions.",
+  "notes": "AuraStream v0.1.358 eliminates default portrait CC overlap with the drama title via compact cinema metadata spacing and a sleek 28dp scrubber, upgrades CC Layout Studio active toolbar button contrast, lowers CC Studio bottom safe padding so captions reach directly over bottom hardsubs, and auto-hides the preview scrubber whenever an inspector tab is expanded.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.356_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.356/AuraStream_v0.1.356_personal_release.apk",
-      "size": 22396137,
-      "sha256": "f2bbf94f510f31f2c23e38325edbe8ac1354c60b4470b787f934fcf7e38d31f1"
+      "name": "AuraStream_v0.1.358_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.358/AuraStream_v0.1.358_personal_release.apk",
+      "size": 22395813,
+      "sha256": "d824c2547289461a9b28bfd245f23236c8d6722102a86e5c777417e2ddc52aaa"
     },
     {
-      "name": "AuraStream_v0.1.356_public_ads_release.apk",
+      "name": "AuraStream_v0.1.358_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22402205,
-      "sha256": "e23dd6e787e02d0940bdbbfc62b48a974729530422b1eda9ff12b5f524ddcb07"
+      "size": 22402229,
+      "sha256": "73f9d73bb2c32dfe4f922dcb6e77401955daad29e94faa6f3746127022cd7ff0"
     }
   ]
 }
