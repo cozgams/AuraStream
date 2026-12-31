@@ -629,8 +629,7 @@ fun ApiKeyManagerSheet(
                 // Test All, Clear Cooldowns & Remove Invalid Action Bar
                 val hasInvalidAny = snapshot.keys.any { it.status == ApiKeyHealthStatus.INVALID }
                 val hasResettable = snapshot.coolingDownCount > 0 ||
-                    cfStatus.isCoolingDown ||
-                    fbStatus.failureCount > 0 ||
+                    (!snapshot.isPublicEdition && (cfStatus.isCoolingDown || fbStatus.failureCount > 0)) ||
                     snapshot.keys.any { it.status == ApiKeyHealthStatus.ERROR }
                 Column(
                     modifier = Modifier.fillMaxWidth(),

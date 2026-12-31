@@ -1545,18 +1545,19 @@ fun HomeFeedScreen(
                             .size(48.dp)
                             .testTag("unlock_playback_button")
                     ) {
+                        val cleanExitAccent = androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.42f)
                         Box(
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(CircleShape)
                                 .background(chromePillBg.copy(alpha = 0.62f))
-                                .border(0.85.dp, auraColors.accent.copy(alpha = 0.72f), CircleShape),
+                                .border(0.85.dp, cleanExitAccent.copy(alpha = 0.78f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Visibility,
                                 contentDescription = "Exit Clean View",
-                                tint = auraColors.accent,
+                                tint = cleanExitAccent,
                                 modifier = Modifier.size(18.dp)
                             )
                         }

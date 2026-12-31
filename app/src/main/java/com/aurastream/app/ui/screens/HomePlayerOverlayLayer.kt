@@ -810,13 +810,13 @@ internal fun ActivePlayerOverlayLayer(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(Color(0xAA090D16))
-                        .border(0.7.dp, auraColors.accent.copy(alpha = 0.55f), RoundedCornerShape(50))
+                        .border(0.7.dp, hudAccent.copy(alpha = 0.55f), RoundedCornerShape(50))
                         .padding(horizontal = 11.dp, vertical = 4.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.PlayArrow,
                         contentDescription = null,
-                        tint = auraColors.accent,
+                        tint = hudAccent,
                         modifier = Modifier.size(13.dp)
                     )
                     Text(

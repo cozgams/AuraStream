@@ -585,7 +585,7 @@ fun CcLayoutEditorScreen(
                         .background(Color(0xE0070B14))
                         .border(
                             0.8.dp,
-                            if (snappedCenterX || isInteractingWithCc) auraColors.accent.copy(alpha = 0.9f)
+                            if (snappedCenterX || isInteractingWithCc) dockAccent.copy(alpha = 0.9f)
                             else Color.White.copy(alpha = 0.28f),
                             RoundedCornerShape(50)
                         )
@@ -596,7 +596,7 @@ fun CcLayoutEditorScreen(
                         fontFamily = JetBrainsMono,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (snappedCenterX || isInteractingWithCc) auraColors.accent else Color.White,
+                        color = if (snappedCenterX || isInteractingWithCc) dockAccent else Color.White,
                         maxLines = 1
                     )
                 }
@@ -1388,7 +1388,7 @@ fun CcLayoutEditorScreen(
                                     NudgeButton(
                                         icon = Icons.Default.CenterFocusStrong,
                                         contentDescription = stringResource(R.string.cc_editor_nudge_center),
-                                        tint = if (snappedCenterX) auraColors.accent else Color.White,
+                                        tint = if (snappedCenterX) dockAccent else Color.White,
                                         testTag = "cc_editor_nudge_center"
                                     ) {
                                         commitDraft(activeDraft.withPosition(activeOrientation, defaultPosX, draftY))

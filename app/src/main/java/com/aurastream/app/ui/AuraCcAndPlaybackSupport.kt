@@ -20,9 +20,9 @@ import kotlin.math.abs
 internal object AuraCcAndPlaybackSupport {
 
     fun videoScaleToastLabel(mode: VideoScaleMode): String = when (mode) {
-        VideoScaleMode.FIT -> "Screen Fit: Original"
-        VideoScaleMode.SHORTS -> "Screen Fit: Smart"
-        VideoScaleMode.FILL -> "Screen Fit: Fill Full Screen"
+        VideoScaleMode.FIT -> "Framing: Original"
+        VideoScaleMode.SHORTS -> "Framing: Smart"
+        VideoScaleMode.FILL -> "Framing: Fill Full Screen"
     }
 
     fun resolvePreferHevcForQualityMode(

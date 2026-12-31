@@ -228,6 +228,8 @@ internal fun DramaPlayerPage(
     var pendingAutoPlayerRetry by remember(video.id, epNum) { mutableStateOf(false) }
     var codecRecoveryCount by remember(video.id, epNum) { mutableIntStateOf(0) }
     var pendingCodecRecovery by remember(video.id, epNum) { mutableStateOf(false) }
+    var waitingForPlayRefresh by remember(video.id, epNum) { mutableStateOf(false) }
+    var preRefreshUrlKey by remember(video.id, epNum) { mutableStateOf<String?>(null) }
     val offlineEpisodeMissing = isOfflineOnlyFeed && verifiedOfflineUrl.isNullOrBlank()
     val safeFallbackIndex = fallbackIndex.coerceIn(0, (candidateStreams.size - 1).coerceAtLeast(0))
     val activeStreamUrl = candidateStreams.getOrNull(safeFallbackIndex)
@@ -250,12 +252,39 @@ internal fun DramaPlayerPage(
         }
     }
 
+    LaunchedEffect(waitingForPlayRefresh, playInfo?.videoUrl, playInfo?.videoUrlHevc, playError, video.id, epNum) {
+        if (!waitingForPlayRefresh) return@LaunchedEffect
+        val latestUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+        if (latestUrlKey != preRefreshUrlKey && latestUrlKey != "|") {
+            waitingForPlayRefresh = false
+            preRefreshUrlKey = null
+            lastPreparedUrl = null
+            prepareRetryNonce++
+            fallbackIndex = 0
+            isBuffering = true
+            isPlaying = true
+        }
+    }
+
+    LaunchedEffect(waitingForPlayRefresh, video.id, epNum) {
+        if (!waitingForPlayRefresh) return@LaunchedEffect
+        delay(4_500L)
+        if (waitingForPlayRefresh) {
+            waitingForPlayRefresh = false
+            preRefreshUrlKey = null
+            lastPreparedUrl = null
+            prepareRetryNonce++
+            fallbackIndex = 0
+            isBuffering = true
+        }
+    }
+
     LaunchedEffect(pendingAutoPlayerRetry, video.id, epNum) {
         if (pendingAutoPlayerRetry) {
             delay(if (autoPlayerRetryCount <= 1) 900L else 2200L)
             pendingAutoPlayerRetry = false
-            lastPreparedUrl = null
-            prepareRetryNonce++
+            preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+            waitingForPlayRefresh = true
             fallbackIndex = 0
             isBuffering = true
             isPlaying = true
@@ -556,10 +585,10 @@ internal fun DramaPlayerPage(
                     val currentUrl = streams.getOrNull(currentFallback)
                     val currentlyOffline = currentUrl?.startsWith("file://") == true
                     if (currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
-                        // Offline file failed while online: invalidate broken local verification and fall back cleanly to online stream
+                        // Offline file failed while online: invalidate broken local verification and wait for refreshed online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
-                        lastPreparedUrl = null
-                        prepareRetryNonce++
+                        preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                        waitingForPlayRefresh = true
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
@@ -570,10 +599,11 @@ internal fun DramaPlayerPage(
                     } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         autoRefreshedToken = true
                         autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
-                        lastPreparedUrl = null
-                        prepareRetryNonce++
+                        preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                        waitingForPlayRefresh = true
                         fallbackIndex = 0
                         isBuffering = true
+                        runCatching { exoPlayer.pause() }
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
                     } else if (autoPlayerRetryCount < 2 && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         autoPlayerRetryCount++
@@ -1125,8 +1155,8 @@ internal fun DramaPlayerPage(
                     fallbackIndex = nextIndex
                 } else if (!autoRefreshedToken && viewModel.isOnlineRequestsAllowed()) {
                     autoRefreshedToken = true
-                    lastPreparedUrl = null
-                    prepareRetryNonce++
+                    preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                    waitingForPlayRefresh = true
                     fallbackIndex = 0
                     viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
                 }
@@ -1288,8 +1318,8 @@ internal fun DramaPlayerPage(
                 pendingAutoPlayerRetry = false
                 codecRecoveryCount = 0
                 pendingCodecRecovery = false
-                lastPreparedUrl = null
-                prepareRetryNonce++
+                preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                waitingForPlayRefresh = true
                 fallbackIndex = 0
                 isBuffering = true
                 isPlaying = true
@@ -1302,8 +1332,8 @@ internal fun DramaPlayerPage(
                 pendingAutoPlayerRetry = false
                 codecRecoveryCount = 0
                 pendingCodecRecovery = false
-                lastPreparedUrl = null
-                prepareRetryNonce++
+                preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                waitingForPlayRefresh = true
                 fallbackIndex = 0
                 isBuffering = true
                 isPlaying = true

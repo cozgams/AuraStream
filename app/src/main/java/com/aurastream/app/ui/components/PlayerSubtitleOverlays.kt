@@ -660,10 +660,11 @@ fun YouTubeStyleSubtitleOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        val darkPillAccent = androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.42f)
                         Icon(
                             imageVector = Icons.Default.ClosedCaption,
                             contentDescription = null,
-                            tint = if (subtitleTrack.isGenerating) auraColors.accent else auraColors.warning,
+                            tint = if (subtitleTrack.isGenerating) darkPillAccent else Color(0xFFFFB020),
                             modifier = Modifier.size(14.dp)
                         )
                         Text(

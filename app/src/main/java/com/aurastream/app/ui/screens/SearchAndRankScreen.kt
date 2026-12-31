@@ -1027,6 +1027,7 @@ fun SearchScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier
                                                         .weight(1f, fill = false)
+                                                        .minimumInteractiveComponentSize()
                                                         .clip(RoundedCornerShape(6.dp))
                                                         .clickable {
                                                             focusManager.clearFocus()
@@ -1161,16 +1162,20 @@ fun RankingsScreen(
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "AuraStream Official Charts",
                     style = MaterialTheme.typography.titleLarge,
-                    color = auraColors.textPrimary
+                    color = auraColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "Real-time popular short dramas & originals",
                     style = MaterialTheme.typography.bodySmall,
-                    color = auraColors.textMuted
+                    color = auraColors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

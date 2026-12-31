@@ -270,19 +270,26 @@ object PersonalCcBackupManager {
                 }
             } ?: return
 
-            outStream.use { out ->
-                FileInputStream(sourceZip).use { input ->
-                    input.copyTo(out)
+            try {
+                outStream.use { out ->
+                    FileInputStream(sourceZip).use { input ->
+                        input.copyTo(out)
+                    }
+                    out.flush()
                 }
-                out.flush()
-            }
-            if (createdFreshRow) {
-                resolver.update(
-                    destUri,
-                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-                    null,
-                    null
-                )
+                if (createdFreshRow) {
+                    resolver.update(
+                        destUri,
+                        ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                        null,
+                        null
+                    )
+                }
+            } catch (t: Throwable) {
+                if (createdFreshRow) {
+                    runCatching { resolver.delete(destUri, null, null) }
+                }
+                throw t
             }
         }
     }
