@@ -1,6 +1,8 @@
 name: AuraStream CC Batch Generator
 
 on:
+  schedule:
+    - cron: '0 */12 * * *'
   workflow_dispatch:
     inputs:
       task:
