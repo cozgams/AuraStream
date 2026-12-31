@@ -285,7 +285,7 @@ internal fun CinemaVideoScrubber(
 
     Box(
         modifier = modifier
-            .height(48.dp)
+            .height(28.dp)
             .semantics {
                 progressBarRangeInfo = ProgressBarRangeInfo(
                     current = progress,

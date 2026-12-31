@@ -677,7 +677,7 @@ internal fun ActivePlayerOverlayLayer(
         val bottomDockOffset = when {
             isCompactLandscape -> 4.dp
             isContextFeed || !hasBottomNavBar || playbackLocked || cleanViewMode -> 8.dp
-            else -> 60.dp
+            else -> 56.dp
         }
         val subtitleBottomDockOffset = if (isCompactLandscape && !playbackLocked && !cleanViewMode) 96.dp else bottomDockOffset
         val isActivelyScrubbing = timelineState.isScrubbing
@@ -1013,7 +1013,6 @@ internal fun ActivePlayerOverlayLayer(
                         Box(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
                                 .clickable {
                                     bridge.userInteractionTickState.intValue++
                                     val resolvedId = viewModel.resolveAuthorId(resolvedAuthor)
@@ -1021,6 +1020,7 @@ internal fun ActivePlayerOverlayLayer(
                                         SubScreen.CreatorProfile(resolvedAuthor.copy(id = resolvedId))
                                     )
                                 }
+                                .padding(vertical = 2.dp)
                                 .testTag("player_creator_pill")
                         ) {
                             Text(
@@ -1074,15 +1074,15 @@ internal fun ActivePlayerOverlayLayer(
                         maxLines = if (descExpanded) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
                             .clickable(enabled = videoDescription.isNotBlank()) {
                                 bridge.userInteractionTickState.intValue++
                                 descExpanded = !descExpanded
                             }
+                            .padding(vertical = 1.dp)
                     )
 
                     if (videoDescription.isNotBlank() && descExpanded) {
-                        Spacer(modifier = Modifier.height(3.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = videoDescription,
                             style = TextStyle(
@@ -1094,15 +1094,15 @@ internal fun ActivePlayerOverlayLayer(
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
                                 .clickable {
                                     bridge.userInteractionTickState.intValue++
                                     descExpanded = false
                                 }
+                                .padding(vertical = 1.dp)
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(5.dp))
 
                     // Episodes Pill + optional 1-Tap Full Screen pill for wide/horizontal videos
                     Row(
@@ -1112,7 +1112,7 @@ internal fun ActivePlayerOverlayLayer(
                         Box(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .heightIn(min = 32.dp)
                                 .clickable {
                                     bridge.userInteractionTickState.intValue++
                                     onOpenEpisodes()
@@ -1155,7 +1155,7 @@ internal fun ActivePlayerOverlayLayer(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .heightIn(min = 48.dp)
+                                    .heightIn(min = 32.dp)
                                     .clickable {
                                         bridge.userInteractionTickState.intValue++
                                         onToggleRotate()

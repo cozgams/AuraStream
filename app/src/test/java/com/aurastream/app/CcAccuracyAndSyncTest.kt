@@ -8543,16 +8543,16 @@ class CcAccuracyAndSyncTest {
 
     @Test
     fun v01349_ccEditorMatchesPlayerSafeBoundsAndBackdrop() {
-        // Editor safe bottom padding matches HomePlayerOverlayLayer (60 + 4 = 64dp portrait, 96 + 4 = 100dp landscape)
+        // Editor runs full-screen with no bottom nav bar so users can place CC all the way over bottom hardsubs
         assertEquals(
-            64f,
+            12f,
             com.aurastream.app.ui.screens.resolveEditorSafeBottomPaddingDp(
                 com.aurastream.app.ui.screens.CcOrientationProfile.PORTRAIT
             ),
             0.01f
         )
         assertEquals(
-            100f,
+            16f,
             com.aurastream.app.ui.screens.resolveEditorSafeBottomPaddingDp(
                 com.aurastream.app.ui.screens.CcOrientationProfile.LANDSCAPE
             ),
@@ -8673,6 +8673,28 @@ class CcAccuracyAndSyncTest {
         assertTrue(com.aurastream.app.ui.screens.shouldAutoFlipDockToTop(draftY = 0.85f, userPinnedDock = false))
         assertFalse(com.aurastream.app.ui.screens.shouldAutoFlipDockToTop(draftY = 0.85f, userPinnedDock = true))
         assertFalse(com.aurastream.app.ui.screens.shouldAutoFlipDockToTop(draftY = 0.45f, userPinnedDock = false))
+    }
+
+    @Test
+    fun v01357_ccStudioScrubberAutoHidesWhenInspectorTabExpands() {
+        assertTrue(
+            com.aurastream.app.ui.screens.shouldShowEditorVideoScrubber(
+                hasPlayableVideo = true,
+                activeTab = null
+            )
+        )
+        assertFalse(
+            com.aurastream.app.ui.screens.shouldShowEditorVideoScrubber(
+                hasPlayableVideo = true,
+                activeTab = com.aurastream.app.ui.screens.CcEditorTab.POSITION
+            )
+        )
+        assertFalse(
+            com.aurastream.app.ui.screens.shouldShowEditorVideoScrubber(
+                hasPlayableVideo = false,
+                activeTab = null
+            )
+        )
     }
 }
 

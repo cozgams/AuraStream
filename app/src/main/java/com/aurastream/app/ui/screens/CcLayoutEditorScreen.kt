@@ -134,9 +134,16 @@ internal fun resolveEditorToolbarSizing(availableWidthDp: Float): EditorToolbarS
 
 internal fun resolveEditorSafeBottomPaddingDp(orientation: CcOrientationProfile): Float {
     return when (orientation) {
-        CcOrientationProfile.PORTRAIT -> 64f
-        CcOrientationProfile.LANDSCAPE -> 100f
+        CcOrientationProfile.PORTRAIT -> 12f
+        CcOrientationProfile.LANDSCAPE -> 16f
     }
+}
+
+internal fun shouldShowEditorVideoScrubber(
+    hasPlayableVideo: Boolean,
+    activeTab: CcEditorTab?
+): Boolean {
+    return hasPlayableVideo && activeTab == null
 }
 
 internal fun shouldAutoFlipDockToTop(
@@ -188,7 +195,6 @@ fun CcLayoutEditorScreen(
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     val initialLandscape = configuration.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
-    val isCompactEditorLandscape = configuration.screenHeightDp < 500
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -998,7 +1004,6 @@ fun CcLayoutEditorScreen(
                         contentDescription = stringResource(R.string.cc_editor_toggle_guides),
                         testTag = "cc_editor_guides_toggle",
                         active = showPlayerGuides,
-                        tint = if (showPlayerGuides) dockAccent else Color.White,
                         buttonSize = buttonSize,
                         onClick = { showPlayerGuides = !showPlayerGuides }
                     )
@@ -1018,7 +1023,6 @@ fun CcLayoutEditorScreen(
                         contentDescription = if (dockAtTop) "Move inspector dock to bottom" else "Move inspector dock to top",
                         testTag = "cc_editor_flip_dock",
                         active = dockAtTop,
-                        tint = if (dockAtTop) dockAccent else Color.White,
                         buttonSize = buttonSize,
                         onClick = {
                             userPinnedDock = true
@@ -1112,8 +1116,9 @@ fun CcLayoutEditorScreen(
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Slim live preview video scrubber (auto-hidden when an inspector tab is open in compact landscape)
-                if (exoPlayer != null && firstFrameReady && !hasVideoError && videoDurationMs > 0L && (!isCompactEditorLandscape || activeTab == null)) {
+                // Slim live preview video scrubber (auto-hides whenever an inspector tab is open so caption box stays unobstructed)
+                val hasPlayablePreview = exoPlayer != null && firstFrameReady && !hasVideoError && videoDurationMs > 0L
+                if (shouldShowEditorVideoScrubber(hasPlayablePreview, activeTab)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1704,20 +1709,21 @@ private fun EditorCircleButton(
         onClick = onClick,
         enabled = enabled,
         shape = CircleShape,
-        color = if (active) auraColors.accent.copy(alpha = 0.28f) else Color(0xBD090D16),
+        color = if (active) auraColors.accent else Color(0xBD090D16),
         border = BorderStroke(
-            0.8.dp,
-            if (active) auraColors.accent.copy(alpha = 0.85f) else Color.White.copy(alpha = if (enabled) 0.2f else 0.08f)
+            0.9.dp,
+            if (active) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = if (enabled) 0.2f else 0.08f)
         ),
         modifier = Modifier
             .size(buttonSize)
             .testTag(testTag)
     ) {
         Box(contentAlignment = Alignment.Center) {
+            val resolvedTint = if (active) auraColors.onAccent else tint
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = tint.copy(alpha = if (enabled) 1f else 0.35f),
+                tint = resolvedTint.copy(alpha = if (enabled) 1f else 0.35f),
                 modifier = Modifier.size(19.dp)
             )
         }
