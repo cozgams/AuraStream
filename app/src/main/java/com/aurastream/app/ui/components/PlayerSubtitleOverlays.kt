@@ -192,6 +192,9 @@ fun InteractiveSubtitleOverlay(
     val latestOnResetTransform by rememberUpdatedState(onResetTransform)
     val latestDefaultPosX by rememberUpdatedState(defaultPosX)
     val latestDefaultPosY by rememberUpdatedState(defaultPosY)
+    val latestClampedPropX by rememberUpdatedState(clampedPropX)
+    val latestClampedPropY by rememberUpdatedState(clampedPropY)
+    val latestClampedPropScale by rememberUpdatedState(clampedPropScale)
 
     LaunchedEffect(clampedPropX, clampedPropY, clampedPropScale, defaultPosX, defaultPosY, isTransforming) {
         if (!isTransforming) {
@@ -451,9 +454,9 @@ fun InteractiveSubtitleOverlay(
                                                     isTransforming = false
                                                     scheduleHudAutoHide(900L)
                                                 } else {
-                                                    draftX = clampedPropX
-                                                    draftY = clampedPropY
-                                                    draftScale = clampedPropScale
+                                                    draftX = latestClampedPropX
+                                                    draftY = latestClampedPropY
+                                                    draftScale = latestClampedPropScale
                                                     isTransforming = false
                                                     showTransformHud = false
                                                     resetFlashActive = false

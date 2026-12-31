@@ -1281,26 +1281,36 @@ fun DownloadAndBatchSheet(
                 Text(
                     text = "Episodes (${validSelected.size} selected)",
                     style = MaterialTheme.typography.labelLarge,
-                    color = auraColors.textPrimary
+                    color = auraColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 6.dp)
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
                     val fitCount = capacityCount ?: 0
                     if (fitCount > 0 && downloadableEpisodes.size > fitCount) {
-                        TextButton(onClick = { selectedEpisodes = downloadableEpisodes.take(fitCount).toSet() }) {
-                            Text(stringResource(R.string.action_fits_count, fitCount))
+                        TextButton(
+                            onClick = { selectedEpisodes = downloadableEpisodes.take(fitCount).toSet() },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Text(stringResource(R.string.action_fits_count, fitCount), maxLines = 1)
                         }
                     }
                     TextButton(
                         enabled = downloadableEpisodes.isNotEmpty(),
-                        onClick = { selectedEpisodes = downloadableEpisodes.toSet() }
+                        onClick = { selectedEpisodes = downloadableEpisodes.toSet() },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                     ) {
-                        Text(stringResource(R.string.action_select_all))
+                        Text(stringResource(R.string.action_select_all), maxLines = 1)
                     }
                     TextButton(
                         enabled = validSelected.isNotEmpty(),
-                        onClick = { selectedEpisodes = emptySet() }
+                        onClick = { selectedEpisodes = emptySet() },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                     ) {
-                        Text(stringResource(R.string.action_clear))
+                        Text(stringResource(R.string.action_clear), maxLines = 1)
                     }
                 }
             }
@@ -1449,22 +1459,26 @@ fun DownloadAndBatchSheet(
                         onDismiss()
                     },
                     enabled = !currentSaved && !currentQueued && !isLowStorage,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
                         .testTag("download_current_ep_button")
                 ) {
                     Text(
-                        when {
+                        text = when {
                             currentSaved -> "Ep $safeCurrentEp Saved"
                             currentQueued -> "Ep $safeCurrentEp Queued"
                             else -> "Download Ep $safeCurrentEp"
-                        }
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Button(
                     onClick = { onDownloadBatch(validSelected.sorted(), selectedQuality) },
                     enabled = validSelected.isNotEmpty() && !isLowStorage,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -1476,7 +1490,11 @@ fun DownloadAndBatchSheet(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_download_count, validSelected.size))
+                    Text(
+                        text = stringResource(R.string.action_download_count, validSelected.size),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -1973,10 +1991,10 @@ internal fun MoreControlsSheet(
                             color = auraColors.textPrimary
                         )
                         Text(
-                            text = if (uiState.aiCcEnabled) {
-                                "On · Generate AI CC when missing"
-                            } else {
-                                "Off · Use curated & saved CC only"
+                            text = when {
+                                uiState.aiCcEnabled -> "On · Generate AI CC when missing"
+                                com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi -> "Off · Use saved & imported CC only"
+                                else -> "Off · Use curated & saved CC only"
                             },
                             fontSize = 11.sp,
                             color = auraColors.textSecondary,
@@ -2173,8 +2191,8 @@ internal fun MoreControlsSheet(
                     val sheetCtx = LocalContext.current
                     val ccKey = com.aurastream.app.data.VoiceSubtitleEngine.cacheKey(video.id, epNum)
                     val activeOffsetMs = uiState.subtitleOffsetMsByKey[ccKey] ?: 0L
-                    var showExportFormatDialog by remember { mutableStateOf(false) }
-                    var showCueEditorDialog by remember { mutableStateOf(false) }
+                    var showExportFormatDialog by remember(video.id, epNum) { mutableStateOf(false) }
+                    var showCueEditorDialog by remember(video.id, epNum) { mutableStateOf(false) }
                     val subtitleImportLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri ->
@@ -3179,8 +3197,8 @@ private fun SubtitleTimingAndCueEditorDialog(
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    var draftOffsetMs by remember { mutableLongStateOf(initialOffsetMs) }
-    val editedTexts = remember { mutableStateMapOf<Int, String>() }
+    var draftOffsetMs by remember(epNum, initialOffsetMs) { mutableLongStateOf(initialOffsetMs) }
+    val editedTexts = remember(epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
     val activeBaseIndex = remember(baseCues, currentPositionMs, initialOffsetMs) {
         if (baseCues.isEmpty()) 0
         else {
@@ -3213,6 +3231,7 @@ private fun SubtitleTimingAndCueEditorDialog(
             border = BorderStroke(0.9.dp, auraColors.borderSubtle),
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(horizontal = 14.dp, vertical = 24.dp)
                 .heightIn(max = 640.dp)
                 .testTag("subtitle_cue_editor_dialog")

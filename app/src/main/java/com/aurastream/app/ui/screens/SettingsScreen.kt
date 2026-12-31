@@ -134,8 +134,10 @@ fun SettingsScreen(
         )
     }
 
+    val isPublicUi = com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi
     val networkHeroLabel = when {
         uiState.isRunningSystemHealthCheck -> "Testing..."
+        isPublicUi -> "Public"
         uiState.wifiTurboMode -> "Turbo CDN"
         else -> "Auto CDN"
     }
@@ -672,7 +674,11 @@ fun SettingsScreen(
                         SettingsNavigationRow(
                             icon = Icons.Default.HealthAndSafety,
                             title = "System Health Check",
-                            subtitle = "Check CDN, mirrors & storage",
+                            subtitle = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                                "Check network & storage"
+                            } else {
+                                "Check CDN, mirrors & storage"
+                            },
                             trailingText = when {
                                 uiState.isRunningSystemHealthCheck -> "Testing..."
                                 uiState.systemHealthReport?.allHealthy == true -> "All Good"
@@ -2016,10 +2022,10 @@ private fun CcSyncAndBackupModalSheet(
                             color = auraColors.textPrimary
                         )
                         Text(
-                            text = if (uiState.aiCcEnabled) {
-                                "On · Fills missing episodes with AI automatically"
-                            } else {
-                                "Off · Plays curated & saved CCs only (fastest decode)"
+                            text = when {
+                                uiState.aiCcEnabled -> "On · Fills missing episodes with AI automatically"
+                                isPublicApp -> "Off · Plays saved & imported CCs only (fastest decode)"
+                                else -> "Off · Plays curated & saved CCs only (fastest decode)"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             fontSize = 11.5.sp,

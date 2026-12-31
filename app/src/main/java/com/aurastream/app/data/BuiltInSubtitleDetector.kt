@@ -514,6 +514,10 @@ object BuiltInSubtitleDetector {
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
                 ?.takeIf { it >= 4_000L } ?: return@withContext null
+            if (getOrCreateRecognizer() == null) {
+                Log.w(TAG, "Skipping burned-in CC probe (ML Kit recognizer unavailable): ${videoId}_$epNum")
+                return@withContext null
+            }
 
             val probeStartMs = System.currentTimeMillis()
             val isRemoteHttp = localPath.isNullOrBlank()

@@ -1317,6 +1317,9 @@ private fun ApiKeyEntryCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1328,20 +1331,22 @@ private fun ApiKeyEntryCard(
                 Text(
                     text = if (entry.enabled) "Enabled" else "Paused",
                     style = MaterialTheme.typography.labelSmall,
-                    color = auraColors.textSecondary
+                    color = auraColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 OutlinedButton(
                     onClick = onTest,
                     enabled = entry.status != ApiKeyHealthStatus.TESTING,
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(0.75.dp, auraColors.accent.copy(alpha = 0.55f)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("apikey_test_${entry.id}")
@@ -1357,15 +1362,16 @@ private fun ApiKeyEntryCard(
                             imageVector = Icons.Default.PlayArrow,
                             contentDescription = null,
                             tint = auraColors.accent,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
                     Text(
                         text = if (entry.status == ApiKeyHealthStatus.TESTING) "Testing" else "Live Test",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = auraColors.textPrimary
+                        color = auraColors.textPrimary,
+                        maxLines = 1
                     )
                 }
 

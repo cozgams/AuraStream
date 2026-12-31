@@ -1780,8 +1780,10 @@ fun ProfileScreen(
                                 if (uiState.customCollections.isNotEmpty()) {
                                     val profileKnownById = remember(
                                         uiState.knownVideos,
+                                        uiState.homeCatalog,
                                         uiState.shortDramas,
                                         uiState.animeDramas,
+                                        uiState.detailCache,
                                         uiState.history,
                                         uiState.offlineEpisodes,
                                         uiState.episodeReminders

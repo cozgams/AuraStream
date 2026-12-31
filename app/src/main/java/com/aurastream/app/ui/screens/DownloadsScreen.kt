@@ -931,7 +931,7 @@ fun DownloadsStudioScreen(
                                                             text = "Clear Cache",
                                                             style = MaterialTheme.typography.labelSmall,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = Color.White
+                                                            color = if (isStorageFull) Color.White else auraColors.onWarning
                                                         )
                                                     }
                                                 }

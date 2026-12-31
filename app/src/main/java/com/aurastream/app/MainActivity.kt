@@ -225,7 +225,8 @@ class MainActivity : FragmentActivity() {
     internal fun syncPipParams(eligible: Boolean) {
         val effectiveEligible = eligible &&
             !isExternalAuthOrSignInActive &&
-            !AuraAdsManager.isExternalAdLaunchActive
+            !AuraAdsManager.isExternalAdLaunchActive &&
+            !ExternalKeySetupTracker.isFlowActive()
         isVideoOrAdEligibleForPip = effectiveEligible
         if (isFinishing || isDestroyed) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -249,8 +250,12 @@ class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Never shrink into PiP while launching an external forced ad tab or Google Sign-In on Android 8-11
-        if (AuraAdsManager.isExternalAdLaunchActive || isExternalAuthOrSignInActive) return
+        // Never shrink into PiP while launching an external forced ad tab, Google Sign-In,
+        // Share chooser, or file picker on Android 8-11
+        if (AuraAdsManager.isExternalAdLaunchActive ||
+            isExternalAuthOrSignInActive ||
+            ExternalKeySetupTracker.isFlowActive()
+        ) return
         // Android 12+ (API 31+) enters PiP seamlessly via setAutoEnterEnabled(true) in syncPipParams.
         if (isVideoOrAdEligibleForPip &&
             !isFinishing &&
@@ -834,9 +839,18 @@ fun AuraStreamApp(
             }
         }
 
-        var isVideoActivelyPlaying by remember { mutableStateOf(false) }
+        var isHomeVideoPlaying by remember { mutableStateOf(false) }
+        var isContextVideoPlaying by remember { mutableStateOf(false) }
+        val isVideoActivelyPlaying = if (activeSubScreen is SubScreen.ContextFeed) {
+            isContextVideoPlaying
+        } else {
+            isHomeVideoPlaying
+        }
         LaunchedEffect(isOverVideo) {
-            if (!isOverVideo) isVideoActivelyPlaying = false
+            if (!isOverVideo) {
+                isHomeVideoPlaying = false
+                isContextVideoPlaying = false
+            }
         }
         LaunchedEffect(
             hostActivity,
@@ -1137,7 +1151,7 @@ fun AuraStreamApp(
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                     onCleanViewChanged = { clean -> isCleanViewMode = clean },
-                                    onPlaybackPipEligibleChanged = { eligible -> isVideoActivelyPlaying = eligible }
+                                    onPlaybackPipEligibleChanged = { eligible -> isContextVideoPlaying = eligible }
                                 )
                             }
                         }
@@ -1152,7 +1166,7 @@ fun AuraStreamApp(
                                         hasBottomNavBar = !isWideScreen,
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                         onCleanViewChanged = { clean -> isCleanViewMode = clean },
-                                        onPlaybackPipEligibleChanged = { eligible -> isVideoActivelyPlaying = eligible }
+                                        onPlaybackPipEligibleChanged = { eligible -> isHomeVideoPlaying = eligible }
                                     )
                                 }
                                 PrimaryTab.CATEGORIES -> {

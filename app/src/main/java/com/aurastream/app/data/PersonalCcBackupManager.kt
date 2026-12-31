@@ -171,14 +171,26 @@ object PersonalCcBackupManager {
             }
         }.getOrElse { VoiceSubtitleEngine.BulkSubtitleExportResult(0, 0, -1L) }
 
+        var movedOrReplaced = false
         if (exportRes.totalBytes > 0L && tmpZip.isFile && tmpZip.length() > 22L) {
-            if (targetZip.exists()) targetZip.delete()
-            val moved = tmpZip.renameTo(targetZip) || runCatching {
-                tmpZip.copyTo(targetZip, overwrite = true)
-                true
+            movedOrReplaced = tmpZip.renameTo(targetZip) || runCatching {
+                val backupExisting = if (targetZip.exists()) File(dir, "${AUTO_BACKUP_ZIP_FILENAME}.prev") else null
+                if (backupExisting != null) {
+                    if (backupExisting.exists()) backupExisting.delete()
+                    targetZip.renameTo(backupExisting)
+                }
+                val copied = runCatching {
+                    tmpZip.copyTo(targetZip, overwrite = true)
+                    true
+                }.getOrDefault(false)
+                if (!copied && backupExisting?.isFile == true && !targetZip.exists()) {
+                    backupExisting.renameTo(targetZip)
+                }
+                backupExisting?.let { if (it.exists()) runCatching { it.delete() } }
+                copied && targetZip.isFile && targetZip.length() > 22L
             }.getOrDefault(false)
             if (tmpZip.exists()) runCatching { tmpZip.delete() }
-            if (moved && mirrorToPublicDownloads) {
+            if (movedOrReplaced && mirrorToPublicDownloads) {
                 mirrorPackToPublicDownloadsQuietly(appCtx, targetZip)
             }
         } else {
@@ -187,13 +199,22 @@ object PersonalCcBackupManager {
 
         val nowMs = System.currentTimeMillis()
         val hasZipNow = targetZip.isFile && targetZip.length() > 22L
+        val priorSnapshot = if (!movedOrReplaced && hasZipNow) readBackupSnapshot(appCtx) else null
         val snapshot = PersonalBackupSnapshot(
-            episodeCount = exportRes.exportedCount.coerceAtLeast(0),
-            seriesCount = exportRes.seriesCount.coerceAtLeast(0),
+            episodeCount = if (priorSnapshot != null && priorSnapshot.episodeCount > 0) {
+                priorSnapshot.episodeCount
+            } else {
+                exportRes.exportedCount.coerceAtLeast(0)
+            },
+            seriesCount = if (priorSnapshot != null && priorSnapshot.seriesCount > 0) {
+                priorSnapshot.seriesCount
+            } else {
+                exportRes.seriesCount.coerceAtLeast(0)
+            },
             totalBytes = if (hasZipNow) targetZip.length() else 0L,
             favCount = librarySnapshot.favs.size,
             historyCount = librarySnapshot.history.size,
-            updatedAtMs = if (hasZipNow) nowMs else 0L,
+            updatedAtMs = if (movedOrReplaced && hasZipNow) nowMs else (priorSnapshot?.updatedAtMs ?: 0L),
             hasBackupZip = hasZipNow
         )
         runCatching {
@@ -222,7 +243,7 @@ object PersonalCcBackupManager {
                 }
             }
 
-            val destUri = existingUri ?: resolver.insert(
+            fun insertFreshRow(): Uri? = resolver.insert(
                 collection,
                 ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, AUTO_BACKUP_ZIP_FILENAME)
@@ -230,15 +251,32 @@ object PersonalCcBackupManager {
                     put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
-            ) ?: return
+            )
 
-            resolver.openOutputStream(destUri, "w")?.use { out ->
+            var createdFreshRow = existingUri == null
+            var destUri = existingUri ?: insertFreshRow() ?: return
+            // Use "wt" so replacing an existing archive with a smaller one truncates trailing bytes;
+            // if a provider rejects "wt", replace the MediaStore row cleanly instead of non-truncating "w".
+            val outStream = runCatching {
+                resolver.openOutputStream(destUri, "wt")
+            }.getOrNull() ?: run {
+                if (existingUri != null) {
+                    runCatching { resolver.delete(existingUri!!, null, null) }
+                    destUri = insertFreshRow() ?: return
+                    createdFreshRow = true
+                    runCatching { resolver.openOutputStream(destUri, "w") }.getOrNull()
+                } else {
+                    null
+                }
+            } ?: return
+
+            outStream.use { out ->
                 FileInputStream(sourceZip).use { input ->
                     input.copyTo(out)
                 }
                 out.flush()
             }
-            if (existingUri == null) {
+            if (createdFreshRow) {
                 resolver.update(
                     destUri,
                     ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },

@@ -8154,5 +8154,70 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
         }
     }
+
+    @Test
+    fun v01340_atomicPackInstallAndManualImportWinsOverOfflineAiCache() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        val offlineDir = File(ctx.cacheDir, "v01340_offline_test").apply { mkdirs() }
+        val validTmp = File(ctx.cacheDir, "v01340_valid.zip")
+        val corruptTmp = File(ctx.cacheDir, "v01340_corrupt.zip")
+        try {
+            // 1. Install a valid curated R2 pack ZIP, then attempt installing a corrupt ZIP
+            java.util.zip.ZipOutputStream(validTmp.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("97201_ep1_en.vtt"))
+                zos.write(
+                    ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Mandarin\n\n" +
+                        "1\n00:00:00.500 --> 00:00:02.000\nValid curated pack track.\n\n").toByteArray(Charsets.UTF_8)
+                )
+                zos.closeEntry()
+            }
+            val installedCount = com.aurastream.app.data.VoiceSubtitleEngine.installCuratedR2PackZipFile(ctx, validTmp)
+            assertEquals(1, installedCount)
+
+            corruptTmp.writeText("not-a-valid-zip-payload-but-longer-than-22-bytes", Charsets.UTF_8)
+            val corruptCount = com.aurastream.app.data.VoiceSubtitleEngine.installCuratedR2PackZipFile(ctx, corruptTmp)
+            assertEquals(0, corruptCount)
+
+            val preservedPack = com.aurastream.app.data.VoiceSubtitleEngine.loadFromCuratedR2PackZip(ctx, 97201, 1)
+            assertNotNull("Valid pack must survive failed/corrupt install attempt", preservedPack)
+            assertEquals("Valid curated pack track.", preservedPack!!.cues.first().text)
+
+            // 2. Older offline AI CC vs newer manual/bulk-imported online CC
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                detectedLanguage = "Mandarin",
+                cues = listOf(SubtitleCue(500L, 2000L, "Stale offline AI caption.")),
+                sourceNote = com.aurastream.app.data.VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(ctx, 97202, 1),
+                detectedLanguage = "Mandarin",
+                cues = listOf(SubtitleCue(500L, 2000L, "User imported clean caption.")),
+                sourceNote = com.aurastream.app.data.VoiceSubtitleEngine.SOURCE_NOTE_MANUAL
+            )
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+
+            val loaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(
+                context = ctx,
+                videoId = 97202,
+                epNum = 1,
+                offlineEpisodeDir = offlineDir
+            )
+            assertNotNull(loaded)
+            assertEquals("Imported", loaded!!.sourceLabel)
+            assertTrue(loaded.isFromOfflineBundle)
+            assertEquals("User imported clean caption.", loaded.cues.first().text)
+        } finally {
+            validTmp.delete()
+            corruptTmp.delete()
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        }
+    }
 }
 

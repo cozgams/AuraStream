@@ -178,12 +178,37 @@ object VoiceSubtitleEngine {
             cachedCuratedPackZip = null
             cachedCuratedPackMtimeMs = -1L
             cachedCuratedPackSizeBytes = -1L
-            dst.parentFile?.mkdirs()
-            if (dst.exists()) dst.delete()
-            val moved = sourceTmpZip.renameTo(dst) || runCatching {
-                sourceTmpZip.copyTo(dst, overwrite = true)
+            val dstDir = dst.parentFile ?: return 0
+            dstDir.mkdirs()
+            // Stage inside the same directory before replacing dst so a cross-mount copy failure
+            // never destroys the previously installed curated R2 pack.
+            val staging = File(dstDir, "${CURATED_R2_PACK_FILENAME}.staging")
+            if (staging.exists()) runCatching { staging.delete() }
+            val staged = sourceTmpZip.renameTo(staging) || runCatching {
+                sourceTmpZip.copyTo(staging, overwrite = true)
                 true
             }.getOrDefault(false)
+            if (!staged || !staging.isFile || staging.length() <= 22L) {
+                if (staging.exists()) runCatching { staging.delete() }
+                return 0
+            }
+            var moved = staging.renameTo(dst)
+            if (!moved) {
+                val backupDst = if (dst.exists()) File(dstDir, "${CURATED_R2_PACK_FILENAME}.prev") else null
+                if (backupDst != null) {
+                    if (backupDst.exists()) backupDst.delete()
+                    dst.renameTo(backupDst)
+                }
+                moved = staging.renameTo(dst) || runCatching {
+                    staging.copyTo(dst, overwrite = true)
+                    true
+                }.getOrDefault(false)
+                if (!moved && backupDst?.isFile == true && !dst.exists()) {
+                    backupDst.renameTo(dst)
+                }
+                backupDst?.let { if (it.exists()) runCatching { it.delete() } }
+                if (staging.exists()) runCatching { staging.delete() }
+            }
             if (!moved || !dst.isFile || dst.length() <= 22L) {
                 return 0
             }
@@ -515,6 +540,7 @@ object VoiceSubtitleEngine {
     private var migrationCheckedForSession = false
     private val savesSinceLastPrune = java.util.concurrent.atomic.AtomicInteger(0)
     private val partialCheckpoints = ConcurrentHashMap<String, PartialSubtitleCheckpoint>()
+    private val generationRegistryLock = Any()
     private val inFlightGenerations = ConcurrentHashMap<String, CompletableDeferred<EpisodeSubtitleTrack>>()
     private val inFlightJobs = ConcurrentHashMap<String, Job>()
     private val inFlightProgressListeners = ConcurrentHashMap<String, MutableSet<(EpisodeSubtitleTrack) -> Unit>>()
@@ -581,9 +607,14 @@ object VoiceSubtitleEngine {
     fun cancelInFlightGeneration(videoId: Int, epNum: Int, reason: String) {
         val key = cacheKey(videoId, epNum)
         val ce = CancellationException(reason)
-        inFlightJobs.remove(key)?.cancel(ce)
-        inFlightGenerations.remove(key)?.cancel(ce)
-        inFlightLatestTracks.remove(key)
+        val (job, deferred) = synchronized(generationRegistryLock) {
+            val j = inFlightJobs.remove(key)
+            val d = inFlightGenerations.remove(key)
+            inFlightLatestTracks.remove(key)
+            j to d
+        }
+        job?.cancel(ce)
+        deferred?.cancel(ce)
     }
 
     private fun putPartialCheckpoint(key: String, checkpoint: PartialSubtitleCheckpoint) {
@@ -854,13 +885,26 @@ object VoiceSubtitleEngine {
             return mem
         }
         ensureLocalDiskIndex(context)
+        val offlineFile = offlineEpisodeDir?.let { offlineSubtitleFile(it) }
+        val onlineFile = onlineSubtitleFileReadOnly(context, videoId, epNum)
+        val onlineIsManualOverride = if (offlineFile != null && onlineFile.isFile) {
+            readSubtitleFileSourceNote(onlineFile) == SOURCE_NOTE_MANUAL &&
+                (!offlineFile.isFile || readSubtitleFileSourceNote(offlineFile) != SOURCE_NOTE_MANUAL)
+        } else {
+            false
+        }
         val candidates = buildList {
-            if (offlineEpisodeDir != null) {
-                add(Triple(offlineSubtitleFile(offlineEpisodeDir), "Offline CC", true))
+            if (onlineIsManualOverride) {
+                add(Triple(onlineFile, "Imported", offlineEpisodeDir != null))
             }
-            val shouldProbeOnline = !migrationCheckedForSession || localDiskIndex.contains(key)
-            if (shouldProbeOnline) {
-                add(Triple(onlineSubtitleFileReadOnly(context, videoId, epNum), "Cached CC", false))
+            if (offlineFile != null) {
+                add(Triple(offlineFile, "Offline CC", true))
+            }
+            if (!onlineIsManualOverride) {
+                val shouldProbeOnline = !migrationCheckedForSession || localDiskIndex.contains(key)
+                if (shouldProbeOnline) {
+                    add(Triple(onlineFile, "Cached CC", false))
+                }
             }
         }
         val nowMs = System.currentTimeMillis()
@@ -1099,7 +1143,8 @@ object VoiceSubtitleEngine {
                 } else {
                     cached
                 }
-                if (testChunkTranscriberOverride == null) {
+                val isFromCuratedPack = returnedTrack.sourceLabel == "Curated CC"
+                if (testChunkTranscriberOverride == null && !isFromCuratedPack) {
                     CloudSubtitleRepository.tryBackupExistingLocalIfPersonalAsync(
                         context = context,
                         videoId = videoId,
@@ -1170,25 +1215,34 @@ object VoiceSubtitleEngine {
         if (forceRegenerate || retryMissingOnly) {
             // Cancel any stale in-flight transcription for the same episode so forced regeneration
             // or missing-chunk retry never runs concurrently with an old worker and double-spends quota.
-            inFlightJobs.remove(key)?.cancel(CancellationException("Superseded by forced subtitle regeneration"))
-            inFlightGenerations.remove(key)?.cancel(CancellationException("Superseded by forced subtitle regeneration"))
-            inFlightLatestTracks.remove(key)
             val candidate = CompletableDeferred<EpisodeSubtitleTrack>()
-            inFlightGenerations[key] = candidate
-            if (currentJob != null) {
-                inFlightJobs[key] = currentJob
+            val (prevJob, prevDeferred) = synchronized(generationRegistryLock) {
+                val pj = inFlightJobs.remove(key)
+                val pd = inFlightGenerations.remove(key)
+                inFlightLatestTracks.remove(key)
+                inFlightGenerations[key] = candidate
+                if (currentJob != null) {
+                    inFlightJobs[key] = currentJob
+                }
+                pj to pd
             }
+            val supersedeCe = CancellationException("Superseded by forced subtitle regeneration")
+            prevJob?.cancel(supersedeCe)
+            prevDeferred?.cancel(supersedeCe)
             ownedDeferred = candidate
         } else {
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val candidate = CompletableDeferred<EpisodeSubtitleTrack>()
-                val existing = inFlightGenerations.putIfAbsent(key, candidate)
-                if (existing == null) {
-                    ownedDeferred = candidate
-                    if (currentJob != null) {
+                val existing = synchronized(generationRegistryLock) {
+                    val prev = inFlightGenerations.putIfAbsent(key, candidate)
+                    if (prev == null && currentJob != null) {
                         inFlightJobs[key] = currentJob
                     }
+                    prev
+                }
+                if (existing == null) {
+                    ownedDeferred = candidate
                     break
                 }
                 val latestLive = inFlightLatestTracks[key]
@@ -1761,6 +1815,14 @@ object VoiceSubtitleEngine {
             val maxMissingIdx = missingIndicesSnapshot.maxOrNull() ?: -1
             val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount, maxMissingIdx + 1)
             var savedOfflineBundle = false
+            val preservedManual = isCompleteTrack && isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir)
+            if (preservedManual) {
+                loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)?.let { manualTrack ->
+                    ownedDeferred.complete(manualTrack)
+                    dispatchInFlightProgress(key, manualTrack, ownedDeferred)
+                    return@withContext manualTrack
+                }
+            }
             if (isCompleteTrack) {
                 partialCheckpoints.remove(key)
                 val onlineFile = onlineSubtitleFile(context, videoId, epNum)

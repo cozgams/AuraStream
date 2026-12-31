@@ -4112,6 +4112,13 @@ class AuraViewModel(
         _uiState.update { it.copy(ccEnabled = enabled) }
         if (enabled) {
             clearErrorOnlySubtitleTracks()
+        } else {
+            val activeJobs = synchronized(subtitleJobsLock) {
+                subtitleJobs.values.toList()
+            }
+            activeJobs.forEach { it.cancel() }
+            nextEpisodeCcPreGenJob?.cancel()
+            nextEpisodeCcPreGenJob = null
         }
         saveLocalOnly()
         scheduleCloudSettingsSync()
@@ -4135,11 +4142,10 @@ class AuraViewModel(
         if (enabled) {
             clearErrorOnlySubtitleTracks()
         } else {
+            // Cancel active jobs without clearing subtitleJobs first so ensureEpisodeSubtitlesImpl's
+            // finally block retains ownership and cleanly resets isGenerating = false.
             val activeJobs = synchronized(subtitleJobsLock) {
-                subtitleJobs.values.toList().also {
-                    subtitleJobs.clear()
-                    subtitleJobUrls.clear()
-                }
+                subtitleJobs.values.toList()
             }
             activeJobs.forEach { it.cancel() }
             nextEpisodeCcPreGenJob?.cancel()

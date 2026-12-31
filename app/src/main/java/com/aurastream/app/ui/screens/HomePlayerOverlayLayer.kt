@@ -967,8 +967,9 @@ private fun ActivePlayerSubtitleLayer(
             } else {
                 timelineState.positionMs
             }
-            val shiftedLookupMs = (posMs - subtitleOffsetMs).coerceAtLeast(0L)
-            com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, shiftedLookupMs)
+            val shiftedLookupMs = posMs - subtitleOffsetMs
+            if (shiftedLookupMs < 0L) null
+            else com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, shiftedLookupMs)
         }
     }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {

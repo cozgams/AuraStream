@@ -359,6 +359,8 @@ object CloudSubtitleRepository {
         if (existing != null) {
             return@withContext try {
                 existing.await()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 readSavedR2PackSyncStatus(appCtx)
             }

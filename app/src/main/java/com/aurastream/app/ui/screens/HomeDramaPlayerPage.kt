@@ -498,6 +498,8 @@ internal fun DramaPlayerPage(
                     firstFrameRendered = true
                     isBuffering = false
                     codecRecoveryCount = 0
+                    pendingAutoPlayerRetry = false
+                    autoPlayerRetryCount = 0
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
