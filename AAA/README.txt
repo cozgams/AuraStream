@@ -1,29 +1,31 @@
-AuraStream Android Release Package - v0.1.325 (versionCode 425)
+AuraStream Android Release Package - v0.1.326 (versionCode 426)
 This App Created by AAA. All rights reserved.
 
 Release Artifacts:
-1. AuraStream_v0.1.325_personal_release.apk
+1. AuraStream_v0.1.326_personal_release.apk
    - Application ID: com.aurastream.app
-   - Size: 22,299,489 bytes
-   - SHA-256: 2dffeb23861b102df07c897e1225da11f3284cdcea30b3ac903f66d6dd6ad85a
-   - Download: https://github.com/cozgams/AuraStream/releases/download/v0.1.325/AuraStream_v0.1.325_personal_release.apk
+   - Size: 22,299,329 bytes
+   - SHA-256: fec7f206e03d4daadc00420afb5249ac0a47b4ecf14537d4891d88137ff22d9c
+   - Download: https://github.com/cozgams/AuraStream/releases/download/v0.1.326/AuraStream_v0.1.326_personal_release.apk
 
-2. AuraStream_v0.1.325_public_ads_release.apk
+2. AuraStream_v0.1.326_public_ads_release.apk
    - Application ID: com.aurastream.publicapp
-   - Size: 22,308,741 bytes
-   - SHA-256: 4edb0d6c28495cd70abd5127baf2dda084c6b49f462a7988a8b233953f44146c
-   - Download (GitHub): https://github.com/cozgams/AuraStream/releases/download/v0.1.325/AuraStream_v0.1.325_public_ads_release.apk
+   - Size: 22,309,653 bytes
+   - SHA-256: cda1b730a8f8f71aa18e541bd31e4274cd2bf99191fa75f6555bbcae3b4d8c7b
+   - Download (GitHub): https://github.com/cozgams/AuraStream/releases/download/v0.1.326/AuraStream_v0.1.326_public_ads_release.apk
    - Download (R2): https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk
 
 Release Signing Certificate SHA-256:
 8de316d077b49a84927aa29fdef563ade7064bcef4fb55d099f20644d236689f
 
-Highlights (v0.1.325):
-- Prevented WifiTurboController from holding a high-perf Wi-Fi lock when Offline-Only Mode is active
-- Guarded FirebaseAuth.getInstance().currentUser inside GoogleCredentialAuthHelper.attemptAutoSignIn() against uninitialized Firebase
-- Added paths-ignore for AAA/**, docs/**, and **/*.md in Android CI so docs-only commits skip redundant builds
-- Improved scripts/aaa_drive_archiver.py with VTT attachment on adopted episodes, SIGINT/SIGTERM stop handlers, and bounded sliding-window ThreadPoolExecutor scheduling
-- Added regression test v01325_wifiTurboOfflineAndGoogleAuthSafety
+Highlights (v0.1.326):
+- Masked upstream creator handles to AuraStream Studio via XOR-derived stem check in AuraSecurityGuard, DramaTranslator, player overlay, and Episodes sheet
+- Masked upstream CDN URLs in System Health Check and More sheet and formatted App Check errors cleanly without mid-word truncation
+- Fixed 360dp Playback Speed bar clipping so all 6 options (0.5x through 2x) fit cleanly on one row, and expanded Episodes sheet title to 2 lines
+- Prevented portrait CC subtitles from colliding with bottom drama metadata when controls are visible and strengthened bottom scrim contrast
+- Polished 360dp copy across Profile, Search, Settings (edition-aware PiP subtitle and App Data hero tile), and Public API key onboarding cards
+- Added pirate-site ad-bumper regex filters and idempotent <250ms flash-cue rescue in scripts/cc_batch_generator.py
+- Added regression test v01326_authorSanitizerHealthErrorsAndPortraitCcClearance
 
 Verify Checksums:
 sha256sum -c SHA256SUMS.txt
